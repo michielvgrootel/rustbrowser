@@ -25,7 +25,7 @@ mod text;
 mod tree;
 
 pub use flow::{layout_flow, FlowStats};
-pub use glyphs::Glyphs;
+pub use glyphs::{Glyphs, Rule};
 pub use text::{FragMetrics, TextMeasurer};
 pub use tree::{BoxTree, FlowNode};
 

@@ -22,7 +22,9 @@
 //! and those need a font, which is the business of [`orb_layout::Glyphs`] — the measurer's sheet,
 //! filled as the walk reaches each word and handed back as [`DisplayList::atlas`]. The plain
 //! [`display_list`] is the same walk with the fonts left at home, which is what a list of
-//! rectangles ought to cost.
+//! rectangles ought to cost. Underlines, strikeouts and overlines ride along with the run for the
+//! same reason: the offset and weight of a rule come out of the font alongside the glyphs, so a
+//! walk without a font emits boxes and nothing else.
 //!
 //! The list is not the end of the line: [`crate::raster`] walks it in order and blends
 //! it into a frame, and that is what makes the ordering above checkable — the `render`
@@ -31,9 +33,11 @@
 //!
 //! # What does not, and why
 //!
-//! * **Text decoration.** `text_decoration` is on the style, but an underline's
-//!   offset comes from font metrics the tree does not keep.
-//!   [`orb_core::paint::PaintItem::Line`] is ready for them.
+//! * **The look of a decoration.** Its position and weight come from the font and paint; its
+//!   *colour*, thickness and shape do not exist yet. `text-decoration-color`,
+//!   `text-decoration-thickness` and `text-decoration-style` never reach [`ComputedStyle`], so
+//!   every rule takes `currentColor` — the initial value of the first — at the font's own
+//!   thickness, solid. Dashed, wavy and double are the style's to carry first.
 //! * **`background-image: url(…)`.** The style holds the URL and no box holds
 //!   decoded bits, so there is nothing to blit. Gradients need no bits and do paint.
 //! * **`background-attachment: fixed`, `outline`, table borders.** Neither the
@@ -222,7 +226,8 @@ fn paint_list(
     }
 }
 
-/// The words of one text box, shaped into the sheet and pushed as a single run.
+/// The words of one text box, shaped into the sheet and pushed as a single run, followed by the
+/// decoration rules the font asked for underneath them.
 ///
 /// Only a leaf text box carries text — an inline or block box owns the leaves below it, and the
 /// walk reaches each of those on its own — so this is called once per word and never twice for
@@ -244,13 +249,32 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     let Some(line) = b.lines.first() else { return };
     let Some(words) = b.text.as_deref() else { return };
     let mut quads: Vec<GlyphQuad> = Vec::new();
-    glyphs.run(words, &style.font, line.rect.x, line.rect.y + line.baseline, &mut quads);
+    let rules = glyphs.run(
+        words,
+        &style.font,
+        style.text_decoration,
+        line.rect.x,
+        line.rect.y + line.baseline,
+        &mut quads,
+    );
     if quads.is_empty() {
         // Either the sheet is full or the font has no face for these characters. Both cost the
-        // letters and not the page: the list keeps its order either way.
+        // letters and not the page: the list keeps its order either way, and a rule alone over
+        // no letters at all is not a decoration but a scratch on the page.
         return;
     }
     dl.push(PaintItem::Text(TextRun { color: style.color, quads, chars: words.chars().count() }));
+    // A decoration paints with, and over, the text it belongs to (§CSS-TEXT-DECOR-4 §3.1). Its
+    // offset and weight came from the font that drew the letters; `text-decoration-color` is not
+    // on the style yet, so each rule takes `currentColor` as the initial value has it do.
+    for rule in rules {
+        dl.push(PaintItem::Line {
+            from: (rule.x, rule.y),
+            to: (rule.x + rule.w, rule.y),
+            width: rule.thickness,
+            color: style.color,
+        });
+    }
 }
 
 /// What a box paints with its own paint, back to front: outset shadows, background,
@@ -816,6 +840,13 @@ mod glyph_tests {
     /// Parse, style, lay out and list `html`, holding the measurer open long enough to shape the
     /// words it just measured — the pair the engine's `relist` builds in one go.
     fn listed(html: &str, css: &str) -> DisplayList {
+        listed_with_tree(html, css).0
+    }
+
+    /// The same page along with the tree it was listed from, for the questions only the layout
+    /// can answer: where a word's baseline landed, and how far down a rule may run before it has
+    /// left the line box it decorates.
+    fn listed_with_tree(html: &str, css: &str) -> (DisplayList, LayoutTree) {
         let mut doc = orb_html::parse(html).doc;
         let mut eng = StyleEngine::new();
         eng.add_sheet(Stylesheet::parse(&format!("{RESET}{css}")));
@@ -835,7 +866,7 @@ mod glyph_tests {
         let mut glyphs = text.glyphs();
         let dl = display_list_with_glyphs(&tree, Some(&mut glyphs));
         assert_eq!(dl.glyph_count, glyphs.placed(), "the list counts what the sheet placed");
-        dl
+        (dl, tree)
     }
 
     fn runs(dl: &DisplayList) -> Vec<&TextRun> {
@@ -846,6 +877,33 @@ mod glyph_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Every rule the list drew — `(x, y, w, thickness, colour)`, a decoration's segment in layer
+    /// space. Nothing else in these pages pushes a `Line`, so a rule here is a decoration.
+    fn rules(dl: &DisplayList) -> Vec<(f32, f32, f32, f32, Color)> {
+        dl.items
+            .iter()
+            .filter_map(|item| match item {
+                PaintItem::Line { from, to, width, color } => {
+                    Some((from.0, from.1, to.0 - from.0, *width, *color))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every word the tree placed: its text, the baseline it stands on, and the fragment box that
+    /// holds it. `paint_text` asks the layout for exactly these three things per leaf.
+    fn fragments<'b>(b: &'b LayoutBox, out: &mut Vec<(&'b str, f32, Rect)>) {
+        if matches!(b.kind, BoxKind::Text) {
+            if let (Some(text), Some(line)) = (b.text.as_ref(), b.lines.first()) {
+                out.push((text.as_str(), line.rect.y + line.baseline, line.rect));
+            }
+        }
+        for c in &b.children {
+            fragments(c, out);
+        }
     }
 
     #[test]
@@ -904,5 +962,87 @@ mod glyph_tests {
         assert_eq!(dl.glyph_count, 0, "nothing was shaped, so nothing is counted");
         assert!(dl.atlas.is_none(), "a list with no atlas asks the raster for no sheet");
         assert!(runs(&dl).is_empty(), "and no run to blit from it");
+        // The rules a decoration needs come out of the same shaping the letters do, so a walk
+        // with no font cannot invent them: this list is the rectangles it always was.
+        assert!(rules(&dl).is_empty(), "no font, no underline: {:?}", rules(&dl));
+    }
+
+    #[test]
+    fn an_underlined_word_gets_the_rule_the_font_asked_for() {
+        let (dl, tree) = listed_with_tree(
+            "<p><u>Inked</u> plain</p>",
+            "p{margin:0;font-size:24px;color:rgb(10,20,30);background:rgb(250,250,250)}",
+        );
+        let mut words = Vec::new();
+        fragments(&tree.root, &mut words);
+        assert_eq!(words.len(), 2, "one fragment per word: {words:?}");
+        assert_eq!(words[0].0, "Inked");
+        let r = rules(&dl);
+        assert_eq!(r.len(), 1, "one rule, for the underlined word alone: {r:?}");
+        let (x, y, w, thickness, color) = r[0];
+        assert_eq!(color, Color::rgb(10, 20, 30), "a decoration paints in the text's colour");
+        assert!(thickness >= 1.0, "a rule is at least a device pixel: {thickness}");
+        assert!(thickness < 6.0, "and not a slab at 24px: {thickness}");
+        let (_, baseline, line) = words[0];
+        assert!((x - line.x).abs() < 2.0, "the rule starts where the word does: {x} vs {line:?}");
+        assert!(w > 20.0 && w < 120.0, "and spans the word, not the sentence: {w}");
+        // Under the baseline the letters stand on — so the font's offset kept its sign on the way
+        // to screen coordinates — and by a fraction of this size, not a fixed number of pixels.
+        assert!(y > baseline && y - baseline < 10.8, "underline at {y}, baseline at {baseline}");
+        assert!(y < line.bottom(), "and inside the line box it decorates: {y} vs {line:?}");
+    }
+
+    #[test]
+    fn every_word_keeps_its_own_rule_as_the_line_wraps() {
+        let (dl, tree) = listed_with_tree(
+            "<p><u>alphabet</u> <u>brackets</u> <u>chapters</u> <u>dominoes</u> \
+             <u>elephant</u> <u>flooring</u> <u>gymnasium</u> <u>handwriting</u></p>",
+            "p{margin:0;font-size:20px}",
+        );
+        let mut words = Vec::new();
+        fragments(&tree.root, &mut words);
+        let r = rules(&dl);
+        assert_eq!(r.len(), words.len(), "one rule per decorated word: {r:?}");
+        assert_eq!(runs(&dl).len(), words.len(), "and one run to go with each");
+        let mut lowest = 0.0f32;
+        for (i, &(x, y, w, thickness, _)) in r.iter().enumerate() {
+            let (word, baseline, line) = words[i];
+            assert!(
+                y > baseline && y - baseline < 9.0 && y < line.bottom(),
+                "{word}: rule at {y}, baseline {baseline}, line {line:?}"
+            );
+            assert!(
+                x >= line.x - 0.5 && x + w <= line.right() + 0.5,
+                "{word}: rule {x}+{w} inside {line:?}"
+            );
+            assert!(thickness >= 1.0, "{word}: {thickness}");
+            // Painted in reading order: a rule never lands above one that came before it, so a
+            // wrapped line decorates line by line rather than in a heap at the top of the page.
+            assert!(y >= lowest - 0.001, "{word}: out of order at {y} after {lowest}");
+            lowest = y;
+        }
+        // The words are longer than this viewport is wide in total, so at least one rule had to
+        // come down to a second line — the point of the walk being per fragment, not per box.
+        let first_line = words[0].2.y;
+        assert!(words.iter().any(|(_, _, line)| line.y > first_line), "expected a wrap");
+    }
+
+    #[test]
+    fn a_strikeout_sits_under_where_the_overline_lands() {
+        let dl = listed(
+            "<p><s>struck</s> <i class=o>crowned</i></p>",
+            "p{margin:0;font-size:28px;color:rgb(1,2,3)} .o{text-decoration:overline}",
+        );
+        let r = rules(&dl);
+        assert_eq!(r.len(), 2, "one rule per decorated word: {r:?}");
+        let (_, strike, _, _, _) = r[0];
+        let (_, over, _, _, _) = r[1];
+        assert!(over < strike, "the overline is the higher of the two: {over} vs {strike}");
+        // Both take the colour of the text they run through, and neither one spans the whole
+        // paragraph: a decoration belongs to the word that asked for it.
+        for (x, _, w, _, color) in &r {
+            assert_eq!(*color, Color::rgb(1, 2, 3), "currentColor, which is what it inherited");
+            assert!(*w > 20.0 && *w < 160.0, "one word wide from {x}: {w}");
+        }
     }
 }

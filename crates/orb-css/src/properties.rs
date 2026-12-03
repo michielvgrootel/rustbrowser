@@ -1629,7 +1629,9 @@ fn font_shorthand(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool 
 }
 
 /// `text-decoration: underline` and the full shorthand
-/// (`underline solid red 2px`), whose style, colour and thickness paint ignores.
+/// (`underline solid red 2px`), of which only the line bits are kept: style, colour and
+/// thickness have nowhere to live on a [`ComputedStyle`], so the painter draws every rule solid,
+/// in `currentColor`, at the weight its font asks for.
 fn text_decoration(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
     let parts = values::split_ws(t);
     if parts.is_empty() {

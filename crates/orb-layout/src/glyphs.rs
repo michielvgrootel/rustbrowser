@@ -18,20 +18,29 @@
 //!   when a cell was added. A frame after a wheel event therefore reuses both the rasterised
 //!   glyphs and the buffer they live in.
 //!
+//! The same shaping answers a second question. `cosmic-text` reads the underline and strikeout
+//! offsets and thicknesses out of the font while it shapes, and reports them per decoration span,
+//! so [`Glyphs::run`] hands back the [`Rule`]s the style's `text_decoration` bits asked for — in
+//! the font's own metrics rather than a fraction of an em someone guessed at. A rule needs no
+//! cell, because [`orb_core::paint::PaintItem::Line`] draws a width around a segment and has no
+//! texture to name.
+//!
 //! The cell stores coverage in its alpha channel and nothing in its colour channels, which is
 //! the convention [`orb_core::paint::PaintItem::Text`] is documented against: the raster tints
 //! every texel with the run's `color` and uses the alpha as the blend weight. Cells are packed
 //! left to right in rows with a one-texel gutter, so a sample that rounds outward still lands on
 //! zero rather than on its neighbour's ink.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use cosmic_text::{
-    Buffer, CacheKey, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Wrap,
+    Attrs, Buffer, CacheKey, FontSystem, LayoutRun, Metrics, Shaping, SwashCache, SwashContent,
+    UnderlineStyle, Wrap,
 };
 use orb_core::geometry::Rect;
 use orb_core::paint::{Atlas, GlyphQuad};
-use orb_core::style::FontSpec;
+use orb_core::style::{FontSpec, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE};
 use rustc_hash::FxHashMap;
 
 use crate::text::attrs;
@@ -94,6 +103,18 @@ impl Sheet {
     }
 }
 
+/// One decoration rule, in the layer space a display list is written in. `y` is the rule's
+/// centre rather than its top edge, because [`orb_core::paint::PaintItem::Line`] draws a
+/// `width` around a segment; `x` and `w` cover the letters the decoration belongs to, measured
+/// as the sum of their advances rather than as their ink, which is what a browser does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rule {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub thickness: f32,
+}
+
 /// A session of placing words into the sheet. Built from a [`crate::TextMeasurer`] with
 /// [`crate::TextMeasurer::glyphs`], used for one display list, then dropped.
 pub struct Glyphs<'a> {
@@ -116,30 +137,39 @@ impl<'a> Glyphs<'a> {
     /// width, which is what makes the letters land where the layout put them: same attributes,
     /// same size, no wrapping, so the two cannot disagree about an advance.
     ///
-    /// Returns the glyphs placed. A glyph the sheet has no room for is left out, which costs a
-    /// letter and not the page.
+    /// `decoration` is the style's `text_decoration` bits
+    /// ([`orb_core::style::DECO_UNDERLINE`], [`orb_core::style::DECO_THROUGH`],
+    /// [`orb_core::style::DECO_OVERLINE`], or'd). Shaping is asked for the rules those bits name
+    /// and the returned [`Rule`]s carry the offsets and thicknesses the font itself specifies;
+    /// zero bits shape nothing extra and return nothing. How many of them reach the screen, and
+    /// in what colour, is the painter's business — see [`orb_core::paint::PaintItem::Line`].
+    ///
+    /// A glyph the sheet has no room for is left out, which costs a letter and not the page.
+    /// The number of glyphs this session placed is on [`Glyphs::placed`].
     pub fn run(
         &mut self,
         text: &str,
         font: &FontSpec,
+        decoration: u8,
         x: f32,
         baseline: f32,
         out: &mut Vec<GlyphQuad>,
-    ) -> usize {
+    ) -> Vec<Rule> {
         if text.is_empty() {
-            return 0;
+            return Vec::new();
         }
         let size = font.size.max(0.01);
         self.buf.set_metrics(Metrics::new(size, font.line_box().max(0.01)));
         self.buf.set_size(None, None);
         self.buf.set_wrap(Wrap::None);
-        self.buf.set_text(text, &attrs(font), Shaping::Advanced, None);
+        self.buf.set_text(text, &decorated(font, decoration), Shaping::Advanced, None);
         self.buf.shape_until_scroll(self.fonts, false);
 
         // The keys and pen positions of this word's glyphs, taken in one pass over the shaped
         // buffer before the sheet is touched: the run iterator borrows the buffer, and a glyph
         // is placed by mutating it.
         let mut pending: Vec<(CacheKey, i32, i32)> = Vec::new();
+        let mut rules: Vec<Rule> = Vec::new();
         for line in self.buf.layout_runs() {
             for glyph in line.glyphs {
                 // The integer pen position `cosmic-text` would rasterise at, in layer space.
@@ -148,6 +178,9 @@ impl<'a> Glyphs<'a> {
                 // and the raster is never handed a half-texel source to guess about.
                 let at = glyph.physical((x, baseline), 1.0);
                 pending.push((at.cache_key, at.x, at.y));
+            }
+            if decoration != 0 {
+                rules.append(&mut decoration_rules(&line, decoration, x, baseline));
             }
         }
 
@@ -166,7 +199,7 @@ impl<'a> Glyphs<'a> {
             placed += 1;
         }
         self.placed += placed;
-        placed
+        rules
     }
 
     /// The sheet as a display list wants it, or `None` while nothing has been rasterised: a page
@@ -287,6 +320,82 @@ impl<'a> Glyphs<'a> {
     }
 }
 
+/// The attributes a word is shaped with when it is painted: the ones the measurer measured it
+/// with, plus the decoration the style asked for.
+///
+/// Keeping the two in one function is the point — the decoration attributes make the shaper look
+/// up the font's underline and strikeout metrics for us, and everything else about the shaping
+/// has to stay identical to measurement or the letters would not land where the advance said.
+fn decorated(font: &FontSpec, decoration: u8) -> Attrs<'_> {
+    let mut a = attrs(font);
+    if decoration & DECO_UNDERLINE != 0 {
+        a.text_decoration.underline = UnderlineStyle::Single;
+    }
+    a.text_decoration.strikethrough = decoration & DECO_THROUGH != 0;
+    a.text_decoration.overline = decoration & DECO_OVERLINE != 0;
+    a
+}
+
+/// The rules one shaped line asks for, with the offsets and thicknesses the font carries for it.
+///
+/// This is the arithmetic `cosmic_text::render_decoration` does, in the order it does it, with
+/// two differences: a rule comes back as a segment and a width, which is what
+/// [`orb_core::paint::PaintItem::Line`] holds rather than the rectangle that function fills, and
+/// an overline is clamped to the top of its own line box so a generous `line-height` cannot lift
+/// the rule off the page and away from the word it belongs to.
+fn decoration_rules(line: &LayoutRun<'_>, decoration: u8, x: f32, baseline: f32) -> Vec<Rule> {
+    // Where the line box begins, placed on the layer: `cosmic-text` reports the top relative to
+    // the buffer it shaped into, and the baseline is the origin `run` was handed, so the
+    // distance the iterator itself measured between the two is the distance to move by.
+    let top = baseline - (line.line_y - line.line_top);
+    let mut out = Vec::new();
+    for span in line.decorations {
+        let Some((left, right)) = extent(line, &span.glyph_range, x) else { continue };
+        let (w, size) = (right - left, span.font_size.max(0.01));
+        let deco = &span.data;
+        // `offset` is in ems and positive upwards, which is why a below-baseline underline comes
+        // out of the same subtraction as a through-the-middle strikeout.
+        if decoration & DECO_UNDERLINE != 0 {
+            let m = deco.underline_metrics;
+            out.push(rule(left, w, baseline - m.offset * size, m.thickness * size));
+        }
+        if decoration & DECO_THROUGH != 0 {
+            let m = deco.strikethrough_metrics;
+            out.push(rule(left, w, baseline - m.offset * size, m.thickness * size));
+        }
+        if decoration & DECO_OVERLINE != 0 {
+            // The font's ascent, which a taller line-height leaves where it is, and the
+            // underline's thickness, because a font carries no overline metric of its own.
+            let y = (baseline - deco.ascent * size).max(top);
+            out.push(rule(left, w, y, deco.underline_metrics.thickness * size));
+        }
+    }
+    out
+}
+
+/// The inline extent of the glyphs a decoration span covers, in layer space. Min and max rather
+/// than first and last because a right-to-left run holds its glyphs the other way round.
+fn extent(line: &LayoutRun<'_>, range: &Range<usize>, x: f32) -> Option<(f32, f32)> {
+    let glyphs = line.glyphs.get(range.clone())?;
+    let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+    for g in glyphs {
+        left = left.min(x + g.x);
+        right = right.max(x + g.x + g.w);
+    }
+    (right > left).then_some((left, right))
+}
+
+/// A rule from a top edge and a thickness, in the centred form a [`PaintItem::Line`] wants.
+///
+/// [`PaintItem::Line`]: orb_core::paint::PaintItem::Line
+fn rule(x: f32, w: f32, top: f32, thickness: f32) -> Rule {
+    // A rule thinner than a device pixel is a rule nobody sees, so it is drawn one pixel thick —
+    // the floor `cosmic-text`'s own decoration renderer applies, without its rounding up, which
+    // would double the weight of a 40px font's underline before the raster had even been scaled.
+    let thickness = thickness.max(1.0);
+    Rule { x, y: top + thickness / 2.0, w, thickness }
+}
+
 #[cfg(test)]
 mod tests {
     //! The atlas is the one place the engine turns a font into pixels, so the tests ask the
@@ -304,7 +413,7 @@ mod tests {
     fn shape(measurer: &mut TextMeasurer, text: &str, size: f32) -> (Vec<GlyphQuad>, Option<Arc<Atlas>>) {
         let mut quads = Vec::new();
         let mut glyphs = measurer.glyphs();
-        glyphs.run(text, &font(size), 12.0, 48.0, &mut quads);
+        glyphs.run(text, &font(size), 0, 12.0, 48.0, &mut quads);
         let atlas = glyphs.atlas();
         (quads, atlas)
     }
@@ -355,11 +464,11 @@ mod tests {
         let mut glyphs = m.glyphs();
         let cells_before = glyphs.cells();
         let mut again = Vec::new();
-        glyphs.run("aaa", &font(24.0), 0.0, 24.0, &mut again);
+        glyphs.run("aaa", &font(24.0), 0, 0.0, 24.0, &mut again);
         assert_eq!(again.len(), 3);
         assert_eq!(glyphs.cells(), cells_before, "the same pen offsets hit the same cells");
         let mut bigger = Vec::new();
-        glyphs.run("aaa", &font(48.0), 0.0, 48.0, &mut bigger);
+        glyphs.run("aaa", &font(48.0), 0, 0.0, 48.0, &mut bigger);
         assert!(glyphs.cells() > cells_before, "a bigger size is a different glyph");
     }
 
@@ -368,11 +477,11 @@ mod tests {
         let mut m = TextMeasurer::new();
         let mut glyphs = m.glyphs();
         let mut quads = Vec::new();
-        glyphs.run("Ink", &font(20.0), 0.0, 20.0, &mut quads);
+        glyphs.run("Ink", &font(20.0), 0, 0.0, 20.0, &mut quads);
         let first = glyphs.atlas().expect("atlas");
         let second = glyphs.atlas().expect("atlas again");
         assert!(Arc::ptr_eq(&first, &second), "an unchanged sheet is the same buffer");
-        glyphs.run("Q", &font(64.0), 0.0, 64.0, &mut quads);
+        glyphs.run("Q", &font(64.0), 0, 0.0, 64.0, &mut quads);
         let third = glyphs.atlas().expect("a grown sheet");
         assert!(!Arc::ptr_eq(&first, &third), "a new cell has to reach the painter");
     }
@@ -391,6 +500,66 @@ mod tests {
             "ink to {right}, advance said {}",
             12.0 + advance
         );
+    }
+
+    #[test]
+    fn the_font_hands_back_the_rule_it_wants_under_a_word() {
+        let mut m = TextMeasurer::new();
+        let spec = font(32.0);
+        let advance = m.width("Hand", &spec);
+        let mut quads = Vec::new();
+        let mut glyphs = m.glyphs();
+        let none = glyphs.run("Hand", &spec, 0, 12.0, 48.0, &mut quads);
+        assert!(none.is_empty(), "no decoration bits asked for, no rules offered");
+        let under = glyphs.run("Hand", &spec, DECO_UNDERLINE, 12.0, 48.0, &mut quads);
+        assert_eq!(under.len(), 1, "one span of decoration over one word: {under:?}");
+        let rule = under[0];
+        // Below the baseline the word stands on — the sign of the font's own offset survived the
+        // trip into screen coordinates — and nowhere near a whole em below it.
+        assert!(rule.y > 48.0 && rule.y < 48.0 + 16.0, "underline at {rule:?}");
+        assert!(rule.thickness >= 1.0 && rule.thickness < 6.0, "a 32px underline: {rule:?}");
+        // It covers the word as the measurer measured it, in advances rather than in ink.
+        assert!((rule.x - 12.0).abs() < 2.0, "the rule starts at the pen: {rule:?}");
+        assert!((rule.w - advance).abs() < advance * 0.1, "{} against the advance {}", rule.w, advance);
+    }
+
+    #[test]
+    fn a_strikeout_goes_through_the_word_and_an_overline_over_it() {
+        let mut m = TextMeasurer::new();
+        let spec = font(32.0);
+        let mut quads = Vec::new();
+        let mut glyphs = m.glyphs();
+        let through = glyphs.run("Hand", &spec, DECO_THROUGH, 0.0, 48.0, &mut quads);
+        assert_eq!(through.len(), 1);
+        // Through the body of the capitals: above the baseline, and no higher than the letters.
+        assert!(through[0].y < 48.0 - 4.0 && through[0].y > 48.0 - 20.0, "{:?}", through[0]);
+        let over = glyphs.run("Hand", &spec, DECO_OVERLINE, 0.0, 48.0, &mut quads);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].y < through[0].y, "an overline sits above a strikeout: {:?}", over[0]);
+        assert!(over[0].y > 48.0 - 32.0 - 4.0, "and stays on its line box: {:?}", over[0]);
+        // Three bits named at once is three rules, and they keep the order the words are in.
+        let all = glyphs
+            .run("Hand", &spec, DECO_UNDERLINE | DECO_THROUGH | DECO_OVERLINE, 0.0, 48.0, &mut quads);
+        assert_eq!(all.len(), 3, "{all:?}");
+        let mut ys: Vec<f32> = all.iter().map(|r| r.y).collect();
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(ys[0] < ys[1] && ys[1] < ys[2], "overline, then strikeout, then underline: {ys:?}");
+    }
+
+    #[test]
+    fn a_bigger_word_asks_for_a_heavier_rule_at_the_same_distance() {
+        let mut m = TextMeasurer::new();
+        let mut quads = Vec::new();
+        let mut glyphs = m.glyphs();
+        let small = glyphs.run("Hand", &font(12.0), DECO_UNDERLINE, 0.0, 12.0, &mut quads);
+        let big = glyphs.run("Hand", &font(48.0), DECO_UNDERLINE, 0.0, 48.0, &mut quads);
+        assert!(big[0].thickness > small[0].thickness, "{:?} against {:?}", small[0], big[0]);
+        // The offset is in ems, so a rule cannot drift away from the baseline it belongs to as
+        // the text grows: each sits a fraction of an em under the baseline it was placed on.
+        for (rule, size) in [(small[0], 12.0), (big[0], 48.0)] {
+            let below = rule.y - size;
+            assert!(below > 0.0 && below < size * 0.5, "{below} below a {size}px baseline: {rule:?}");
+        }
     }
 }
 
