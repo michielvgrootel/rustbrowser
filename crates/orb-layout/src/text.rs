@@ -1,0 +1,304 @@
+//! Text measurement: the only place in the engine that talks to a font.
+//!
+//! [`TextMeasurer`] wraps a `cosmic-text` [`FontSystem`] plus one reusable
+//! [`Buffer`] and answers the two questions block/inline layout asks about text:
+//! how wide is this piece, and how tall is the line box it produces. Shaping
+//! (kerning, ligatures, font fallback for scripts the family does not cover) is
+//! real; *where* to break a line is not delegated to cosmic-text — the inline
+//! formatter in [`crate::flow`] owns byte offsets, so it splits text into
+//! pieces itself and only asks for their metrics.
+//!
+//! A [`FontSystem`] parses every system font on first use, which costs tens of
+//! milliseconds, so a measurer belongs to a [`crate::LayoutEngine`] and is
+//! reused across restyles rather than built per layout pass.
+
+use cosmic_text::{
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as CtStyle, Weight, Wrap,
+};
+use orb_core::style::{FontSpec, FontStyle as CssFontStyle};
+use rustc_hash::FxHashMap;
+
+/// Metrics of one shaped line.
+///
+/// `ascent`/`descent` are measured from the baseline of the glyphs actually
+/// present; `height` is the line box height the font asks for under `font`'s
+/// `line-height`. Inline layout adds the leading on top of this.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FragMetrics {
+    /// Advance width of the measured text.
+    pub w: f32,
+    /// Distance from the top of the line box down to the baseline.
+    pub ascent: f32,
+    /// Distance from the baseline down to the bottom of the line box.
+    pub descent: f32,
+    /// Height of one line box (`line-height` applied).
+    pub height: f32,
+}
+
+/// Key of the width cache: a hash of the text plus a hash of every font
+/// attribute that can change an advance.
+type CacheKey = (u64, u64);
+
+/// Shapes text and measures it.
+pub struct TextMeasurer {
+    fonts: FontSystem,
+    buf: Buffer,
+    cache: FxHashMap<CacheKey, FragMetrics>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for TextMeasurer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextMeasurer {
+    /// Load the system fonts. Expensive — build one per engine, not per pass.
+    pub fn new() -> Self {
+        let fonts = FontSystem::new();
+        // `Buffer` rejects a zero line height; this instance is only a scratch
+        // space and every measurement resets the metrics first.
+        let buf = Buffer::new_empty(Metrics::new(16.0, 16.0));
+        Self { fonts, buf, cache: FxHashMap::default(), hits: 0, misses: 0 }
+    }
+
+    /// Font faces the system offered us. Zero means no fonts were found, so
+    /// every measurement falls back to the synthetic metrics in `Self::shape`.
+    pub fn face_count(&mut self) -> usize {
+        self.fonts.db_mut().len()
+    }
+
+    /// Metrics of `text` on a single, unwrapped line.
+    ///
+    /// `text` must not contain a newline: cosmic-text reports the width of the
+    /// *widest* line, which would measure a multi-line paragraph as one line.
+    /// Callers in `crate::flow` hand this one unbreakable piece at a time.
+    pub fn measure(&mut self, text: &str, font: &FontSpec) -> FragMetrics {
+        if text.is_empty() {
+            let mut m = self.probe(font);
+            m.w = 0.0;
+            return m;
+        }
+        let key = cache_key(text, font);
+        if let Some(&m) = self.cache.get(&key) {
+            self.hits += 1;
+            return m;
+        }
+        self.misses += 1;
+        let m = self.shape(text, font);
+        self.cache.insert(key, m);
+        m
+    }
+
+    /// Advance width of `text` on one line.
+    #[inline]
+    pub fn width(&mut self, text: &str, font: &FontSpec) -> f32 {
+        self.measure(text, font).w
+    }
+
+    /// The line box `font` produces with nothing on it.
+    ///
+    /// An empty line box still occupies one `line-height`, and a block whose
+    /// inline content is empty lays out from these metrics, so they are
+    /// measured rather than guessed.
+    pub fn line_metrics(&mut self, font: &FontSpec) -> FragMetrics {
+        self.probe(font)
+    }
+
+    /// Width of the longest unbreakable run in `text`: the min-content width of
+    /// a text run, which shrink-to-fit sizing needs.
+    pub fn min_content_width(&mut self, text: &str, font: &FontSpec) -> f32 {
+        let mut max = 0.0f32;
+        for piece in text.split(char::is_whitespace) {
+            if piece.is_empty() {
+                continue;
+            }
+            let w = self.width(piece, font);
+            if w > max {
+                max = w;
+            }
+        }
+        max
+    }
+
+    /// Width cache counters, reported in layout stats.
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    /// Entries currently held by the width cache.
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Drop the width cache (font list or zoom changed).
+    pub fn flush_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Metrics of a run that shapes no glyphs, so an empty line box still has a
+    /// baseline and a height.
+    fn probe(&mut self, font: &FontSpec) -> FragMetrics {
+        self.shape("Hxgl", font)
+    }
+
+    /// One shaping pass, bypassing the cache, with wrapping switched off so the
+    /// whole string stays on a single line.
+    fn shape(&mut self, text: &str, font: &FontSpec) -> FragMetrics {
+        let size = font.size.max(0.01);
+        let line_h = font.line_box().max(0.01);
+        self.buf.set_metrics(Metrics::new(size, line_h));
+        self.buf.set_size(None, None);
+        self.buf.set_wrap(Wrap::None);
+        self.buf.set_text(text, &attrs(font), Shaping::Advanced, None);
+        self.buf.shape_until_scroll(&mut self.fonts, false);
+
+        let mut out = FragMetrics::default();
+        for run in self.buf.layout_runs() {
+            let ascent = run.line_y - run.line_top;
+            let descent = run.line_height - ascent;
+            out.w = out.w.max(run.line_w);
+            out.ascent = out.ascent.max(ascent);
+            out.descent = out.descent.max(descent);
+            out.height += run.line_height;
+        }
+        if out.height == 0.0 {
+            // Nothing shaped (empty string, or a family with no faces at all):
+            // the line box is still one `line-height`, baseline at the font's
+            // typical ascent, which is 0.8em for the Latin metrics this stands in.
+            out.height = line_h;
+            let ascent = (size * 0.8).min(line_h);
+            out.ascent = ascent;
+            out.descent = line_h - ascent;
+        }
+        out
+    }
+}
+
+/// CSS font attributes -> cosmic-text attributes.
+fn attrs(font: &FontSpec) -> Attrs<'_> {
+    let family = match font.families.first() {
+        Some(name) => Family::Name(name.as_str()),
+        None => Family::SansSerif,
+    };
+    let style = match font.style {
+        CssFontStyle::Normal => CtStyle::Normal,
+        CssFontStyle::Italic | CssFontStyle::Oblique => CtStyle::Italic,
+    };
+    let mut a = Attrs::new()
+        .family(family)
+        .weight(Weight(font.weight))
+        .style(style)
+        .metrics(Metrics::new(font.size.max(0.01), font.line_box().max(0.01)));
+    if font.letter_spacing != 0.0 {
+        // cosmic-text tracks in ems; CSS `letter-spacing` is an absolute length.
+        a = a.letter_spacing(font.letter_spacing / font.size.max(0.01));
+    }
+    a
+}
+
+/// Hash the text, then mix in the font attributes that change an advance.
+fn cache_key(text: &str, font: &FontSpec) -> CacheKey {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    text.hash(&mut h);
+    let text_hash = h.finish();
+    let mut h = rustc_hash::FxHasher::default();
+    for f in &font.families {
+        f.hash(&mut h);
+    }
+    font.size.to_bits().hash(&mut h);
+    font.weight.hash(&mut h);
+    (font.style as u8).hash(&mut h);
+    font.letter_spacing.to_bits().hash(&mut h);
+    (text_hash, h.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn font(size: f32) -> FontSpec {
+        FontSpec { size, ..FontSpec::default() }
+    }
+
+    #[test]
+    fn measures_real_glyphs() {
+        let mut m = TextMeasurer::new();
+        let small = m.measure("Hello, world", &font(16.0));
+        let big = m.measure("Hello, world", &font(32.0));
+        assert!(small.w > 40.0, "expected a real advance, got {}", small.w);
+        assert!(
+            (big.w / small.w - 2.0).abs() < 0.05,
+            "doubling the size must double the advance: {} vs {}",
+            small.w,
+            big.w
+        );
+        assert!(small.ascent > 0.0 && small.descent > 0.0);
+        assert!((small.height - 16.0 * 1.2).abs() < 0.01, "line-height: normal is 1.2em");
+    }
+
+    #[test]
+    fn explicit_line_height_wins() {
+        let mut m = TextMeasurer::new();
+        let mut f = font(16.0);
+        f.line_height = Some(30.0);
+        let lm = m.line_metrics(&f);
+        assert_eq!(lm.height, 30.0);
+        assert!(lm.ascent > 0.0 && (lm.ascent + lm.descent - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn empty_text_still_takes_a_line() {
+        let mut m = TextMeasurer::new();
+        let e = m.measure("", &font(20.0));
+        assert_eq!(e.w, 0.0);
+        assert_eq!(e.height, 24.0);
+        assert!(e.ascent > 0.0 && e.ascent <= e.height);
+    }
+
+    #[test]
+    fn weight_and_style_change_the_advance() {
+        let mut m = TextMeasurer::new();
+        let mut f = font(16.0);
+        let regular = m.measure("Typography", &f);
+        f.weight = 700;
+        let bold = m.measure("Typography", &f);
+        assert!(bold.w > regular.w, "bold has to be wider: {} vs {}", regular.w, bold.w);
+        f.weight = 400;
+        f.style = CssFontStyle::Italic;
+        let italic = m.measure("Typography", &f);
+        assert_ne!(italic.w, regular.w, "italic must not hash-collide with regular");
+    }
+
+    #[test]
+    fn letter_spacing_adds_up() {
+        let mut m = TextMeasurer::new();
+        let mut f = font(16.0);
+        let tight = m.width("aaaa", &f);
+        f.letter_spacing = 4.0;
+        let loose = m.width("aaaa", &f);
+        // Four letters, so cosmic-text's between-glyph tracking lands three
+        // times; the engine wants one trail per character, applied by the
+        // caller, so a loose run just has to come out clearly wider here.
+        assert!(loose > tight + 8.0, "{} vs {}", tight, loose);
+    }
+
+    #[test]
+    fn cache_serves_repeats_and_can_be_flushed() {
+        let mut m = TextMeasurer::new();
+        let f = font(16.0);
+        let a = m.width("repeat", &f);
+        let b = m.width("repeat", &f);
+        assert_eq!(a, b);
+        assert!(m.cache_stats().0 >= 1, "the second measure has to hit the cache");
+        assert_eq!(m.cache_len(), 1);
+        m.flush_cache();
+        assert_eq!(m.cache_len(), 0);
+        // Counters stay cumulative across a flush: they report the measurer's
+        // whole life to the stats panel, not just the current pass.
+        assert!(m.cache_stats().0 >= 1);
+    }
+}

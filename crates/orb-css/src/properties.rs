@@ -1,0 +1,2084 @@
+//! Declaration → [`ComputedStyle`]: value parsing, shorthand expansion and the
+//! CSS-wide keywords.
+//!
+//! Nothing here knows about selectors. The cascade hands over one declaration at
+//! a time plus the element-local facts ([`ValueCtx`]) a value cannot be finalised
+//! without: the font size `1em` multiplies by, the root size for `rem`, the
+//! colour `currentColor` points back at.
+//!
+//! An unrecognised property or an invalid value is reported as `false` and the
+//! caller drops the declaration — exactly what a browser does with a property it
+//! does not support.
+
+use orb_core::color::Color;
+use orb_core::geometry::Edges;
+use orb_core::style::{
+    Align, BorderStyle, BoxShadow, BoxSizing, BgImage, Clear, ComputedStyle, Corners, Cursor,
+    DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection, FontStyle, Length,
+    Overflow, Position, ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign, Visibility,
+    WhiteSpace,
+};
+
+use crate::parser::Declaration;
+use crate::values::{self, LengthRef};
+
+/// What an element's own state contributes to the values it is given.
+#[derive(Clone, Copy, Debug)]
+pub struct ValueCtx {
+    /// The font size `em` multiplies against. The cascade sets this to the
+    /// parent's size before the element's declarations run and refreshes it
+    /// right after `font-size` lands, so `font-size: 12px; padding: 1em` means
+    /// 12px of padding.
+    pub font_size: f32,
+    /// The root's size, for `rem`.
+    pub root_font_size: f32,
+    /// `larger` / `smaller` multiply this.
+    pub parent_font_size: f32,
+    /// `bolder` / `lighter` step from this.
+    pub parent_weight: u16,
+    /// What `currentColor` means here.
+    pub current_color: Color,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+}
+
+impl Default for ValueCtx {
+    fn default() -> ValueCtx {
+        ValueCtx {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            parent_font_size: 16.0,
+            parent_weight: 400,
+            current_color: Color::BLACK,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+        }
+    }
+}
+
+impl ValueCtx {
+    fn lref(&self) -> LengthRef {
+        LengthRef {
+            em_px: self.font_size,
+            rem_px: self.root_font_size,
+            vw: self.viewport_w,
+            vh: self.viewport_h,
+        }
+    }
+
+    /// The percentage reference is a layout fact, so it is deliberately absent
+    /// here: percentages stay unresolved and [`Length::resolve`] declines them.
+    fn resolve_ctx(&self) -> ResolveCtx {
+        ResolveCtx {
+            containing_w: 0.0,
+            containing_h: None,
+            font_size: self.font_size,
+            root_font_size: self.root_font_size,
+            viewport_w: self.viewport_w,
+            viewport_h: self.viewport_h,
+        }
+    }
+
+    /// A `<length-percentage>` kept relative, for fields that store a [`Length`].
+    fn len(&self, s: &str) -> Option<Length> {
+        values::parse_length_at(s, &self.lref())
+    }
+
+    /// A `<length>` folded to pixels, for the fields that are a plain `f32`.
+    /// A percentage has no reference at computed-value time, so it is not px.
+    fn px(&self, s: &str) -> Option<f32> {
+        self.len(s)?.resolve(&self.resolve_ctx())
+    }
+
+    fn color(&self, s: &str) -> Option<Color> {
+        values::parse_color(s, Some(self.current_color))
+    }
+}
+
+
+/// The CSS-wide keywords, accepted by every property.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wide {
+    Inherit,
+    Initial,
+    Unset,
+    /// `revert` / `revert-layer` need the origin history of the cascade, which
+    /// this layer does not have: [`crate::cascade`] answers them itself and routes
+    /// only the other keywords down here, so landing in this arm means there is no
+    /// earlier origin to fall back to.
+    Revert,
+}
+
+fn wide(v: &str) -> Option<Wide> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "inherit" => Some(Wide::Inherit),
+        "initial" => Some(Wide::Initial),
+        "unset" => Some(Wide::Unset),
+        "revert" | "revert-layer" => Some(Wide::Revert),
+        _ => None,
+    }
+}
+
+/// Apply one declaration to `style`.
+///
+/// `parent` is the parent's already-computed style, needed by `inherit`,
+/// `unset`, `larger` and `bolder`. `false` means "not understood", which the
+/// cascade treats as an invalid declaration to be ignored.
+pub fn apply(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    decl: &Declaration,
+    ctx: &mut ValueCtx,
+) -> bool {
+    if decl.is_custom() {
+        // Custom properties are the cascade's business: they are substituted
+        // into other values, never stored on the style struct.
+        return false;
+    }
+    let name = decl.name.as_str();
+    let value = decl.value.trim();
+    // `all` is tested before the CSS-wide keywords: its only values share their
+    // spelling with them and mean "every property", not "this one".
+    if name == "all" {
+        return all(style, parent, value);
+    }
+    if let Some(w) = wide(value) {
+        let fresh = ComputedStyle::default();
+        return match w {
+            Wide::Inherit => copy(style, parent, name),
+            Wide::Initial => copy(style, &fresh, name),
+            Wide::Unset if is_inherited(name) => copy(style, parent, name),
+            Wide::Unset => copy(style, &fresh, name),
+            Wide::Revert => false,
+        };
+    }
+    let ok = set(style, name, value, ctx);
+    if ok {
+        // Later declarations see the new em base, weight and current colour.
+        ctx.font_size = style.font.size;
+        ctx.parent_weight = style.font.weight;
+        ctx.current_color = style.color;
+    }
+    ok
+}
+
+/// `all: inherit | initial | unset` — every property this engine knows.
+fn all(style: &mut ComputedStyle, parent: &ComputedStyle, value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    // `revert` is the cascade's to answer, since only it knows the origins; on its
+    // own this layer has nothing to fall back to, so the declaration is refused.
+    if !matches!(value.as_str(), "inherit" | "initial" | "unset") {
+        return false;
+    }
+    let fresh = ComputedStyle::default();
+    for name in KNOWN {
+        let from_parent = value == "inherit" || (value == "unset" && is_inherited(name));
+        let src = if from_parent { parent } else { &fresh };
+        copy(style, src, name);
+    }
+    true
+}
+
+/// Does the engine understand `property: value`? This backs `@supports`, so the
+/// answer comes out of the same code path a real declaration would take.
+pub fn supports_declaration(name: &str, value: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    if name.starts_with("--") {
+        // Any value at all is a valid custom property value.
+        return true;
+    }
+    let decl = Declaration { name, value: value.to_string(), important: false };
+    let mut style = ComputedStyle::default();
+    let mut ctx = ValueCtx::default();
+    apply(&mut style, &ComputedStyle::default(), &decl, &mut ctx)
+}
+
+/// One longhand or shorthand, dispatched by property name.
+fn set(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> bool {
+    for group in [set_box, set_border, set_paint, set_text, set_flex] {
+        if let Some(ok) = group(style, name, v, ctx) {
+            return ok;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// `inherit` / `initial` / `unset` / `all`
+// ---------------------------------------------------------------------------
+
+/// Is `name` an inherited property? (`unset` and `all:` both ask.)
+pub fn is_inherited(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "cursor"
+            | "visibility"
+            | "text-align"
+            | "white-space"
+            | "text-indent"
+            | "text-transform"
+            | "vertical-align"
+            | "text-decoration"
+            | "text-decoration-line"
+            | "list-style"
+            | "list-style-type"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "font-variant"
+            | "line-height"
+            | "letter-spacing"
+            | "word-spacing"
+    )
+}
+
+/// Move one property (longhand or shorthand) from `src` into `style`.
+///
+/// One table serves three keywords: `inherit` copies from the parent, `initial`
+/// copies from a fresh [`ComputedStyle`] (whose defaults *are* the CSS initial
+/// values), and `unset` picks between the two. Returns false for names this
+/// engine does not know, so an unknown property stays unknown.
+fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
+    match name {
+        // ---- box generation ----
+        "display" => style.display = src.display,
+        "position" => style.position = src.position,
+        "inset" => style.inset = src.inset,
+        "top" => style.inset.top = src.inset.top,
+        "right" => style.inset.right = src.inset.right,
+        "bottom" => style.inset.bottom = src.inset.bottom,
+        "left" => style.inset.left = src.inset.left,
+        "z-index" => style.z_index = src.z_index,
+        "order" => style.order = src.order,
+        "float" => style.float = src.float,
+        "clear" => style.clear = src.clear,
+        "overflow" => {
+            style.overflow_x = src.overflow_x;
+            style.overflow_y = src.overflow_y;
+        }
+        "overflow-x" => style.overflow_x = src.overflow_x,
+        "overflow-y" => style.overflow_y = src.overflow_y,
+        "visibility" => style.visibility = src.visibility,
+        "opacity" => style.opacity = src.opacity,
+        "box-sizing" => style.box_sizing = src.box_sizing,
+        // ---- sizing ----
+        "width" => style.width = src.width,
+        "height" => style.height = src.height,
+        "min-width" => style.min_width = src.min_width,
+        "min-height" => style.min_height = src.min_height,
+        "max-width" => style.max_width = src.max_width,
+        "max-height" => style.max_height = src.max_height,
+        "aspect-ratio" => style.aspect_ratio = src.aspect_ratio,
+        "margin" => style.margin = src.margin,
+        "margin-top" => style.margin.top = src.margin.top,
+        "margin-right" => style.margin.right = src.margin.right,
+        "margin-bottom" => style.margin.bottom = src.margin.bottom,
+        "margin-left" => style.margin.left = src.margin.left,
+        "padding" => style.padding = src.padding,
+        "padding-top" => style.padding.top = src.padding.top,
+        "padding-right" => style.padding.right = src.padding.right,
+        "padding-bottom" => style.padding.bottom = src.padding.bottom,
+        "padding-left" => style.padding.left = src.padding.left,
+        // ---- borders ----
+        "border" => {
+            style.border_widths = src.border_widths;
+            style.border_styles = src.border_styles;
+            style.border_colors = src.border_colors;
+        }
+        "border-width" => style.border_widths = src.border_widths,
+        "border-top-width" => style.border_widths.top = src.border_widths.top,
+        "border-right-width" => style.border_widths.right = src.border_widths.right,
+        "border-bottom-width" => style.border_widths.bottom = src.border_widths.bottom,
+        "border-left-width" => style.border_widths.left = src.border_widths.left,
+        "border-style" => style.border_styles = src.border_styles,
+        "border-top-style" => style.border_styles[0] = src.border_styles[0],
+        "border-right-style" => style.border_styles[1] = src.border_styles[1],
+        "border-bottom-style" => style.border_styles[2] = src.border_styles[2],
+        "border-left-style" => style.border_styles[3] = src.border_styles[3],
+        "border-color" => style.border_colors = src.border_colors,
+        "border-top-color" => style.border_colors[0] = src.border_colors[0],
+        "border-right-color" => style.border_colors[1] = src.border_colors[1],
+        "border-bottom-color" => style.border_colors[2] = src.border_colors[2],
+        "border-left-color" => style.border_colors[3] = src.border_colors[3],
+        "border-radius" => style.radii = src.radii,
+        "border-top-left-radius" => style.radii.tl = src.radii.tl,
+        "border-top-right-radius" => style.radii.tr = src.radii.tr,
+        "border-bottom-right-radius" => style.radii.br = src.radii.br,
+        "border-bottom-left-radius" => style.radii.bl = src.radii.bl,
+        // ---- paint ----
+        "color" => style.color = src.color,
+        "background" => {
+            style.background_color = src.background_color;
+            style.background_image = src.background_image.clone();
+            style.background_repeat = src.background_repeat;
+        }
+        "background-color" => style.background_color = src.background_color,
+        "background-image" => style.background_image = src.background_image.clone(),
+        "background-repeat" => style.background_repeat = src.background_repeat,
+        "box-shadow" => style.box_shadow = src.box_shadow.clone(),
+        "transform" => style.transform = src.transform,
+        "cursor" => style.cursor = src.cursor,
+        // ---- text ----
+        "font" => style.font = src.font.clone(),
+        "font-family" => style.font.families = src.font.families.clone(),
+        "font-size" => style.font.size = src.font.size,
+        "font-weight" => style.font.weight = src.font.weight,
+        "font-style" | "font-variant" => style.font.style = src.font.style,
+        "line-height" => style.font.line_height = src.font.line_height,
+        "letter-spacing" => style.font.letter_spacing = src.font.letter_spacing,
+        "word-spacing" => style.font.word_spacing = src.font.word_spacing,
+        "text-align" => style.text_align = src.text_align,
+        "white-space" => style.white_space = src.white_space,
+        "text-indent" => style.text_indent = src.text_indent,
+        "text-decoration" | "text-decoration-line" => style.text_decoration = src.text_decoration,
+        "text-transform" => style.text_transform = src.text_transform,
+        "vertical-align" => style.vertical_align = src.vertical_align,
+        "list-style" | "list-style-type" => style.list_marker = src.list_marker,
+        // ---- flex / grid ----
+        "flex-direction" => style.flex_direction = src.flex_direction,
+        "flex-wrap" => style.flex_wrap = src.flex_wrap,
+        "flex" => {
+            style.flex_grow = src.flex_grow;
+            style.flex_shrink = src.flex_shrink;
+            style.flex_basis = src.flex_basis;
+        }
+        "flex-grow" => style.flex_grow = src.flex_grow,
+        "flex-shrink" => style.flex_shrink = src.flex_shrink,
+        "flex-basis" => style.flex_basis = src.flex_basis,
+        "justify-content" => style.justify_content = src.justify_content,
+        "align-items" => style.align_items = src.align_items,
+        "align-self" => style.align_self = src.align_self,
+        "gap" => style.gap = src.gap,
+        "row-gap" => style.gap.0 = src.gap.0,
+        "column-gap" => style.gap.1 = src.gap.1,
+        _ => return false,
+    }
+    true
+}
+
+/// Copy one property — longhand or shorthand — out of `src`.
+///
+/// This is the public form of the internal `copy` helper, and the reason the
+/// cascade can answer `revert`: it recomputes the style the lower origins would
+/// have produced and asks for exactly the property `revert` names.
+pub fn copy_property(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
+    if name == "all" {
+        return copy_known(style, src);
+    }
+    copy(style, src, name)
+}
+
+/// Copy every property this engine knows, which is what `all: revert` means.
+pub fn copy_known(style: &mut ComputedStyle, src: &ComputedStyle) -> bool {
+    for name in KNOWN {
+        copy(style, src, name);
+    }
+    true
+}
+
+/// Every property `all:` may reset — longhands, because resetting a shorthand
+/// and resetting its longhands mean the same thing.
+const KNOWN: &[&str] = &[
+    "display", "position", "top", "right", "bottom", "left", "z-index", "order", "float", "clear",
+    "overflow-x", "overflow-y", "visibility", "opacity", "box-sizing", "width", "height",
+    "min-width", "min-height", "max-width", "max-height", "aspect-ratio", "margin-top",
+    "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right",
+    "padding-bottom", "padding-left", "border-top-width", "border-right-width",
+    "border-bottom-width", "border-left-width", "border-top-style", "border-right-style",
+    "border-bottom-style", "border-left-style", "border-top-color", "border-right-color",
+    "border-bottom-color", "border-left-color", "border-top-left-radius",
+    "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius", "color",
+    "background-color", "background-image", "background-repeat", "box-shadow", "transform",
+    "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
+    "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
+    "text-decoration-line", "text-transform", "vertical-align", "list-style-type",
+    "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
+    "align-items", "align-self", "row-gap", "column-gap",
+];
+
+// ---------------------------------------------------------------------------
+// Value helpers
+// ---------------------------------------------------------------------------
+
+/// Look a keyword up and store it; false when the value is not that keyword.
+fn kw_into<T: Copy>(t: &str, table: &[(&str, T)], set: impl FnOnce(T)) -> bool {
+    match values::kw(t, table) {
+        Some(v) => {
+            set(v);
+            true
+        }
+        None => false,
+    }
+}
+
+fn len_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Length)) -> bool {
+    match ctx.len(t) {
+        Some(l) => {
+            set(l);
+            true
+        }
+        None => false,
+    }
+}
+
+fn px_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(f32)) -> bool {
+    match ctx.px(t) {
+        Some(p) => {
+            set(p);
+            true
+        }
+        None => false,
+    }
+}
+
+fn color_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Color)) -> bool {
+    match ctx.color(t) {
+        Some(c) => {
+            set(c);
+            true
+        }
+        None => false,
+    }
+}
+
+/// One to four `<length-percentage>`s in the CSS shorthand order
+/// (`top / right / bottom / left`, with the usual mirroring).
+fn sides(ctx: &ValueCtx, t: &str, allow_auto: bool) -> Option<Sides> {
+    let parts = values::split_ws(t);
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for p in parts {
+        // `split_ws` keeps `calc(10px + 5px)` in one piece.
+        let l = ctx.len(p)?;
+        if !allow_auto && matches!(l, Length::Auto) {
+            return None;
+        }
+        vals.push(l);
+    }
+    Some(Sides::from_1_4(&vals))
+}
+
+/// `border-width: thin 2px` — the same mirroring, into per-edge numbers.
+fn edge_widths(ctx: &ValueCtx, t: &str) -> Option<Edges> {
+    let widths = numbers(ctx, t)?;
+    let (top, right, bottom, left) = mirror(&widths);
+    Some(Edges { top, right, bottom, left })
+}
+
+/// One to four numbers (lengths or `thin`/`medium`/`thick`), mirroring aside.
+fn numbers(ctx: &ValueCtx, t: &str) -> Option<Vec<f32>> {
+    let parts = values::split_ws(t);
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        out.push(match line_width(p) {
+            Some(w) => w,
+            None => ctx.px(p)?,
+        });
+    }
+    Some(out)
+}
+
+/// CSS's 1-to-4 shorthand mirroring.
+fn mirror(v: &[f32]) -> (f32, f32, f32, f32) {
+    match v.len() {
+        1 => (v[0], v[0], v[0], v[0]),
+        2 => (v[0], v[1], v[0], v[1]),
+        3 => (v[0], v[1], v[2], v[1]),
+        _ => (v[0], v[1], v[2], v[3]),
+    }
+}
+
+/// `thin`/`medium`/`thick`, the three keywords `<line-width>` accepts.
+fn line_width(t: &str) -> Option<f32> {
+    Some(match t {
+        "thin" => 1.0,
+        "medium" => 3.0,
+        "thick" => 5.0,
+        _ => return None,
+    })
+}
+
+/// Like [`len_into`] but rejects `auto`, which padding and borders forbid.
+fn len_fixed_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Length)) -> bool {
+    match ctx.len(t) {
+        Some(l) if !matches!(l, Length::Auto) && !matches!(l, Length::Intrinsic(_)) => {
+            set(l);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `16 / 9`, `1.5`, `ratio(16 / 9)` — one number is what the style stores.
+fn parse_ratio(s: &str) -> Option<f32> {
+    let s = s.trim();
+    let s = if s.ends_with(')') {
+        let inner = s.split_once('(')?.1;
+        inner[..inner.rfind(')')?].trim()
+    } else {
+        s
+    };
+    match s.split_once('/') {
+        Some((a, b)) => {
+            let a = values::parse_float(a)?;
+            let b = values::parse_float(b)?;
+            if b == 0.0 {
+                None
+            } else {
+                Some(a / b)
+            }
+        }
+        None => values::parse_float(s),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Box generation and sizing
+// ---------------------------------------------------------------------------
+
+const DISPLAY: &[(&str, Display)] = &[
+    ("none", Display::None),
+    ("block", Display::Block),
+    ("inline", Display::Inline),
+    ("inline-block", Display::InlineBlock),
+    ("flow-root", Display::FlowRoot),
+    ("flex", Display::Flex),
+    ("inline-flex", Display::Flex),
+    ("grid", Display::Grid),
+    ("inline-grid", Display::Grid),
+    ("contents", Display::Contents),
+    // `list-item` and the table family each generate their own box kind.
+    ("list-item", Display::ListItem),
+    ("table", Display::Table),
+    ("table-row", Display::TableRow),
+    ("table-cell", Display::TableCell),
+];
+
+const POSITION: &[(&str, Position)] = &[
+    ("static", Position::Static),
+    ("relative", Position::Relative),
+    ("absolute", Position::Absolute),
+    ("fixed", Position::Fixed),
+    ("sticky", Position::Sticky),
+];
+
+const OVERFLOW: &[(&str, Overflow)] = &[
+    ("visible", Overflow::Visible),
+    ("hidden", Overflow::Hidden),
+    ("scroll", Overflow::Scroll),
+    ("auto", Overflow::Auto),
+    ("clip", Overflow::Clip),
+];
+
+const FLOAT: &[(&str, Float)] = &[
+    ("none", Float::None),
+    ("left", Float::Left),
+    ("right", Float::Right),
+    ("inline-start", Float::InlineStart),
+    ("inline-end", Float::InlineEnd),
+];
+
+const CLEAR: &[(&str, Clear)] = &[
+    ("none", Clear::None),
+    ("left", Clear::Left),
+    ("right", Clear::Right),
+    ("both", Clear::Both),
+];
+
+const VISIBILITY: &[(&str, Visibility)] = &[
+    ("visible", Visibility::Visible),
+    ("hidden", Visibility::Hidden),
+    ("collapse", Visibility::Collapse),
+];
+
+const BOX_SIZING: &[(&str, BoxSizing)] = &[
+    ("content-box", BoxSizing::ContentBox),
+    ("border-box", BoxSizing::BorderBox),
+];
+
+fn set_box(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
+    let k = v.to_ascii_lowercase();
+    let t = k.trim();
+    Some(match name {
+        "display" => kw_into(t, DISPLAY, |d| style.display = d),
+        "position" => kw_into(t, POSITION, |p| style.position = p),
+        // `inset: 10px 0` — all four offsets at once, `auto` allowed (it is the
+        // initial value of every one of them), with CSS's 1-to-4 mirroring.
+        "inset" => match sides(ctx, t, true) {
+            Some(new) => {
+                style.inset = new;
+                true
+            }
+            None => false,
+        },
+        // `auto` is a legal inset and the initial value of every offset.
+        "top" => len_into(ctx, t, |l| style.inset.top = l),
+        "right" => len_into(ctx, t, |l| style.inset.right = l),
+        "bottom" => len_into(ctx, t, |l| style.inset.bottom = l),
+        "left" => len_into(ctx, t, |l| style.inset.left = l),
+        "z-index" => match t {
+            "auto" => {
+                style.z_index = None;
+                true
+            }
+            _ => match values::parse_int(t) {
+                Some(z) => {
+                    style.z_index = Some(z);
+                    true
+                }
+                None => false,
+            },
+        },
+        "order" => match values::parse_int(t) {
+            Some(o) => {
+                style.order = o;
+                true
+            }
+            None => false,
+        },
+        "float" => kw_into(t, FLOAT, |f| style.float = f),
+        "clear" => kw_into(t, CLEAR, |c| style.clear = c),
+        "overflow" => {
+            // `overflow: hidden auto` sets the two axes; one value sets both.
+            let parts = values::split_ws(t);
+            let x = match values::kw(parts[0], OVERFLOW) {
+                Some(x) => x,
+                None => return Some(false),
+            };
+            let y = match parts.get(1) {
+                Some(second) => match values::kw(second, OVERFLOW) {
+                    Some(y) => y,
+                    None => return Some(false),
+                },
+                None => x,
+            };
+            style.overflow_x = x;
+            style.overflow_y = y;
+            true
+        }
+        "overflow-x" => kw_into(t, OVERFLOW, |o| style.overflow_x = o),
+        "overflow-y" => kw_into(t, OVERFLOW, |o| style.overflow_y = o),
+        "visibility" => kw_into(t, VISIBILITY, |o| style.visibility = o),
+        "opacity" => match values::parse_fraction(t) {
+            Some(o) => {
+                style.opacity = o.clamp(0.0, 1.0);
+                true
+            }
+            None => false,
+        },
+        "box-sizing" => kw_into(t, BOX_SIZING, |b| style.box_sizing = b),
+        "width" => len_into(ctx, t, |l| style.width = l),
+        "height" => len_into(ctx, t, |l| style.height = l),
+        "min-width" => len_into(ctx, t, |l| style.min_width = l),
+        "min-height" => len_into(ctx, t, |l| style.min_height = l),
+        // `max-width: none` is the initial value and means "no limit", which
+        // this engine stores as `auto`.
+        "max-width" => len_into(ctx, kw_or(t, "none", "auto"), |l| style.max_width = l),
+        "max-height" => len_into(ctx, kw_or(t, "none", "auto"), |l| style.max_height = l),
+        "aspect-ratio" => {
+            if t == "auto" {
+                style.aspect_ratio = None;
+                true
+            } else {
+                match parse_ratio(t) {
+                    Some(r) => {
+                        style.aspect_ratio = Some(r);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+        "margin" => match sides(ctx, t, true) {
+            Some(new) => {
+                style.margin = new;
+                true
+            }
+            None => false,
+        },
+        "margin-top" => len_into(ctx, t, |l| style.margin.top = l),
+        "margin-right" => len_into(ctx, t, |l| style.margin.right = l),
+        "margin-bottom" => len_into(ctx, t, |l| style.margin.bottom = l),
+        "margin-left" => len_into(ctx, t, |l| style.margin.left = l),
+        // Padding takes no `auto` and no intrinsic keyword.
+        "padding" => match sides(ctx, t, false) {
+            Some(new) => {
+                style.padding = new;
+                true
+            }
+            None => false,
+        },
+        "padding-top" => len_fixed_into(ctx, t, |l| style.padding.top = l),
+        "padding-right" => len_fixed_into(ctx, t, |l| style.padding.right = l),
+        "padding-bottom" => len_fixed_into(ctx, t, |l| style.padding.bottom = l),
+        "padding-left" => len_fixed_into(ctx, t, |l| style.padding.left = l),
+        _ => return None,
+    })
+}
+
+/// Read `t` as `to` when it equals `from`, else as itself.
+fn kw_or<'a>(t: &'a str, from: &str, to: &'a str) -> &'a str {
+    if t == from {
+        to
+    } else {
+        t
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Borders
+// ---------------------------------------------------------------------------
+
+const BORDER_STYLE: &[(&str, BorderStyle)] = &[
+    ("none", BorderStyle::None),
+    ("hidden", BorderStyle::Hidden),
+    ("solid", BorderStyle::Solid),
+    ("dashed", BorderStyle::Dashed),
+    ("dotted", BorderStyle::Dotted),
+    ("double", BorderStyle::Double),
+    ("groove", BorderStyle::Groove),
+    ("ridge", BorderStyle::Ridge),
+    ("inset", BorderStyle::Inset),
+    ("outset", BorderStyle::Outset),
+];
+
+/// `[top, right, bottom, left]` indexes into a 1..4 value list, applying the
+/// shorthand mirroring (`1px 2px` means top/bottom 1, left/right 2).
+fn index_map(n: usize) -> [usize; 4] {
+    match n {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        _ => [0, 1, 2, 3],
+    }
+}
+
+fn edge_styles(t: &str) -> Option<[BorderStyle; 4]> {
+    let parts = values::split_ws(t);
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut v = Vec::with_capacity(parts.len());
+    for p in parts {
+        v.push(values::kw(p, BORDER_STYLE)?);
+    }
+    let idx = index_map(v.len());
+    Some([v[idx[0]], v[idx[1]], v[idx[2]], v[idx[3]]])
+}
+
+fn edge_colors(ctx: &ValueCtx, t: &str) -> Option<[Color; 4]> {
+    let parts = values::split_ws(t);
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut v = Vec::with_capacity(parts.len());
+    for p in parts {
+        v.push(ctx.color(p)?);
+    }
+    let idx = index_map(v.len());
+    Some([v[idx[0]], v[idx[1]], v[idx[2]], v[idx[3]]])
+}
+
+/// A `<line-width>` — the three keywords or a length folded to px.
+fn edge_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(f32)) -> bool {
+    match line_width(t) {
+        Some(w) => {
+            set(w);
+            true
+        }
+        None => px_into(ctx, t, set),
+    }
+}
+
+fn set_width(style: &mut ComputedStyle, side: usize, w: f32) {
+    match side {
+        0 => style.border_widths.top = w,
+        1 => style.border_widths.right = w,
+        2 => style.border_widths.bottom = w,
+        _ => style.border_widths.left = w,
+    }
+}
+
+/// The first `/`-free token of `10px / 20px`-style values.
+fn first_token(t: &str) -> &str {
+    t.split('/').next().unwrap_or("").split_whitespace().next().unwrap_or("")
+}
+
+/// `border-radius: 10px 0 / 20px`. Corner radii are plain px in this engine, so
+/// a percentage (which needs the box's own size) is refused rather than guessed,
+/// and the vertical half of an elliptical radius is dropped.
+fn radii(ctx: &ValueCtx, t: &str) -> Option<Corners> {
+    let horiz = t.split('/').next()?.trim();
+    let parts = values::split_ws(horiz);
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut v = Vec::with_capacity(parts.len());
+    for p in parts {
+        v.push(ctx.px(p)?);
+    }
+    let idx = index_map(v.len());
+    Some(Corners { tl: v[idx[0]], tr: v[idx[1]], br: v[idx[2]], bl: v[idx[3]] })
+}
+
+fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
+    let k = v.to_ascii_lowercase();
+    let t = k.trim();
+    Some(match name {
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            return Some(border_shorthand(style, name, t, ctx))
+        }
+        "border-width" => match edge_widths(ctx, t) {
+            Some(w) => {
+                style.border_widths = w;
+                true
+            }
+            None => false,
+        },
+        "border-top-width" => edge_into(ctx, t, |w| style.border_widths.top = w),
+        "border-right-width" => edge_into(ctx, t, |w| style.border_widths.right = w),
+        "border-bottom-width" => edge_into(ctx, t, |w| style.border_widths.bottom = w),
+        "border-left-width" => edge_into(ctx, t, |w| style.border_widths.left = w),
+        "border-style" => match edge_styles(t) {
+            Some(s) => {
+                style.border_styles = s;
+                true
+            }
+            None => false,
+        },
+        "border-top-style" => kw_into(t, BORDER_STYLE, |s| style.border_styles[0] = s),
+        "border-right-style" => kw_into(t, BORDER_STYLE, |s| style.border_styles[1] = s),
+        "border-bottom-style" => kw_into(t, BORDER_STYLE, |s| style.border_styles[2] = s),
+        "border-left-style" => kw_into(t, BORDER_STYLE, |s| style.border_styles[3] = s),
+        "border-color" => match edge_colors(ctx, t) {
+            Some(c) => {
+                style.border_colors = c;
+                true
+            }
+            None => false,
+        },
+        "border-top-color" => color_into(ctx, t, |c| style.border_colors[0] = c),
+        "border-right-color" => color_into(ctx, t, |c| style.border_colors[1] = c),
+        "border-bottom-color" => color_into(ctx, t, |c| style.border_colors[2] = c),
+        "border-left-color" => color_into(ctx, t, |c| style.border_colors[3] = c),
+        "border-radius" => match radii(ctx, t) {
+            Some(r) => {
+                style.radii = r;
+                true
+            }
+            None => false,
+        },
+        "border-top-left-radius" => px_into(ctx, first_token(t), |p| style.radii.tl = p),
+        "border-top-right-radius" => px_into(ctx, first_token(t), |p| style.radii.tr = p),
+        "border-bottom-right-radius" => px_into(ctx, first_token(t), |p| style.radii.br = p),
+        "border-bottom-left-radius" => px_into(ctx, first_token(t), |p| style.radii.bl = p),
+        _ => return None,
+    })
+}
+
+/// `border: 1px solid red` — width, style and colour in any order, each optional
+/// (`border: 2px` and `border: solid` are both valid CSS).
+fn border_shorthand(style: &mut ComputedStyle, name: &str, t: &str, ctx: &ValueCtx) -> bool {
+    if t == "none" || t == "hidden" {
+        // Nothing to paint, and no layout contribution either: a border that
+        // cannot be seen must not take up room, which is what users observe.
+        for i in 0..4 {
+            style.border_styles[i] =
+                if t == "none" { BorderStyle::None } else { BorderStyle::Hidden };
+            set_width(style, i, 0.0);
+            style.border_colors[i] = ctx.current_color;
+        }
+        return true;
+    }
+    let edges: &[usize] = match name {
+        "border" => &[0, 1, 2, 3],
+        "border-top" => &[0],
+        "border-right" => &[1],
+        "border-bottom" => &[2],
+        _ => &[3],
+    };
+    let parts = values::split_ws(t);
+    if parts.is_empty() {
+        return false;
+    }
+    for tok in parts {
+        if let Some(s) = values::kw(tok, BORDER_STYLE) {
+            for i in edges {
+                style.border_styles[*i] = s;
+            }
+            continue;
+        }
+        if let Some(c) = ctx.color(tok) {
+            for i in edges {
+                style.border_colors[*i] = c;
+            }
+            continue;
+        }
+        match line_width(tok).or_else(|| ctx.px(tok)) {
+            Some(w) => {
+                for i in edges {
+                    set_width(style, *i, w);
+                }
+            }
+            // A token that is none of the three makes the whole declaration
+            // invalid, so nothing half-applied survives.
+            None => return false,
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Paint: colour, background, shadow, transform
+// ---------------------------------------------------------------------------
+
+const CURSOR: &[(&str, Cursor)] = &[
+    ("auto", Cursor::Default),
+    ("default", Cursor::Default),
+    ("cell", Cursor::Default),
+    ("crosshair", Cursor::Default),
+    ("help", Cursor::Default),
+    ("wait", Cursor::Default),
+    ("progress", Cursor::Default),
+    ("pointer", Cursor::Pointer),
+    ("hand", Cursor::Pointer),
+    ("context-menu", Cursor::Pointer),
+    ("copy", Cursor::Pointer),
+    ("link", Cursor::Pointer),
+    ("alias", Cursor::Pointer),
+    ("text", Cursor::Text),
+    ("vertical-text", Cursor::Text),
+    ("move", Cursor::Move),
+    ("grab", Cursor::Move),
+    ("grabbing", Cursor::Move),
+    ("all-scroll", Cursor::Move),
+    ("not-allowed", Cursor::NotAllowed),
+    ("no-drop", Cursor::NotAllowed),
+];
+
+fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
+    let k = v.to_ascii_lowercase();
+    let t = k.trim();
+    Some(match name {
+        "color" => color_into(ctx, t, |c| style.color = c),
+        "background-color" => color_into(ctx, t, |c| style.background_color = c),
+        "background-image" => {
+            if t == "none" {
+                style.background_image = None;
+                true
+            } else {
+                match parse_bg_image(v, ctx) {
+                    Some(img) => {
+                        style.background_image = Some(img);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+        "background-repeat" => {
+            let parts = values::split_ws(t);
+            if parts.is_empty()
+                || parts
+                    .iter()
+                    .any(|p| !matches!(*p, "repeat" | "repeat-x" | "repeat-y" | "space" | "round" | "no-repeat"))
+            {
+                return Some(false);
+            }
+            // The style keeps one bool: does the image tile at all?
+            style.background_repeat = parts.iter().any(|p| *p != "no-repeat");
+            true
+        }
+        "background" => return Some(background(style, v, ctx)),
+        "box-shadow" => {
+            if t == "none" {
+                style.box_shadow.clear();
+                true
+            } else {
+                match box_shadows(v, ctx) {
+                    Some(s) => {
+                        style.box_shadow = s;
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+        "transform" => {
+            if t == "none" {
+                style.transform = None;
+                true
+            } else {
+                match transform(v, ctx) {
+                    Some(m) => {
+                        style.transform = Some(m);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+        "cursor" => kw_into(t, CURSOR, |c| style.cursor = c),
+        _ => return None,
+    })
+}
+
+/// `background: #fff url(x.png) no-repeat center / cover`.
+///
+/// Position, attachment, origin and size are recognised but not stored — layout
+/// does not use them — which keeps the rest of such a value valid instead of
+/// throwing the whole declaration away. Only the first layer survives.
+fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    if raw.trim().eq_ignore_ascii_case("none") {
+        style.background_color = Color::TRANSPARENT;
+        style.background_image = None;
+        style.background_repeat = true;
+        return true;
+    }
+    let first = values::split_top(raw, ',').into_iter().next().unwrap_or("").to_string();
+    let mut recognised = false;
+    for tok in values::split_ws(&first) {
+        let low = tok.to_ascii_lowercase();
+        if low == "none" {
+            style.background_image = None;
+        } else if let Some(url) = values::parse_url(&tok) {
+            style.background_image = Some(BgImage::Url(url));
+        } else if low.starts_with("linear-gradient(") {
+            match parse_gradient(&tok, ctx) {
+                Some(img) => style.background_image = Some(img),
+                None => return false,
+            }
+        } else if matches!(low.as_str(), "no-repeat" | "repeat" | "repeat-x" | "repeat-y" | "space" | "round") {
+            style.background_repeat = low != "no-repeat";
+        } else if let Some(c) = ctx.color(&tok) {
+            style.background_color = c;
+        } else if matches!(
+            low.as_str(),
+            "top" | "bottom" | "left" | "right" | "center" | "fixed" | "scroll" | "local"
+                | "border-box" | "padding-box" | "content-box" | "cover" | "contain" | "auto"
+        ) || low.contains('/')
+        {
+            // Position, attachment, origin and size: parsed, then dropped.
+        } else {
+            return false;
+        }
+        recognised = true;
+    }
+    recognised
+}
+
+/// `background-image: url(a.png)` or `linear-gradient(…)`, first layer only.
+fn parse_bg_image(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
+    let first = values::split_top(raw, ',').into_iter().next()?.trim().to_string();
+    if first.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if first.to_ascii_lowercase().contains("gradient(") {
+        parse_gradient(&first, ctx)
+    } else {
+        values::parse_url(&first).map(BgImage::Url)
+    }
+}
+
+/// `linear-gradient(45deg, red, #fff 50%)` — the angle is the CSS one (0 points
+/// `to top`), stops keep their 0..1 offset, and unspecified offsets are spread
+/// evenly the way the spec's filling rules do.
+fn parse_gradient(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
+    let raw = raw.trim();
+    let inner = values::strip_func(raw, "linear-gradient")
+        .or_else(|| values::strip_func(raw, "-webkit-linear-gradient"))?;
+    let parts = values::split_top(inner, ',');
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut angle = 180.0_f32;
+    let mut rest = parts.as_slice();
+    let head = parts[0].trim().to_ascii_lowercase();
+    let named = match head.as_str() {
+        "to top" => Some(0.0),
+        "to right" => Some(90.0),
+        "to bottom" => Some(180.0),
+        "to left" => Some(270.0),
+        "to top right" | "to right top" => Some(45.0),
+        "to bottom right" | "to right bottom" => Some(135.0),
+        "to bottom left" | "to left bottom" => Some(225.0),
+        "to top left" | "to left top" => Some(315.0),
+        _ => None,
+    };
+    if let Some(a) = named.or_else(|| values::parse_angle(&head)) {
+        angle = a;
+        rest = &parts[1..];
+    }
+    let mut raw_stops: Vec<(Option<f32>, Color)> = Vec::new();
+    for p in rest {
+        let toks = values::split_ws(p);
+        let (color_part, with_offset) = match toks.len() {
+            0 => return None,
+            1 => (toks[0], false),
+            _ => (p[..p.rfind(toks[toks.len() - 1])?].trim(), true),
+        };
+        let color = ctx.color(color_part)?;
+        // A length offset is an absolute distance along the gradient axis, which
+        // `BgImage` cannot represent; such a stop falls back to even spacing.
+        let off = if with_offset {
+            match toks.last().and_then(|o| o.strip_suffix('%')).map(values::parse_float) {
+                Some(Some(p)) => Some(p / 100.0),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        raw_stops.push((off, color));
+    }
+    let n = raw_stops.len();
+    let stops = raw_stops
+        .into_iter()
+        .enumerate()
+        .map(|(i, (off, c))| {
+            let o = off.unwrap_or(if n < 2 { 0.0 } else { i as f32 / (n as f32 - 1.0) });
+            (o.clamp(0.0, 1.0), c)
+        })
+        .collect();
+    Some(BgImage::LinearGradient { angle, stops })
+}
+
+/// `box-shadow: inset 0 2px 4px rgb(0 0 0 / .4), 0 0 0 1px red`.
+fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
+    let mut out = Vec::new();
+    for part in values::split_top(raw, ',') {
+        let mut shadow = BoxShadow {
+            inset: false,
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: ctx.current_color,
+        };
+        let mut nums: Vec<f32> = Vec::new();
+        for tok in values::split_ws(part) {
+            if tok.eq_ignore_ascii_case("inset") {
+                shadow.inset = true;
+                continue;
+            }
+            // Colour names and lengths never look alike, so one pass is enough.
+            if let Some(c) = ctx.color(tok) {
+                shadow.color = c;
+                continue;
+            }
+            nums.push(ctx.px(tok)?);
+        }
+        if nums.len() < 2 || nums.len() > 4 {
+            return None;
+        }
+        shadow.x = nums[0];
+        shadow.y = nums[1];
+        if nums.len() > 2 {
+            shadow.blur = nums[2];
+        }
+        if nums.len() > 3 {
+            shadow.spread = nums[3];
+        }
+        out.push(shadow);
+    }
+    Some(out)
+}
+
+/// `transform: translate(4px, 0) rotate(45deg) scale(2)` folded into the
+/// column-major affine `[a, b, c, d, tx, ty]` that paint expects, by
+/// multiplying the functions left to right as CSS does.
+fn transform(raw: &str, ctx: &ValueCtx) -> Option<[f32; 6]> {
+    let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut m = ident;
+    for (name, args) in functions(raw)? {
+        let a = args.trim();
+        let parts = values::split_top(a, ',');
+        let first = parts.first().copied().unwrap_or("");
+        let m2 = match name.as_str() {
+            "translate" | "translate3d" => {
+                let x = ctx.px(parts.first().copied().unwrap_or(""))?;
+                let y = match parts.get(1) {
+                    Some(second) => ctx.px(second)?,
+                    None => 0.0,
+                };
+                [1.0, 0.0, 0.0, 1.0, x, y]
+            }
+            "translatex" => [1.0, 0.0, 0.0, 1.0, ctx.px(first)?, 0.0],
+            "translatey" => [1.0, 0.0, 0.0, 1.0, 0.0, ctx.px(first)?],
+            "scale" => {
+                let x = values::parse_float(first)?;
+                let y = match parts.get(1) {
+                    Some(second) => values::parse_float(second)?,
+                    None => x,
+                };
+                [x, 0.0, 0.0, y, 0.0, 0.0]
+            }
+            "scalex" => [values::parse_float(first)?, 0.0, 0.0, 1.0, 0.0, 0.0],
+            "scaley" => [1.0, 0.0, 0.0, values::parse_float(first)?, 0.0, 0.0],
+            "rotate" => {
+                let r = values::parse_angle(first)?.to_radians();
+                [r.cos(), r.sin(), -r.sin(), r.cos(), 0.0, 0.0]
+            }
+            "skew" => {
+                let x = values::parse_angle(first)?.to_radians().tan();
+                let y = match parts.get(1) {
+                    Some(second) => values::parse_angle(second)?.to_radians().tan(),
+                    None => 0.0,
+                };
+                [1.0, y, x, 1.0, 0.0, 0.0]
+            }
+            "skewx" => [1.0, 0.0, values::parse_angle(first)?.to_radians().tan(), 1.0, 0.0, 0.0],
+            "skewy" => [1.0, values::parse_angle(first)?.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+            "matrix" if parts.len() == 6 => [
+                values::parse_float(parts[0])?,
+                values::parse_float(parts[1])?,
+                values::parse_float(parts[2])?,
+                values::parse_float(parts[3])?,
+                values::parse_float(parts[4])?,
+                values::parse_float(parts[5])?,
+            ],
+            // 3D functions need a perspective matrix this engine does not have;
+            // the declaration is treated as unsupported, so nothing is skewed by
+            // a half-applied transform.
+            _ => return None,
+        };
+        m = mul(m, m2);
+    }
+    Some(m)
+}
+
+/// Split `rotate(1deg) translate(2px, 3px)` into `(name, args)` pairs.
+fn functions(raw: &str) -> Option<Vec<(String, String)>> {
+    let b = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'-' || b[i] == b'_') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'(' {
+            return None;
+        }
+        let name = raw[start..i].to_ascii_lowercase();
+        let arg_start = i + 1;
+        let mut depth = 0i32;
+        while i < b.len() {
+            match b[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        out.push((name, raw[arg_start..i].to_string()));
+        i += 1;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// `m` followed by `n` in the `[a, b, c, d, tx, ty]` layout paint expects.
+fn mul(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+const TEXT_ALIGN: &[(&str, TextAlign)] = &[
+    ("start", TextAlign::Start),
+    ("left", TextAlign::Left),
+    ("right", TextAlign::Right),
+    ("center", TextAlign::Center),
+    ("justify", TextAlign::Justify),
+    ("end", TextAlign::End),
+    ("match-parent", TextAlign::Start),
+];
+
+const WHITE_SPACE: &[(&str, WhiteSpace)] = &[
+    ("normal", WhiteSpace::Normal),
+    ("nowrap", WhiteSpace::Nowrap),
+    ("pre", WhiteSpace::Pre),
+    ("pre-wrap", WhiteSpace::PreWrap),
+    ("pre-line", WhiteSpace::PreLine),
+    ("break-spaces", WhiteSpace::BreakSpaces),
+];
+
+const FONT_STYLE: &[(&str, FontStyle)] = &[
+    ("normal", FontStyle::Normal),
+    ("italic", FontStyle::Italic),
+    ("oblique", FontStyle::Oblique),
+];
+
+const TEXT_TRANSFORM: &[(&str, TextTransform)] = &[
+    ("none", TextTransform::None),
+    ("uppercase", TextTransform::Uppercase),
+    ("lowercase", TextTransform::Lowercase),
+    ("capitalize", TextTransform::Capitalize),
+];
+
+const VERTICAL_ALIGN: &[(&str, VerticalAlign)] = &[
+    ("baseline", VerticalAlign::Baseline),
+    ("top", VerticalAlign::Top),
+    ("middle", VerticalAlign::Middle),
+    ("bottom", VerticalAlign::Bottom),
+    ("sub", VerticalAlign::Sub),
+    ("super", VerticalAlign::Super),
+    // `text-top` / `text-bottom` need the strut's metrics; baseline is close.
+    ("text-top", VerticalAlign::Baseline),
+    ("text-bottom", VerticalAlign::Baseline),
+];
+
+const WEIGHT: &[(&str, u16)] = &[
+    ("normal", 400),
+    ("bold", 700),
+    ("100", 100),
+    ("200", 200),
+    ("300", 300),
+    ("400", 400),
+    ("500", 500),
+    ("600", 600),
+    ("700", 700),
+    ("800", 800),
+    ("900", 900),
+];
+
+const FONT_SIZE_KW: &[(&str, f32)] = &[
+    ("xx-small", 9.0),
+    ("x-small", 10.0),
+    ("small", 13.0),
+    ("medium", 16.0),
+    ("large", 18.0),
+    ("x-large", 24.0),
+    ("xx-large", 32.0),
+    ("xxx-large", 48.0),
+];
+
+fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
+    let k = v.to_ascii_lowercase();
+    let t = k.trim();
+    Some(match name {
+        "font-family" => {
+            let families = font_families(v);
+            if families.is_empty() {
+                false
+            } else {
+                style.font.families = families;
+                true
+            }
+        }
+        "font-size" => return Some(font_size(style, t, ctx)),
+        "font-weight" => return Some(font_weight(style, t, ctx)),
+        "font-style" => kw_into(t, FONT_STYLE, |s| style.font.style = s),
+        // Only `normal` vs `small-caps` is modelled; there is no small-caps draw.
+        "font-variant" => t == "normal" || t == "small-caps",
+        "line-height" => return Some(line_height(style, t, ctx)),
+        "letter-spacing" | "word-spacing" => {
+            let p = if t == "normal" { Some(0.0) } else { ctx.px(t) };
+            match p {
+                Some(p) => {
+                    if name == "letter-spacing" {
+                        style.font.letter_spacing = p;
+                    } else {
+                        style.font.word_spacing = p;
+                    }
+                    true
+                }
+                None => false,
+            }
+        }
+        "font" => return Some(font_shorthand(style, v, ctx)),
+        "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
+        "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
+        "text-indent" => px_into(ctx, t, |p| style.text_indent = p),
+        "text-transform" => kw_into(t, TEXT_TRANSFORM, |x| style.text_transform = x),
+        "vertical-align" => {
+            if let Some(a) = values::kw(t, VERTICAL_ALIGN) {
+                style.vertical_align = a;
+                true
+            } else {
+                match ctx.px(t) {
+                    Some(p) => {
+                        style.vertical_align = VerticalAlign::Length(p);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+        "text-decoration" | "text-decoration-line" => return Some(text_decoration(style, t, ctx)),
+        "text-decoration-style" | "text-decoration-color" | "text-decoration-thickness" => {
+            // Accepted and drawn as a solid line in the text colour.
+            !t.is_empty()
+        }
+        "list-style" | "list-style-type" => {
+            // Only the marker on/off distinction is modelled.
+            style.list_marker = !values::split_ws(t).iter().any(|p| *p == "none");
+            true
+        }
+        "list-style-image" => {
+            style.list_marker = t != "none";
+            true
+        }
+        "list-style-position" => t == "inside" || t == "outside",
+        _ => return None,
+    })
+}
+
+/// `font-size` becomes px immediately: every other length on the element is
+/// relative to it, and `em` needs a number to multiply.
+fn font_size(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    if let Some(px) = values::kw(t, FONT_SIZE_KW) {
+        style.font.size = px;
+        return true;
+    }
+    let size = match t {
+        "larger" => ctx.parent_font_size * 1.2,
+        "smaller" => ctx.parent_font_size / 1.2,
+        _ => {
+            // `em`, `%` and `calc()` fold against the size the cascade handed
+            // over, which is the parent's until this declaration lands.
+            match ctx.px(t) {
+                Some(p) if p > 0.0 => p,
+                _ => return false,
+            }
+        }
+    };
+    style.font.size = size;
+    true
+}
+
+fn font_weight(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    let w = match t {
+        "bolder" => next_weight(ctx.parent_weight, 1),
+        "lighter" => next_weight(ctx.parent_weight, -1),
+        _ => match values::kw(t, WEIGHT) {
+            Some(w) => w,
+            None => return false,
+        },
+    };
+    style.font.weight = w;
+    true
+}
+
+/// `bolder` / `lighter` walk the 100..900 ladder.
+fn next_weight(from: u16, steps: i32) -> u16 {
+    const LADDER: [u16; 9] = [100, 200, 300, 400, 500, 600, 700, 800, 900];
+    let mut idx = LADDER.iter().position(|w| *w >= from).unwrap_or(4);
+    for _ in 0..steps.abs() {
+        idx = if steps > 0 {
+            (idx + 1).min(LADDER.len() - 1)
+        } else {
+            idx.saturating_sub(1)
+        };
+    }
+    LADDER[idx]
+}
+
+/// `line-height`: a bare number multiplies this element's own font size, a
+/// length is taken as px, and `normal` leaves it to the font metrics.
+fn line_height(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    if t == "normal" {
+        style.font.line_height = None;
+        return true;
+    }
+    if let Ok(n) = t.parse::<f32>() {
+        style.font.line_height = Some(n * style.font.size);
+        return true;
+    }
+    match ctx.px(t) {
+        Some(p) => {
+            style.font.line_height = Some(p);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The comma list of `font-family`, quotes removed. Generic names stay in the
+/// list so the font resolver can fall back through them.
+fn font_families(s: &str) -> Vec<String> {
+    values::split_top(s, ',')
+        .into_iter()
+        .map(values::unquote)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// `font: italic bold 14px/1.5 "Helvetica Neue", sans-serif`.
+///
+/// Size and family list are the mandatory parts; style, variant, weight and
+/// stretch are the leading keywords. `font-size` inside the shorthand resolves
+/// exactly like the longhand does.
+fn font_shorthand(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    let t = raw.trim();
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+    ) {
+        // System fonts: keeping the inherited face is the honest approximation.
+        return true;
+    }
+    let parts = values::split_ws(t);
+    let mut i = 0;
+    let mut face_style = None;
+    let mut weight = None;
+    while i < parts.len() {
+        let low = parts[i].to_ascii_lowercase();
+        if low == "italic" || low == "oblique" {
+            face_style = values::kw(&low, FONT_STYLE);
+            i += 1;
+            continue;
+        }
+        if values::kw(&low, WEIGHT).is_some() || low == "bolder" || low == "lighter" {
+            weight = Some(low);
+            i += 1;
+            continue;
+        }
+        // `normal`, `small-caps` and the stretch keywords store nothing here, so
+        // they only have to be recognisable.
+        if matches!(
+            low.as_str(),
+            "normal"
+                | "small-caps"
+                | "ultra-condensed"
+                | "extra-condensed"
+                | "condensed"
+                | "semi-condensed"
+                | "semi-expanded"
+                | "expanded"
+                | "extra-expanded"
+                | "ultra-expanded"
+        ) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= parts.len() {
+        return false;
+    }
+    let size_token = parts[i].to_ascii_lowercase();
+    let (size_src, inline_lh) = match size_token.split_once('/') {
+        Some((s, lh)) => (s.to_string(), Some(lh.to_string())),
+        None => (size_token.clone(), None),
+    };
+    let mut j = i + 1;
+    let mut lh = inline_lh;
+    // `14px / 1.5` writes the slash as its own token.
+    if lh.is_none() && parts.get(j).map(|p| *p) == Some("/") {
+        lh = parts.get(j + 1).map(|s| s.to_string());
+        j += 2;
+    }
+    let families = font_families(&parts[j..].join(" "));
+    if families.is_empty() {
+        return false;
+    }
+    // Size first: a unitless line-height multiplies the size this just set.
+    if !font_size(style, &size_src, ctx) {
+        return false;
+    }
+    if let Some(l) = lh {
+        if !line_height(style, l.trim(), ctx) {
+            return false;
+        }
+    }
+    if let Some(s) = face_style {
+        style.font.style = s;
+    }
+    if let Some(w) = weight {
+        if !font_weight(style, &w, ctx) {
+            return false;
+        }
+    }
+    style.font.families = families;
+    true
+}
+
+/// `text-decoration: underline` and the full shorthand
+/// (`underline solid red 2px`), whose style, colour and thickness paint ignores.
+fn text_decoration(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(t);
+    if parts.is_empty() {
+        return false;
+    }
+    let mut bits = 0u8;
+    for p in parts {
+        match p {
+            "none" => bits = 0,
+            "underline" => bits |= DECO_UNDERLINE,
+            "overline" => bits |= DECO_OVERLINE,
+            "line-through" => bits |= DECO_THROUGH,
+            "solid" | "double" | "dotted" | "dashed" | "wavy" => {}
+            other
+                if other.ends_with("px")
+                    || other.ends_with('%')
+                    || other.ends_with("em")
+                    || other.ends_with("rem") => {}
+            other if ctx.color(other).is_some() => {}
+            _ => return false,
+        }
+    }
+    style.text_decoration = bits;
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Flex and grid
+// ---------------------------------------------------------------------------
+
+const FLEX_DIRECTION: &[(&str, FlexDirection)] = &[
+    ("row", FlexDirection::Row),
+    ("row-reverse", FlexDirection::RowReverse),
+    ("column", FlexDirection::Column),
+    ("column-reverse", FlexDirection::ColumnReverse),
+];
+
+const ALIGN: &[(&str, Align)] = &[
+    ("normal", Align::Stretch),
+    ("stretch", Align::Stretch),
+    ("start", Align::Start),
+    ("flex-start", Align::Start),
+    ("center", Align::Center),
+    ("end", Align::End),
+    ("flex-end", Align::End),
+    ("space-between", Align::SpaceBetween),
+    ("space-around", Align::SpaceAround),
+    ("space-evenly", Align::SpaceEvenly),
+    ("baseline", Align::Baseline),
+    ("auto", Align::Auto),
+];
+
+fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
+    let k = v.to_ascii_lowercase();
+    let t = k.trim();
+    Some(match name {
+        "flex-direction" => kw_into(t, FLEX_DIRECTION, |d| style.flex_direction = d),
+        "flex-wrap" => match t {
+            "nowrap" => {
+                style.flex_wrap = false;
+                true
+            }
+            // `wrap-reverse` needs a direction flag this struct has not got yet;
+            // at least it stops being a single line.
+            "wrap" | "wrap-reverse" => {
+                style.flex_wrap = true;
+                true
+            }
+            _ => false,
+        },
+        "flex" => return Some(flex_shorthand(style, t, ctx)),
+        "flex-grow" | "flex-shrink" => match values::parse_float(t) {
+            Some(n) if n >= 0.0 => {
+                if name == "flex-grow" {
+                    style.flex_grow = n;
+                } else {
+                    style.flex_shrink = n;
+                }
+                true
+            }
+            _ => false,
+        },
+        "flex-basis" => len_into(ctx, t, |l| style.flex_basis = l),
+        "justify-content" => kw_into(t, ALIGN, |a| style.justify_content = a),
+        "justify-items" | "justify-self" => kw_into(t, ALIGN, |a| style.justify_content = a),
+        "align-items" => kw_into(t, ALIGN, |a| style.align_items = a),
+        "align-content" => kw_into(t, ALIGN, |a| style.align_items = a),
+        "align-self" => kw_into(t, ALIGN, |a| style.align_self = a),
+        "gap" => {
+            let parts = values::split_ws(t);
+            let row = gap_px(ctx, parts[0])?;
+            let col = match parts.get(1) {
+                Some(second) => gap_px(ctx, second)?,
+                None => row,
+            };
+            style.gap = (row, col);
+            true
+        }
+        "row-gap" => match gap_px(ctx, t) {
+            Some(p) => {
+                style.gap.0 = p;
+                true
+            }
+            None => false,
+        },
+        "column-gap" => match gap_px(ctx, t) {
+            Some(p) => {
+                style.gap.1 = p;
+                true
+            }
+            None => false,
+        },
+        _ => return None,
+    })
+}
+
+/// `gap: normal` is the zero gap the initial value means here.
+fn gap_px(ctx: &ValueCtx, t: &str) -> Option<f32> {
+    if t == "normal" {
+        return Some(0.0);
+    }
+    ctx.px(t)
+}
+
+/// `flex: 1` means `1 1 0`, `flex: auto` means `1 1 auto`, `flex: none` means
+/// `0 0 auto`; two or three values set grow, shrink and basis directly.
+fn flex_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(t);
+    if parts.is_empty() || parts.len() > 3 {
+        return false;
+    }
+    if parts.len() == 1 {
+        return match parts[0] {
+            "none" => {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+                style.flex_basis = Length::Auto;
+                true
+            }
+            "auto" => {
+                style.flex_grow = 1.0;
+                style.flex_shrink = 1.0;
+                style.flex_basis = Length::Auto;
+                true
+            }
+            "initial" => {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 1.0;
+                style.flex_basis = Length::Auto;
+                true
+            }
+            one => match values::parse_float(one) {
+                // A bare grow makes the basis `0`, which is what makes
+                // `flex: 1` distribute space instead of content.
+                Some(g) if g >= 0.0 => {
+                    style.flex_grow = g;
+                    style.flex_shrink = 1.0;
+                    style.flex_basis = Length::Zero;
+                    true
+                }
+                Some(_) => false,
+                None => match ctx.len(one) {
+                    Some(basis) => {
+                        style.flex_grow = 0.0;
+                        style.flex_shrink = 1.0;
+                        style.flex_basis = basis;
+                        true
+                    }
+                    None => false,
+                },
+            },
+        };
+    }
+    let grow = match values::parse_float(parts[0]) {
+        Some(g) if g >= 0.0 => g,
+        _ => return false,
+    };
+    let (shrink, basis_src) = if parts.len() == 3 {
+        match values::parse_float(parts[1]) {
+            Some(s) if s >= 0.0 => (s, parts[2]),
+            _ => return false,
+        }
+    } else {
+        (1.0, parts[1])
+    };
+    let basis = if basis_src == "auto" {
+        Length::Auto
+    } else {
+        match ctx.len(basis_src) {
+            Some(l) => l,
+            None => return false,
+        }
+    };
+    style.flex_grow = grow;
+    style.flex_shrink = shrink;
+    style.flex_basis = basis;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_declarations;
+
+    /// Apply declarations the way the cascade does: the element's own font size
+    /// and current colour carry over from one declaration to the next.
+    fn applied_from(parent: &ComputedStyle, lines: &[&str]) -> ComputedStyle {
+        let mut ctx = ValueCtx {
+            font_size: parent.font.size,
+            root_font_size: parent.font.size,
+            parent_font_size: parent.font.size,
+            parent_weight: parent.font.weight,
+            current_color: parent.color,
+            ..ValueCtx::default()
+        };
+        let mut style = ComputedStyle::default();
+        style.inherit_from(parent);
+        for line in lines {
+            let decls = parse_declarations(line);
+            assert_eq!(decls.len(), 1, "`{line}` must parse as exactly one declaration");
+            assert!(
+                apply(&mut style, parent, &decls[0], &mut ctx),
+                "`{line}` should be understood"
+            );
+            ctx.font_size = style.font.size;
+            ctx.current_color = style.color;
+            ctx.parent_weight = style.font.weight;
+        }
+        style
+    }
+
+    fn applied(lines: &[&str]) -> ComputedStyle {
+        applied_from(&ComputedStyle::default(), lines)
+    }
+
+    /// One declaration and its verdict, for the values that must be refused.
+    fn verdict(line: &str) -> bool {
+        let decls = parse_declarations(line);
+        assert_eq!(decls.len(), 1, "`{line}` must parse as exactly one declaration");
+        let mut style = ComputedStyle::default();
+        apply(&mut style, &ComputedStyle::default(), &decls[0], &mut ValueCtx::default())
+    }
+
+    #[test]
+    fn longhands_shorthands_and_refusals() {
+        let s = applied(&["display: flex", "margin: 1px 2%", "width: calc(100% - 2em)"]);
+        assert_eq!(s.display, Display::Flex);
+        assert_eq!(s.margin.top, Length::Px(1.0));
+        assert_eq!(s.margin.left, Length::Percent(0.02), "the 2-value mirroring");
+        assert_eq!(s.width, Length::Calc { px: -32.0, percent: 1.0 });
+
+        let s = applied(&["margin: 10px auto", "max-width: none", "overflow: hidden auto"]);
+        assert!(s.margin.has_auto());
+        assert!(s.max_width.is_auto(), "`none` means no limit");
+        assert_eq!(s.overflow_x, Overflow::Hidden);
+        assert_eq!(s.overflow_y, Overflow::Auto);
+
+        for bad in [
+            "padding: auto",
+            "width: 1.5",
+            "display: flexbox",
+            "opacity: fifty",
+            "position: sticky-ish",
+            "margin: 1px 2px 3px 4px 5px",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+    }
+
+    #[test]
+    fn inset_shorthand_is_the_four_offsets_together() {
+        let s = applied(&["position: absolute", "inset: 1px 2px 3px 4px"]);
+        assert_eq!(s.inset.top, Length::Px(1.0));
+        assert_eq!(s.inset.right, Length::Px(2.0), "the shorthand order is clockwise from the top");
+        assert_eq!(s.inset.bottom, Length::Px(3.0));
+        assert_eq!(s.inset.left, Length::Px(4.0));
+
+        let s = applied(&["inset: 0"]);
+        assert_eq!(s.inset.left, Length::Zero, "one value sets every edge");
+        assert_eq!(s.inset.top, Length::Zero, "and a bare `0` is an offset, not `auto`");
+
+        // `auto` is the initial value of an offset, so unlike `padding: auto` this
+        // shorthand has to take it — and a vertical percentage resolves against
+        // the containing block's height, which is layout's job, not the parser's.
+        let s = applied(&["inset: auto 10%"]);
+        assert!(s.inset.top.is_auto());
+        assert_eq!(s.inset.left, Length::Percent(0.1), "the 2-value mirroring repeats top/bottom and left/right");
+        assert_eq!(s.inset.right, Length::Percent(0.1));
+
+        assert!(!verdict("inset: 1px 2px 3px 4px 5px"));
+        assert!(!verdict("inset: nowhere"));
+    }
+
+    #[test]
+    fn em_and_rem_mean_different_things_per_field() {
+        let s = applied(&["font-size: 10px", "padding: 2em", "text-indent: 1em", "line-height: 1.5"]);
+        assert_eq!(s.padding.top, Length::Em(2.0), "a Length field stays relative");
+        assert_eq!(s.text_indent, 10.0, "a px field, so it folds at this element's size");
+        assert_eq!(s.font.line_height, Some(15.0));
+        // `rem` belongs to the root, whatever this element's size is.
+        let s = applied(&["font-size: 40px", "margin: 1rem"]);
+        assert_eq!(s.margin.top, Length::Rem(1.0), "layout divides by the root size later");
+        assert_eq!(s.margin.right, Length::Rem(1.0), "one value sets all four sides");
+    }
+
+    #[test]
+    fn font_shorthand_carries_every_part() {
+        let s = applied(&["font: italic bold 12px/2 \"Times New Roman\", serif"]);
+        assert_eq!(s.font.size, 12.0);
+        assert_eq!(s.font.line_height, Some(24.0), "the unitless number multiplies the size");
+        assert_eq!(s.font.weight, 700);
+        assert_eq!(s.font.style, FontStyle::Italic);
+        assert_eq!(s.font.families[0], "Times New Roman");
+        assert_eq!(s.font.families[1], "serif");
+        assert!(!verdict("font: italic bold"), "no size and no family list");
+        assert!(!verdict("font: 12px"));
+    }
+
+    #[test]
+    fn border_shorthand_accepts_any_token_order() {
+        let s = applied(&["border: 2px solid rgb(1, 2, 3)", "border-top: dotted"]);
+        assert_eq!(s.border_widths.top, 2.0);
+        assert_eq!(s.border_styles[0], BorderStyle::Dotted);
+        assert_eq!(s.border_styles[1], BorderStyle::Solid, "other edges keep their style");
+        assert_eq!(s.border_colors[2], Color::rgb(1, 2, 3));
+        assert!(s.has_border());
+
+        let s = applied(&["border: medium none"]);
+        assert!(!s.has_border(), "an invisible border paints nothing");
+        assert!(!verdict("border: 1px solid purple-ish"));
+
+        let s = applied(&["border-width: thin 10px", "border-radius: 4px 8px"]);
+        assert_eq!(s.border_widths.top, 1.0);
+        assert_eq!(s.border_widths.left, 10.0);
+        assert_eq!(s.radii, Corners { tl: 4.0, tr: 8.0, br: 4.0, bl: 8.0 });
+    }
+
+    #[test]
+    fn background_shadow_and_transform() {
+        let s = applied(&["background: #fff url(a.png) no-repeat center / cover"]);
+        assert_eq!(s.background_color, Color::rgb(255, 255, 255));
+        assert_eq!(s.background_image, Some(BgImage::Url("a.png".into())));
+        assert!(!s.background_repeat, "`no-repeat` was read out of the shorthand");
+
+        let s = applied(&["background: linear-gradient(90deg, red, blue 25%, green)"]);
+        match s.background_image {
+            Some(BgImage::LinearGradient { angle, ref stops }) => {
+                assert_eq!(angle, 90.0);
+                assert_eq!(stops.len(), 3);
+                assert_eq!(stops[1], (0.25, Color::rgb(0, 0, 255)));
+                assert_eq!(stops[2].0, 1.0, "the trailing stop lands at the end");
+            }
+            other => panic!("expected a gradient, got {other:?}"),
+        }
+
+        let s = applied(&["box-shadow: inset 0 2px 4px 1px rgb(0 0 0 / 0.5), 0 1px red"]);
+        assert_eq!(s.box_shadow.len(), 2);
+        assert!(s.box_shadow[0].inset);
+        assert_eq!((s.box_shadow[0].blur, s.box_shadow[0].spread), (4.0, 1.0));
+        assert_eq!(s.box_shadow[1].color, Color::rgb(255, 0, 0));
+        // Two numbers only, so blur and spread stay zero; a lone length is not a
+        // shadow at all.
+        assert!(verdict("box-shadow: 0 0"));
+        assert!(!verdict("box-shadow: 4px"));
+
+        let s = applied(&["transform: translate(10px, 5px) scale(2)"]);
+        let m = s.transform.expect("a matrix");
+        assert_eq!(m, [2.0, 0.0, 0.0, 2.0, 10.0, 5.0], "scale does not scale the offset");
+    }
+
+    #[test]
+    fn three_d_functions_are_not_half_applied() {
+        let s = applied(&["transform: rotate(90deg)"]);
+        let m = s.transform.expect("a matrix");
+        assert!(m[0].abs() < 1e-5 && (m[1] - 1.0).abs() < 1e-5);
+        // `translate3d` keeps a 2-D meaning, so it folds to a translation.
+        let s = applied(&["transform: translate3d(1px, 2px, 3px)"]);
+        assert_eq!(s.transform, Some([1.0, 0.0, 0.0, 1.0, 1.0, 2.0]));
+        // Anything that really needs a perspective matrix is refused outright.
+        assert!(!verdict("transform: rotate3d(1, 1, 0, 45deg)"));
+        assert!(!verdict("transform: translate(1px, 2px) perspective(3px)"));
+        assert!(!verdict("transform: matrix(1, 2, 3)"));
+    }
+
+    #[test]
+    fn css_wide_keywords() {
+        let parent = applied(&["color: red", "font-size: 20px", "display: flex"]);
+        // `inherit` reaches past the default for both an inherited and a
+        // non-inherited property.
+        let s = applied_from(&parent, &["display: inherit", "width: inherit"]);
+        assert_eq!(s.display, Display::Flex);
+        assert!(s.width.is_auto());
+        // `initial` ignores the parent.
+        let s = applied_from(&parent, &["color: initial"]);
+        assert_eq!(s.color, ComputedStyle::default().color);
+        // `unset` follows the property's own inheritance.
+        let s = applied_from(&parent, &["color: unset", "display: unset"]);
+        assert_eq!(s.color, parent.color, "color inherits, so unset inherits");
+        assert_eq!(s.display, Display::Inline, "display does not, so unset resets");
+        // `revert` would need the origin history; the declaration is dropped.
+        assert!(!verdict("color: revert"));
+    }
+
+    #[test]
+    fn all_resets_everything_known() {
+        let parent = applied(&["color: red", "display: flex", "margin: 8px"]);
+        let s = applied_from(
+            &parent,
+            &["margin: 3px", "width: 40px", "font-size: 11px", "all: initial"],
+        );
+        assert_eq!(s.color, ComputedStyle::default().color);
+        assert_eq!(s.display, Display::Inline);
+        assert_eq!(
+            s.margin,
+            Sides::all(Length::ZERO),
+            "margin's initial value is 0, not auto"
+        );
+        assert!(s.width.is_auto());
+        assert_eq!(s.font.size, 16.0);
+        assert!(!verdict("all: both"));
+        assert!(!verdict("all: revert"), "no earlier origin to revert to");
+    }
+
+    #[test]
+    fn flex_box_and_inheritance() {
+        let s = applied(&["display: flex", "flex: 2 1 40%", "gap: 8px"]);
+        assert_eq!(s.flex_grow, 2.0);
+        assert_eq!(s.flex_shrink, 1.0);
+        assert_eq!(s.flex_basis, Length::Percent(0.4));
+        assert_eq!(s.gap, (8.0, 8.0));
+
+        let s = applied(&["flex: 1"]);
+        assert_eq!((s.flex_grow, s.flex_shrink, s.flex_basis), (1.0, 1.0, Length::Zero));
+        let s = applied(&["flex: none"]);
+        assert_eq!(s.flex_basis, Length::Auto);
+        assert!(!verdict("flex: -1"));
+        assert_eq!(applied(&["flex-direction: column"]).flex_direction, FlexDirection::Column);
+        assert_eq!(applied(&["justify-content: space-between"]).justify_content, Align::SpaceBetween);
+        assert_eq!(applied(&["align-self: end"]).align_self, Align::End);
+    }
+
+    #[test]
+    fn supports_declaration_uses_the_same_code() {
+        assert!(supports_declaration("display", "grid"));
+        assert!(supports_declaration("--x", "anything at all"));
+        assert!(supports_declaration("BORDER", "1px SOLID RED"));
+        assert!(!supports_declaration("display", "table-column-x"));
+        assert!(!supports_declaration("not-a-property", "1px"));
+        assert!(!supports_declaration("color", ""));
+    }
+
+}

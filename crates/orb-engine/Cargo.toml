@@ -1,0 +1,20 @@
+[package]
+name = "orb-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orb-core.workspace = true
+orb-net.workspace = true
+orb-html.workspace = true
+orb-css.workspace = true
+orb-js.workspace = true
+orb-layout.workspace = true
+orb-paint.workspace = true
+url.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+image.workspace = true
+tokio.workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "orb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "orb-cli"
+path = "src/main.rs"
+
+[dependencies]
+orb-core.workspace = true
+orb-engine.workspace = true
+orb-webkit.workspace = true
+orb-paint.workspace = true
+orb-layout.workspace = true
+orb-net.workspace = true
+url.workspace = true
+image.workspace = true
+clap.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+block2.workspace = true

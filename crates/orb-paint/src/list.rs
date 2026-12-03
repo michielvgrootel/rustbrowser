@@ -1,0 +1,736 @@
+//! The display list producer: one depth-first walk of the layout tree that
+//! flattens each box into paint items, back to front.
+//!
+//! The ordering rule the whole file serves: item A comes before item B exactly when
+//! A paints under B. Siblings are ordered by [`LayoutBox::paint_key`] — the same
+//! rule [`LayoutBox::hit_test`] walks backwards through, so what a click answers to
+//! and what the painter draws last over that pixel cannot disagree. A box's own
+//! paint sits where CSS puts it inside that sequence: after the children that sank
+//! behind it on a negative `z-index`, before the ones it is a background for, unless
+//! the box forms a stacking context ([`LayoutBox::is_stacking_context`]), in which
+//! case its own background leads and only its own negatives follow it.
+//!
+//! # What gets emitted
+//!
+//! background colours and gradients, borders (per-edge width, style and colour, on
+//! the box's radii), box shadows, group opacity, and the `PushClip` / `PopClip`
+//! pair that bounds a scroll container's overflow. The canvas backdrop comes out
+//! separately on [`DisplayList::backdrop`], since it clears the frame rather than
+//! painting into it.
+//!
+//! The list is not the end of the line: [`crate::raster`] walks it in order and blends
+//! it into a frame, and that is what makes the ordering above checkable — the `render`
+//! example runs a whole page through both, HTML to PNG, so a paint-order or clip
+//! regression becomes a picture rather than an argument.
+//!
+//! # What does not, and why
+//!
+//! * **Text.** [`PaintItem::Text`] carries glyph quads whose `src` names a slot in
+//!   an [`orb_core::paint::Atlas`], and nothing rasterises glyphs into an atlas yet;
+//!   layout also keeps a fragment's advance (`FragMetrics`) rather than its shaped
+//!   glyphs. Everything else a run emitter needs is already in the tree — line
+//!   boxes, fragment rects, the text itself — so this is the first gap to close, at
+//!   the marked spot in `paint_box`.
+//! * **Text decoration.** `text_decoration` is on the style, but an underline's
+//!   offset comes from font metrics the tree does not keep.
+//!   [`orb_core::paint::PaintItem::Line`] is ready for them.
+//! * **`background-image: url(…)`.** The style holds the URL and no box holds
+//!   decoded bits, so there is nothing to blit. Gradients need no bits and do paint.
+//! * **`background-attachment: fixed`, `outline`, table borders.** Neither the
+//!   style nor the layout tree carries them yet.
+
+use orb_core::color::Color;
+use orb_core::geometry::Rect;
+use orb_core::layout::{LayoutBox, LayoutTree};
+use orb_core::paint::{Clip, DisplayList, PaintItem};
+use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, Visibility};
+
+/// Flatten a laid-out page into the items of one frame, back to front.
+///
+/// The list covers the whole page rather than the viewport: the compositor
+/// translates the layer by [`LayoutTree::scroll`] instead of the producer folding
+/// the offset into every rect, and [`DisplayList::visible`] is where viewport
+/// culling happens.
+pub fn display_list(tree: &LayoutTree) -> DisplayList {
+    let mut dl = DisplayList::new();
+    // The canvas backdrop, which is not an item: the frame is cleared to it before
+    // anything paints.
+    let canvas = canvas_source(&tree.root);
+    dl.backdrop = canvas
+        .and_then(|b| b.style.as_ref())
+        .map_or(Color::TRANSPARENT, |s| s.background_color);
+    dl.layer = Rect::new(
+        0.0,
+        0.0,
+        tree.scroll_extent.w.max(tree.viewport.w),
+        tree.scroll_extent.h.max(tree.viewport.h),
+    );
+    paint_box(&mut dl, &tree.root, canvas, false);
+    dl
+}
+
+/// The box whose background becomes the canvas: the root's own, or the root's first
+/// child's — `body` in every tree the box builder makes — when the root has no
+/// background of its own (§CSS-BG-3 §3.11). Whichever it is must not paint that
+/// background a second time, which is why the box itself is returned rather than
+/// just its colour.
+///
+/// Only the colour propagates: [`DisplayList::backdrop`] cannot hold a gradient, so
+/// a gradient background stays on the element that declared it.
+fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
+    let has_bg = |b: &LayoutBox| b.style.as_ref().is_some_and(|s| s.background_color.a != 0);
+    if has_bg(root) {
+        Some(root)
+    } else {
+        root.children.first().filter(|c| has_bg(c))
+    }
+}
+
+/// Paint one box and everything inside it: the children that sank behind its own
+/// background, then its own background, shadows and border, then its children in
+/// paint order, bracketed by the clip its `overflow` sets up.
+///
+/// `negatives_taken` says an ancestor already painted this box's negative layer —
+/// true for a box that neither paints nor clips, since it has no background of its
+/// own to hide one behind (see [`LayoutBox::negative_layer`]).
+fn paint_box(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    canvas: Option<&LayoutBox>,
+    negatives_taken: bool,
+) {
+    // Group opacity has to be settled before anything inside is emitted: the
+    // element and its descendants composite as one layer, so overlapping children
+    // cannot show through one another (§CSS-COLOR-4 §5.4). Zero opacity drops the
+    // subtree outright — none of it can reach the screen. A generated box borrows the
+    // value from the element it holds content for, and that element has already
+    // opened the group: wrapping the same children twice would fade them twice.
+    let element = b.is_element();
+    let alpha = if element { b.style.as_ref().map_or(1.0, |s| s.opacity) } else { 1.0 };
+    if alpha == 0.0 {
+        return;
+    }
+    if alpha < 1.0 {
+        dl.push(PaintItem::PushOpacity(alpha));
+    }
+
+    // The canvas backdrop may have come from this box, in which case its colour
+    // already cleared the frame and must not be painted a second time.
+    let bg_is_canvas = element && canvas.is_some_and(|c| std::ptr::eq(c, b));
+    let order = paint_order(b);
+    // The negative `z-index` layer is step 2 of §CSS21 Appendix E and this box's own
+    // background is step 3, so the layer goes down first — except inside a stacking
+    // context, whose own background is step 1 and leads. The box whose background
+    // became the canvas counts as a context here: the backdrop already cleared the
+    // frame under everything on it.
+    let context = b.is_stacking_context() || bg_is_canvas;
+    let below: Vec<&LayoutBox> =
+        if negatives_taken { Vec::new() } else { b.negative_layer() };
+    if !context {
+        paint_list(dl, b, &below, canvas, false);
+    }
+
+    if let Some(style) = b.style.as_ref() {
+        // A text fragment or anonymous wrapper borrows the parent's style for font
+        // metrics and generates no background, border or shadow of its own, so it
+        // paints nothing here. What it does cost is its own paint under
+        // `visibility: hidden`: a descendant that sets `visibility: visible` paints
+        // again, so the walk carries on below it either way.
+        if element && style.visibility == Visibility::Visible {
+            paint_self(dl, b, style, bg_is_canvas);
+        }
+    }
+
+    if context {
+        paint_list(dl, b, &below, canvas, false);
+    }
+    // The content pass holds no negatives: they were settled above, here or by an
+    // ancestor that owns this box's layer.
+    let content: Vec<&LayoutBox> = order
+        .iter()
+        .map(|&i| &b.children[i])
+        .filter(|c| c.paint_key(Some(b)).z >= 0)
+        .collect();
+    paint_list(dl, b, &content, canvas, true);
+    // Text runs belong here — inside the clip, after the boxes they sit between —
+    // as soon as glyph quads have an atlas to name.
+    if alpha < 1.0 {
+        dl.push(PaintItem::PopOpacity);
+    }
+}
+
+/// Paint a run of boxes inside the clip `b`'s `overflow` sets up. The scroll port
+/// bounds what a box contains and nothing else — a clipper's own background and
+/// border paint outside it, which is why a clip push follows the box's own paint
+/// instead of leading it — and a run with nothing in it pushes no clip at all.
+///
+/// `taken` says the negative layer of what gets painted here belongs to an ancestor.
+/// It only carries for boxes that hide nothing: one that paints or clips owns the
+/// negatives inside it.
+fn paint_list(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    list: &[&LayoutBox],
+    canvas: Option<&LayoutBox>,
+    taken: bool,
+) {
+    if list.is_empty() {
+        return;
+    }
+    let clip = b.scroll_port().map(|rect| Clip { rect, radii: clip_radii(b) });
+    if let Some(clip) = clip {
+        dl.push(PaintItem::PushClip(clip));
+    }
+    for c in list {
+        paint_box(dl, c, canvas, taken && c.hides_nothing());
+    }
+    if clip.is_some() {
+        dl.push(PaintItem::PopClip);
+    }
+}
+
+/// What a box paints with its own paint, back to front: outset shadows, background,
+/// inset shadows, border. Children and text are the caller's business.
+///
+/// `bg_is_canvas` marks the box whose background became [`DisplayList::backdrop`]:
+/// it keeps its gradient, if it has one, but not the colour that now clears the
+/// frame.
+fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_canvas: bool) {
+    let radii = style.radii;
+    // An outset shadow sits under the background it is cast from; an inset one is
+    // clipped to the padding box, so it lands over the background and under the
+    // border that covers the same edge (§CSS-BG-3 §4.12).
+    for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
+        dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
+    }
+    if !bg_is_canvas && style.background_color.a != 0 {
+        dl.push(PaintItem::Fill { rect: b.rect, color: style.background_color, radii });
+    }
+    if let Some(BgImage::LinearGradient { angle, stops }) = style.background_image.as_ref() {
+        dl.push(PaintItem::Gradient {
+            rect: b.rect,
+            radii,
+            angle: *angle,
+            stops: stops.clone(),
+        });
+    }
+    for shadow in style.box_shadow.iter().filter(|s| s.inset) {
+        dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
+    }
+    let widths = painted_widths(style);
+    if widths.iter().any(|w| *w > 0.0) {
+        dl.push(PaintItem::Border {
+            rect: b.rect,
+            widths,
+            styles: style.border_styles,
+            colors: style.border_colors,
+            radii,
+        });
+    }
+}
+
+/// Border widths as they actually paint, in CSS order (top, right, bottom, left):
+/// `border-style: none | hidden` computes the used width to zero (§CSS-BG-3
+/// §4.1.1), so a box that declares widths without a style draws nothing at all.
+fn painted_widths(style: &ComputedStyle) -> [f32; 4] {
+    let w = style.border_widths;
+    let mut widths = [w.top, w.right, w.bottom, w.left];
+    for (width, edge) in widths.iter_mut().zip(style.border_styles) {
+        if matches!(edge, BorderStyle::None | BorderStyle::Hidden) {
+            *width = 0.0;
+        }
+    }
+    widths
+}
+
+/// The radii of the corner `overflow` cuts, which sits on the padding edge: each
+/// radius shrinks by the border outside it (§CSS-BG-3 §4.4). Orb keeps circular
+/// radii only, so a corner takes the wider of its two border widths instead of
+/// becoming an ellipse.
+fn clip_radii(b: &LayoutBox) -> Corners {
+    let Some(style) = b.style.as_ref() else { return Corners::ZERO };
+    let w = painted_widths(style);
+    let edge = |radius: f32, horizontal: f32, vertical: f32| {
+        (radius - horizontal.max(vertical)).max(0.0)
+    };
+    let c = style.radii;
+    Corners {
+        tl: edge(c.tl, w[3], w[0]),
+        tr: edge(c.tr, w[1], w[0]),
+        br: edge(c.br, w[1], w[2]),
+        bl: edge(c.bl, w[3], w[2]),
+    }
+}
+
+/// The order the children of `b` paint in, back to front: the same key hit testing
+/// sorts siblings by, so the display list and a click cannot disagree about who is
+/// on top. `order`, the painting step and `z-index` decide, and the stable sort
+/// leaves tree order between boxes whose keys tie.
+fn paint_order(b: &LayoutBox) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..b.children.len()).collect();
+    let sorted = b
+        .children
+        .windows(2)
+        .all(|c| c[0].paint_key(Some(b)) <= c[1].paint_key(Some(b)));
+    if !sorted {
+        // Stable, so boxes that share a key stay in the order the tree has them.
+        order.sort_by_key(|&i| b.children[i].paint_key(Some(b)));
+    }
+    order
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orb_core::geometry::{Pt, Sz};
+    use orb_css::{StyleEngine, Stylesheet};
+    use orb_layout::{layout_flow, TextMeasurer};
+
+    /// The reset every test wants: none of the UA sheet's margins or padding in the
+    /// way, so the rects below are the formatting model's doing alone.
+    const RESET: &str = "html,body,div,p{margin:0;padding:0;border:0}";
+
+    /// Parse, style and lay out `html` in a viewport `w` wide, wrapped in the
+    /// `LayoutTree` a painter is handed.
+    fn tree(html: &str, css: &str, w: f32) -> LayoutTree {
+        let mut doc = orb_html::parse(html).doc;
+        let mut eng = StyleEngine::new();
+        eng.add_sheet(Stylesheet::parse(&format!("{RESET}{css}")));
+        eng.restyle(&mut doc);
+        let mut text = TextMeasurer::new();
+        let viewport = Sz { w, h: 800.0 };
+        let (root, stats) = layout_flow(&doc, viewport, &mut text);
+        LayoutTree {
+            root,
+            viewport,
+            scroll_extent: stats.scroll,
+            scroll: Pt::ZERO,
+            boxes: stats.boxes,
+            line_boxes: stats.line_boxes,
+            micro: 0,
+        }
+    }
+
+    /// The list as one short line, so a test can read the paint order straight off
+    /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `[` and `]` a clip, `(`
+    /// and `)` an opacity group. `?` is an item type no test here produces.
+    fn sketch(dl: &DisplayList) -> String {
+        dl.items
+            .iter()
+            .map(|it| match it {
+                PaintItem::Fill { .. } => 'f',
+                PaintItem::Gradient { .. } => 'g',
+                PaintItem::Border { .. } => 'b',
+                PaintItem::Shadow { .. } => 's',
+                PaintItem::PushClip(_) => '[',
+                PaintItem::PopClip => ']',
+                PaintItem::PushOpacity(_) => '(',
+                PaintItem::PopOpacity => ')',
+                _ => '?',
+            })
+            .collect()
+    }
+
+    /// Every fill colour, in paint order. Each test gives the boxes it cares about a
+    /// colour of their own, which is how a test names a box when items carry no node
+    /// id.
+    fn fills(dl: &DisplayList) -> Vec<Color> {
+        dl.items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::Fill { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const RED: Color = Color { r: 1, g: 0, b: 0, a: 255 };
+    const GREEN: Color = Color { r: 0, g: 2, b: 0, a: 255 };
+    const BLUE: Color = Color { r: 0, g: 0, b: 3, a: 255 };
+
+    /// The border box of the box `node` generated — tests reach a rect this way
+    /// because a paint item carries geometry, not a node id.
+    fn rect_of(b: &LayoutBox, node: orb_core::NodeId, out: &mut Rect) -> bool {
+        if b.node == Some(node) {
+            *out = b.rect;
+            return true;
+        }
+        b.children.iter().any(|c| rect_of(c, node, out))
+    }
+
+    #[test]
+    fn a_body_background_clears_the_frame_instead_of_painting() {
+        // §CSS-BG-3 §3.11: with nothing on the root, `body`'s background becomes the
+        // canvas — and body must not paint it again, or the page would be body's box
+        // with its margins showing through.
+        let dl = display_list(&tree(
+            "<div></div>",
+            "body{background:#000200}div{width:10px;height:10px;background:#000003}",
+            400.0,
+        ));
+        assert_eq!(dl.backdrop, GREEN);
+        assert_eq!(fills(&dl), vec![BLUE], "the canvas colour is not an item");
+    }
+
+    #[test]
+    fn the_root_background_wins_the_canvas_and_keeps_its_own_box_unpainted() {
+        let dl =
+            display_list(&tree("", "html{background:#010000}body{background:#000200}", 400.0));
+        assert_eq!(dl.backdrop, RED);
+        assert_eq!(fills(&dl), vec![GREEN], "only the canvas source is suppressed");
+    }
+
+    #[test]
+    fn the_higher_z_index_paints_last() {
+        let dl = display_list(&tree(
+            "<div id=a></div><div id=b></div>",
+            "#a,#b{position:absolute;left:0;top:0;width:40px;height:40px}\
+             #a{background:#010000}#b{z-index:2;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "ff");
+        assert_eq!(fills(&dl), vec![RED, GREEN], "the box on top is drawn last");
+    }
+
+    #[test]
+    fn a_float_paints_over_the_block_it_intrudes_on() {
+        // Tree order here says the opposite: the block is the second child, so
+        // flattening the tree in order would bury the float under it.
+        let dl = display_list(&tree(
+            "<div id=f></div><div id=b></div>",
+            "#f{float:left;width:40px;height:40px;background:#010000}\
+             #b{height:40px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(fills(&dl), vec![GREEN, RED]);
+    }
+
+    #[test]
+    fn a_scroll_container_brackets_what_it_clips() {
+        let dl = display_list(&tree(
+            "<div id=o><div id=c></div></div>",
+            "#o{position:relative;overflow:hidden;width:100px;height:40px;background:#010000}\
+             #c{position:absolute;left:0;top:200px;width:10px;height:10px;background:#000200}",
+            400.0,
+        ));
+        // The container paints, then the clip opens over its content: the child
+        // five screens down is in the list, and the clip is what hides it.
+        assert_eq!(sketch(&dl), "f[f]");
+    }
+
+    #[test]
+    fn a_box_that_does_not_clip_emits_no_clip() {
+        let dl = display_list(&tree(
+            "<div id=o><div id=c></div></div>",
+            "#o{position:relative;width:100px;height:40px;background:#010000}\
+             #c{position:absolute;left:0;top:200px;width:10px;height:10px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "ff");
+    }
+
+    #[test]
+    fn the_clip_sits_on_the_padding_box_and_curves_with_the_border() {
+        let dl = display_list(&tree(
+            "<div id=o><div id=c></div></div>",
+            "#o{position:relative;box-sizing:border-box;overflow:hidden;width:100px;height:40px;\
+               border:6px solid #000003;border-radius:10px}\
+             #c{position:absolute;left:0;top:0;width:10px;height:10px}",
+            400.0,
+        ));
+        let clip = dl
+            .items
+            .iter()
+            .find_map(|it| match it {
+                PaintItem::PushClip(c) => Some(*c),
+                _ => None,
+            })
+            .expect("a clipping box pushes a clip");
+        assert_eq!(clip.rect, Rect::new(6.0, 6.0, 88.0, 28.0), "clipped at the padding edge");
+        // A 10px corner with 6px of border outside it leaves 4px of curve.
+        assert_eq!(clip.radii, Corners { tl: 4.0, tr: 4.0, br: 4.0, bl: 4.0 });
+        let radii = dl
+            .items
+            .iter()
+            .find_map(|it| match it {
+                PaintItem::Border { radii, .. } => Some(*radii),
+                _ => None,
+            })
+            .expect("the border paints");
+        assert_eq!(radii, Corners { tl: 10.0, tr: 10.0, br: 10.0, bl: 10.0 });
+    }
+
+    #[test]
+    fn a_border_needs_a_style_to_paint() {
+        // Widths alone compute to a used width of zero (§CSS-BG-3 §4.1.1), so the
+        // box draws nothing and the list carries nothing for it.
+        let bare = display_list(&tree(
+            "<div></div>",
+            "div{width:20px;height:20px;border-width:10px}",
+            400.0,
+        ));
+        assert_eq!(sketch(&bare), "");
+        let framed = display_list(&tree(
+            "<div></div>",
+            "div{width:20px;height:20px;border-width:10px;border-style:solid;border-color:#010000}",
+            400.0,
+        ));
+        assert_eq!(sketch(&framed), "b");
+        match &framed.items[0] {
+            PaintItem::Border { widths, colors, .. } => {
+                assert_eq!(widths, &[10.0, 10.0, 10.0, 10.0]);
+                assert_eq!(colors, &[RED; 4]);
+            }
+            other => panic!("expected a border, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shadows_straddle_the_background() {
+        let dl = display_list(&tree(
+            "<div></div>",
+            "div{width:20px;height:20px;background:#010000;\
+               box-shadow:2px 2px 4px 1px #000200, inset 0 0 3px 0 #000003}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "sfs", "outset behind the fill, inset in front of it");
+        let inset: Vec<bool> = dl
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::Shadow { shadow, .. } => Some(shadow.inset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inset, vec![false, true]);
+    }
+
+    #[test]
+    fn a_gradient_paints_over_the_colour_behind_it() {
+        let dl = display_list(&tree(
+            "<div></div>",
+            "div{width:20px;height:20px;background:#010000;\
+               background-image:linear-gradient(90deg,#000200,#000003)}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "fg");
+    }
+
+    #[test]
+    fn opacity_wraps_the_whole_subtree() {
+        let dl = display_list(&tree(
+            "<div id=a><div id=b></div></div>",
+            "#a{opacity:.5;width:20px;height:20px;background:#010000}\
+             #b{width:10px;height:10px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "(ff)");
+        match &dl.items[0] {
+            PaintItem::PushOpacity(a) => assert_eq!(*a, 0.5),
+            other => panic!("expected an opacity group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opacity_groups_an_element_once_not_once_per_box_inside_it() {
+        // Mixed content invents a wrapper for the text, and both that wrapper and the
+        // text run carry `opacity: .5` borrowed from `#a`. `#a` opened the group
+        // already, and a second one around the same children would fade them twice.
+        let dl = display_list(&tree(
+            "<div id=a>text<div id=b></div></div>",
+            "#a{opacity:.5;width:40px;height:40px;background:#010000}\
+             #b{height:10px;background:#000200}",
+            400.0,
+        ));
+        // One group for `#a`, nothing extra for the wrapper and text run inside it.
+        assert_eq!(sketch(&dl), "(ff)");
+    }
+
+    #[test]
+    fn only_the_element_that_wraps_mixed_content_clips() {
+        // The anonymous block mixed content forces carries `overflow: hidden` borrowed
+        // from `#o`, but its rect is just the line it holds: clipping to that would cut
+        // on the wrapper's edge instead of the element's port.
+        let dl = display_list(&tree(
+            "<div id=o>text<div id=c></div></div>",
+            "#o{position:relative;overflow:hidden;width:40px;height:40px;background:#010000}\
+             #c{width:10px;height:10px;background:#000200}",
+            400.0,
+        ));
+        // One port, the element's: the wrapper passes its content through untouched.
+        assert_eq!(sketch(&dl), "f[f]");
+    }
+
+    #[test]
+    fn a_fully_transparent_subtree_paints_nothing() {
+        let dl = display_list(&tree(
+            "<div id=a><div id=b></div></div>",
+            "#a{opacity:0;width:20px;height:20px;background:#010000}\
+             #b{width:10px;height:10px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "");
+    }
+
+    #[test]
+    fn a_hidden_box_paints_nothing_and_a_visible_child_does() {
+        let dl = display_list(&tree(
+            "<div id=a><div id=b></div></div>",
+            "#a{visibility:hidden;width:20px;height:20px;background:#010000}\
+             #b{visibility:visible;width:10px;height:10px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(fills(&dl), vec![GREEN]);
+    }
+
+    #[test]
+    fn the_layer_covers_the_whole_page() {
+        let t = tree("<div></div>", "div{width:20px;height:2000px}", 400.0);
+        let dl = display_list(&t);
+        assert!(dl.layer.h >= 2000.0, "a tall page is one tall layer");
+        assert_eq!(dl.layer.w, 400.0, "and never narrower than the viewport");
+    }
+
+    /// The property the whole split rests on: hit testing walks the paint order
+    /// backwards and the list walks it forwards, so the box a click answers to is
+    /// the box painted last over that pixel.
+    fn click_and_paint_agree(t: &LayoutTree, x: f32, y: f32) {
+        let dl = display_list(t);
+        let last = dl
+            .items
+            .iter()
+            .rev()
+            .find(|it| it.bounds().is_some_and(|r| r.contains(x, y)))
+            .expect("something paints here");
+        let mut front = Rect::ZERO;
+        rect_of(&t.root, t.hit(x, y).remove(0), &mut front);
+        assert_eq!(last.bounds(), Some(front), "the click and the pixels agree");
+    }
+
+    #[test]
+    fn the_frontmost_box_at_a_point_is_the_last_item_covering_it() {
+        click_and_paint_agree(
+            &tree(
+                "<div id=f></div><div id=b></div>",
+                "#f{float:left;width:40px;height:40px;background:#010000}\
+                 #b{height:40px;background:#000200}",
+                400.0,
+            ),
+            10.0,
+            10.0,
+        );
+    }
+
+    #[test]
+    fn a_negative_child_paints_behind_the_background_it_sits_in() {
+        // Step 2 of §CSS21 Appendix E beats step 3: a box with a negative `z-index`
+        // goes under the background of a parent that does not form a stacking
+        // context, which is why the parent's colour is the last one laid down.
+        let t = tree(
+            "<div id=p><div id=n></div></div>",
+            "#p{position:relative;width:40px;height:40px;background:#010000}\
+             #n{position:absolute;left:5px;top:5px;width:30px;height:30px;z-index:-1;background:#000200}",
+            400.0,
+        );
+        assert_eq!(
+            fills(&display_list(&t)),
+            vec![GREEN, RED],
+            "the parent's red covers the child that sank behind it"
+        );
+        click_and_paint_agree(&t, 10.0, 10.0);
+    }
+
+    #[test]
+    fn a_stacking_context_keeps_its_negative_child_above_its_background() {
+        // The same page with a resolved `z-index` on the parent: the parent is now a
+        // stacking context, so its own background is step 1 and the negative child
+        // is the first thing painted over it.
+        let dl = display_list(&tree(
+            "<div id=p><div id=n></div></div>",
+            "#p{position:relative;z-index:0;width:40px;height:40px;background:#010000}\
+             #n{position:absolute;left:5px;top:5px;width:30px;height:30px;z-index:-1;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(fills(&dl), vec![RED, GREEN], "inside a context the child stays on top");
+    }
+
+    #[test]
+    fn a_negative_buried_in_an_anonymous_wrapper_still_sinks_under_the_background() {
+        // Mixed content puts the out-of-flow box inside an anonymous block, and an
+        // anonymous box paints nothing of its own — it borrows the parent's style for
+        // font metrics, not for paint — so there is no background in there for the
+        // negative to hide behind. It is the nearest box that paints which owns it.
+        let t = tree(
+            "<div id=p><div id=n></div><p id=x></p></div>",
+            "#p{position:relative;width:40px;height:40px;background:#010000}\
+             #n{position:absolute;left:5px;top:5px;width:30px;height:30px;z-index:-1;background:#000200}\
+             #x{height:10px}",
+            400.0,
+        );
+        assert_eq!(
+            fills(&display_list(&t)),
+            vec![GREEN, RED],
+            "the wrapper paints nothing, so the parent's red still lies over the child"
+        );
+        click_and_paint_agree(&t, 10.0, 10.0);
+    }
+
+    #[test]
+    fn a_generated_box_does_not_repaint_the_style_it_borrows() {
+        // Text fragments borrow the paragraph's computed style to get the font right,
+        // and that style says `background: red`. Only the element paints it — otherwise
+        // the list carries one redundant fill per word.
+        let dl = display_list(&tree(
+            "<p id=t>hello there world</p>",
+            "#t{background:#010000}",
+            400.0,
+        ));
+        assert_eq!(fills(&dl), vec![RED], "one fill for the paragraph, none for its words");
+    }
+
+    #[test]
+    fn flex_items_stack_by_order_then_z_index() {
+        // A flex container sorts its items as one run: `order` decides first, and it
+        // moves a box that block flow would have left where the markup put it. Flex
+        // layout is not delegated yet, so the boxes are placed as blocks — the sort
+        // reads the container's `display`, which is what a painter would obey.
+        let dl = display_list(&tree(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;width:60px;height:20px}\
+             #a{width:30px;height:20px;background:#010000;order:2}\
+             #b{width:30px;height:20px;background:#000200;margin-top:-20px}",
+            400.0,
+        ));
+        assert_eq!(fills(&dl), vec![GREEN, RED], "`#a` has the larger `order`, so it paints last");
+    }
+
+    #[test]
+    fn a_flex_item_stacks_on_its_z_index_alone() {
+        // `z-index` applies to a flex item with `position: static`, which in block
+        // flow would leave it in tree order — so the click here is the case where
+        // the two models part company.
+        let t = tree(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;width:60px;height:20px}\
+             #a{width:30px;height:20px;background:#010000;z-index:1}\
+             #b{width:30px;height:20px;background:#000200;margin-top:-20px}",
+            400.0,
+        );
+        let dl = display_list(&t);
+        // Both items cover (10, 10); the one that paints last has to be `#a`.
+        let last = dl
+            .items
+            .iter()
+            .rev()
+            .find(|it| it.bounds().is_some_and(|r| r.contains(10.0, 10.0)))
+            .expect("the overlap paints");
+        assert!(
+            matches!(last, PaintItem::Fill { color, .. } if *color == RED),
+            "`#a` stacks by `z-index` alone, got {last:?}"
+        );
+        click_and_paint_agree(&t, 10.0, 10.0);
+    }
+}
+
+

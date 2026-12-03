@@ -1,0 +1,18 @@
+[package]
+name = "orb-webkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orb-core.workspace = true
+orb-engine.workspace = true
+url.workspace = true
+rustc-hash.workspace = true
+objc2.workspace = true
+block2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-web-kit.workspace = true

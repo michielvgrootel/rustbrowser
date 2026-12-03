@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "crates/orb-core",
+    "crates/orb-net",
+    "crates/orb-html",
+    "crates/orb-css",
+    "crates/orb-js",
+    "crates/orb-layout",
+    "crates/orb-paint",
+    "crates/orb-engine",
+    "crates/orb-webkit",
+    "crates/orb-chrome",
+    "crates/orb-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Orb"]
+repository = "https://github.com/orb-browser/orb"
+
+[workspace.dependencies]
+# --- Orb modules (the engine itself, one crate per pipeline stage) ---
+orb-core = { path = "crates/orb-core", version = "0.1.0" }
+orb-net = { path = "crates/orb-net", version = "0.1.0" }
+orb-html = { path = "crates/orb-html", version = "0.1.0" }
+orb-css = { path = "crates/orb-css", version = "0.1.0" }
+orb-js = { path = "crates/orb-js", version = "0.1.0" }
+orb-layout = { path = "crates/orb-layout", version = "0.1.0" }
+orb-paint = { path = "crates/orb-paint", version = "0.1.0" }
+orb-engine = { path = "crates/orb-engine", version = "0.1.0" }
+orb-webkit = { path = "crates/orb-webkit", version = "0.1.0" }
+
+# --- support ---
+url = "2"
+idna = "1"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "webpki-roots",
+    "http2",
+    "brotli",
+    "gzip",
+    "deflate",
+    "zstd",
+    "cookies",
+    "charset",
+    "system-proxy",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+rustc-hash = "2"
+slab = "0.4"
+thiserror = "2"
+rayon = "1"
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+taffy = { version = "0.16", default-features = false, features = [
+    "std",
+    "taffy_tree",
+    "flexbox",
+    "grid",
+    "block_layout",
+    "content_size",
+] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "vulkan"] }
+encoding_rs = "0.8"
+clap = { version = "4", features = ["derive"] }
+png = "0.17"
+
+# --- macOS / Objective-C interop ---
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-web-kit = { version = "0.3.2", default-features = false }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

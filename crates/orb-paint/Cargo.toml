@@ -1,0 +1,17 @@
+[package]
+name = "orb-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orb-core.workspace = true
+orb-layout.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+orb-html.workspace = true
+orb-css.workspace = true

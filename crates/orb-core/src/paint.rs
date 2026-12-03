@@ -1,0 +1,246 @@
+//! The display list: the hand-off between `orb-layout` (which produces it)
+//! and `orb-paint` (which rasterises it on the GPU).
+//!
+//! Deliberately flat and pre-resolved — no style lookups, selector matching or
+//! shaping while painting. Text arrives already shaped as glyph quads plus one
+//! RGBA atlas, so the painter uploads one texture and issues instanced draws.
+
+use crate::color::Color;
+use crate::geometry::Rect;
+use crate::style::{BorderStyle, BoxShadow, Corners};
+use std::sync::Arc;
+
+/// Uploaded glyph sheet: raw RGBA8, row-major.
+#[derive(Debug)]
+pub struct Atlas {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+impl Atlas {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
+        Self { width, height, rgba: Arc::new(rgba) }
+    }
+
+    /// Byte size — reported by `orb-cli render`.
+    pub fn bytes(&self) -> usize {
+        self.rgba.len()
+    }
+}
+
+/// An image that layout already decoded and scaled.
+#[derive(Debug)]
+pub struct ImageBits {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+    /// Source URL, kept for the `images loaded` stat.
+    pub src: String,
+}
+
+/// A glyph to blit: `dst` in layer space, `src` in atlas pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct GlyphQuad {
+    pub dst: Rect,
+    pub src: Rect,
+}
+
+/// A run of glyphs sharing one colour (one instanced draw).
+#[derive(Debug)]
+pub struct TextRun {
+    pub color: Color,
+    pub quads: Vec<GlyphQuad>,
+    /// Approximate source character count, for stats.
+    pub chars: usize,
+}
+
+/// A rasterised image instance.
+#[derive(Debug)]
+pub struct ImageInstance {
+    pub rect: Rect,
+    pub bits: Arc<ImageBits>,
+    /// `object-fit: contain` letterboxing already computed by layout.
+    pub src: Rect,
+}
+
+/// A clip region: content pushed inside is intersected with `rect` (rounded
+/// when `radii` is non-zero).
+#[derive(Clone, Copy, Debug)]
+pub struct Clip {
+    pub rect: Rect,
+    pub radii: Corners,
+}
+
+/// A single paint command, in paint order.
+#[derive(Debug)]
+pub enum PaintItem {
+    /// Solid, optionally rounded, fill.
+    Fill { rect: Rect, color: Color, radii: Corners },
+    /// Outset or inset box shadow.
+    Shadow { rect: Rect, radii: Corners, shadow: BoxShadow },
+    /// Linear gradient fill; `angle` is CSS degrees (0deg = to top).
+    Gradient { rect: Rect, radii: Corners, angle: f32, stops: Vec<(f32, Color)> },
+    /// Border box: per-edge widths / styles / colours (top,right,bottom,left).
+    Border {
+        rect: Rect,
+        widths: [f32; 4],
+        styles: [BorderStyle; 4],
+        colors: [Color; 4],
+        radii: Corners,
+    },
+    /// Underline / overline / line-through / `<hr>`.
+    Line { from: (f32, f32), to: (f32, f32), width: f32, color: Color },
+    /// Already-shaped glyphs.
+    Text(TextRun),
+    /// Already-decoded image.
+    Image(ImageInstance),
+    /// Enter a clip region.
+    PushClip(Clip),
+    /// Leave the innermost clip region.
+    PopClip,
+    /// Group opacity applied until [`PaintItem::PopOpacity`].
+    PushOpacity(f32),
+    PopOpacity,
+}
+
+impl PaintItem {
+    /// Bounding box, used to cull items outside the viewport.
+    pub fn bounds(&self) -> Option<Rect> {
+        match self {
+            PaintItem::Fill { rect, .. }
+            | PaintItem::Shadow { rect, .. }
+            | PaintItem::Gradient { rect, .. }
+            | PaintItem::Border { rect, .. } => Some(*rect),
+            PaintItem::Line { from, to, .. } => Some(Rect::from_ltrb(
+                from.0.min(to.0),
+                from.1.min(to.1),
+                from.0.max(to.0),
+                from.1.max(to.1),
+            )),
+            PaintItem::Text(run) => {
+                let mut acc: Option<Rect> = None;
+                for q in &run.quads {
+                    acc = Some(match acc {
+                        Some(r) => r.union(&q.dst),
+                        None => q.dst,
+                    });
+                }
+                acc
+            }
+            PaintItem::Image(img) => Some(img.rect),
+            PaintItem::PushClip(c) => Some(c.rect),
+            PaintItem::PopClip | PaintItem::PushOpacity(_) | PaintItem::PopOpacity => None,
+        }
+    }
+}
+
+/// Everything needed to draw one frame at one scroll offset.
+#[derive(Default)]
+pub struct DisplayList {
+    pub items: Vec<PaintItem>,
+    /// Layer size in CSS pixels (may exceed the viewport, hence scrollable).
+    pub layer: Rect,
+    /// Backdrop resolved from `html`/`body` background propagation.
+    pub backdrop: Color,
+    pub atlas: Option<Arc<Atlas>>,
+    /// Counters surfaced through `EngineStats`.
+    pub glyph_count: usize,
+    pub image_count: usize,
+}
+
+impl DisplayList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: PaintItem) {
+        self.items.push(item);
+    }
+
+    /// Items intersecting `viewport`. Items inside a clip are always kept so
+    /// the clip stack stays balanced when culling.
+    pub fn visible(&self, viewport: &Rect) -> Vec<&PaintItem> {
+        let mut depth = 0usize;
+        let mut out = Vec::with_capacity(self.items.len());
+        for it in &self.items {
+            match it {
+                PaintItem::PushClip(_) => depth += 1,
+                PaintItem::PopClip => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth > 0 {
+                out.push(it);
+                continue;
+            }
+            match it.bounds() {
+                Some(b) => {
+                    if b.intersect(viewport).is_some() {
+                        out.push(it);
+                    }
+                }
+                None => out.push(it),
+            }
+        }
+        out
+    }
+
+    /// Structural summary for `orb-cli render --json`.
+    pub fn stats(&self) -> Vec<(&'static str, usize)> {
+        let mut s = [0usize; 7];
+        for it in &self.items {
+            let i = match it {
+                PaintItem::Fill { .. } => 0,
+                PaintItem::Border { .. } => 1,
+                PaintItem::Gradient { .. } => 2,
+                PaintItem::Shadow { .. } => 3,
+                PaintItem::Line { .. } => 4,
+                PaintItem::Text(_) => 5,
+                PaintItem::Image(_) => 6,
+                _ => continue,
+            };
+            s[i] += 1;
+        }
+        vec![
+            ("fills", s[0]),
+            ("borders", s[1]),
+            ("gradients", s[2]),
+            ("shadows", s[3]),
+            ("lines", s[4]),
+            ("text runs", s[5]),
+            ("images", s[6]),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn culling_keeps_clip_pairs() {
+        let mut dl = DisplayList::new();
+        let far = Rect::new(9000.0, 9000.0, 10.0, 10.0);
+        dl.push(PaintItem::Fill { rect: Rect::new(0.0, 0.0, 10.0, 10.0), color: Color::BLACK, radii: Corners::ZERO });
+        dl.push(PaintItem::Fill { rect: far, color: Color::BLACK, radii: Corners::ZERO });
+        dl.push(PaintItem::PushClip(Clip { rect: Rect::new(0.0, 0.0, 50.0, 50.0), radii: Corners::ZERO }));
+        dl.push(PaintItem::Fill { rect: far, color: Color::WHITE, radii: Corners::ZERO });
+        dl.push(PaintItem::PopClip);
+        let vis = dl.visible(&Rect::new(0.0, 0.0, 800.0, 600.0));
+        // visible fill + the whole clip group, culled offscreen fill dropped
+        assert_eq!(vis.len(), 4);
+        assert_eq!(dl.stats()[0].1, 3);
+        assert_eq!(dl.stats()[0].0, "fills");
+    }
+
+    #[test]
+    fn line_bounds_and_atlas_size() {
+        let it = PaintItem::Line { from: (5.0, 5.0), to: (1.0, 9.0), width: 1.0, color: Color::BLACK };
+        assert_eq!(it.bounds(), Some(Rect::new(1.0, 5.0, 4.0, 4.0)));
+        let a = Atlas::new(2, 1, vec![0u8; 8]);
+        assert_eq!(a.bytes(), 8);
+    }
+}
+

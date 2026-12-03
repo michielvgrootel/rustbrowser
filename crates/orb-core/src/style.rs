@@ -1,0 +1,892 @@
+//! Computed style: the contract between `orb-css` (which produces it) and
+//! `orb-layout` / `orb-paint` (which consume it).
+//!
+//! Lengths are stored *unresolved* ([`Length`]): percentages and `em` need the
+//! containing block / font size, which only exist during layout. Layout calls
+//! [`Length::resolve`] at the point of use, exactly as the spec describes.
+
+use crate::color::Color;
+use crate::geometry::Edges;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Display {
+    #[default]
+    Inline,
+    Block,
+    InlineBlock,
+    Flex,
+    Grid,
+    ListItem,
+    Table,
+    TableRow,
+    TableCell,
+    /// `display: flow-root` — establishes a block formatting context.
+    FlowRoot,
+    Contents,
+    None,
+}
+
+impl Display {
+    /// True when the box generates a principal block-level box.
+    pub fn is_block_level(&self) -> bool {
+        matches!(
+            self,
+            Display::Block
+                | Display::Flex
+                | Display::Grid
+                | Display::Table
+                | Display::FlowRoot
+                | Display::ListItem
+        )
+    }
+    pub fn generates_boxes(&self) -> bool {
+        !matches!(self, Display::None | Display::Contents)
+    }
+    pub fn is_inline(&self) -> bool {
+        matches!(self, Display::Inline | Display::InlineBlock | Display::ListItem)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Position {
+    #[default]
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+impl Position {
+    pub fn is_out_of_flow(&self) -> bool {
+        matches!(self, Position::Absolute | Position::Fixed)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Overflow {
+    #[default]
+    Visible,
+    Hidden,
+    Scroll,
+    Auto,
+    Clip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Float {
+    #[default]
+    None,
+    Left,
+    Right,
+    InlineStart,
+    InlineEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TextAlign {
+    #[default]
+    Start,
+    Left,
+    Right,
+    Center,
+    Justify,
+    End,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WhiteSpace {
+    #[default]
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
+}
+
+impl WhiteSpace {
+    /// Collapse runs of whitespace and strip newlines?
+    pub fn collapses(&self) -> bool {
+        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::BreakSpaces)
+    }
+    /// Preserve hard line breaks?
+    pub fn preserves_newlines(&self) -> bool {
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine)
+    }
+    /// Allow soft wrapping?
+    pub fn wraps(&self) -> bool {
+        matches!(
+            self,
+            WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BorderStyle {
+    #[default]
+    None,
+    Hidden,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+impl BorderStyle {
+    pub fn paints(&self) -> bool {
+        !matches!(self, BorderStyle::None | BorderStyle::Hidden)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BoxSizing {
+    #[default]
+    ContentBox,
+    BorderBox,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FontStyle {
+    #[default]
+    Normal,
+    Italic,
+    Oblique,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FlexDirection {
+    #[default]
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Align {
+    /// `auto` — defer to the parent's `align-items`.
+    Auto,
+    #[default]
+    Stretch,
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Baseline,
+}
+
+/// A `<length>` / `<percentage>` / keyword combo as stored in computed style.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Length {
+    Auto,
+    Px(f32),
+    /// 0..1 fraction of the reference size (`resolve` multiplies).
+    Percent(f32),
+    Em(f32),
+    Rem(f32),
+    Ex(f32),
+    Ch(f32),
+    Vw(f32),
+    Vh(f32),
+    Vmin(f32),
+    Vmax(f32),
+    /// `calc()` that could not be fully folded: px + percent (0..1).
+    Calc { px: f32, percent: f32 },
+    /// `fit-content` / `max-content` / `min-content`.
+    Intrinsic(Intrinsic),
+    Zero,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intrinsic {
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
+impl Default for Length {
+    fn default() -> Self {
+        Length::Auto
+    }
+}
+
+/// Everything a length can be relative to at resolution time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResolveCtx {
+    /// Containing block width (percent widths, `em` references).
+    pub containing_w: f32,
+    /// Containing block height; `None` = indefinite, so percent heights act
+    /// like `auto`.
+    pub containing_h: Option<f32>,
+    /// This element's font-size, for `em`/`ex`/`ch`.
+    pub font_size: f32,
+    /// Root font-size, for `rem`.
+    pub root_font_size: f32,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+}
+
+impl Length {
+    pub const ZERO: Length = Length::Px(0.0);
+
+    /// Resolve to px. `None` = `auto` or an indefinite percentage.
+    pub fn resolve(&self, ctx: &ResolveCtx) -> Option<f32> {
+        match *self {
+            Length::Auto | Length::Intrinsic(_) => None,
+            Length::Zero => Some(0.0),
+            Length::Px(v) => Some(v),
+            Length::Percent(p) => {
+                if p == 0.0 {
+                    Some(0.0)
+                } else if ctx.containing_w > 0.0 {
+                    Some(p * ctx.containing_w)
+                } else {
+                    ctx.containing_h.map(|h| p * h)
+                }
+            }
+            Length::Em(v) => Some(v * ctx.font_size),
+            Length::Rem(v) => Some(v * ctx.root_font_size),
+            Length::Ex(v) => Some(v * ctx.font_size * 0.5),
+            Length::Ch(v) => Some(v * ctx.font_size * 0.5),
+            Length::Vw(v) => Some(v * ctx.viewport_w / 100.0),
+            Length::Vh(v) => Some(v * ctx.viewport_h / 100.0),
+            Length::Vmin(v) => Some(v * ctx.viewport_w.min(ctx.viewport_h) / 100.0),
+            Length::Vmax(v) => Some(v * ctx.viewport_w.max(ctx.viewport_h) / 100.0),
+            Length::Calc { px, percent } => {
+                let base = if percent == 0.0 {
+                    0.0
+                } else if ctx.containing_w > 0.0 {
+                    percent * ctx.containing_w
+                } else {
+                    ctx.containing_h.map(|h| percent * h)?
+                };
+                Some(px + base)
+            }
+        }
+    }
+
+    /// Resolve with an explicit percentage reference (used for width
+    /// percentages, which resolve against the containing block width even when
+    /// the element's own width is auto).
+    pub fn resolve_against(&self, ctx: &ResolveCtx, reference: f32) -> Option<f32> {
+        match *self {
+            Length::Auto | Length::Intrinsic(_) => None,
+            Length::Percent(p) => Some(p * reference),
+            other => other.resolve(ctx),
+        }
+    }
+
+    #[inline]
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Length::Auto)
+    }
+
+    /// `auto`, or a length of zero: how a `min-*` bound says "no bound". This is
+    /// not `is_auto` — the initial value of `min-width`/`min-height` is `0`, so a
+    /// style that never mentions them arrives here.
+    #[inline]
+    pub fn is_no_bound(&self) -> bool {
+        match *self {
+            Length::Auto | Length::Zero => true,
+            Length::Px(v) => v == 0.0,
+            _ => false,
+        }
+    }
+
+    /// Fixed px or `None` — the layout fast path.
+    #[inline]
+    pub fn px(&self) -> Option<f32> {
+        match *self {
+            Length::Px(v) => Some(v),
+            Length::Zero => Some(0.0),
+            _ => None,
+        }
+    }
+}
+
+/// Per-side lengths (padding, margin) where any side may be `auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sides {
+    pub top: Length,
+    pub right: Length,
+    pub bottom: Length,
+    pub left: Length,
+}
+
+impl Sides {
+    pub fn all(v: Length) -> Self {
+        Sides { top: v, right: v, bottom: v, left: v }
+    }
+
+    pub const AUTO: Sides = Sides {
+        top: Length::Auto,
+        right: Length::Auto,
+        bottom: Length::Auto,
+        left: Length::Auto,
+    };
+
+    /// CSS `margin: a [b [c [d]]]` shorthand.
+    pub fn from_1_4(vals: &[Length]) -> Self {
+        match vals.len() {
+            1 => Self::all(vals[0]),
+            2 => Sides { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] },
+            3 => Sides { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] },
+            4 => Sides { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] },
+            _ => Sides::default(),
+        }
+    }
+
+    /// Resolve all four sides (indefinite becomes 0 — the CSS fallback for
+    /// paddings and non-`auto` margins).
+    pub fn resolve(&self, ctx: &ResolveCtx) -> Edges {
+        let z = |l: Length| l.resolve(ctx).unwrap_or(0.0);
+        Edges {
+            top: z(self.top),
+            right: z(self.right),
+            bottom: z(self.bottom),
+            left: z(self.left),
+        }
+    }
+
+    pub fn has_auto(&self) -> bool {
+        self.top.is_auto()
+            || self.right.is_auto()
+            || self.bottom.is_auto()
+            || self.left.is_auto()
+    }
+}
+
+/// Corner radii (elliptical radii collapse to the horizontal one).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corners {
+    pub tl: f32,
+    pub tr: f32,
+    pub br: f32,
+    pub bl: f32,
+}
+
+impl Corners {
+    pub const ZERO: Corners = Corners { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 };
+    pub const fn all(v: f32) -> Self {
+        Corners { tl: v, tr: v, br: v, bl: v }
+    }
+    pub fn any(&self) -> bool {
+        self.tl > 0.0 || self.tr > 0.0 || self.br > 0.0 || self.bl > 0.0
+    }
+}
+
+/// Text styling. `families` is the `font-family` list, most specific first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontSpec {
+    pub families: Vec<String>,
+    pub size: f32,
+    pub weight: u16,
+    pub style: FontStyle,
+    /// Resolved line box height in px (`normal` -> `None`).
+    pub line_height: Option<f32>,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+}
+
+impl Default for FontSpec {
+    fn default() -> Self {
+        Self {
+            families: vec!["Helvetica Neue".into(), "Helvetica".into(), "Arial".into()],
+            size: 16.0,
+            weight: 400,
+            style: FontStyle::Normal,
+            line_height: None,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+        }
+    }
+}
+
+impl FontSpec {
+    /// Pixel height of one line box, honouring `line-height: normal`.
+    pub fn line_box(&self) -> f32 {
+        self.line_height.unwrap_or(self.size * 1.2)
+    }
+
+    /// CSS font weight -> bold-enough-for-synthetic-bold flag.
+    pub fn is_bold(&self) -> bool {
+        self.weight >= 600
+    }
+}
+
+/// What `background-image` can hold in this engine.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BgImage {
+    Url(String),
+    /// `linear-gradient(angle_deg, stop0, stop1, …)`; stops carry 0..1 offsets.
+    LinearGradient { angle: f32, stops: Vec<(f32, Color)> },
+}
+
+/// One `box-shadow` entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub inset: bool,
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Clear {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum VerticalAlign {
+    #[default]
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    Sub,
+    Super,
+    Length(f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Cursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Move,
+    NotAllowed,
+}
+
+/// `text-decoration-line` stored as bits so the struct stays `Copy`-ish light.
+pub const DECO_UNDERLINE: u8 = 1;
+pub const DECO_OVERLINE: u8 = 2;
+pub const DECO_THROUGH: u8 = 4;
+
+/// Everything layout and paint need to know about one element.
+///
+/// Produced by `orb-css`' cascade (UA sheet -> author sheets -> `style=""`),
+/// stored in `Document::computed`, read by `orb-layout` and `orb-paint`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    // ---- box generation ----
+    pub display: Display,
+    pub position: Position,
+    /// `top/right/bottom/left` offsets for positioned boxes.
+    pub inset: Sides,
+    pub z_index: Option<i32>,
+    pub order: i32,
+    pub float: Float,
+    pub clear: Clear,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub visibility: Visibility,
+    pub opacity: f32,
+    pub box_sizing: BoxSizing,
+
+    // ---- sizing ----
+    pub width: Length,
+    pub height: Length,
+    pub min_width: Length,
+    pub min_height: Length,
+    pub max_width: Length,
+    pub max_height: Length,
+    pub aspect_ratio: Option<f32>,
+    pub margin: Sides,
+    pub padding: Sides,
+
+    // ---- borders ----
+    pub border_widths: Edges,
+    /// Index order: top, right, bottom, left.
+    pub border_styles: [BorderStyle; 4],
+    pub border_colors: [Color; 4],
+    pub radii: Corners,
+
+    // ---- paint ----
+    pub color: Color,
+    pub background_color: Color,
+    pub background_image: Option<BgImage>,
+    /// `background-repeat: repeat` on both axes.
+    pub background_repeat: bool,
+    pub box_shadow: Vec<BoxShadow>,
+    /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
+    pub transform: Option<[f32; 6]>,
+    pub cursor: Cursor,
+
+    // ---- text ----
+    pub font: FontSpec,
+    pub text_align: TextAlign,
+    pub white_space: WhiteSpace,
+    pub text_indent: f32,
+    pub text_decoration: u8,
+    pub text_transform: TextTransform,
+    pub vertical_align: VerticalAlign,
+    /// `list-style-type: none` turns this off.
+    pub list_marker: bool,
+
+    // ---- flex/grid (forwarded to taffy) ----
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: bool,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Length,
+    pub justify_content: Align,
+    pub align_items: Align,
+    pub align_self: Align,
+    /// (row gap, column gap)
+    pub gap: (f32, f32),
+}
+
+impl Default for ComputedStyle {
+    /// The CSS initial values (the cascade layers UA + author sheets on top).
+    fn default() -> Self {
+        Self {
+            display: Display::Inline,
+            position: Position::Static,
+            inset: Sides::AUTO,
+            z_index: None,
+            order: 0,
+            float: Float::None,
+            clear: Clear::None,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            visibility: Visibility::Visible,
+            opacity: 1.0,
+            box_sizing: BoxSizing::ContentBox,
+            width: Length::Auto,
+            height: Length::Auto,
+            min_width: Length::ZERO,
+            min_height: Length::ZERO,
+            max_width: Length::Auto,
+            max_height: Length::Auto,
+            aspect_ratio: None,
+            // `auto` margins are something an author asks for; the initial value
+            // is `0`. Leaving them `auto` here centres every block that has a
+            // width, which is not how CSS starts out.
+            margin: Sides::all(Length::ZERO),
+            padding: Sides::all(Length::Zero),
+            border_widths: Edges::ZERO,
+            border_styles: [BorderStyle::None; 4],
+            border_colors: [Color::BLACK; 4],
+            radii: Corners::ZERO,
+            color: Color::BLACK,
+            background_color: Color::TRANSPARENT,
+            background_image: None,
+            background_repeat: true,
+            box_shadow: Vec::new(),
+            transform: None,
+            cursor: Cursor::Default,
+            font: FontSpec::default(),
+            text_align: TextAlign::Start,
+            white_space: WhiteSpace::Normal,
+            text_indent: 0.0,
+            text_decoration: 0,
+            text_transform: TextTransform::None,
+            vertical_align: VerticalAlign::Baseline,
+            list_marker: true,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Length::Auto,
+            justify_content: Align::Start,
+            align_items: Align::Stretch,
+            align_self: Align::Auto,
+            gap: (0.0, 0.0),
+        }
+    }
+}
+
+impl ComputedStyle {
+    /// True when nothing of this box's own paints: no background colour, image or
+    /// shadow, and no border edge that actually draws — `border-style: none | hidden`
+    /// computes the used width to zero (§CSS-BG-3 §4.1.1). `visibility: hidden`
+    /// costs the box its own paint too, whatever it declares.
+    ///
+    /// A box like this has no background for something to hide behind, which is what
+    /// decides whose negative `z-index` layer it passes through — see
+    /// [`crate::layout::LayoutBox::negative_layer`].
+    pub fn paints_nothing(&self) -> bool {
+        if self.visibility != Visibility::Visible {
+            return true;
+        }
+        let w = self.border_widths;
+        let framed = [
+            (w.top, self.border_styles[0]),
+            (w.right, self.border_styles[1]),
+            (w.bottom, self.border_styles[2]),
+            (w.left, self.border_styles[3]),
+        ]
+        .into_iter()
+        .any(|(width, edge)| width > 0.0 && !matches!(edge, BorderStyle::None | BorderStyle::Hidden));
+        self.background_color.a == 0 && self.background_image.is_none() && self.box_shadow.is_empty() && !framed
+    }
+
+    /// The style of a box the cascade never styled: an anonymous box, generated to
+    /// hold content a block container cannot hold as it stands (§CSS21 §9.4.2).
+    ///
+    /// Nobody ever pointed a selector at such a box, so under the cascade it owns
+    /// nothing but what CSS hands down by inheritance: `parent` is the element
+    /// whose content it holds, and only that element's inherited properties come
+    /// across. Everything that has to be *specified* to apply at all — margin,
+    /// padding, border, the size, `position` and its insets, `float`, `z-index`,
+    /// `opacity`, `overflow`, the background — stays at the initial value a page
+    /// starts from. Borrowing those instead, which is what a generated box gets for
+    /// wanting the parent's font, costs real layout: an anonymous block would
+    /// indent itself by its parent's margin a second time, size itself out of the
+    /// parent's border box rather than its content, clip with the parent's
+    /// `overflow`, and — `position: relative` and all — claim the parent's
+    /// absolutely positioned descendants as its own.
+    ///
+    /// Built from [`ComputedStyle::default()`] and then handed the inherited list,
+    /// so a property added to this struct starts out *not* borrowed here, which is
+    /// the safe side to be wrong on.
+    pub fn generated_from(parent: &ComputedStyle) -> Self {
+        let mut s = Self {
+            // An anonymous box that neighbours block-level siblings is a block box,
+            // whatever the container it was generated for displays as.
+            display: Display::Block,
+            ..ComputedStyle::default()
+        };
+        s.inherit_from(parent);
+        s
+    }
+
+    /// Copy the inherited properties of `parent` into `self`, run before this
+    /// element's own declarations are applied by the cascade.
+    pub fn inherit_from(&mut self, parent: &ComputedStyle) {
+        self.color = parent.color;
+        self.cursor = parent.cursor;
+        self.visibility = parent.visibility;
+        self.text_align = parent.text_align;
+        self.white_space = parent.white_space;
+        self.text_indent = parent.text_indent;
+        self.text_transform = parent.text_transform;
+        self.vertical_align = parent.vertical_align;
+        self.list_marker = parent.list_marker;
+        // text-decoration does not inherit per spec but *propagates* visually
+        // through inline descendants; inheriting matches what users see.
+        self.text_decoration = parent.text_decoration;
+        self.font.families = parent.font.families.clone();
+        self.font.size = parent.font.size;
+        self.font.weight = parent.font.weight;
+        self.font.style = parent.font.style;
+        self.font.line_height = parent.font.line_height;
+        self.font.letter_spacing = parent.font.letter_spacing;
+        self.font.word_spacing = parent.font.word_spacing;
+    }
+
+    #[inline]
+    pub fn underlined(&self) -> bool {
+        self.text_decoration & DECO_UNDERLINE != 0
+    }
+
+    /// Any visible border on any edge.
+    pub fn has_border(&self) -> bool {
+        self.border_styles.iter().any(|s| s.paints())
+    }
+
+    /// `display`, overflow, float, position etc. that force a new block
+    /// formatting context.
+    pub fn establishes_bfc(&self) -> bool {
+        matches!(
+            self.display,
+            Display::FlowRoot
+                | Display::Flex
+                | Display::Grid
+                | Display::Table
+                | Display::InlineBlock
+        ) || self.float != Float::None
+            || self.position.is_out_of_flow()
+            || self.overflow_x != Overflow::Visible
+            || self.overflow_y != Overflow::Visible
+    }
+
+    /// Element paints its own background (drives background propagation from
+    /// `html`/`body`).
+    pub fn paints_background(&self) -> bool {
+        !self.background_color.is_transparent() || self.background_image.is_some()
+    }
+
+    /// Clip content to the padding box?
+    ///
+    /// `auto` counts: §11.1.1 gives it the same overflow behaviour as `scroll`, the
+    /// two differing only in whether a scrollbar is drawn.
+    pub fn clips(&self) -> bool {
+        [self.overflow_x, self.overflow_y]
+            .iter()
+            .any(|o| !matches!(o, Overflow::Visible))
+    }
+
+    /// Border widths as an array indexed top/right/bottom/left.
+    #[inline]
+    pub fn border_width_arr(&self) -> [f32; 4] {
+        [
+            self.border_widths.top,
+            self.border_widths.right,
+            self.border_widths.bottom,
+            self.border_widths.left,
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> ResolveCtx {
+        ResolveCtx {
+            containing_w: 1000.0,
+            containing_h: Some(500.0),
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_w: 1280.0,
+            viewport_h: 800.0,
+        }
+    }
+
+    #[test]
+    fn length_resolution() {
+        let c = ctx();
+        assert_eq!(Length::Px(12.0).resolve(&c), Some(12.0));
+        assert_eq!(Length::Percent(0.5).resolve(&c), Some(500.0));
+        assert_eq!(Length::Em(1.5).resolve(&c), Some(24.0));
+        assert_eq!(Length::Rem(2.0).resolve(&c), Some(32.0));
+        assert_eq!(Length::Vw(10.0).resolve(&c), Some(128.0));
+        assert_eq!(Length::Auto.resolve(&c), None);
+        assert_eq!(
+            Length::Calc { px: 10.0, percent: 0.25 }.resolve(&c),
+            Some(260.0)
+        );
+        // percentage against an indefinite block is `auto`
+        let mut ind = ctx();
+        ind.containing_h = None;
+        ind.containing_w = 0.0;
+        assert_eq!(Length::Percent(0.5).resolve(&ind), None);
+        // width percentages still resolve when the element width is auto
+        assert_eq!(
+            Length::Percent(0.1).resolve_against(&ind, 800.0),
+            Some(80.0)
+        );
+    }
+
+    #[test]
+    fn inheritance_copies_text_props_only() {
+        let mut parent = ComputedStyle::default();
+        parent.color = Color::rgb(1, 2, 3);
+        parent.font.size = 13.0;
+        parent.text_align = TextAlign::Center;
+        parent.margin = Sides::all(Length::Px(8.0));
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        assert_eq!(child.color, Color::rgb(1, 2, 3));
+        assert_eq!(child.font.size, 13.0);
+        assert_eq!(child.text_align, TextAlign::Center);
+        assert_eq!(child.margin, Sides::all(Length::ZERO), "margin does not inherit");
+        assert!(!child.paints_background());
+    }
+    #[test]
+    fn a_generated_box_borrows_only_what_css_inherits() {
+        // The box tree builds this style for an anonymous box: the box exists to
+        // hold an element's content, not to be that element again.
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 20.0;
+        parent.white_space = WhiteSpace::Pre;
+        parent.visibility = Visibility::Hidden;
+        parent.margin = Sides::all(Length::Px(30.0));
+        parent.padding = Sides::all(Length::Px(20.0));
+        parent.position = Position::Relative;
+        parent.overflow_x = Overflow::Hidden;
+        parent.opacity = 0.5;
+        parent.background_color = Color::rgb(9, 9, 9);
+        let gen = ComputedStyle::generated_from(&parent);
+        // What a run of bare text needs in order to look like that text: the font,
+        // and the `white-space` that decides how its spaces collapse.
+        assert_eq!(gen.font.size, 20.0);
+        assert_eq!(gen.white_space, WhiteSpace::Pre);
+        assert_eq!(gen.visibility, Visibility::Hidden);
+        // And what only the element was ever given. `position` is the expensive
+        // one: a generated box that reads it starts claiming the element's
+        // absolutely positioned descendants as its own containing block.
+        assert_eq!(gen.display, Display::Block);
+        assert_eq!(gen.position, Position::Static);
+        assert_eq!(gen.margin, Sides::all(Length::ZERO));
+        assert_eq!(gen.padding, Sides::all(Length::Zero));
+        assert_eq!(gen.overflow_x, Overflow::Visible);
+        assert_eq!(gen.opacity, 1.0);
+        assert!(!gen.paints_background());
+        assert!(gen.paints_nothing());
+    }
+
+    #[test]
+    fn zero_valued_initials_are_not_auto() {
+        let s = ComputedStyle::default();
+        // `Length`'s own default is `auto`, which suits `width` and the insets but
+        // not the properties whose initial value is zero — an `auto` margin there
+        // centres every block that has a width.
+        assert_eq!(s.margin, Sides::all(Length::ZERO));
+        assert_eq!(s.padding, Sides::all(Length::Zero));
+        assert_eq!(s.min_width, Length::ZERO);
+        assert_eq!(s.min_height, Length::ZERO);
+        assert!(s.width.is_auto() && s.max_width.is_auto());
+        assert!(s.inset.left.is_auto() && s.inset.top.is_auto());
+    }
+
+
+
+    #[test]
+    fn bfc_and_clip_predicates() {
+        let mut s = ComputedStyle::default();
+        assert!(!s.establishes_bfc());
+        s.float = Float::Left;
+        assert!(s.establishes_bfc());
+        s.overflow_x = Overflow::Hidden;
+        assert!(s.clips());
+        // `auto` is a scroll container as much as `scroll` is; only `visible` lets
+        // overflow past the box.
+        s.overflow_x = Overflow::Auto;
+        assert!(s.clips());
+        s.overflow_x = Overflow::Visible;
+        assert!(!s.clips());
+        assert!(!s.has_border());
+        s.border_styles[0] = BorderStyle::Solid;
+        assert!(s.has_border());
+        assert_eq!(s.border_width_arr()[0], 0.0);
+    }
+}
+
+
+
+
+

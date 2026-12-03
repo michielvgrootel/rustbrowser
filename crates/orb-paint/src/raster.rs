@@ -1,0 +1,1216 @@
+//! The software rasteriser: one display list, walked in order, turned into pixels.
+//!
+//! Nothing here knows what a box is. [`render`] takes a [`DisplayList`] — whose one
+//! promise is that an item comes after another exactly when it paints over it — and
+//! draws `items` in sequence onto a premultiplied RGBA buffer, so the picture this
+//! produces is the picture the layout and paint-order code meant: what a click
+//! answers to at a pixel is what was drawn last over it.
+//!
+//! # How it draws
+//!
+//! Every item is one pass over the device pixels of its own bounds, and each pixel
+//! takes its coverage from a 4×4 grid of samples inside itself (`SUB` below). That is
+//! uniform enough to antialias a rounded corner, a dashed border and a slanted rule
+//! with the same handful of lines, and slow enough not to want a GPU for a real page
+//! — which is the trade this rasteriser exists to make: a picture a GPU backend can
+//! be checked against, produced with no GPU work at all. A plain rectangle with no
+//! rounded corner skips the sampling and takes its coverage analytically from the
+//! area it overlaps, which is what most of a page is.
+//!
+//! * Fills, gradients, borders, shadows and rules are all one masked blend: a
+//!   coverage function times the item's colour, composited source-over.
+//! * [`PaintItem::PushClip`] bounds what follows it: the clip stack is tested per
+//!   sample, so a rounded clip cuts a rounded hole rather than its bounding box.
+//! * [`PaintItem::PushOpacity`] redirects what follows into a scratch buffer of the
+//!   same size and composites that buffer back at the group's alpha, which is the
+//!   only way a group fades as one unit — children inside it must not darken each
+//!   other through the group's transparency.
+//! * Glyph and image items are sampled blits: they carry their own coverage or their
+//!   own pixels, so they are not masked.
+//!
+//! # What is approximate
+//!
+//! Shadow blur is a linear falloff over `blur` rather than a Gaussian; the four
+//! bevelled border styles are two-tone shading of the specified colour instead of the
+//! lightening and darkening of the used one; dashed and dotted dash lengths are 3×
+//! and 1× the edge width. None of that moves an item in the paint order, and each is
+//! noted again where it is drawn.
+
+use orb_core::color::Color;
+use orb_core::geometry::{Pt, Rect};
+use orb_core::paint::{Atlas, Clip, DisplayList, GlyphQuad, ImageInstance, PaintItem, TextRun};
+use orb_core::style::{BorderStyle, BoxShadow, Corners};
+
+/// Samples per axis inside one device pixel.
+const SUB: usize = 4;
+/// One device pixel's worth of samples, for turning a hit count into a coverage.
+const SUB_AREA: f32 = (SUB * SUB) as f32;
+
+/// One frame: straight-alpha RGBA8, row-major from the top left.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    /// The four bytes of one pixel, `x`/`y` counted in the frame's own pixels.
+    #[inline]
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * self.width + x) * 4) as usize;
+        [self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3]]
+    }
+}
+
+/// Paint a frame at the layer's origin, one device pixel per CSS pixel.
+pub fn render(dl: &DisplayList, width: u32, height: u32) -> Frame {
+    render_scaled(dl, Pt::ZERO, width, height, 1.0)
+}
+
+/// Paint the region of `dl`'s layer that starts at `origin` — in CSS pixels — and
+/// measures `width` × `height` of them, at `scale` device pixels per CSS pixel.
+///
+/// The frame that comes back is `width` × `height` whatever the scale: drawing
+/// happens on the finer grid and is averaged down, which is what makes a `scale`
+/// above 1 an antialiasing choice rather than a different picture. `origin` is the
+/// scroll offset — the list is written in layer space, so scrolling is decided here
+/// and nowhere earlier.
+pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scale: f32) -> Frame {
+    let scale = if scale.is_finite() { scale.clamp(0.01, 16.0) } else { 1.0 };
+    let dw = ((width as f32 * scale).ceil() as u32).max(1);
+    let dh = ((height as f32 * scale).ceil() as u32).max(1);
+    let mut p = Painter {
+        buf: Buf::new(dw, dh),
+        clips: Vec::new(),
+        atlas: dl.atlas.as_deref(),
+        origin,
+        scale,
+    };
+    // The frame is cleared to the canvas colour rather than painted with it: the
+    // backdrop is what the layer sits on, not an item on the layer.
+    p.buf.clear(dl.backdrop.to_premul_f32());
+    p.run(&dl.items);
+    p.buf.into_frame(width, height, scale)
+}
+
+/// The walk: the buffer being drawn into, the clip stack it is being drawn through,
+/// and the space the list's coordinates are in.
+struct Painter<'a> {
+    buf: Buf,
+    /// Device-space clips, innermost last.
+    clips: Vec<Clip>,
+    atlas: Option<&'a Atlas>,
+    /// The CSS-space point this frame's top left sits on.
+    origin: Pt,
+    scale: f32,
+}
+
+impl<'a> Painter<'a> {
+    /// Draw `items` in order. A `Push…` takes everything up to its matching `Pop…`
+    /// with it: the clip stack grows for the duration, or the drawing is redirected
+    /// into a group buffer that is composited back when the scope closes.
+    fn run(&mut self, items: &[PaintItem]) {
+        let mut i = 0;
+        while i < items.len() {
+            match &items[i] {
+                PaintItem::PushClip(clip) => {
+                    let end = scope_end(items, i);
+                    let device = self.to_device_clip(clip);
+                    self.clips.push(device);
+                    self.run(&items[i + 1..end]);
+                    self.clips.pop();
+                    i = end + 1;
+                    continue;
+                }
+                PaintItem::PushOpacity(alpha) => {
+                    let end = scope_end(items, i);
+                    let (w, h) = (self.buf.w, self.buf.h);
+                    let under = std::mem::replace(&mut self.buf, Buf::new(w, h));
+                    self.run(&items[i + 1..end]);
+                    let group = std::mem::replace(&mut self.buf, under);
+                    self.buf.composite(&group, *alpha);
+                    i = end + 1;
+                    continue;
+                }
+                PaintItem::PopClip | PaintItem::PopOpacity => {
+                    // Unreachable from a well-formed list: `scope_end` only hands
+                    // back what sits inside an opener, so a stray close here is a
+                    // producer bug rather than a pixel to decide about.
+                }
+                other => self.item(other),
+            }
+            i += 1;
+        }
+    }
+
+    /// One item, already known not to open or close a scope.
+    fn item(&mut self, it: &PaintItem) {
+        match it {
+            PaintItem::Fill { rect, color, radii } => {
+                let r = self.dev(*rect);
+                if *radii == Corners::ZERO && self.clips.iter().all(|c| c.radii == Corners::ZERO) {
+                    self.paint_rect(r, *color);
+                } else {
+                    let radii = self.dev_radii(*radii);
+                    self.paint(r, *color, move |x, y| f32::from(inside(x, y, r, radii)));
+                }
+            }
+            PaintItem::Gradient { rect, radii, angle, stops } => {
+                self.paint_gradient(*rect, *radii, *angle, stops)
+            }
+            PaintItem::Border { rect, widths, styles, colors, radii } => {
+                self.paint_border(*rect, *widths, *styles, *colors, *radii)
+            }
+            PaintItem::Shadow { rect, radii, shadow } => self.paint_shadow(*rect, *radii, *shadow),
+            PaintItem::Line { from, to, width, color } => self.paint_line(*from, *to, *width, *color),
+            PaintItem::Text(run) => self.paint_text(run),
+            PaintItem::Image(img) => self.paint_image(img),
+            PaintItem::PushClip(_)
+            | PaintItem::PopClip
+            | PaintItem::PushOpacity(_)
+            | PaintItem::PopOpacity => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- space
+
+    // Every item's geometry is lifted into device space once, at the top of its own
+    // handler, leaving the per-pixel code arithmetic on device coordinates alone.
+
+    /// A CSS-space rect in this frame's device space.
+    #[inline]
+    fn dev(&self, r: Rect) -> Rect {
+        let r = r.norm();
+        Rect::new(
+            (r.x - self.origin.x) * self.scale,
+            (r.y - self.origin.y) * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
+        )
+    }
+
+    #[inline]
+    fn dev_len(&self, v: f32) -> f32 {
+        v * self.scale
+    }
+
+    #[inline]
+    fn dev_pt(&self, p: (f32, f32)) -> (f32, f32) {
+        ((p.0 - self.origin.x) * self.scale, (p.1 - self.origin.y) * self.scale)
+    }
+
+    fn dev_radii(&self, c: Corners) -> Corners {
+        Corners {
+            tl: self.dev_len(c.tl),
+            tr: self.dev_len(c.tr),
+            br: self.dev_len(c.br),
+            bl: self.dev_len(c.bl),
+        }
+    }
+
+    fn to_device_clip(&self, c: &Clip) -> Clip {
+        Clip { rect: self.dev(c.rect), radii: self.dev_radii(c.radii) }
+    }
+
+    /// The rows and columns the frame has to visit for a device-space rect: its own
+    /// bounds cut down to every live clip, then to the buffer. `None` means no pixel
+    /// of this item can be seen.
+    fn span(&self, device: Rect) -> Option<(u32, u32, u32, u32)> {
+        let mut r = device.norm();
+        if r.is_empty() {
+            return None;
+        }
+        for c in &self.clips {
+            r = r.intersect(&c.rect)?;
+        }
+        let x0 = r.x.floor().max(0.0) as u32;
+        let y0 = r.y.floor().max(0.0) as u32;
+        let x1 = r.right().ceil().min(self.buf.w as f32) as u32;
+        let y1 = r.bottom().ceil().min(self.buf.h as f32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        Some((x0, y0, x1, y1))
+    }
+
+    /// Whether a device point survives the whole clip stack. Tested per sample by
+    /// [`Painter::paint`], which is what lets a rounded clip round.
+    #[inline]
+    fn inside(&self, x: f32, y: f32) -> bool {
+        self.clips.iter().all(|c| inside(x, y, c.rect, c.radii))
+    }
+
+    // -------------------------------------------------------------- blending
+
+    /// One masked blend: `mask` says how much of the device point `(x, y)` the item
+    /// covers, the clip stack says how much of that may be seen, and the product is
+    /// the alpha laid down. Coverage comes off the four-by-four sample grid. `bounds`
+    /// is the device-space box the mask can be non-zero inside.
+    fn paint(&mut self, bounds: Rect, color: Color, mask: impl Fn(f32, f32) -> f32) {
+        if color.a == 0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = match self.span(bounds) {
+            Some(s) => s,
+            None => return,
+        };
+        let src = color.to_premul_f32();
+        let step = 1.0 / SUB as f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let mut cov = 0.0f32;
+                for sy in 0..SUB {
+                    let py = y as f32 + (sy as f32 + 0.5) * step;
+                    for sx in 0..SUB {
+                        let px = x as f32 + (sx as f32 + 0.5) * step;
+                        let c = mask(px, py);
+                        if c > 0.0 && self.inside(px, py) {
+                            cov += c;
+                        }
+                    }
+                }
+                if cov > 0.0 {
+                    let cov = (cov / SUB_AREA).min(1.0);
+                    self.buf.blend(x, y, [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov]);
+                }
+            }
+        }
+    }
+
+    /// The path a square fill under square clips takes: coverage is the area of the
+    /// pixel the rectangle overlaps — exact, and no sampling at all, which is also
+    /// what makes an integer-aligned fill land as exactly its own colour.
+    fn paint_rect(&mut self, device: Rect, color: Color) {
+        if color.a == 0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = match self.span(device) {
+            Some(s) => s,
+            None => return,
+        };
+        let src = color.to_premul_f32();
+        let r = device.norm();
+        for y in y0..y1 {
+            let cy = axis_cov(y as f32, r.y, r.bottom());
+            if cy == 0.0 {
+                continue;
+            }
+            for x in x0..x1 {
+                let cov = cy * axis_cov(x as f32, r.x, r.right());
+                if cov > 0.0 {
+                    self.buf.blend(x, y, [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov]);
+                }
+            }
+        }
+    }
+
+    /// Every covered pixel gets a colour of its own — the shape a gradient needs,
+    /// where the colour is the per-pixel part and the mask only says where it goes.
+    fn paint_shaded(
+        &mut self,
+        bounds: Rect,
+        mask: impl Fn(f32, f32) -> bool,
+        shade: impl Fn(f32, f32) -> [f32; 4],
+    ) {
+        let (x0, y0, x1, y1) = match self.span(bounds) {
+            Some(s) => s,
+            None => return,
+        };
+        let step = 1.0 / SUB as f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let mut cov = 0.0f32;
+                let mut acc = [0.0f32; 4];
+                for sy in 0..SUB {
+                    let py = y as f32 + (sy as f32 + 0.5) * step;
+                    for sx in 0..SUB {
+                        let px = x as f32 + (sx as f32 + 0.5) * step;
+                        if mask(px, py) && self.inside(px, py) {
+                            let s = shade(px, py);
+                            acc[0] += s[0];
+                            acc[1] += s[1];
+                            acc[2] += s[2];
+                            acc[3] += s[3];
+                            cov += 1.0;
+                        }
+                    }
+                }
+                if cov > 0.0 {
+                    // `acc` summed one premultiplied colour per covered sample; the
+                    // pixel's colour is that total over the whole grid, uncovered
+                    // samples included — that is what makes a half-covered pixel half
+                    // as strong rather than full strength.
+                    let s = 1.0 / SUB_AREA;
+                    self.buf.blend(x, y, [acc[0] * s, acc[1] * s, acc[2] * s, acc[3] * s]);
+                }
+            }
+        }
+    }
+}
+
+/// The first index past the scope opened at `at`. Clips and opacity groups share one
+/// depth counter because the producer brackets them so: no scope is left open across
+/// a close of the other kind.
+fn scope_end(items: &[PaintItem], at: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < items.len() {
+        match items[i] {
+            PaintItem::PushClip(_) | PaintItem::PushOpacity(_) => depth += 1,
+            PaintItem::PopClip | PaintItem::PopOpacity => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    items.len()
+}
+
+/// How much of the device pixel starting at `p` the span `lo..hi` overlaps.
+#[inline]
+fn axis_cov(p: f32, lo: f32, hi: f32) -> f32 {
+    ((p + 1.0).min(hi) - p.max(lo)).clamp(0.0, 1.0)
+}
+
+/// Whether the device point is inside the rounded rectangle: a point-in-rect test,
+/// then — in a corner square only — a point-in-circle one. A radius bigger than half
+/// the box is squeezed down to it, the way a corner that cannot be that round still
+/// has to look like one.
+#[inline]
+fn inside(x: f32, y: f32, r: Rect, c: Corners) -> bool {
+    if !r.contains(x, y) {
+        return false;
+    }
+    if c == Corners::ZERO {
+        return true;
+    }
+    radius_distance(x, y, r, c) <= 0.0
+}
+
+/// How far the device point is from a rounded rectangle: negative inside, positive
+/// outside, measured from the outline. Box shadows fade over this, outward for an
+/// outset one and inward for an inset one, so it has to be a distance and not merely
+/// an inside/outside test.
+#[inline]
+fn radius_distance(x: f32, y: f32, r: Rect, c: Corners) -> f32 {
+    let hw = (r.w * 0.5).max(0.0);
+    let hh = (r.h * 0.5).max(0.0);
+    let (cx, cy) = (r.x + hw, r.y + hh);
+    let left = x < cx;
+    let top = y < cy;
+    let radius = if top { if left { c.tl } else { c.tr } } else { if left { c.bl } else { c.br } };
+    let radius = radius.min(hw).min(hh).max(0.0);
+    let dx = (x - cx).abs() - (hw - radius);
+    let dy = (y - cy).abs() - (hh - radius);
+    let outside = (dx.max(0.0) * dx.max(0.0) + dy.max(0.0) * dy.max(0.0)).sqrt();
+    let within = dx.min(dy.max(0.0)).min(0.0);
+    outside + within - radius
+}
+
+/// Distance from a device point to the segment `a`–`b`, for rules of a given width.
+fn segment_distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 > 0.0 {
+        (((x - a.0) * vx + (y - a.1) * vy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (px, py) = (a.0 + vx * t, a.1 + vy * t);
+    ((x - px) * (x - px) + (y - py) * (y - py)).sqrt()
+}
+
+/// The colour at `t` along a stop list sorted by offset, held premultiplied so that a
+/// run through `rgba(0,0,0,0)` darkens the way a browser's does instead of greying
+/// through black.
+fn sample_stops(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
+    let last = stops.len() - 1;
+    if t <= stops[0].0 {
+        return stops[0].1;
+    }
+    if t >= stops[last].0 {
+        return stops[last].1;
+    }
+    for w in stops.windows(2) {
+        let (o0, c0) = w[0];
+        let (o1, c1) = w[1];
+        if t >= o0 && t <= o1 {
+            let k = ((t - o0) / (o1 - o0).max(1e-6)).clamp(0.0, 1.0);
+            return [
+                c0[0] + (c1[0] - c0[0]) * k,
+                c0[1] + (c1[1] - c0[1]) * k,
+                c0[2] + (c1[2] - c0[2]) * k,
+                c0[3] + (c1[3] - c0[3]) * k,
+            ];
+        }
+    }
+    stops[last].1
+}
+
+/// Mix a colour `k` of the way toward white — the lit half of a bevelled border.
+fn lighten(c: Color, k: f32) -> Color {
+    let up = |v: u8| (v as f32 + (255.0 - v as f32) * k).min(255.0) as u8;
+    Color::rgba(up(c.r), up(c.g), up(c.b), c.a)
+}
+
+/// Scale a colour down — the shaded half of a bevelled border.
+fn darken(c: Color, k: f32) -> Color {
+    let down = |v: u8| (v as f32 * (1.0 - k)).max(0.0) as u8;
+    Color::rgba(down(c.r), down(c.g), down(c.b), c.a)
+}
+
+impl<'a> Painter<'a> {
+    // ------------------------------------------------------------ item bodies
+    //
+    // Each one lifts what it needs into device space, decides what shape its coverage
+    // has, and hands the pixels to one of the three blend passes.
+
+    /// A linear gradient. CSS measures `angle` from "to top" and turns it clockwise,
+    /// so the colours run along `(sin, -cos)`. The line they run along passes through
+    /// the box's centre and is as long as the box projected onto it, which is what puts
+    /// the end colours at the corners of a `45deg` box rather than partway down its
+    /// diagonal.
+    fn paint_gradient(&mut self, rect: Rect, radii: Corners, angle: f32, stops: &[(f32, Color)]) {
+        if stops.is_empty() {
+            return;
+        }
+        let (r, radii) = (self.dev(rect), self.dev_radii(radii));
+        let mut line: Vec<(f32, [f32; 4])> =
+            stops.iter().map(|(o, c)| (*o, c.to_premul_f32())).collect();
+        line.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let angle = angle.to_radians();
+        let dir = (angle.sin(), -angle.cos());
+        let len = (r.w * dir.0.abs() + r.h * dir.1.abs()).max(1e-3);
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        self.paint_shaded(
+            r,
+            move |x, y| inside(x, y, r, radii),
+            move |x, y| {
+                let along = (x - cx) * dir.0 + (y - cy) * dir.1;
+                sample_stops(&line, (along / len + 0.5).clamp(0.0, 1.0))
+            },
+        );
+    }
+
+    /// A rule of `width`: the pixels within half a width of the segment. Text
+    /// decorations and `<hr>` are both horizontal, but the distance test costs nothing
+    /// extra and a rotated decoration comes out right for free.
+    fn paint_line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+        if width <= 0.0 {
+            return;
+        }
+        let (a, b) = (self.dev_pt(from), self.dev_pt(to));
+        let half = self.dev_len(width) * 0.5;
+        let bounds = Rect::from_ltrb(
+            a.0.min(b.0) - half,
+            a.1.min(b.1) - half,
+            a.0.max(b.0) + half,
+            a.1.max(b.1) + half,
+        );
+        self.paint(bounds, color, move |x, y| {
+            if segment_distance(x, y, a, b) <= half {
+                1.0
+            } else {
+                0.0
+            }
+        });
+    }
+
+    /// One `box-shadow`. Its shape is the box shifted by the offsets and grown by the
+    /// spread: an outset shadow lands where that shape sits outside the box, an inset
+    /// one where the box is *not* covered by it. `blur` becomes a linear ramp along the
+    /// distance to the shape's outline instead of a Gaussian — cheaper, monotone, and
+    /// soft enough to read as the same thing.
+    fn paint_shadow(&mut self, rect: Rect, radii: Corners, shadow: BoxShadow) {
+        if shadow.color.a == 0 {
+            return;
+        }
+        let (r, radii) = (self.dev(rect), self.dev_radii(radii));
+        let (ox, oy) = (self.dev_len(shadow.x), self.dev_len(shadow.y));
+        let (spread, blur) = (self.dev_len(shadow.spread), self.dev_len(shadow.blur).max(0.0));
+        let shape =
+            Rect::new(r.x + ox - spread, r.y + oy - spread, r.w + spread * 2.0, r.h + spread * 2.0);
+        let grow = |v: f32| (v + spread).max(0.0);
+        let shape_radii = Corners {
+            tl: grow(radii.tl),
+            tr: grow(radii.tr),
+            br: grow(radii.br),
+            bl: grow(radii.bl),
+        };
+        // An outset shadow reaches `blur` past its own outline; an inset one never
+        // leaves the box it is cast into.
+        let bounds = if shadow.inset {
+            r
+        } else {
+            Rect::from_ltrb(
+                shape.x - blur,
+                shape.y - blur,
+                shape.right() + blur,
+                shape.bottom() + blur,
+            )
+        };
+        let (inset, colour) = (shadow.inset, shadow.color);
+        self.paint(bounds, colour, move |x, y| {
+            let d = radius_distance(x, y, shape, shape_radii);
+            if inset {
+                if !inside(x, y, r, radii) {
+                    return 0.0;
+                }
+                if blur <= 0.0 {
+                    f32::from(d > 0.0)
+                } else {
+                    // Half coverage exactly on the shape's outline — a blurred edge
+                    // covers half of itself — dying away over one blur's width inward
+                    // and reaching full strength over the same width outward.
+                    (0.5 + 0.5 * d / blur).clamp(0.0, 1.0)
+                }
+            } else if blur <= 0.0 {
+                f32::from(d <= 0.0)
+            } else {
+                (1.0 - d / blur).clamp(0.0, 1.0)
+            }
+        });
+    }
+
+    /// A border: the band between the box's outer edge and its padding edge, every
+    /// pixel taking the style and colour of whichever edge claims it. The claim goes to
+    /// the smallest normalised distance — how far in, as a fraction of that edge's own
+    /// width — which mitres a corner along its diagonal when two widths match and hands
+    /// it to the wider edge when they do not, as §CSS-BG-3's trapezoid rule does.
+    fn paint_border(
+        &mut self,
+        rect: Rect,
+        widths: [f32; 4],
+        styles: [BorderStyle; 4],
+        colors: [Color; 4],
+        radii: Corners,
+    ) {
+        // The producer zeroes the width of a `none | hidden` edge, so a box with
+        // nothing to draw costs no pass at all.
+        if widths.iter().all(|w| *w <= 0.0) {
+            return;
+        }
+        let (outer, radii) = (self.dev(rect), self.dev_radii(radii));
+        let w = [
+            self.dev_len(widths[0]),
+            self.dev_len(widths[1]),
+            self.dev_len(widths[2]),
+            self.dev_len(widths[3]),
+        ];
+        let inner = Rect::from_ltrb(
+            outer.x + w[3],
+            outer.y + w[0],
+            outer.right() - w[1],
+            outer.bottom() - w[2],
+        );
+        // The padding edge continues the outer corner curve, so each radius loses the
+        // border beside it — the same shrink the scroll clip takes.
+        let cut =
+            |radius: f32, horizontal: f32, vertical: f32| (radius - horizontal.max(vertical)).max(0.0);
+        let inner_radii = Corners {
+            tl: cut(radii.tl, w[3], w[0]),
+            tr: cut(radii.tr, w[1], w[0]),
+            br: cut(radii.br, w[1], w[2]),
+            bl: cut(radii.bl, w[3], w[2]),
+        };
+        // Which edge owns the point, and `t` — how far down that edge's band it sits, 0
+        // at the outer edge and 1 at the padding edge. Normalising by the edge's width
+        // is what lets one rule split every band in half, 1px edge or 10px.
+        let edge_at = |x: f32, y: f32| -> Option<(usize, f32)> {
+            let d = [
+                if w[0] > 0.0 { Some((y - outer.y) / w[0]) } else { None },
+                if w[1] > 0.0 { Some((outer.right() - x) / w[1]) } else { None },
+                if w[2] > 0.0 { Some((outer.bottom() - y) / w[2]) } else { None },
+                if w[3] > 0.0 { Some((x - outer.x) / w[3]) } else { None },
+            ];
+            let mut best: Option<(usize, f32)> = None;
+            for (i, t) in d.into_iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
+                if best.is_none_or(|(_, b)| t < b) {
+                    best = Some((i, t));
+                }
+            }
+            best
+        };
+        let style_at = |x: f32, y: f32| -> Option<Color> {
+            let (edge, t) = edge_at(x, y)?;
+            let (style, color, width) = (styles[edge], colors[edge], w[edge]);
+            if color.a == 0 {
+                return None;
+            }
+            // Dashes and dots run along the edge, so the axis that measures them is the
+            // one the edge lies on: 3 widths of dash and 1 of gap, 1 of dot and 1 of gap.
+            let along = if edge == 1 || edge == 3 { y } else { x };
+            let (period, painted) = match style {
+                BorderStyle::Dashed => (width * 4.0, width * 3.0),
+                BorderStyle::Dotted => (width * 2.0, width),
+                _ => return bevel(style, color, edge, t),
+            };
+            if along.rem_euclid(period) < painted { Some(color) } else { None }
+        };
+        self.paint_shaded(
+            outer,
+            move |x, y| {
+                inside(x, y, outer, radii)
+                    && !inside(x, y, inner, inner_radii)
+                    && style_at(x, y).is_some()
+            },
+            move |x, y| style_at(x, y).map_or([0.0; 4], |c| c.to_premul_f32()),
+        );
+    }
+}
+
+/// The colour an edge paints at `t` across its own width. `double` is two lines with a
+/// gap the same width between them; `groove` and `inset` sink the top and left,
+/// `ridge` and `outset` raise them, and each edge splits into an outer and an inner
+/// half — two-tone shading of the specified colour, which is the one place here that
+/// approximates the spec instead of implementing it. Anything else is flat.
+fn bevel(style: BorderStyle, color: Color, edge: usize, t: f32) -> Option<Color> {
+    match style {
+        BorderStyle::Double => {
+            if t > 1.0 / 3.0 && t < 2.0 / 3.0 {
+                None
+            } else {
+                Some(color)
+            }
+        }
+        BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => {
+            let sunk = matches!(style, BorderStyle::Groove | BorderStyle::Inset);
+            let shadowed = sunk == (edge == 0 || edge == 3);
+            let lit = shadowed == (t >= 0.5);
+            Some(if lit { lighten(color, 0.35) } else { darken(color, 0.35) })
+        }
+        _ => Some(color),
+    }
+}
+
+impl<'a> Painter<'a> {
+    /// A run of already-shaped glyphs: every quad is blitted from the cell of the
+    /// atlas its `src` names and tinted the run's colour, which is taken from the cell's
+    /// alpha channel — the convention an atlas producer has to keep. With no atlas there
+    /// is nothing to blit and the run paints nothing, which is why text is the one thing
+    /// a page can lay out, hit test and still not show.
+    fn paint_text(&mut self, run: &TextRun) {
+        let Some(atlas) = self.atlas else { return };
+        if run.color.a == 0 {
+            return;
+        }
+        let tint = run.color.to_premul_f32();
+        for q in &run.quads {
+            let GlyphQuad { dst, src } = *q;
+            self.blit(atlas.width, atlas.height, &atlas.rgba, src, dst, move |p| {
+                let coverage = p[3] as f32 / 255.0;
+                [
+                    tint[0] * coverage,
+                    tint[1] * coverage,
+                    tint[2] * coverage,
+                    tint[3] * coverage,
+                ]
+            });
+        }
+    }
+
+    /// A decoded image stretched into its box, with `src` the part of it `object-fit`
+    /// letterboxed away. Sampled nearest-texel: filtering an upscaled image is a choice
+    /// this rasteriser has not made yet.
+    fn paint_image(&mut self, img: &ImageInstance) {
+        let bits = &img.bits;
+        let (rect, src) = (img.rect, img.src);
+        self.blit(bits.width, bits.height, &bits.rgba, src, rect, |p| {
+            let a = p[3] as f32 / 255.0;
+            [
+                p[0] as f32 / 255.0 * a,
+                p[1] as f32 / 255.0 * a,
+                p[2] as f32 / 255.0 * a,
+                a,
+            ]
+        });
+    }
+
+    /// Blit `src` of a `width × height` RGBA8 sheet into `dst`, a CSS-space box. The
+    /// sheet's pixels are already what they are — glyph coverage, image colour — so
+    /// `ink` only decides what one texel contributes and the pixel takes a straight
+    /// sample: no subsampling, because the sheet carries its own antialiasing.
+    fn blit(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        src: Rect,
+        dst: Rect,
+        ink: impl Fn([u8; 4]) -> [f32; 4],
+    ) {
+        if width == 0
+            || height == 0
+            || rgba.len() < (width as usize) * (height as usize) * 4
+            || dst.w <= 0.0
+            || dst.h <= 0.0
+            || src.w <= 0.0
+            || src.h <= 0.0
+        {
+            return;
+        }
+        // `dst` is layer geometry; `src` is texel indices and stays exactly as it is.
+        let (d, s) = (self.dev(dst), src.norm());
+        let (x0, y0, x1, y1) = match self.span(d) {
+            Some(s) => s,
+            None => return,
+        };
+        for y in y0..y1 {
+            let fy = (y as f32 + 0.5 - d.y) / d.h;
+            let tv = ((s.y + fy * s.h).clamp(0.0, s.bottom() - 1e-3).max(0.0) as u32).min(height - 1);
+            for x in x0..x1 {
+                if !self.inside(x as f32 + 0.5, y as f32 + 0.5) {
+                    continue;
+                }
+                let fx = (x as f32 + 0.5 - d.x) / d.w;
+                let tu = ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32)
+                    .min(width - 1);
+                let i = ((tv * width + tu) * 4) as usize;
+                let px = ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                if px[3] > 0.0 {
+                    self.buf.blend(x, y, px);
+                }
+            }
+        }
+    }
+}
+
+/// A premultiplied-float RGBA buffer — the form [`Color::to_premul_f32`] hands over,
+/// and the only space in which "blend these two" is one multiply and an add. Floats
+/// because an opacity group is composited once and rounding a 50 % grey to 8 bits at
+/// every item that touches it would drift.
+struct Buf {
+    w: u32,
+    h: u32,
+    px: Vec<[f32; 4]>,
+}
+
+impl Buf {
+    fn new(w: u32, h: u32) -> Self {
+        Self { w, h, px: vec![[0.0; 4]; (w as usize) * (h as usize)] }
+    }
+
+    fn clear(&mut self, c: [f32; 4]) {
+        for p in self.px.iter_mut() {
+            *p = c;
+        }
+    }
+
+    /// Source-over. `s` is premultiplied and already carries its coverage.
+    #[inline]
+    fn blend(&mut self, x: u32, y: u32, s: [f32; 4]) {
+        let d = &mut self.px[(y * self.w + x) as usize];
+        let keep = 1.0 - s[3];
+        d[0] = s[0] + d[0] * keep;
+        d[1] = s[1] + d[1] * keep;
+        d[2] = s[2] + d[2] * keep;
+        d[3] = s[3] + d[3] * keep;
+    }
+
+    /// Lay a finished opacity group over what was drawn before it, as one sheet at
+    /// `alpha`. Its pixels are premultiplied, so scaling them by the group's alpha is
+    /// all the fading takes.
+    fn composite(&mut self, group: &Buf, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        for (d, s) in self.px.iter_mut().zip(group.px.iter()) {
+            let s = [s[0] * a, s[1] * a, s[2] * a, s[3] * a];
+            let keep = 1.0 - s[3];
+            d[0] = s[0] + d[0] * keep;
+            d[1] = s[1] + d[1] * keep;
+            d[2] = s[2] + d[2] * keep;
+            d[3] = s[3] + d[3] * keep;
+        }
+    }
+
+    /// Straighten, clamp and average down to the frame that was asked for. At scale 1
+    /// each CSS pixel is exactly one device pixel, so a fill that landed cleanly lands
+    /// on its exact byte value.
+    fn into_frame(self, width: u32, height: u32, scale: f32) -> Frame {
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for cy in 0..height {
+            for cx in 0..width {
+                let (x0, x1) = block(cx, scale, self.w);
+                let (y0, y1) = block(cy, scale, self.h);
+                let mut acc = [0.0f32; 4];
+                let mut n = 0u32;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = self.px[(y * self.w + x) as usize];
+                        acc[0] += p[0];
+                        acc[1] += p[1];
+                        acc[2] += p[2];
+                        acc[3] += p[3];
+                        n += 1;
+                    }
+                }
+                if n == 0 {
+                    continue;
+                }
+                let f = n as f32;
+                let a = (acc[3] / f).clamp(0.0, 1.0);
+                // Un-premultiply: the buffer holds colour × alpha, the frame keeps the
+                // two apart.
+                let byte = |v: f32| {
+                    let c = if a > 0.0 { (v / f / a).clamp(0.0, 1.0) } else { 0.0 };
+                    (c * 255.0 + 0.5) as u8
+                };
+                let i = ((cy * width + cx) * 4) as usize;
+                rgba[i] = byte(acc[0]);
+                rgba[i + 1] = byte(acc[1]);
+                rgba[i + 2] = byte(acc[2]);
+                rgba[i + 3] = (a * 255.0 + 0.5) as u8;
+            }
+        }
+        Frame { width, height, rgba }
+    }
+}
+
+/// The device-pixel range belonging to CSS pixel `c` at this `scale`.
+#[inline]
+fn block(c: u32, scale: f32, limit: u32) -> (u32, u32) {
+    let lo = ((c as f32 * scale).floor().max(0.0) as u32).min(limit);
+    let hi = (((c + 1) as f32 * scale).ceil().min(limit as f32) as u32).clamp(lo, limit);
+    (lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orb_core::paint::ImageBits;
+    use std::sync::Arc;
+
+    const RED: Color = Color::rgb(255, 0, 0);
+    const GREEN: Color = Color::rgb(0, 255, 0);
+    const BLUE: Color = Color::rgb(0, 0, 255);
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const BLACK: Color = Color::rgb(0, 0, 0);
+
+    /// A list on a white canvas — an untouched pixel reads as the backdrop.
+    fn list(items: Vec<PaintItem>) -> DisplayList {
+        let mut dl = DisplayList::new();
+        dl.backdrop = Color::WHITE;
+        dl.items = items;
+        dl
+    }
+
+    fn fill(x: f32, y: f32, w: f32, h: f32, color: Color) -> PaintItem {
+        PaintItem::Fill { rect: Rect::new(x, y, w, h), color, radii: Corners::ZERO }
+    }
+
+    fn clip(x: f32, y: f32, w: f32, h: f32) -> Clip {
+        Clip { rect: Rect::new(x, y, w, h), radii: Corners::ZERO }
+    }
+
+    /// The one thing a list promises, checked where it matters: the item that comes
+    /// later is the one that shows.
+    #[test]
+    fn a_later_item_covers_an_earlier_one() {
+        let dl = list(vec![fill(0.0, 0.0, 10.0, 10.0, RED), fill(5.0, 0.0, 10.0, 10.0, BLUE)]);
+        let f = render(&dl, 20, 10);
+        assert_eq!(f.pixel(2, 5), [255, 0, 0, 255], "only the first fill reaches here");
+        assert_eq!(f.pixel(7, 5), [0, 0, 255, 255], "the second fill is on top");
+        assert_eq!(f.pixel(15, 5), WHITE, "and neither covers the canvas");
+    }
+
+    /// A clip brackets what follows it and nothing before it — the same bracket the
+    /// producer pushes around a scroll container's children.
+    #[test]
+    fn a_clip_bounds_only_what_follows_it() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 20.0, 20.0, RED),
+            PaintItem::PushClip(clip(0.0, 0.0, 8.0, 20.0)),
+            fill(4.0, 0.0, 16.0, 20.0, BLUE),
+            PaintItem::PopClip,
+            fill(2.0, 10.0, 4.0, 4.0, GREEN),
+        ]);
+        let f = render(&dl, 20, 20);
+        assert_eq!(f.pixel(2, 2), [255, 0, 0, 255]);
+        assert_eq!(f.pixel(6, 2), [0, 0, 255, 255], "inside the clip the new fill shows");
+        assert_eq!(f.pixel(14, 2), [255, 0, 0, 255], "outside it the clipped fill never landed");
+        assert_eq!(f.pixel(3, 11), [0, 255, 0, 255], "the pop restored the open canvas");
+    }
+
+    /// Group opacity is a sheet laid over the page, not a thinner version of every
+    /// item: two opaque fills inside one group have to be as light where they overlap
+    /// as where they do not.
+    #[test]
+    fn an_opacity_group_fades_as_one_sheet() {
+        let dl = list(vec![
+            PaintItem::PushOpacity(0.5),
+            fill(0.0, 0.0, 10.0, 10.0, BLACK),
+            fill(5.0, 0.0, 10.0, 10.0, BLACK),
+            PaintItem::PopOpacity,
+        ]);
+        let f = render(&dl, 20, 10);
+        let single = f.pixel(2, 5);
+        let overlap = f.pixel(7, 5);
+        assert_eq!(single, overlap, "the second fill cannot darken the first's own span");
+        assert!((120..=135).contains(&single[0]), "half of white is grey, not white: {single:?}");
+    }
+
+    /// An opacity group under a clip is still clipped: the brackets nest and neither
+    /// one leaks past the other.
+    #[test]
+    fn a_group_inside_a_clip_is_still_clipped() {
+        let dl = list(vec![
+            PaintItem::PushClip(clip(0.0, 0.0, 8.0, 10.0)),
+            PaintItem::PushOpacity(0.5),
+            fill(0.0, 0.0, 20.0, 10.0, BLACK),
+            PaintItem::PopOpacity,
+            PaintItem::PopClip,
+        ]);
+        let f = render(&dl, 20, 10);
+        assert!((120..=135).contains(&f.pixel(2, 5)[0]), "inside the clip: faded");
+        assert_eq!(f.pixel(14, 5), WHITE, "outside it: nothing at all was drawn");
+    }
+
+    /// A border is a band, not a box: the content edge keeps the colour underneath, and
+    /// nothing of it lands outside the box.
+    #[test]
+    fn a_border_paints_only_its_band() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 20.0, 20.0, GREEN),
+            PaintItem::Border {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                widths: [4.0, 4.0, 4.0, 4.0],
+                styles: [BorderStyle::Solid; 4],
+                colors: [RED; 4],
+                radii: Corners::ZERO,
+            },
+        ]);
+        let f = render(&dl, 24, 24);
+        assert_eq!(f.pixel(10, 2), [255, 0, 0, 255], "top band");
+        assert_eq!(f.pixel(2, 10), [255, 0, 0, 255], "left band");
+        assert_eq!(f.pixel(10, 17), [255, 0, 0, 255], "bottom band");
+        assert_eq!(f.pixel(17, 10), [255, 0, 0, 255], "right band");
+        assert_eq!(f.pixel(10, 10), [0, 255, 0, 255], "inside the padding edge is the fill");
+        assert_eq!(f.pixel(22, 22), WHITE, "and nothing reaches past the box");
+    }
+
+    /// Per-edge widths stay per-edge: a top rule is a top rule, not a picture frame.
+    #[test]
+    fn each_edge_keeps_its_own_width() {
+        let dl = list(vec![PaintItem::Border {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+            widths: [8.0, 0.0, 0.0, 0.0],
+            styles: [BorderStyle::Solid, BorderStyle::None, BorderStyle::None, BorderStyle::None],
+            colors: [RED; 4],
+            radii: Corners::ZERO,
+        }]);
+        let f = render(&dl, 20, 20);
+        assert_eq!(f.pixel(10, 3), [255, 0, 0, 255]);
+        assert_eq!(f.pixel(10, 12), WHITE, "the band is 8px deep and no deeper");
+        assert_eq!(f.pixel(2, 18), WHITE, "and the other three edges asked for nothing");
+    }
+
+    /// Two edges of different widths meet at a corner neither owns outright: the wider
+    /// one keeps it, which is what the normalised-distance claim is for.
+    #[test]
+    fn a_wider_edge_keeps_the_corner() {
+        let dl = list(vec![PaintItem::Border {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+            widths: [10.0, 2.0, 2.0, 2.0],
+            styles: [BorderStyle::Solid; 4],
+            colors: [RED, GREEN, GREEN, GREEN],
+            radii: Corners::ZERO,
+        }]);
+        let f = render(&dl, 20, 20);
+        assert_eq!(f.pixel(3, 3), [255, 0, 0, 255], "the 10px top edge reaches into the corner");
+        assert_eq!(f.pixel(1, 15), [0, 255, 0, 255], "under it, the 2px left edge is back");
+        assert_eq!(f.pixel(18, 10), [0, 255, 0, 255], "and the right edge is 2px of green");
+    }
+
+    /// A rounded corner is not filled, and the arc — not the bounding box — is the edge.
+    #[test]
+    fn a_rounded_fill_cuts_its_corners() {
+        let dl = list(vec![PaintItem::Fill {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+            color: RED,
+            radii: Corners::all(10.0),
+        }]);
+        let f = render(&dl, 20, 20);
+        assert_eq!(f.pixel(10, 10), [255, 0, 0, 255], "the middle of the circle");
+        assert_eq!(f.pixel(0, 0), WHITE, "the corner is outside it");
+        assert_eq!(f.pixel(0, 10), [255, 0, 0, 255], "the middle of the edge is inside it");
+        assert!(f.pixel(3, 2)[0] > 200, "and the arc runs between the two");
+    }
+
+    /// A clip's radii round the hole it cuts rather than being ignored for it.
+    #[test]
+    fn a_rounded_clip_rounds_what_it_holds() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 20.0, 20.0, GREEN),
+            PaintItem::PushClip(Clip {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radii: Corners::all(10.0),
+            }),
+            fill(0.0, 0.0, 20.0, 20.0, RED),
+            PaintItem::PopClip,
+        ]);
+        let f = render(&dl, 20, 20);
+        assert_eq!(f.pixel(10, 10), [255, 0, 0, 255]);
+        assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "outside the arc the clip held it back");
+    }
+
+    /// A gradient's angle is CSS's: 90deg runs left to right, 0deg runs bottom to top.
+    #[test]
+    fn a_gradient_runs_the_css_angle() {
+        let stops = vec![(0.0, BLACK), (1.0, Color::WHITE)];
+        let dl = list(vec![PaintItem::Gradient {
+            rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+            radii: Corners::ZERO,
+            angle: 90.0,
+            stops: stops.clone(),
+        }]);
+        let f = render(&dl, 20, 10);
+        assert!(f.pixel(1, 5)[0] < 40, "the first stop leads on the left");
+        assert!(f.pixel(18, 5)[0] > 215, "the last one finishes on the right");
+        let (up, down) = (f.pixel(9, 2)[0] as i32, f.pixel(9, 7)[0] as i32);
+        assert!((up - down).abs() < 12, "a horizontal run does not vary down the box: {up} {down}");
+
+        let dl = list(vec![PaintItem::Gradient {
+            rect: Rect::new(0.0, 0.0, 10.0, 20.0),
+            radii: Corners::ZERO,
+            angle: 0.0,
+            stops,
+        }]);
+        let f = render(&dl, 10, 20);
+        assert!(f.pixel(5, 1)[0] > 215, "0deg is to top, so the last stop is at the top");
+        assert!(f.pixel(5, 18)[0] < 40, "and the first is at the bottom");
+    }
+
+    /// An outset shadow is its box grown, drawn before the box: the band outside is the
+    /// shadow's own, the middle stays the background's.
+    #[test]
+    fn an_outset_shadow_lands_outside_the_box() {
+        let dl = list(vec![
+            PaintItem::Shadow {
+                rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+                radii: Corners::ZERO,
+                shadow: BoxShadow { inset: false, x: 0.0, y: 0.0, blur: 0.0, spread: 4.0, color: BLACK },
+            },
+            fill(10.0, 10.0, 20.0, 20.0, Color::WHITE),
+        ]);
+        let f = render(&dl, 40, 40);
+        assert_eq!(f.pixel(8, 20), [0, 0, 0, 255], "the spread reaches 4px past the box");
+        assert_eq!(f.pixel(35, 35), WHITE, "and no further than that");
+        assert_eq!(f.pixel(20, 20), WHITE, "the background covers the shadow's own body");
+    }
+
+    /// An inset shadow darkens the inside of the edge it is cast from and fades out a
+    /// blur's width in — half as dark exactly on the edge, since a blurred edge covers
+    /// half of itself.
+    #[test]
+    fn an_inset_shadow_fades_inward() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 20.0, 20.0, Color::WHITE),
+            PaintItem::Shadow {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radii: Corners::ZERO,
+                shadow: BoxShadow { inset: true, x: 0.0, y: 0.0, blur: 8.0, spread: 0.0, color: BLACK },
+            },
+        ]);
+        let f = render(&dl, 20, 20);
+        let (rim, inwards, middle) = (f.pixel(0, 10)[0], f.pixel(2, 10)[0], f.pixel(10, 10)[0]);
+        assert!(rim < inwards && inwards < middle, "the ramp runs inward: {rim} {inwards} {middle}");
+        assert!(rim < 160, "and it is a visible band, not a hairline: {rim}");
+        assert_eq!(middle, 255, "gone a blur's width in");
+    }
+
+    /// A glyph quad is a blit: the atlas cell's coverage, in the run's colour.
+    #[test]
+    fn a_text_run_blits_its_atlas_and_takes_its_colour() {
+        let inked = vec![255, 255, 255, 255, 0, 0, 0, 0];
+        let mut dl = list(vec![PaintItem::Text(TextRun {
+            color: RED,
+            quads: vec![GlyphQuad {
+                dst: Rect::new(0.0, 0.0, 2.0, 1.0),
+                src: Rect::new(0.0, 0.0, 2.0, 1.0),
+            }],
+            chars: 1,
+        })]);
+        dl.atlas = Some(Arc::new(Atlas::new(2, 1, inked)));
+        let f = render(&dl, 2, 1);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the inked cell takes the run's colour");
+        assert_eq!(f.pixel(1, 0), WHITE, "an empty cell holds nothing but the canvas");
+    }
+
+    /// An image takes the part of itself `object-fit` kept, stretched over its box.
+    #[test]
+    fn an_image_is_sampled_from_the_part_of_it_it_keeps() {
+        let bits = Arc::new(ImageBits {
+            width: 2,
+            height: 2,
+            rgba: Arc::new(vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 255, 255, 255, 255,
+            ]),
+            src: "test.png".to_string(),
+        });
+        let dl = list(vec![PaintItem::Image(ImageInstance {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            bits: bits.clone(),
+            src: Rect::new(0.0, 0.0, 2.0, 2.0),
+        })]);
+        let f = render(&dl, 4, 4);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(f.pixel(3, 0), [0, 255, 0, 255]);
+        assert_eq!(f.pixel(0, 3), [0, 0, 255, 255]);
+        assert_eq!(f.pixel(3, 3), WHITE);
+
+        // Cropped to one texel, that texel spreads over the whole box.
+        let dl = list(vec![PaintItem::Image(ImageInstance {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            bits,
+            src: Rect::new(0.0, 0.0, 1.0, 1.0),
+        })]);
+        let f = render(&dl, 4, 4);
+        assert!(
+            (0..16).all(|i| f.rgba[i * 4..i * 4 + 4] == [255, 0, 0, 255][..]),
+            "the kept texel fills the box"
+        );
+    }
+
+    /// `origin` is the scroll offset: it moves the viewport, not the page.
+    #[test]
+    fn an_origin_moves_the_viewport_not_the_page() {
+        let dl = list(vec![fill(0.0, 0.0, 10.0, 10.0, RED)]);
+        let f = render_scaled(&dl, Pt { x: 5.0, y: 5.0 }, 10, 10, 1.0);
+        assert_eq!(f.pixel(2, 2), [255, 0, 0, 255], "layer 7,7 is still inside the fill");
+        assert_eq!(f.pixel(6, 6), WHITE, "layer 11,11 is past its edge");
+    }
+
+    /// A half-covered column stays half-covered at either scale — the finer grid
+    /// antialiases, it does not change which pixels get painted.
+    #[test]
+    fn a_half_pixel_edge_stays_half_covered_at_either_scale() {
+        let dl = list(vec![fill(0.0, 0.0, 4.5, 10.0, BLACK)]);
+        for scale in [1.0, 2.0] {
+            let f = render_scaled(&dl, Pt { x: 0.0, y: 0.0 }, 6, 10, scale);
+            assert_eq!(f.pixel(3, 5), [0, 0, 0, 255], "fully covered at scale {scale}");
+            let half = f.pixel(4, 5)[0];
+            assert!((110..=145).contains(&half), "half covered at scale {scale}: {half}");
+            assert_eq!(f.pixel(5, 5), WHITE, "and the next column is outside at {scale}");
+        }
+    }
+
+    /// Nothing an item can arrive as is a reason to fail: a zero-width rect, a clear
+    /// colour, an empty run and a zero-width rule all pass through drawing nothing.
+    #[test]
+    fn degenerate_items_draw_nothing_and_harm_nothing() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 0.0, 10.0, RED),
+            fill(5.0, 5.0, 4.0, 4.0, Color::TRANSPARENT),
+            PaintItem::Text(TextRun { color: RED, quads: vec![], chars: 0 }),
+            PaintItem::Line { from: (0.0, 0.0), to: (0.0, 0.0), width: 0.0, color: RED },
+            PaintItem::PushClip(clip(0.0, 0.0, 8.0, 8.0)),
+            PaintItem::PopClip,
+        ]);
+        let f = render(&dl, 8, 8);
+        assert!(f.rgba.chunks(4).all(|p| p == WHITE), "nothing landed anywhere");
+    }
+}

@@ -1,0 +1,184 @@
+//! Lay a page out, flatten it to a display list and print the items back to front:
+//!
+//! ```text
+//! cargo run -p orb-paint --example paint_list -- [page.html [page.css [width]]]
+//! ```
+//!
+//! The list *is* the paint order — the first item is furthest back — so this is how
+//! a stacking question gets answered by eye: what paints where, which box opens
+//! which clip, where an opacity group begins. `orb-layout`'s `flow_tree` example
+//! prints the box tree beside it, and the paint keys it prints are the order this
+//! one comes out in; hit testing walks the same keys backwards, so the frontmost
+//! box at a point is the last covering item here.
+//!
+//! With no arguments it uses a small built-in page that puts each painting rule on
+//! show — a negative `z-index` under a parent that forms no stacking context, a
+//! float, a scroll port, an opacity group — so it doubles as a smoke test.
+
+use orb_core::geometry::{Pt, Rect, Sz};
+use orb_core::layout::LayoutTree;
+use orb_core::paint::{DisplayList, PaintItem};
+use orb_css::{StyleEngine, Stylesheet};
+use orb_layout::{layout_flow, TextMeasurer};
+use orb_paint::display_list;
+
+/// Enough page to show every rule at once, without needing a file at hand.
+const DEMO_HTML: &str = "\
+<div id=page>
+  <div id=back>behind the page</div>
+  <div id=side>float</div>
+  <p>Text that has to wrap beside the float and carry on underneath it.</p>
+  <div id=cut><div id=far></div></div>
+</div>";
+
+const DEMO_CSS: &str = "\
+#page { position: relative; width: 320px; padding: 8px; border: 2px solid #444444; background: #eeeeee }
+#back { position: absolute; z-index: -1; left: 0; top: 0; width: 260px; height: 60px; background: #aa0000 }
+#side { float: left; width: 80px; height: 60px; margin-right: 8px; background: #00aa00; opacity: .6 }
+#cut  { overflow: hidden; width: 60px; height: 20px; background: #0000aa }
+#far  { width: 100px; height: 40px; margin-left: 40px; background: #aaaa00 }";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (html, css, width) = match args.as_slice() {
+        [] => (DEMO_HTML.to_string(), DEMO_CSS.to_string(), 400.0),
+        _ => {
+            let read = |i: usize, fallback: &str| -> String {
+                match args.get(i) {
+                    Some(path) => std::fs::read_to_string(path)
+                        .unwrap_or_else(|e| panic!("cannot read {path}: {e}")),
+                    None => fallback.to_string(),
+                }
+            };
+            let w = args
+                .get(2)
+                .map(|s| s.parse::<f32>().unwrap_or_else(|_| panic!("bad width {s}")))
+                .unwrap_or(800.0);
+            (read(0, ""), read(1, ""), w)
+        }
+    };
+
+    let mut doc = orb_html::parse(&html).doc;
+    let mut eng = StyleEngine::new();
+    eng.add_sheet(Stylesheet::parse(&css));
+    eng.restyle(&mut doc);
+
+    let mut text = TextMeasurer::new();
+    let viewport = Sz { w: width, h: 800.0 };
+    let (root, stats) = layout_flow(&doc, viewport, &mut text);
+    let tree = LayoutTree {
+        root,
+        viewport,
+        scroll_extent: stats.scroll,
+        scroll: Pt::ZERO,
+        boxes: stats.boxes,
+        line_boxes: stats.line_boxes,
+        micro: 0,
+    };
+
+    let dl = display_list(&tree);
+    let layer = dl.layer;
+    println!(
+        "layer {}x{}  backdrop {}  {} items",
+        layer.w,
+        layer.h,
+        dl.backdrop,
+        dl.items.len()
+    );
+    for (i, it) in dl.items.iter().enumerate() {
+        println!("{i:>3}  {}", describe(it));
+    }
+    println!("\norder: {}", sketch(&dl));
+}
+
+/// One item on one line: what it puts down, and where.
+fn describe(it: &PaintItem) -> String {
+    match it {
+        PaintItem::Fill { rect, color, radii } => {
+            format!("fill    {}{}  {color}", at(*rect), round(radii.tl))
+        }
+        PaintItem::Gradient { rect, angle, stops, .. } => format!(
+            "gradient{}  {angle}deg, {} stop{}",
+            at(*rect),
+            stops.len(),
+            if stops.len() == 1 { "" } else { "s" }
+        ),
+        PaintItem::Border { rect, widths, colors, .. } => format!(
+            "border  {}  w {} {} {} {}  {colors:?}",
+            at(*rect),
+            widths[0],
+            widths[1],
+            widths[2],
+            widths[3],
+        ),
+        PaintItem::Shadow { rect, shadow, .. } => format!(
+            "shadow  {}  {}{},{} blur {} spread {}  {}",
+            at(*rect),
+            if shadow.inset { "inset " } else { "" },
+            shadow.x,
+            shadow.y,
+            shadow.blur,
+            shadow.spread,
+            shadow.color
+        ),
+        PaintItem::Line { from, to, width, color } => format!(
+            "line    [{}, {}] to [{}, {}] w {width}  {color}",
+            from.0, from.1, to.0, to.1
+        ),
+        PaintItem::Text(run) => format!(
+            "text    {} glyph{} over {} chars",
+            run.quads.len(),
+            plural(run.quads.len()),
+            run.chars
+        ),
+        PaintItem::Image(img) => format!("image   {}  {}", at(img.rect), img.bits.src),
+        PaintItem::PushClip(c) => format!("clip in {}{}", at(c.rect), round(c.radii.tl)),
+        PaintItem::PopClip => "clip out".to_string(),
+        PaintItem::PushOpacity(a) => format!("fade in {a}"),
+        PaintItem::PopOpacity => "fade out".to_string(),
+    }
+}
+
+/// The one-letter reading of a list, so a long page still fits on a line: `f` fill,
+/// `g` gradient, `b` border, `s` shadow, `l` line, `t` text, `i` image, `[` and `]`
+/// a clip, `(` and `)` an opacity group.
+fn sketch(dl: &DisplayList) -> String {
+    dl.items
+        .iter()
+        .map(|it| match it {
+            PaintItem::Fill { .. } => 'f',
+            PaintItem::Gradient { .. } => 'g',
+            PaintItem::Border { .. } => 'b',
+            PaintItem::Shadow { .. } => 's',
+            PaintItem::Line { .. } => 'l',
+            PaintItem::Text(_) => 't',
+            PaintItem::Image(_) => 'i',
+            PaintItem::PushClip(_) => '[',
+            PaintItem::PopClip => ']',
+            PaintItem::PushOpacity(_) => '(',
+            PaintItem::PopOpacity => ')',
+        })
+        .collect()
+}
+
+fn at(r: Rect) -> String {
+    format!("[{}, {} {}x{}]", r.x, r.y, r.w, r.h)
+}
+
+/// A note for a corner radius, since a rounded fill or clip would otherwise read
+/// exactly like a square one here.
+fn round(r: f32) -> String {
+    if r == 0.0 {
+        String::new()
+    } else {
+        format!("  r{r}")
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}

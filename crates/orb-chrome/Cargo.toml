@@ -1,0 +1,28 @@
+[package]
+name = "orb-chrome"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "orb"
+path = "src/main.rs"
+
+[dependencies]
+orb-core.workspace = true
+orb-engine.workspace = true
+orb-webkit.workspace = true
+orb-paint.workspace = true
+orb-layout.workspace = true
+orb-net.workspace = true
+url.workspace = true
+image.workspace = true
+rustc-hash.workspace = true
+clap.workspace = true
+objc2.workspace = true
+block2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-web-kit.workspace = true

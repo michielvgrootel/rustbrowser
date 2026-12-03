@@ -1,0 +1,10 @@
+[package]
+name = "orb-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orb-core.workspace = true
+boa_engine.workspace = true
+rustc-hash.workspace = true

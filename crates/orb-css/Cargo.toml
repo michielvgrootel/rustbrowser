@@ -1,0 +1,14 @@
+[package]
+name = "orb-css"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orb-core.workspace = true
+rustc-hash.workspace = true
+
+# Only for tests: the matcher needs a real parsed DOM, not a hand-built one.
+[dev-dependencies]
+orb-html.workspace = true
+
