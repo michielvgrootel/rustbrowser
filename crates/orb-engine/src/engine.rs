@@ -65,7 +65,7 @@ use orb_css::StyleStats;
 use orb_html::decode_html;
 use orb_layout::{layout_flow, TextMeasurer};
 use orb_net::{Client, Destination, Request, Url};
-use orb_paint::{display_list, render_scaled};
+use orb_paint::{display_list_with_glyphs, render_scaled};
 
 use crate::extract::{extract, Css, Extracted};
 use crate::history::{Entry, History};
@@ -776,13 +776,19 @@ impl Engine {
     ///
     /// Built here and kept, rather than inside `snapshot`: scrolling is a raster origin, so
     /// the frame after a wheel event must cost the raster and nothing else.
+    ///
+    /// The walk shapes text as it goes, through the measurer's glyph sheet: the first frame of a
+    /// page rasterises its alphabet and a scroll after it asks for cells that are already there.
+    /// The sheet is the measurer's rather than the list's, which is why a restyle that changes no
+    /// font costs no rasterisation at all.
     fn relist(&mut self) {
         let started = Instant::now();
         let Some(tree) = self.page.tree.as_ref() else {
             self.need_list = false;
             return;
         };
-        let list = display_list(tree);
+        let mut glyphs = self.text.glyphs();
+        let list = display_list_with_glyphs(tree, Some(&mut glyphs));
         let micro = elapsed_micro(started);
         self.list = Some(list);
         self.page.paint_ms = micro as f64 / 1000.0;
@@ -1112,6 +1118,18 @@ impl Engine {
 // ---------------------------------------------------------------------------
 
 impl Engine {
+    /// The page as the pipeline holds it, for the things that have to read a document rather
+    /// than paint one: [`orb_engine::extract`], an inspector, a test that wants more than
+    /// [`EngineBackend::page_info`] can carry.
+    ///
+    /// A shell drawing a window should not need it. What a window draws comes out of
+    /// [`EngineBackend::snapshot`] and everything a tab reports comes out of
+    /// [`EngineBackend::pump`]; reading the DOM is a debugging privilege, not a step on the
+    /// paint path, which is why it is a borrow of the page rather than a field of it.
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
     /// The element whose `id` is `id`, in document order — the place a fragment points at.
     fn element_by_id(&self, id: &str) -> Option<NodeId> {
         // The interner belongs to the document, so the attribute name has to be looked up
@@ -1377,7 +1395,6 @@ impl Engine {
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
     "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
-    "Text is shaped and measured; the display list carries rectangles, so colour, rules and backgrounds paint and the sentences do not.",
     "Images are fetched, decoded, counted and budgeted, and nothing draws them yet.",
     "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
 ];
@@ -1820,7 +1837,9 @@ mod tests {
         assert!(stats.layout_boxes > 0, "a body with two links in it has boxes");
         assert_eq!(stats.engine, EngineKind::Native);
         assert_eq!(stats.script_ms, 0.0, "there is no script engine to spend time in");
-        assert_eq!(stats.glyphs, 0, "no glyph atlas yet, so no text in the list");
+        // The words of the two links reach the list as glyph quads, which is what the sheet the
+        // measurer filled them from is for.
+        assert!(stats.glyphs > 0, "a page with sentences in it paints sentences");
         assert_eq!(stats.images, 0, "this page names no image");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }

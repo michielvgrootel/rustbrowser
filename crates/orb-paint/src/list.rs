@@ -18,6 +18,12 @@
 //! separately on [`DisplayList::backdrop`], since it clears the frame rather than
 //! painting into it.
 //!
+//! Text comes out too, but only through [`display_list_with_glyphs`]: a run needs glyph quads,
+//! and those need a font, which is the business of [`orb_layout::Glyphs`] — the measurer's sheet,
+//! filled as the walk reaches each word and handed back as [`DisplayList::atlas`]. The plain
+//! [`display_list`] is the same walk with the fonts left at home, which is what a list of
+//! rectangles ought to cost.
+//!
 //! The list is not the end of the line: [`crate::raster`] walks it in order and blends
 //! it into a frame, and that is what makes the ordering above checkable — the `render`
 //! example runs a whole page through both, HTML to PNG, so a paint-order or clip
@@ -25,12 +31,6 @@
 //!
 //! # What does not, and why
 //!
-//! * **Text.** [`PaintItem::Text`] carries glyph quads whose `src` names a slot in
-//!   an [`orb_core::paint::Atlas`], and nothing rasterises glyphs into an atlas yet;
-//!   layout also keeps a fragment's advance (`FragMetrics`) rather than its shaped
-//!   glyphs. Everything else a run emitter needs is already in the tree — line
-//!   boxes, fragment rects, the text itself — so this is the first gap to close, at
-//!   the marked spot in `paint_box`.
 //! * **Text decoration.** `text_decoration` is on the style, but an underline's
 //!   offset comes from font metrics the tree does not keep.
 //!   [`orb_core::paint::PaintItem::Line`] is ready for them.
@@ -41,9 +41,10 @@
 
 use orb_core::color::Color;
 use orb_core::geometry::Rect;
-use orb_core::layout::{LayoutBox, LayoutTree};
-use orb_core::paint::{Clip, DisplayList, PaintItem};
+use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
+use orb_core::paint::{Clip, DisplayList, GlyphQuad, PaintItem, TextRun};
 use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, Visibility};
+use orb_layout::Glyphs;
 
 /// Flatten a laid-out page into the items of one frame, back to front.
 ///
@@ -51,7 +52,24 @@ use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, Visibility};
 /// translates the layer by [`LayoutTree::scroll`] instead of the producer folding
 /// the offset into every rect, and [`DisplayList::visible`] is where viewport
 /// culling happens.
+///
+/// No text: this is the list without a font, every item of it made of rects and
+/// gradients. [`display_list_with_glyphs`] is the same walk with a glyph session,
+/// and is what a page that wants its words painted asks for.
 pub fn display_list(tree: &LayoutTree) -> DisplayList {
+    display_list_with_glyphs(tree, None)
+}
+
+/// [`display_list`], with the glyph sheet `glyphs` will fill as the walk reaches each word.
+///
+/// The session is the measurer's, so a glyph that has been rasterised before is a lookup and a
+/// glyph that has not is one rasterisation: the first frame of a page pays for its alphabet and
+/// every frame after it borrows it. What the walk produces is an ordinary list with
+/// [`PaintItem::Text`] in it and [`DisplayList::atlas`] pointing at the sheet those quads name.
+pub fn display_list_with_glyphs(
+    tree: &LayoutTree,
+    glyphs: Option<&mut Glyphs<'_>>,
+) -> DisplayList {
     let mut dl = DisplayList::new();
     // The canvas backdrop, which is not an item: the frame is cleared to it before
     // anything paints.
@@ -65,7 +83,17 @@ pub fn display_list(tree: &LayoutTree) -> DisplayList {
         tree.scroll_extent.w.max(tree.viewport.w),
         tree.scroll_extent.h.max(tree.viewport.h),
     );
-    paint_box(&mut dl, &tree.root, canvas, false);
+    let mut glyphs = glyphs;
+    match glyphs.as_deref_mut() {
+        Some(sheet) => paint_box(&mut dl, &tree.root, canvas, false, Some(sheet)),
+        None => paint_box(&mut dl, &tree.root, canvas, false, None),
+    }
+    // The walk has asked for every glyph the page holds, so the sheet it filled and the count of
+    // what it placed can go on the list it just finished.
+    dl.glyph_count = glyphs.as_ref().map_or(0, |sheet| sheet.placed());
+    if let Some(sheet) = glyphs {
+        dl.atlas = sheet.atlas();
+    }
     dl
 }
 
@@ -88,16 +116,19 @@ fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
 
 /// Paint one box and everything inside it: the children that sank behind its own
 /// background, then its own background, shadows and border, then its children in
-/// paint order, bracketed by the clip its `overflow` sets up.
+/// paint order, bracketed by the clip its `overflow` sets up, then the words it holds.
 ///
 /// `negatives_taken` says an ancestor already painted this box's negative layer —
 /// true for a box that neither paints nor clips, since it has no background of its
 /// own to hide one behind (see [`LayoutBox::negative_layer`]).
+///
+/// `glyphs` is the sheet to shape text into; `None` keeps the walk to rectangles.
 fn paint_box(
     dl: &mut DisplayList,
     b: &LayoutBox,
     canvas: Option<&LayoutBox>,
     negatives_taken: bool,
+    mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
     // Group opacity has to be settled before anything inside is emitted: the
     // element and its descendants composite as one layer, so overlapping children
@@ -127,7 +158,7 @@ fn paint_box(
     let below: Vec<&LayoutBox> =
         if negatives_taken { Vec::new() } else { b.negative_layer() };
     if !context {
-        paint_list(dl, b, &below, canvas, false);
+        paint_list(dl, b, &below, canvas, false, glyphs.as_deref_mut());
     }
 
     if let Some(style) = b.style.as_ref() {
@@ -142,7 +173,7 @@ fn paint_box(
     }
 
     if context {
-        paint_list(dl, b, &below, canvas, false);
+        paint_list(dl, b, &below, canvas, false, glyphs.as_deref_mut());
     }
     // The content pass holds no negatives: they were settled above, here or by an
     // ancestor that owns this box's layer.
@@ -151,9 +182,10 @@ fn paint_box(
         .map(|&i| &b.children[i])
         .filter(|c| c.paint_key(Some(b)).z >= 0)
         .collect();
-    paint_list(dl, b, &content, canvas, true);
-    // Text runs belong here — inside the clip, after the boxes they sit between —
-    // as soon as glyph quads have an atlas to name.
+    paint_list(dl, b, &content, canvas, true, glyphs.as_deref_mut());
+    // Words come last: inside whatever clip the parent set, after the boxes they sit between,
+    // so a letter paints over its own line and under anything stacked above it.
+    paint_text(dl, b, glyphs);
     if alpha < 1.0 {
         dl.push(PaintItem::PopOpacity);
     }
@@ -173,6 +205,7 @@ fn paint_list(
     list: &[&LayoutBox],
     canvas: Option<&LayoutBox>,
     taken: bool,
+    mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
     if list.is_empty() {
         return;
@@ -182,11 +215,42 @@ fn paint_list(
         dl.push(PaintItem::PushClip(clip));
     }
     for c in list {
-        paint_box(dl, c, canvas, taken && c.hides_nothing());
+        paint_box(dl, c, canvas, taken && c.hides_nothing(), glyphs.as_deref_mut());
     }
     if clip.is_some() {
         dl.push(PaintItem::PopClip);
     }
+}
+
+/// The words of one text box, shaped into the sheet and pushed as a single run.
+///
+/// Only a leaf text box carries text — an inline or block box owns the leaves below it, and the
+/// walk reaches each of those on its own — so this is called once per word and never twice for
+/// the same letters. The run borrows the box's own colour: an `<em>` inside a paragraph paints in
+/// the colour its cascade settled on, not the paragraph's.
+fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_>>) {
+    let Some(glyphs) = glyphs else { return };
+    if !matches!(b.kind, BoxKind::Text) || b.text.is_none() {
+        return;
+    }
+    // Invisible either way: `visibility: hidden` hides the words and lets descendants bring
+    // theirs back (a box below paints again), and a transparent colour has nothing to paint with.
+    let Some(style) = b.style.as_ref() else { return };
+    if style.visibility != Visibility::Visible || style.color.a == 0 {
+        return;
+    }
+    // The line box carries the baseline the fragment was placed on. A box without one was laid
+    // out by something that does not shape text, and has no letters to ask about.
+    let Some(line) = b.lines.first() else { return };
+    let Some(words) = b.text.as_deref() else { return };
+    let mut quads: Vec<GlyphQuad> = Vec::new();
+    glyphs.run(words, &style.font, line.rect.x, line.rect.y + line.baseline, &mut quads);
+    if quads.is_empty() {
+        // Either the sheet is full or the font has no face for these characters. Both cost the
+        // letters and not the page: the list keeps its order either way.
+        return;
+    }
+    dl.push(PaintItem::Text(TextRun { color: style.color, quads, chars: words.chars().count() }));
 }
 
 /// What a box paints with its own paint, back to front: outset shadows, background,
@@ -734,3 +798,111 @@ mod tests {
 }
 
 
+
+#[cfg(test)]
+mod glyph_tests {
+    //! The other tests in this file walk a list of rectangles, which is what a list was before
+    //! anything could rasterise a glyph. These two ask the question with words in it: does a page
+    //! of text come out of the walk as runs over a sheet, and does a walk with no font to ask
+    //! still come out as the rectangles it always was.
+
+    use super::*;
+    use orb_core::geometry::{Pt, Sz};
+    use orb_css::{StyleEngine, Stylesheet};
+    use orb_layout::{layout_flow, TextMeasurer};
+
+    const RESET: &str = "html,body,div,p{margin:0;padding:0;border:0}";
+
+    /// Parse, style, lay out and list `html`, holding the measurer open long enough to shape the
+    /// words it just measured — the pair the engine's `relist` builds in one go.
+    fn listed(html: &str, css: &str) -> DisplayList {
+        let mut doc = orb_html::parse(html).doc;
+        let mut eng = StyleEngine::new();
+        eng.add_sheet(Stylesheet::parse(&format!("{RESET}{css}")));
+        eng.restyle(&mut doc);
+        let mut text = TextMeasurer::new();
+        let viewport = Sz { w: 400.0, h: 300.0 };
+        let (root, stats) = layout_flow(&doc, viewport, &mut text);
+        let tree = LayoutTree {
+            root,
+            viewport,
+            scroll_extent: stats.scroll,
+            scroll: Pt::ZERO,
+            boxes: stats.boxes,
+            line_boxes: stats.line_boxes,
+            micro: 0,
+        };
+        let mut glyphs = text.glyphs();
+        let dl = display_list_with_glyphs(&tree, Some(&mut glyphs));
+        assert_eq!(dl.glyph_count, glyphs.placed(), "the list counts what the sheet placed");
+        dl
+    }
+
+    fn runs(dl: &DisplayList) -> Vec<&TextRun> {
+        dl.items
+            .iter()
+            .filter_map(|item| match item {
+                PaintItem::Text(run) => Some(run),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_page_of_words_becomes_runs_over_a_sheet() {
+        let dl = listed("<p>Visible words</p>", "p{color:rgb(10,20,30);font-size:24px}");
+        let runs = runs(&dl);
+        assert_eq!(runs.len(), 2, "one run per word of the line: {runs:?}");
+        assert!(runs.iter().all(|r| !r.quads.is_empty() && r.chars > 0));
+        // The run paints in the colour the cascade settled on for the element, not on the sheet.
+        for run in &runs {
+            assert_eq!(run.color, Color::rgb(10, 20, 30));
+        }
+        let atlas = dl.atlas.clone().expect("quads that name a sheet need one");
+        assert!(atlas.rgba.iter().any(|byte| *byte > 0), "coverage was rasterised into it");
+        for run in &runs {
+            for q in &run.quads {
+                assert!(
+                    q.src.x >= 0.0
+                        && q.src.y >= 0.0
+                        && q.src.right() <= atlas.width as f32
+                        && q.src.bottom() <= atlas.height as f32,
+                    "every cell a quad names is inside the sheet that came with it"
+                );
+                assert!(q.dst.w > 0.0 && q.dst.h > 0.0);
+            }
+        }
+        // Words sit after the boxes they belong to, never before them: a paragraph's background
+        // is under its letters.
+        let text_at = dl
+            .items
+            .iter()
+            .position(|item| matches!(item, PaintItem::Text(_)))
+            .expect("a run was pushed");
+        assert!(dl.items[..text_at].iter().all(|item| !matches!(item, PaintItem::Text(_))));
+    }
+
+    #[test]
+    fn a_walk_without_a_font_stays_rectangles() {
+        let mut doc = orb_html::parse("<p>Invisible words</p>").doc;
+        let mut eng = StyleEngine::new();
+        eng.add_sheet(Stylesheet::parse(RESET));
+        eng.restyle(&mut doc);
+        let mut text = TextMeasurer::new();
+        let viewport = Sz { w: 400.0, h: 300.0 };
+        let (root, stats) = layout_flow(&doc, viewport, &mut text);
+        let tree = LayoutTree {
+            root,
+            viewport,
+            scroll_extent: stats.scroll,
+            scroll: Pt::ZERO,
+            boxes: stats.boxes,
+            line_boxes: stats.line_boxes,
+            micro: 0,
+        };
+        let dl = display_list(&tree);
+        assert_eq!(dl.glyph_count, 0, "nothing was shaped, so nothing is counted");
+        assert!(dl.atlas.is_none(), "a list with no atlas asks the raster for no sheet");
+        assert!(runs(&dl).is_empty(), "and no run to blit from it");
+    }
+}

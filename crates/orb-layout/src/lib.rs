@@ -5,6 +5,9 @@
 //! * `text` — `cosmic-text` font handling and text measurement. One
 //!   [`TextMeasurer`] is built per engine and reused; loading fonts is far too
 //!   expensive to do per pass.
+//! * `glyphs` — the glyph atlas: the same shaping, rasterised once per glyph, and
+//!   the quads a display list paints text from. It belongs to the measurer, which
+//!   is the one place in the engine allowed to talk to a font.
 //! * `tree` — box-tree construction: which boxes the DOM and its styles
 //!   generate, including anonymous boxes.
 //! * `flow` — the CSS formatting model: block stacking, inline line breaking,
@@ -17,10 +20,12 @@
 //! passes except the text measurer's font and width caches.
 
 mod flow;
+mod glyphs;
 mod text;
 mod tree;
 
 pub use flow::{layout_flow, FlowStats};
+pub use glyphs::Glyphs;
 pub use text::{FragMetrics, TextMeasurer};
 pub use tree::{BoxTree, FlowNode};
 

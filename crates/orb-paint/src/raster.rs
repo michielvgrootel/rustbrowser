@@ -690,9 +690,9 @@ fn bevel(style: BorderStyle, color: Color, edge: usize, t: f32) -> Option<Color>
 impl<'a> Painter<'a> {
     /// A run of already-shaped glyphs: every quad is blitted from the cell of the
     /// atlas its `src` names and tinted the run's colour, which is taken from the cell's
-    /// alpha channel — the convention an atlas producer has to keep. With no atlas there
-    /// is nothing to blit and the run paints nothing, which is why text is the one thing
-    /// a page can lay out, hit test and still not show.
+    /// alpha channel — the convention an atlas producer has to keep. [`crate::list`] fills that
+    /// atlas through [`orb_layout::Glyphs`]; a list built by [`crate::list::display_list`] has
+    /// no font to ask and no atlas to name, and its runs paint nothing.
     fn paint_text(&mut self, run: &TextRun) {
         let Some(atlas) = self.atlas else { return };
         if run.color.a == 0 {

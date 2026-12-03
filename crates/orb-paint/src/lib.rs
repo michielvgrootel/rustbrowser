@@ -20,5 +20,5 @@
 pub mod list;
 pub mod raster;
 
-pub use list::display_list;
+pub use list::{display_list, display_list_with_glyphs};
 pub use raster::{render, render_scaled, Frame};

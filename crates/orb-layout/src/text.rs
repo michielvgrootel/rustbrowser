@@ -18,6 +18,8 @@ use cosmic_text::{
 use orb_core::style::{FontSpec, FontStyle as CssFontStyle};
 use rustc_hash::FxHashMap;
 
+use crate::glyphs::{Glyphs, Sheet};
+
 /// Metrics of one shaped line.
 ///
 /// `ascent`/`descent` are measured from the baseline of the glyphs actually
@@ -46,6 +48,9 @@ pub struct TextMeasurer {
     cache: FxHashMap<CacheKey, FragMetrics>,
     hits: u64,
     misses: u64,
+    /// The glyph sheet, built the first time a word is painted rather than the first time a
+    /// page is measured: a headless layout pass has no use for coverage bits.
+    sheet: Sheet,
 }
 
 impl Default for TextMeasurer {
@@ -61,7 +66,18 @@ impl TextMeasurer {
         // `Buffer` rejects a zero line height; this instance is only a scratch
         // space and every measurement resets the metrics first.
         let buf = Buffer::new_empty(Metrics::new(16.0, 16.0));
-        Self { fonts, buf, cache: FxHashMap::default(), hits: 0, misses: 0 }
+        Self { fonts, buf, cache: FxHashMap::default(), hits: 0, misses: 0, sheet: Sheet::new() }
+    }
+
+    /// The glyph sheet, open for a session: shape words into it with [`Glyphs::run`] and hand
+    /// the result to a display list with [`Glyphs::atlas`].
+    ///
+    /// It borrows the measurer rather than being owned by the caller, because the sheet and the
+    /// font database are the same ones the width cache was filled from — a glyph measured for
+    /// layout and painted in the same frame is rasterised once, and the next frame asks for the
+    /// same cells and finds them already there.
+    pub fn glyphs(&mut self) -> Glyphs<'_> {
+        Glyphs::new(&mut self.fonts, &mut self.buf, &mut self.sheet)
     }
 
     /// Font faces the system offered us. Zero means no fonts were found, so
@@ -178,7 +194,10 @@ impl TextMeasurer {
 }
 
 /// CSS font attributes -> cosmic-text attributes.
-fn attrs(font: &FontSpec) -> Attrs<'_> {
+///
+/// Shared with [`crate::glyphs`]: measuring a word and rasterising its glyphs have to ask the
+/// font for the same thing, or the letters would not land where the advance said they would.
+pub(crate) fn attrs(font: &FontSpec) -> Attrs<'_> {
     let family = match font.families.first() {
         Some(name) => Family::Name(name.as_str()),
         None => Family::SansSerif,
