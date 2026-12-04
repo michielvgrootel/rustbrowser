@@ -507,6 +507,67 @@ fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
     assert_eq!(at(0, 3), green, "the last row of the box included");
 }
 
+/// The same solid picture in the same box, the box's corner rounded or not.
+fn squared(radius: &str) -> String {
+    format!(
+        "<title>Square fixture</title>\
+         <style>html,body{{margin:0;padding:0;background:rgb(255,255,255)}}\
+         img{{display:block;width:12px;height:12px{}}}</style>\
+         <img src=red.png>",
+        radius
+    )
+}
+
+#[test]
+fn a_rounded_picture_loses_the_corner_its_box_was_rounded_off() {
+    // Twelve pixels of solid red in a twelve-by-twelve box, once with square corners and
+    // once with a 6px radius — which on a box that size is a circle through the middle of
+    // every edge. The corner of the box is further from the middle than the radius is, so
+    // the curve passes inside it and the page shows through where the picture used to be;
+    // a pixel in from that corner is well inside the curve and keeps its red. What the
+    // picture is cut by is the corner the box was given, not anything the picture asked.
+    let (square, round) = (squared(""), squared(";border-radius:6px"));
+    let dir = workspace(&[("square.html", square.as_str()), ("round.html", round.as_str())]);
+    let mut pixels = Vec::new();
+    for _ in 0..12 * 12 {
+        pixels.extend([255u8, 0, 0, 255]);
+    }
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, 12, 12, image::ColorType::Rgba8.into())
+            .expect("encoding the pixels this test made");
+    }
+    std::fs::write(dir.join("red.png"), png).expect("a png on the disk");
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+
+    let (red, white) = ([255, 0, 0, 255], [255, 255, 255, 255]);
+    let plain = shot("square.html", "square.png");
+    let at = |x: u32, y: u32| plain.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "square corners: the picture owns the corner it stands under");
+    assert_eq!(at(11, 11), red, "and the far one too");
+
+    let round = shot("round.html", "round.png");
+    let at = |x: u32, y: u32| round.get_pixel(x, y).0;
+    assert_eq!(at(6, 6), red, "the middle of the box is under the picture");
+    assert_eq!(at(2, 2), red, "so is a corner pixel the curve runs wide of");
+    for corner in [(0, 0), (11, 0), (0, 11), (11, 11)] {
+        assert_eq!(at(corner.0, corner.1), white, "the picture is cut back from {corner:?}");
+    }
+    assert!(at(6, 0)[0] > 200, "the arc runs through the middle of an edge, not inside it");
+    assert!(
+        (100..144).contains(&inked(&round)),
+        "a rounded picture is the box's minus its four corners: {} of the plain page's {}",
+        inked(&round),
+        inked(&plain)
+    );
+}
+
 #[test]
 fn a_broken_image_costs_the_picture_and_not_the_page() {
     // The `src` names a file that is not there. The page still arrives, still paints what

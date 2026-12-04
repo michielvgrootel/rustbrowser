@@ -22,7 +22,9 @@
 //! A replaced box's picture rides along with the box's own paint, drawn into the content
 //! box over its background and under its border, sized there by the `object-fit` the box
 //! carries and pinned where its `object-position` says: a letterbox is a smaller rect and
-//! a crop a smaller `src`, so neither needs a clip to be drawn. The bits come from
+//! a crop a smaller `src`, so neither costs a clip to draw. What does is the corner the
+//! box is rounded with, and the edge a position shoves a picture past — the one place the
+//! walk pushes a `PushClip` for a box that does not `overflow`. The bits come from
 //! [`LayoutBox::image`], which layout filled in — the walk has no document to read a `src`
 //! out of and no cache to resolve one against.
 //!
@@ -326,12 +328,21 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
     // `fill`, the initial value, stretches the picture to the box, and the four fits that
     // keep the picture's ratio trade either the box's spare room or the picture's spare
     // pixels. `object-position` then says where in the box what survives of it lands.
-    // Nothing cuts the picture back to the box, neither its rounded corner nor the room
-    // a position can push it past: the walk has no clip to push for a box that does not
-    // `overflow`.
+    //
+    // A picture is the box's content, and content does not outlive the box fitted for it:
+    // the corner the box is rounded with cuts it, and so does the edge a position can
+    // shove it past. Both are the same clip, and it is only asked for when there is
+    // something to cut — see [`picture_clip`].
     if let Some(bits) = b.image.as_ref() {
         let (rect, src) = fit_picture(style.object_fit, style.object_position, b.content(), bits);
-        dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src }));
+        match picture_clip(b, style, rect) {
+            Some(clip) => {
+                dl.push(PaintItem::PushClip(clip));
+                dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src }));
+                dl.push(PaintItem::PopClip);
+            }
+            None => dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src })),
+        }
     }
     let widths = painted_widths(style);
     if widths.iter().any(|w| *w > 0.0) {
@@ -446,23 +457,74 @@ fn painted_widths(style: &ComputedStyle) -> [f32; 4] {
     widths
 }
 
-/// The radii of the corner `overflow` cuts, which sits on the padding edge: each
-/// radius shrinks by the border outside it (§CSS-BG-3 §4.4). Orb keeps circular
-/// radii only, so a corner takes the wider of its two border widths instead of
-/// becoming an ellipse.
-fn clip_radii(b: &LayoutBox) -> Corners {
-    let Some(style) = b.style.as_ref() else { return Corners::ZERO };
-    let w = painted_widths(style);
+/// How far outside its box a picture may land before the walk reaches for a clip. The
+/// rect a fit hands back is the arithmetic of scales and halves, so a picture can come to
+/// rest a hair off its box from rounding alone; that is not a picture whose box has run
+/// out of room, and a mask is not free to draw.
+const SPILL: f32 = 0.1;
+
+/// Whether a picture needs clipping to its box, and what that clip would be: the content
+/// box it was fitted into, rounded by whatever is left of the box's corners by the time
+/// they reach the picture (§CSS-IMAGES-3 §o-object-fit).
+///
+/// `None` — no clip, no mask — is the common answer, and the walk would hand nearly every
+/// picture on the page one if it did not ask: `fill` hands back exactly the box it was
+/// given, and a centred `cover` all but. What does ask is a box with a rounded corner,
+/// which cuts the picture with that corner whether the picture wanted it or not, and an
+/// `object-position` far enough past an edge to put the picture in the neighbour's room.
+fn picture_clip(b: &LayoutBox, style: &ComputedStyle, drawn: Rect) -> Option<Clip> {
+    let into = b.content();
+    let radii = picture_radii(b, style);
+    let inside = drawn.x >= into.x - SPILL
+        && drawn.y >= into.y - SPILL
+        && drawn.right() <= into.right() + SPILL
+        && drawn.bottom() <= into.bottom() + SPILL;
+    if !radii.any() && inside {
+        return None;
+    }
+    Some(Clip { rect: into, radii })
+}
+
+/// The corner a replaced box's picture is cut to: the box's own radii seen from the
+/// content edge, which is as far in as the picture is allowed to go. Everything between
+/// the two — the border and the padding, whose widths only layout has settled — eats into
+/// the curve before the picture arrives (§CSS-BG-3 §4.4). The two rects layout left
+/// behind say how far that is, which spares the walk resolving a single length of its own.
+fn picture_radii(b: &LayoutBox, style: &ComputedStyle) -> Corners {
+    let (frame, into) = (b.rect, b.content());
+    inner_radii(
+        style.radii,
+        [
+            into.y - frame.y,
+            frame.right() - into.right(),
+            frame.bottom() - into.bottom(),
+            into.x - frame.x,
+        ],
+    )
+}
+
+/// Radii as they cut something `inset` inside the box they are written on: a radius
+/// shrinks by the edges in front of it before it reaches what is being cut, and one the
+/// edges have entirely eaten goes square rather than concave (§CSS-BG-3 §4.4). `inset` is
+/// [top, right, bottom, left]. Orb keeps circular radii, so a corner takes the wider of
+/// the two edges it sits on.
+fn inner_radii(corners: Corners, inset: [f32; 4]) -> Corners {
     let edge = |radius: f32, horizontal: f32, vertical: f32| {
         (radius - horizontal.max(vertical)).max(0.0)
     };
-    let c = style.radii;
     Corners {
-        tl: edge(c.tl, w[3], w[0]),
-        tr: edge(c.tr, w[1], w[0]),
-        br: edge(c.br, w[1], w[2]),
-        bl: edge(c.bl, w[3], w[2]),
+        tl: edge(corners.tl, inset[3], inset[0]),
+        tr: edge(corners.tr, inset[1], inset[0]),
+        br: edge(corners.br, inset[1], inset[2]),
+        bl: edge(corners.bl, inset[3], inset[2]),
     }
+}
+
+/// The radii of the corner `overflow` cuts, which sits on the padding edge: each radius
+/// shrinks by the border outside it (§CSS-BG-3 §4.4).
+fn clip_radii(b: &LayoutBox) -> Corners {
+    let Some(style) = b.style.as_ref() else { return Corners::ZERO };
+    inner_radii(style.radii, painted_widths(style))
 }
 
 /// The order the children of `b` paint in, back to front: the same key hit testing
@@ -951,6 +1013,49 @@ mod tests {
             Rect::new(10.0, 10.0, 10.0, 10.0),
             "and the opposite one"
         );
+    }
+
+    #[test]
+    fn a_picture_is_cut_to_the_box_it_was_fitted_into() {
+        let images = pictures("p.png", 8, 8);
+        let page = |css: &str| {
+            display_list(&tree_with(
+                "<img src=p.png>",
+                &format!("img{{display:block;{css}}}"),
+                400.0,
+                &images,
+            ))
+        };
+        let clip_of = |dl: &DisplayList| {
+            dl.items.iter().find_map(|it| match it {
+                PaintItem::PushClip(c) => Some(*c),
+                _ => None,
+            })
+        };
+
+        // A picture that fills a square-cornered box has nothing to cut and gets nothing:
+        // a clip is a mask the raster pays for, and nearly every picture on a page would
+        // buy one for nothing.
+        assert_eq!(sketch(&page("width:10px;height:10px")), "i");
+
+        // The same box with its corner rounded off cuts the picture with that corner, at
+        // the curve left over once the border outside it has eaten into it — 10px of corner
+        // behind 4px of border is a 6px cut — and at the content edge, which is as far in as
+        // the picture is allowed to go.
+        let framed = page("width:10px;height:10px;border:4px solid #010000;border-radius:10px");
+        assert_eq!(sketch(&framed), "[i]b", "the picture inside the clip, the border over it");
+        let clip = clip_of(&framed).expect("a rounded picture pushes a clip");
+        assert_eq!(clip.rect, Rect::new(4.0, 4.0, 10.0, 10.0), "clipped to the content box");
+        assert_eq!(clip.radii, Corners { tl: 6.0, tr: 6.0, br: 6.0, bl: 6.0 });
+
+        // The same clip with nothing round about it, for the other way a picture ends up
+        // where its box is not: `right 5px` measures five in from an edge with only two
+        // pixels of room behind it, so three of picture hang out of the box's left side.
+        let shoved = page("width:10px;height:10px;object-fit:none;object-position:right 5px");
+        assert_eq!(sketch(&shoved), "[i]");
+        let clip = clip_of(&shoved).expect("a picture outside its box is clipped to it");
+        assert_eq!(clip.rect, Rect::new(0.0, 0.0, 10.0, 10.0));
+        assert_eq!(clip.radii, Corners::ZERO, "square corners, and no less a clip for them");
     }
 
     #[test]
