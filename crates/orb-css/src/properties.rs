@@ -219,9 +219,9 @@ fn set(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> bo
 
 /// Is `name` an inherited property? (`unset` and `all:` both ask.)
 ///
-/// The four `text-decoration*` names are the ones CSS does *not* inherit; they answer yes here
-/// because [`ComputedStyle::inherit_from`] carries the line and its look down together, and
-/// `unset` has to agree with what inheritance already did.
+/// The `text-decoration*` names and `text-underline-offset` are the ones CSS does *not* inherit;
+/// they answer yes here because [`ComputedStyle::inherit_from`] carries the line and its look down
+/// together, and `unset` has to agree with what inheritance already did.
 pub fn is_inherited(name: &str) -> bool {
     matches!(
         name,
@@ -238,6 +238,7 @@ pub fn is_inherited(name: &str) -> bool {
             | "text-decoration-style"
             | "text-decoration-color"
             | "text-decoration-thickness"
+            | "text-underline-offset"
             | "list-style"
             | "list-style-type"
             | "font"
@@ -379,6 +380,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "text-decoration-thickness" => {
             style.text_decoration_thickness = src.text_decoration_thickness;
         }
+        "text-underline-offset" => style.text_underline_offset = src.text_underline_offset,
         "text-transform" => style.text_transform = src.text_transform,
         "vertical-align" => style.vertical_align = src.vertical_align,
         "list-style" | "list-style-type" => style.list_marker = src.list_marker,
@@ -443,8 +445,8 @@ const KNOWN: &[&str] = &[
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
     "text-decoration-line", "text-decoration-style", "text-decoration-color",
-    "text-decoration-thickness", "text-transform", "vertical-align", "list-style-type",
-    "object-fit", "object-position",
+    "text-decoration-thickness", "text-underline-offset", "text-transform", "vertical-align",
+    "list-style-type", "object-fit", "object-position",
     "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
     "align-items", "align-self", "row-gap", "column-gap",
 ];
@@ -1954,6 +1956,13 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        "text-underline-offset" => match decoration_offset(ctx, t) {
+            Some(px) => {
+                style.text_underline_offset = px;
+                true
+            }
+            None => false,
+        },
         "list-style" | "list-style-type" => {
             // Only the marker on/off distinction is modelled.
             style.list_marker = !values::split_ws(t).iter().any(|p| *p == "none");
@@ -2145,6 +2154,10 @@ fn font_shorthand(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool 
 /// which is how `text-decoration: underline` following a `text-decoration-color: red` asks for a
 /// rule in `currentColor` again, and how `text-decoration: wavy red` with no line in it draws no
 /// rule at all: `none` is that part's initial value.
+///
+/// Four parts, and four only: what a rule stands off from its letters is not one of what this
+/// shorthand writes (§CSS-TEXT-DECOR-4 §2.6), so a `text-decoration: underline` written below a
+/// `text-underline-offset` leaves that stand-off exactly where the page put it.
 struct DecoRule {
     lines: u8,
     style: DecoStyle,
@@ -2226,20 +2239,35 @@ fn decoration_line(style: &mut ComputedStyle, t: &str) -> bool {
 /// `text-decoration-thickness`: the weight a rule is drawn at, or the one the font carries for it
 /// (§CSS-TEXT-DECOR-4 §2.4). `Some(None)` is `auto` or `from-font` — the value was understood, and
 /// what it asks for is the metric the shaping already measured, so there is nothing to store.
-///
-/// A percentage of this property is a share of the element's own font size and not of the box
-/// around it, which is why it cannot go the way of a `padding` percentage: [`ValueCtx::px`] has no
-/// such reference and declines one.
 fn decoration_thickness(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
     if matches!(t, "auto" | "from-font") {
         return Some(None);
     }
-    let px = match ctx.len(t)? {
-        Length::Percent(p) => p * ctx.font_size,
-        Length::Calc { px, percent } => px + percent * ctx.font_size,
-        other => other.resolve(&ctx.resolve_ctx())?,
-    };
-    Some(Some(px))
+    Some(Some(font_relative(ctx, t)?))
+}
+
+/// `text-underline-offset`: how far the underline stands off the position the font's own metric
+/// gave it (§CSS-TEXT-DECOR-4 §2.8). `Some(None)` is `auto`, which is understood and asks for
+/// nothing beyond that position, so there is nothing to store either.
+///
+/// Where the weight above refuses one, a negative is a value here: a rule drawn back up into the
+/// descenders of the word it belongs to is what a page tightening its underlines asks for.
+fn decoration_offset(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
+    if t == "auto" {
+        return Some(None);
+    }
+    Some(Some(font_relative(ctx, t)?))
+}
+
+/// A `<length-percentage>` whose percentage is a share of the element's own font size rather than
+/// of the box around it — the reference both a rule's weight and its stand-off take, and the one
+/// [`ValueCtx::px`] has no such reference for, which is why it declines one.
+fn font_relative(ctx: &ValueCtx, t: &str) -> Option<f32> {
+    match ctx.len(t)? {
+        Length::Percent(p) => Some(p * ctx.font_size),
+        Length::Calc { px, percent } => Some(px + percent * ctx.font_size),
+        other => other.resolve(&ctx.resolve_ctx()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3070,6 +3098,63 @@ mod tests {
         assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
         assert_eq!(s.text_decoration_style, DecoStyle::Solid);
         assert_eq!(s.text_decoration, DECO_UNDERLINE, "and the line before the bad token stands");
+    }
+
+    /// `text-underline-offset` — the one part of where a rule sits that the page gets to say, and
+    /// deliberately not one of the shorthand's parts (§CSS-TEXT-DECOR-4 §2.6, and see
+    /// [`DecoRule`]). A length, a share of the element's own font size, or `auto` to leave the rule
+    /// exactly where its own font's metric puts it.
+    #[test]
+    fn an_underline_offset_is_a_distance_the_page_writes() {
+        // A length of any kind, and a negative among them: a rule pulled back up towards the
+        // letters it was standing off from is a value, not a mistake.
+        let s = applied(&["text-underline-offset: 6px"]);
+        assert_eq!(s.text_underline_offset, Some(6.0));
+        let s = applied(&["text-underline-offset: -2px"]);
+        assert_eq!(s.text_underline_offset, Some(-2.0), "a rule drawn back into the descenders");
+        let s = applied(&["font-size: 20px", "text-underline-offset: 10%"]);
+        assert_eq!(s.text_underline_offset, Some(2.0), "ten percent of twenty pixels");
+        let s = applied(&["font-size: 20px", "text-underline-offset: 0.5em"]);
+        assert_eq!(s.text_underline_offset, Some(10.0), "an em is this element's own size");
+        let s = applied(&["font-size: 20px", "text-underline-offset: calc(1em + 2px)"]);
+        assert_eq!(s.text_underline_offset, Some(22.0), "and a calc of the two adds up");
+
+        // `auto` is the initial value: understood, and asking for the position the font already
+        // gave rather than a distance of the page's.
+        let s = applied(&["text-underline-offset: 6px", "text-underline-offset: auto"]);
+        assert_eq!(s.text_underline_offset, None, "`auto` is no distance written down");
+
+        // Not one of the shorthand's four: `text-decoration` writes neither this nor its reset, so
+        // a page can set a stand-off once and rule with the shorthand after it.
+        let s = applied(&["text-underline-offset: 4px", "text-decoration: underline red 2px"]);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE, "the shorthand wrote what it covers");
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
+        assert_eq!(s.text_decoration_thickness, Some(2.0));
+        assert_eq!(s.text_underline_offset, Some(4.0), "and left the stand-off where it was");
+
+        // The distance belongs to the box that drew the rule and travels with it, the way the
+        // colour, the weight and the shape do.
+        let parent = applied(&["text-decoration: underline", "text-underline-offset: 8px"]);
+        let s = applied_from(&parent, &[]);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE);
+        assert_eq!(s.text_underline_offset, Some(8.0), "the rule runs on over its descendants");
+        let s = applied_from(&parent, &["text-underline-offset: auto"]);
+        assert_eq!(s.text_underline_offset, None, "until one of them says otherwise");
+        let s = applied_from(&parent, &["text-underline-offset: unset"]);
+        assert_eq!(s.text_underline_offset, Some(8.0), "and `unset` agrees with what it inherited");
+
+        // Refused, with the whole declaration after them: a keyword that is not `auto`, a number
+        // with no unit on it, and a keyword belonging to a sibling property.
+        assert!(!verdict("text-underline-offset: below"));
+        assert!(!verdict("text-underline-offset: 6"));
+        assert!(!verdict("text-underline-offset: from-font"));
+
+        // And a bad value leaves the distance that was there before it exactly as it was.
+        let mut s = applied(&["text-underline-offset: 5px"]);
+        let bad = parse_declarations("text-underline-offset: thick");
+        assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
+        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
+        assert_eq!(s.text_underline_offset, Some(5.0), "a refused value writes nothing");
     }
 
     #[test]

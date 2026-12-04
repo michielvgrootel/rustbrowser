@@ -36,8 +36,9 @@
 //! filled as the walk reaches each word and handed back as [`DisplayList::atlas`]. The plain
 //! [`display_list`] is the same walk with the fonts left at home, which is what a list of
 //! rectangles ought to cost. Underlines, strikeouts and overlines ride along with the run for the
-//! same reason: the offset and weight of a rule come out of the font alongside the glyphs, so a
-//! walk without a font emits boxes and nothing else.
+//! same reason: where a rule sits and how heavy it is come out of the font alongside the glyphs —
+//! the page's `text-underline-offset` being folded into that position by the same call — so a walk
+//! without a font emits boxes and nothing else.
 //!
 //! The list is not the end of the line: [`crate::raster`] walks it in order and blends
 //! it into a frame, and that is what makes the ordering above checkable — the `render`
@@ -46,13 +47,14 @@
 //!
 //! # What does not, and why
 //!
-//! * **How far a decoration stands off its letters.** Its colour, its weight and its shape are the
-//!   page's business and all three are read: `text-decoration-color`, `-thickness` and `-style`
-//!   reach [`ComputedStyle`], and a rule the page set no weight for is drawn at the one its own
-//!   font carries. What cannot be said is where the rule starts from: `text-underline-offset` and
-//!   `text-decoration-skip-ink` never reach the style, so every rule sits exactly where the font's
-//!   underline or strikethrough metric puts it, and `from-font` is the only weight that asks the
-//!   font at all.
+//! * **Which part of a decoration is skipped.** Its colour, its weight, its shape and the distance
+//!   it keeps from its letters are the page's business, and all four are read:
+//!   `text-decoration-color`, `-thickness`, `-style` and `text-underline-offset` all reach
+//!   [`ComputedStyle`], a rule the page set no weight for is drawn at the one its own font carries,
+//!   and a rule the page set no distance for sits where its own font's metric puts it. What cannot
+//!   be said is where a rule breaks: `text-decoration-skip-ink` never reaches the style, so a rule
+//!   runs the whole width of the word it belongs to whether the letters above it leave the ink room
+//!   or not, and `from-font` is the only weight that asks the font at all.
 //! * **Where a background picture goes, how big a copy of it is, and what each axis does with
 //!   those copies** are the page's business, and all three are answered: the walk settles
 //!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
@@ -349,6 +351,8 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
         words,
         &style.font,
         style.text_decoration,
+        // `auto` is no distance at all: the rule stays where the font's own metric put it.
+        style.text_underline_offset.unwrap_or(0.0),
         line.rect.x,
         line.rect.y + line.baseline,
         &mut quads,
@@ -361,8 +365,9 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     }
     dl.push(PaintItem::Text(TextRun { color: style.color, quads, chars: words.chars().count() }));
     // A decoration paints with, and over, the text it belongs to (§CSS-TEXT-DECOR-4 §3.1). Where
-    // it sits, and how thick its font would have it, came out of the shaping above; what it looks
-    // like came from the page — except in the two places the page may ask for what the font has:
+    // it sits — the font's own position, the page's `text-underline-offset` already added to it —
+    // and how thick its font would have it came out of the shaping above; what it looks like came
+    // from the page, except in the two places the page may ask for what the font has:
     // `currentColor`, which is the text's own colour, and `auto`, which is the weight this same
     // shaping just measured.
     let color = style.text_decoration_color.unwrap_or(style.color);
@@ -2153,5 +2158,73 @@ mod glyph_tests {
             "the span's letters still paint in the span's own colour: {inks:?}"
         );
         assert!(inks.contains(&Color::rgb(10, 20, 30)), "and the paragraph's in the paragraph's");
+    }
+
+    /// Where a rule sits is as much the page's to say as what it looks like:
+    /// `text-underline-offset` moves an underline by the distance written, and leaves the two rules
+    /// that property does not reach — a strikeout and an overline — on the metrics they have. A
+    /// moved rule is otherwise the rule it was: the same word, the same weight, the same look.
+    #[test]
+    fn an_underline_stands_off_the_distance_the_page_asked_for() {
+        let ruled = |css: &str| rules(&listed("<p>Ruled</p>", css));
+        let plain = ruled("p{margin:0;font-size:24px;text-decoration:underline}");
+        let moved = ruled(
+            "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:12px}",
+        );
+        assert_eq!(plain.len(), 1, "one rule for the one word: {plain:?}");
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        let (x, y, w, thickness, color, shape) = plain[0];
+        let (new_x, new_y, new_w, new_thickness, new_color, new_shape) = moved[0];
+        assert!((new_y - (y + 12.0)).abs() < 0.01, "a dozen pixels further down: {y} to {new_y}");
+        assert_eq!((new_x, new_w), (x, w), "over the same word it ruled before");
+        assert_eq!(new_thickness, thickness, "of the same weight,");
+        assert_eq!((new_color, new_shape), (color, shape), "and the same rule otherwise");
+
+        // An em is this element's own font size, and `auto` spelled out is the same distance as
+        // `auto` left out: no distance of the page's, and the font's own position.
+        let em = ruled(
+            "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:0.5em}",
+        );
+        assert!((em[0].1 - (y + 12.0)).abs() < 0.01, "half of twenty-four pixels: {:?}", em[0]);
+        let spelled = ruled(
+            "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:auto}",
+        );
+        assert_eq!(spelled, plain, "`auto` is where the font puts the rule anyway");
+
+        // A strikeout and an overline, written on the same page with the same distance on it, are
+        // placed exactly where they would have been without it.
+        let struck = rules(&listed("<p><s>Ruled</s></p>", "p{margin:0;font-size:24px}"));
+        let struck_off = rules(&listed(
+            "<p><s>Ruled</s></p>",
+            "p{margin:0;font-size:24px;text-underline-offset:12px}",
+        ));
+        assert_eq!(struck.len(), 1, "the UA sheet strikes `<s>` through: {struck:?}");
+        assert_eq!(struck, struck_off, "and a strikeout keeps its own metric");
+        let crowned = ruled("p{margin:0;font-size:24px;text-decoration:overline}");
+        let crowned_off =
+            ruled("p{margin:0;font-size:24px;text-decoration:overline;text-underline-offset:12px}");
+        assert_eq!(crowned.len(), 1, "{crowned:?}");
+        assert_eq!(crowned, crowned_off, "and so does an overline");
+
+        // And the distance travels with the rule rather than staying with the box that wrote it: a
+        // `<span>` with a colour of its own takes the paragraph's stand-off the way it takes the
+        // paragraph's red.
+        let words = rules(&listed(
+            "<p>plain <span class=c>inked</span></p>",
+            "p{margin:0;font-size:24px;text-decoration:underline}.c{color:rgb(0,0,120)}",
+        ));
+        let raised = rules(&listed(
+            "<p>plain <span class=c>inked</span></p>",
+            "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:10px}\
+             .c{color:rgb(0,0,120)}",
+        ));
+        assert_eq!(words.len(), 2, "one rule per word of the decorated paragraph: {words:?}");
+        assert_eq!(raised.len(), 2, "{raised:?}");
+        for (off, still) in raised.iter().zip(words.iter()) {
+            assert!(
+                (off.1 - still.1 - 10.0).abs() < 0.01,
+                "both words stand off the paragraph's distance: {off:?} against {still:?}"
+            );
+        }
     }
 }

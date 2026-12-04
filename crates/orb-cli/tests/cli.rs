@@ -299,9 +299,10 @@ fn every_line_of_a_page_is_drawn_and_a_decoration_follows_each_fragment() {
     assert!(inked(&drawn) > inked(&undecorated), "the rules put down ink the plain page has not got");
 }
 
-/// The same four words, ruled four ways and once not at all. A rule takes no room in the page, so
-/// nothing about the words moves between these pictures: the only difference in them is the ink of
-/// the rules themselves, which is what makes the counts below mean something.
+/// The same four words, ruled four ways and once not at all, and once more at a distance of the
+/// page's own. A rule takes no room in the page, so nothing about the words moves between these
+/// pictures: the only difference in them is the ink of the rules themselves, which is what makes the
+/// counts below mean something.
 fn ruled(cls: &str) -> String {
     "<title>Ruled fixture</title>\
      <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
@@ -310,6 +311,7 @@ fn ruled(cls: &str) -> String {
      .solid{text-decoration:underline 3px solid}\
      .dashed{text-decoration:underline 3px dashed}\
      .double{text-decoration:underline 3px double}\
+     .raised{text-decoration:underline 3px solid;text-underline-offset:14px}\
      .tinted{text-decoration:underline 3px solid rgb(0,0,255)}</style>\
      <p class=%s>ruled words</p>"
         .replace("%s", cls)
@@ -317,8 +319,8 @@ fn ruled(cls: &str) -> String {
 
 /// A decoration's colour, weight and shape, read off a picture of a page. The four rules are the
 /// same three pixels thick under the same word, so what separates these pictures is only how that
-/// ink is laid down and in what colour — and, since a rule is drawn where the font's own underline
-/// metric puts it, none of these numbers knows where that is.
+/// ink is laid down and in what colour — and, since none of these classes writes a
+/// `text-underline-offset`, none of these numbers knows where the rule's own font puts it.
 #[test]
 fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
     let (plain, solid, dashed, double, tinted) =
@@ -384,6 +386,34 @@ fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
     assert!(blues(&tinted) > solid_ink / 2, "the rule painted in the colour it was given");
     let difference = inked(&tinted).abs_diff(inked(&solid));
     assert!(difference <= 2, "the same rule in another colour covers the same pixels: {difference}");
+}
+
+/// The distance a rule keeps from its letters is the page's to write, and a picture shows it: the
+/// same rule, at the same weight and over the same word, landed fourteen rows lower down. Nothing
+/// else in the page moved, because a rule has never taken room in it — which is what makes the
+/// counts below, all but identical, the proof rather than the rows alone.
+#[test]
+fn an_underline_stands_the_distance_off_its_letters_the_page_asked_for() {
+    let (solid, raised_page) = (ruled("solid"), ruled("raised"));
+    let dir = workspace(&[("solid.html", solid.as_str()), ("raised.html", raised_page.as_str())]);
+    let picture = |name: &str| -> image::RgbaImage {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", "off.png"]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join("off.png")).expect("a PNG").to_rgba8()
+    };
+    let (solid, raised) = (picture("solid.html"), picture("raised.html"));
+    let (plain, moved) = (rules(&solid, 40), rules(&raised, 40));
+    assert_eq!(plain.len(), 1, "one rule under the word: {plain:?}");
+    assert_eq!(moved.len(), 1, "one rule under the same word, lower down: {moved:?}");
+    // The fixture asks for fourteen pixels of stand-off. Where a rule lands is settled at the
+    // device's own precision, so the two rows are that far apart give or take a pixel of rounding
+    // — and with nothing written, which is what every other class here did, they would have been
+    // the same row.
+    let dropped = plain[0].0.abs_diff(moved[0].0);
+    assert!((13..=15).contains(&dropped), "fourteen rows down, not {dropped}: {plain:?} vs {moved:?}");
+    assert_eq!(plain[0].1, moved[0].1, "as wide a rule as it was, in the same place across");
+    assert!(inked(&solid).abs_diff(inked(&raised)) <= 4, "the same ink, on another row");
+    assert_eq!(text_bands(&solid), text_bands(&raised), "and the words did not move for it");
 }
 
 #[test]

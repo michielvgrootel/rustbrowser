@@ -836,6 +836,14 @@ pub struct ComputedStyle {
     /// the font carries for that rule, which is the one `orb_layout::Glyphs` measured alongside
     /// the letters (§CSS-TEXT-DECOR-4 §2.4).
     pub text_decoration_thickness: Option<f32>,
+    /// `text-underline-offset` folded to px: how much further from the letters the underline sits
+    /// than the font's own metric put it, positive being downwards, since that is the direction a
+    /// rule travels away from the word it belongs to (§CSS-TEXT-DECOR-4 §2.8). `None` is `auto`,
+    /// which asks for the position the shaping measured and nothing beyond it.
+    ///
+    /// An underline is all this moves. An overline and a strikeout keep the position their metrics
+    /// give them, which is what browsers do with this property and what the spec leaves it to.
+    pub text_underline_offset: Option<f32>,
     pub text_transform: TextTransform,
     pub vertical_align: VerticalAlign,
     /// `list-style-type: none` turns this off.
@@ -917,6 +925,7 @@ impl Default for ComputedStyle {
             text_decoration_style: DecoStyle::Solid,
             text_decoration_color: None,
             text_decoration_thickness: None,
+            text_underline_offset: None,
             text_transform: TextTransform::None,
             vertical_align: VerticalAlign::Baseline,
             list_marker: true,
@@ -1009,14 +1018,15 @@ impl ComputedStyle {
         // text-decoration does not inherit per spec but *propagates* visually
         // through inline descendants; inheriting matches what users see.
         self.text_decoration = parent.text_decoration;
-        // The look of the rule travels with the rule for the same reason. None of these three is
-        // an inherited property either, but the line a block asks for runs on over its
-        // descendants' words, and the colour, weight and shape it runs on in are the block's —
-        // which is why `<p style="text-decoration: underline red">` underlines a coloured `<span>`
-        // in red rather than in the span's own.
+        // The look of the rule travels with the rule for the same reason. None of these four is an
+        // inherited property either, but the line a block asks for runs on over its descendants'
+        // words, and the colour, weight, shape and stand-off it runs on in are the block's — which
+        // is why `<p style="text-decoration: underline red">` underlines a coloured `<span>` in red
+        // rather than in the span's own.
         self.text_decoration_style = parent.text_decoration_style;
         self.text_decoration_color = parent.text_decoration_color;
         self.text_decoration_thickness = parent.text_decoration_thickness;
+        self.text_underline_offset = parent.text_underline_offset;
         self.font.families = parent.font.families.clone();
         self.font.size = parent.font.size;
         self.font.weight = parent.font.weight;
