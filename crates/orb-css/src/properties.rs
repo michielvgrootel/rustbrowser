@@ -18,12 +18,13 @@ use orb_core::style::{
     Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, ResolveCtx,
     Sides, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
 };
+use std::sync::Arc;
 
 use crate::parser::Declaration;
 use crate::values::{self, LengthRef};
 
 /// What an element's own state contributes to the values it is given.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ValueCtx {
     /// The font size `em` multiplies against. The cascade sets this to the
     /// parent's size before the element's declarations run and refreshes it
@@ -40,6 +41,13 @@ pub struct ValueCtx {
     pub current_color: Color,
     pub viewport_w: f32,
     pub viewport_h: f32,
+    /// The address of the sheet the declaration being applied was written in, and `None`
+    /// for a declaration this engine cannot place — the UA sheet, or a sheet parsed from
+    /// a string with no address of its own. A `url()` is relative to exactly this
+    /// (§CSS-DISPLAY-3 §url-syntax), so a value cannot be finalised without it; it
+    /// travels as an `Arc<str>` because the cascade hands one out per declaration, and a
+    /// `String` per declaration is a lot of allocating to say one URL.
+    pub sheet_url: Option<Arc<str>>,
 }
 
 impl Default for ValueCtx {
@@ -52,6 +60,7 @@ impl Default for ValueCtx {
             current_color: Color::BLACK,
             viewport_w: 0.0,
             viewport_h: 0.0,
+            sheet_url: None,
         }
     }
 }
@@ -1223,8 +1232,8 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
         let low = tok.to_ascii_lowercase();
         if low == "none" {
             style.background_image = None;
-        } else if let Some(url) = values::parse_url(&tok) {
-            style.background_image = Some(BgImage::Url(url));
+        } else if let Some(img) = bg_url(&tok, ctx) {
+            style.background_image = Some(img);
         } else if low.starts_with("linear-gradient(") {
             match parse_gradient(&tok, ctx) {
                 Some(img) => style.background_image = Some(img),
@@ -1258,8 +1267,17 @@ fn parse_bg_image(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
     if first.to_ascii_lowercase().contains("gradient(") {
         parse_gradient(&first, ctx)
     } else {
-        values::parse_url(&first).map(BgImage::Url)
+        bg_url(&first, ctx)
     }
+}
+
+/// `url(a.png)` as a [`BgImage`], with the sheet it was written in kept alongside it.
+///
+/// The address is not joined here: that needs a URL parser, which is `orb-net`'s and
+/// not this crate's. What is kept is enough to join it later without guessing —
+/// [`BgImage::key`] is the pair whoever paints looks a fetched picture up by.
+fn bg_url(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
+    Some(BgImage::Url { src: values::parse_url(raw)?, base: ctx.sheet_url.clone() })
 }
 
 /// `linear-gradient(45deg, red, #fff 50%)` — the angle is the CSS one (0 points
@@ -2298,7 +2316,11 @@ mod tests {
     fn background_shadow_and_transform() {
         let s = applied(&["background: #fff url(a.png) no-repeat center / cover"]);
         assert_eq!(s.background_color, Color::rgb(255, 255, 255));
-        assert_eq!(s.background_image, Some(BgImage::Url("a.png".into())));
+        assert_eq!(
+            s.background_image,
+            Some(BgImage::Url { src: "a.png".into(), base: None }),
+            "no sheet to be relative to, so nothing is kept alongside it"
+        );
         assert!(!s.background_repeat, "`no-repeat` was read out of the shorthand");
 
         let s = applied(&["background: linear-gradient(90deg, red, blue 25%, green)"]);

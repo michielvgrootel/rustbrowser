@@ -122,6 +122,10 @@ pub struct RuleRec {
     pub specificity: u64,
     /// Position in the flattened sheet list — the cascade's last tie-breaker.
     pub order: u32,
+    /// Where the rule was written, which is what a `url()` inside it is relative to
+    /// (§CSS-DISPLAY-3 §url-syntax). `None` for the UA sheet and for a sheet parsed
+    /// without an address, and shared between the rules of one sheet.
+    pub base_url: Option<Arc<str>>,
 }
 
 
@@ -139,6 +143,10 @@ struct Match<'a> {
     order: u32,
     origin: Origin,
     decl: &'a Declaration,
+    /// The address of the sheet `decl` was written in, so a `url()` inside it can be
+    /// joined to something real. An `Arc` rather than a borrow because the value context
+    /// holds one too and is handed to `apply` by reference; one refcount a declaration.
+    base_url: Option<Arc<str>>,
 }
 
 impl Match<'_> {
@@ -191,23 +199,31 @@ pub fn computed(doc: &Document, node: NodeId) -> Option<&ComputedStyle> {
 /// do not apply — which is why the media test runs per restyle and not per
 /// element.
 fn flatten_sheet(sheet: &Stylesheet, media: &MediaCtx, out: &mut Vec<RuleRec>) {
-    flatten_rules(&sheet.rules, sheet.origin, media, out);
+    // One `Arc` for the whole sheet: every rule in it was written at the same address.
+    let base = sheet.base_url.as_deref().map(Arc::from);
+    flatten_rules(&sheet.rules, sheet.origin, base, media, out);
 }
 
-fn flatten_rules(rules: &[CssRule], origin: Origin, media: &MediaCtx, out: &mut Vec<RuleRec>) {
+fn flatten_rules(
+    rules: &[CssRule],
+    origin: Origin,
+    base: Option<Arc<str>>,
+    media: &MediaCtx,
+    out: &mut Vec<RuleRec>,
+) {
     for rule in rules {
         match rule {
-            CssRule::Style(s) => push_rule(s, origin, out),
+            CssRule::Style(s) => push_rule(s, origin, base.clone(), out),
             CssRule::At(AtRule::Media { query, rules }) => {
                 if media_matches(query, media) {
-                    flatten_rules(rules, origin, media, out);
+                    flatten_rules(rules, origin, base.clone(), media, out);
                 }
             }
             CssRule::At(AtRule::Supports { condition, rules }) => {
                 let ok =
                     supports(condition, &|n: &str, v: &str| properties::supports_declaration(n, v));
                 if ok {
-                    flatten_rules(rules, origin, media, out);
+                    flatten_rules(rules, origin, base.clone(), media, out);
                 }
             }
             // `@keyframes`, `@font-face` and friends do not style elements.
@@ -216,7 +232,7 @@ fn flatten_rules(rules: &[CssRule], origin: Origin, media: &MediaCtx, out: &mut 
     }
 }
 
-fn push_rule(rule: &StyleRule, origin: Origin, out: &mut Vec<RuleRec>) {
+fn push_rule(rule: &StyleRule, origin: Origin, base: Option<Arc<str>>, out: &mut Vec<RuleRec>) {
     if rule.declarations.is_empty() {
         return;
     }
@@ -234,6 +250,7 @@ fn push_rule(rule: &StyleRule, origin: Origin, out: &mut Vec<RuleRec>) {
             origin,
             specificity: sel.specificity.key(),
             order,
+            base_url: base.clone(),
         });
     }
 }
@@ -493,6 +510,9 @@ impl StyleEngine {
             current_color: parent.color,
             viewport_w: self.media.width,
             viewport_h: self.media.height,
+            // Which sheet a declaration came out of is a fact about the declaration, not
+            // the element, so it is filled in as each one is applied.
+            sheet_url: None,
         }
     }
 
@@ -529,6 +549,9 @@ impl StyleEngine {
             }
             stats.matched_rules += 1;
             let rank = rec.origin as u8;
+            // One refcount for the rule's declarations rather than one per declaration:
+            // they were all written at the same address.
+            let base = rec.base_url.clone();
             for d in rec.declarations.iter() {
                 matched.push(Match {
                     group: d.important as u8,
@@ -540,6 +563,7 @@ impl StyleEngine {
                     order: rec.order,
                     origin: rec.origin,
                     decl: d,
+                    base_url: base.clone(),
                 });
             }
         }
@@ -554,6 +578,9 @@ impl StyleEngine {
                 order: i as u32,
                 origin: Origin::Author,
                 decl: d,
+                // `style="…"` is written in the document, so a `url()` inside it has no
+                // sheet to be relative to and the caller's document base is the answer.
+                base_url: None,
             });
         }
         // Stable, so two declarations of one property inside one rule keep the
@@ -624,6 +651,7 @@ impl StyleEngine {
                 sub.important = d.important;
                 &sub
             };
+            ctx.sheet_url = m.base_url.clone();
             apply(&mut style, parent, decl, &mut ctx);
         }
         (style, own)
@@ -664,6 +692,7 @@ fn origin_style(
             sub.important = d.important;
             &sub
         };
+        ctx.sheet_url = m.base_url.clone();
         apply(&mut style, parent, decl, &mut ctx);
     }
     style
@@ -1049,6 +1078,46 @@ mod tests {
             ComputedStyle::default().color,
             "a cycle has no value to splice, so it is refused instead of followed"
         );
+    }
+
+    #[test]
+    fn a_relative_url_remembers_the_sheet_it_was_written_in() {
+        // Two sheets in two directories saying the same words. Which file `bg.png` is
+        // cannot be settled from the value alone, so the pair travels with it and whoever
+        // fetches is the one that joins them.
+        let mut doc =
+            orb_html::parse(r#"<p id=a style="background-image: url(b.png)"></p><p id=b></p>"#)
+                .doc;
+        let mut eng = StyleEngine::new();
+        eng.add_sheet(Stylesheet::with_origin(
+            "#b { background-image: url(bg.png) }",
+            Origin::Author,
+            Some("https://example.com/css/site.css"),
+        ));
+        eng.add_sheet(Stylesheet::with_origin(
+            "#b { background-image: url(../img/other.png) }",
+            Origin::Author,
+            Some("https://example.com/themes/dark.css"),
+        ));
+        eng.restyle(&mut doc);
+
+        let won = computed(&doc, by_id(&doc, "b")).unwrap().background_image.clone();
+        assert_eq!(
+            won.as_ref().and_then(|i| i.url()),
+            Some(("../img/other.png", Some("https://example.com/themes/dark.css"))),
+            "the sheet that won the cascade is the sheet the address is relative to"
+        );
+        assert_eq!(
+            won.as_ref().and_then(|i| i.key()).as_deref(),
+            Some("https://example.com/themes/dark.css\0../img/other.png"),
+            "and the pair keeps its halves apart, so the other sheet's `bg.png` cannot \
+             be mistaken for this one's"
+        );
+
+        // `style="…"` is written in the document and has no sheet to be relative to; the
+        // document base is the answer, and it is the caller's to know.
+        let inline = computed(&doc, by_id(&doc, "a")).unwrap().background_image.clone();
+        assert_eq!(inline.as_ref().and_then(|i| i.url()), Some(("b.png", None)));
     }
 
     #[test]

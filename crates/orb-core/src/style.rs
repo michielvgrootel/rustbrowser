@@ -540,9 +540,43 @@ pub struct ObjectPosition {
 /// What `background-image` can hold in this engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
-    Url(String),
+    /// A picture named by address. Two strings rather than one, because `url(bg.png)`
+    /// says which file is meant only to whoever knows where the declaration was written
+    /// (§CSS-DISPLAY-3 §url-syntax: a relative URL resolves against the stylesheet that
+    /// carries it, or against the document when the declaration is the page's own), and
+    /// this crate has no URL parser and no business having one. Whoever fetches joins the
+    /// pair; [`BgImage::key`] is how whoever paints finds the fetched picture again.
+    Url { src: String, base: Option<std::sync::Arc<str>> },
     /// `linear-gradient(angle_deg, stop0, stop1, …)`; stops carry 0..1 offsets.
     LinearGradient { angle: f32, stops: Vec<(f32, Color)> },
+}
+
+impl BgImage {
+    /// The address and the sheet it was written in, for a `url()` and nothing for a
+    /// gradient.
+    pub fn url(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            BgImage::Url { src, base } => Some((src, base.as_deref())),
+            BgImage::LinearGradient { .. } => None,
+        }
+    }
+
+    /// The key a fetched picture is filed under for this declaration: the sheet's URL and
+    /// what the sheet wrote, with a separator between them that no address can hold —
+    /// a URL parser refuses control characters, so the two halves cannot be confused for
+    /// one another and one sheet's `bg.png` cannot borrow another sheet's picture.
+    ///
+    /// `None` for a gradient, which needs no picture fetched and so no key.
+    pub fn key(&self) -> Option<String> {
+        let (src, base) = self.url()?;
+        let mut key = String::with_capacity(src.len() + base.map_or(0, str::len) + 1);
+        if let Some(base) = base {
+            key.push_str(base);
+        }
+        key.push('\0');
+        key.push_str(src);
+        Some(key)
+    }
 }
 
 /// One `box-shadow` entry.
@@ -939,6 +973,28 @@ mod tests {
             viewport_w: 1280.0,
             viewport_h: 800.0,
         }
+    }
+
+    #[test]
+    fn a_url_background_carries_the_sheet_it_was_written_in() {
+        let in_sheet = BgImage::Url {
+            src: "../img/bg.png".into(),
+            base: Some("https://example.com/css/site.css".into()),
+        };
+        assert_eq!(
+            in_sheet.key().as_deref(),
+            Some("https://example.com/css/site.css\0../img/bg.png"),
+            "the address and where it was written, in one key"
+        );
+        // A declaration with no sheet — the UA sheet, or `style="…"` — is not the same
+        // request as a sheet's `bg.png`, and the key says so even where the names match.
+        let no_sheet = BgImage::Url { src: "bg.png".into(), base: None };
+        assert_eq!(no_sheet.key().as_deref(), Some("\0bg.png"));
+        assert_ne!(no_sheet.key(), in_sheet.key());
+        assert_eq!(no_sheet.url(), Some(("bg.png", None)));
+        let gradient = BgImage::LinearGradient { angle: 0.0, stops: vec![] };
+        assert_eq!(gradient.key(), None, "a gradient has nothing to fetch");
+        assert_eq!(gradient.url(), None);
     }
 
     #[test]

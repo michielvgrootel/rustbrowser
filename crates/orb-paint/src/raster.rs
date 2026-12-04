@@ -38,7 +38,9 @@
 
 use orb_core::color::Color;
 use orb_core::geometry::{Pt, Rect};
-use orb_core::paint::{Atlas, Clip, DisplayList, GlyphQuad, ImageInstance, PaintItem, TextRun};
+use orb_core::paint::{
+    Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
+};
 use orb_core::style::{BorderStyle, BoxShadow, Corners};
 
 /// Samples per axis inside one device pixel.
@@ -165,6 +167,9 @@ impl<'a> Painter<'a> {
             PaintItem::Line { from, to, width, color } => self.paint_line(*from, *to, *width, *color),
             PaintItem::Text(run) => self.paint_text(run),
             PaintItem::Image(img) => self.paint_image(img),
+            PaintItem::Tile { area, bits, origin, repeat } => {
+                self.paint_tiled(*area, bits, *origin, *repeat)
+            }
             PaintItem::PushClip(_)
             | PaintItem::PopClip
             | PaintItem::PushOpacity(_)
@@ -721,15 +726,45 @@ impl<'a> Painter<'a> {
     fn paint_image(&mut self, img: &ImageInstance) {
         let bits = &img.bits;
         let (rect, src) = (img.rect, img.src);
-        self.blit(bits.width, bits.height, &bits.rgba, src, rect, |p| {
-            let a = p[3] as f32 / 255.0;
-            [
-                p[0] as f32 / 255.0 * a,
-                p[1] as f32 / 255.0 * a,
-                p[2] as f32 / 255.0 * a,
-                a,
-            ]
-        });
+        self.blit(bits.width, bits.height, &bits.rgba, src, rect, image_ink);
+    }
+
+    /// A background picture copied over its box as often as the box will hold — the
+    /// tiling of §CSS-BG-3 §3.10, whose one piece of arithmetic that matters is on the
+    /// cut. A copy the area has no room for loses the part of the *picture* that falls
+    /// outside it, exactly as an `<img>` cropped by `object-fit: cover` does; squeezing the
+    /// whole picture into the strip that is left is the difference between a wallpaper and
+    /// a smear. `repeat: false` is the same walk after its first copy.
+    ///
+    /// A copy is the picture's own size in CSS pixels whatever the frame's scale, which is
+    /// what makes a 16-pixel tile cover sixteen CSS pixels at 2× rather than eight.
+    fn paint_tiled(&mut self, area: Rect, bits: &ImageBits, origin: Pt, repeat: bool) {
+        let (tw, th) = (bits.width as f32, bits.height as f32);
+        let area = area.norm();
+        if tw <= 0.0 || th <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let mut y = origin.y;
+        while y < area.bottom() {
+            let mut x = origin.x;
+            while x < area.right() {
+                let copy = Rect::new(x, y, tw, th);
+                if let Some(part) = copy.intersect(&area) {
+                    // `src` is in texels and a texel is one CSS pixel of this picture wide,
+                    // so the part the area cut away is measured the same way on both sides.
+                    let src = Rect::new(part.x - copy.x, part.y - copy.y, part.w, part.h);
+                    self.blit(bits.width, bits.height, &bits.rgba, src, part, image_ink);
+                }
+                if !repeat {
+                    break;
+                }
+                x += tw;
+            }
+            if !repeat {
+                break;
+            }
+            y += th;
+        }
     }
 
     /// Blit `src` of a `width × height` RGBA8 sheet into `dst`, a CSS-space box. The
@@ -779,6 +814,15 @@ impl<'a> Painter<'a> {
             }
         }
     }
+}
+
+/// What one texel of a decoded picture contributes to the frame: the picture's own colour,
+/// premultiplied by the picture's own alpha, because that is the only space in which the
+/// blending here works. A glyph asks the same question of its coverage — see
+/// [`Painter::paint_text`].
+fn image_ink(p: [u8; 4]) -> [f32; 4] {
+    let a = p[3] as f32 / 255.0;
+    [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a, a]
 }
 
 /// A premultiplied-float RGBA buffer — the form [`Color::to_premul_f32`] hands over,
@@ -1175,6 +1219,64 @@ mod tests {
             (0..16).all(|i| f.rgba[i * 4..i * 4 + 4] == [255, 0, 0, 255][..]),
             "the kept texel fills the box"
         );
+    }
+
+    /// A 2×2 sheet: red top-left, green top-right, blue bottom-left, white bottom-right —
+    /// four colours a test can tell a copy from another copy's same corner by.
+    fn four_cell() -> Arc<ImageBits> {
+        Arc::new(ImageBits {
+            width: 2,
+            height: 2,
+            rgba: Arc::new(vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 255, 255, 255, 255,
+            ]),
+            src: "tile.png".to_string(),
+        })
+    }
+
+    fn tile(area: Rect, origin: Pt, repeat: bool) -> PaintItem {
+        PaintItem::Tile { area, bits: four_cell(), origin, repeat }
+    }
+
+    /// A background picture repeats at its own size: two CSS pixels here, so a six-by-four
+    /// area is three copies across and two down, and every copy shows the same four cells in
+    /// the same order (§CSS-BG-3 §3.10).
+    #[test]
+    fn a_tiled_background_repeats_at_its_own_size() {
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 4.0), Pt::ZERO, true)]);
+        let f = render(&dl, 6, 4);
+        for x in (0..6).step_by(2) {
+            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "every copy starts red at x {x}");
+            assert_eq!(f.pixel(x + 1, 0), [0, 255, 0, 255]);
+            assert_eq!(f.pixel(x, 3), [0, 0, 255, 255], "the second row down is a copy too");
+            assert_eq!(f.pixel(x + 1, 3), WHITE);
+        }
+    }
+
+    /// The copy the area has no room for loses the part of the picture that falls past the
+    /// edge — it is cut, not squeezed. Squeezing would put the sheet's right-hand cells in
+    /// the last column; cutting leaves the left-hand ones there, which is what a wallpaper
+    /// running off the edge of a box looks like.
+    #[test]
+    fn a_copy_that_does_not_fit_is_cut_rather_than_squeezed() {
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 3.0, 3.0), Pt::ZERO, true)]);
+        let f = render(&dl, 3, 3);
+        assert_eq!(f.pixel(2, 0), [255, 0, 0, 255], "the cut copy still leads with its own corner");
+        assert_eq!(f.pixel(2, 1), [0, 0, 255, 255], "and not its neighbour's colour");
+        assert_eq!(f.pixel(2, 2), [255, 0, 0, 255], "the copy cut on both edges starts over");
+    }
+
+    /// `no-repeat` is the same walk after one copy, starting where the box's padding begins
+    /// rather than where its border does — which is why the corner of the area can be bare.
+    #[test]
+    fn one_copy_starts_where_the_box_told_it_to() {
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 6.0), Pt { x: 1.0, y: 1.0 }, false)]);
+        let f = render(&dl, 6, 6);
+        assert_eq!(f.pixel(0, 0), WHITE, "the band before the origin is the colour behind");
+        assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "the copy starts at the origin");
+        assert_eq!(f.pixel(2, 1), [0, 255, 0, 255], "and shows its own second cell");
+        assert_eq!(f.pixel(3, 3), WHITE, "and it is the only copy");
     }
 
     /// `origin` is the scroll offset: it moves the viewport, not the page.

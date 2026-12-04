@@ -12,7 +12,7 @@
 //!
 //! # What gets emitted
 //!
-//! background colours and gradients, borders (per-edge width, style and colour, on
+//! background colours, gradients and pictures, borders (per-edge width, style and colour, on
 //! the box's radii), outlines (one ring, drawn outside the border box and taking no room
 //! in the page), box shadows, group opacity, and the `PushClip` / `PopClip`
 //! pair that bounds a scroll container's overflow. The canvas backdrop comes out
@@ -26,7 +26,9 @@
 //! box is rounded with, and the edge a position shoves a picture past — the one place the
 //! walk pushes a `PushClip` for a box that does not `overflow`. The bits come from
 //! [`LayoutBox::image`], which layout filled in — the walk has no document to read a `src`
-//! out of and no cache to resolve one against.
+//! out of and no cache to resolve one against. A background picture's bits come from the
+//! `backgrounds` map the caller hands the walk, for the same reason: this half has no network
+//! either, and a picture still on the wire is a box that paints its colour.
 //!
 //! Text comes out too, but only through [`display_list_with_glyphs`]: a run needs glyph quads,
 //! and those need a font, which is the business of [`orb_layout::Glyphs`] — the measurer's sheet,
@@ -48,10 +50,17 @@
 //!   `text-decoration-thickness` and `text-decoration-style` never reach [`ComputedStyle`], so
 //!   every rule takes `currentColor` — the initial value of the first — at the font's own
 //!   thickness, solid. Dashed, wavy and double are the style's to carry first.
-//! * **`background-image: url(…)`.** The style holds the URL and no box holds
-//!   decoded bits, so there is nothing to blit. Gradients need no bits and do paint.
+//! * **Where a background picture goes, and how big it is.** A `url()` paints at the size its
+//!   own pixels are, starting at the padding box's top-left, tiled or not as
+//!   `background-repeat` says — and that is all it says, since the style carries one bool, so
+//!   `repeat-x`, `repeat-y`, `space` and `round` all tile both axes. `background-position` and
+//!   `background-size` are read out of a `background` shorthand and then dropped, so there is
+//!   nothing for the walk to place a picture by — and no picture is picked or scaled for the
+//!   device's pixels, whatever `image-set(…)` may one day offer.
 //! * **`background-attachment: fixed` and table borders.** Neither the style nor the
-//!   layout tree carries them yet.
+//!   layout tree carries them yet. And a background picture that a browser propagates to the
+//!   *canvas* — the one on a plain `body` — still paints here on the box that declared it, so
+//!   it covers that box rather than the whole frame the way its colour does.
 //! * **Where a ring gets drawn.** An outline paints with the box it belongs to, so a box
 //!   stacked above covers it and a clip above takes it in. Browsers draw outlines in a
 //!   pass of their own, over everything and outside every ancestor's clip. And
@@ -59,13 +68,16 @@
 //!   this engine has not got, which leaves no ring to draw for it.
 
 use orb_core::color::Color;
-use orb_core::geometry::Rect;
+use orb_core::geometry::{Pt, Rect};
 use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
-use orb_core::paint::{Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun};
+use orb_core::paint::{
+    Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
+};
 use orb_core::style::{
     BgImage, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition, Visibility,
 };
 use orb_layout::Glyphs;
+use std::sync::Arc;
 
 /// Flatten a laid-out page into the items of one frame, back to front.
 ///
@@ -74,22 +86,31 @@ use orb_layout::Glyphs;
 /// the offset into every rect, and [`DisplayList::visible`] is where viewport
 /// culling happens.
 ///
-/// No text: this is the list without a font, every item of it made of rects and
-/// gradients. [`display_list_with_glyphs`] is the same walk with a glyph session,
-/// and is what a page that wants its words painted asks for.
+/// No text and no background pictures: this is the list without a font and without the
+/// page's fetched `url()`s, every item of it made of rects and gradients.
+/// [`display_list_with_glyphs`] is the same walk with both, and is what a page that wants
+/// its words and its wallpapers painted asks for.
 pub fn display_list(tree: &LayoutTree) -> DisplayList {
-    display_list_with_glyphs(tree, None)
+    display_list_with_glyphs(tree, None, &Backgrounds::default())
 }
 
-/// [`display_list`], with the glyph sheet `glyphs` will fill as the walk reaches each word.
+/// [`display_list`], with the glyph sheet `glyphs` will fill as the walk reaches each word
+/// and the fetched background pictures `backgrounds` holds.
 ///
 /// The session is the measurer's, so a glyph that has been rasterised before is a lookup and a
 /// glyph that has not is one rasterisation: the first frame of a page pays for its alphabet and
 /// every frame after it borrows it. What the walk produces is an ordinary list with
 /// [`PaintItem::Text`] in it and [`DisplayList::atlas`] pointing at the sheet those quads name.
+///
+/// `backgrounds` is keyed by [`BgImage::key`] — the address a `url()` wrote
+/// and the sheet it was written in, which is all the walk has to look a picture up by. Filling
+/// it, and filling it with the *decoded* picture, is whoever fetched: an address that is still
+/// on the wire, failed or never asked for leaves the box painting the colour behind it, which is
+/// the same answer a box with no background picture has always had.
 pub fn display_list_with_glyphs(
     tree: &LayoutTree,
     glyphs: Option<&mut Glyphs<'_>>,
+    backgrounds: &Backgrounds,
 ) -> DisplayList {
     let mut dl = DisplayList::new();
     // The canvas backdrop, which is not an item: the frame is cleared to it before
@@ -106,8 +127,8 @@ pub fn display_list_with_glyphs(
     );
     let mut glyphs = glyphs;
     match glyphs.as_deref_mut() {
-        Some(sheet) => paint_box(&mut dl, &tree.root, canvas, false, Some(sheet)),
-        None => paint_box(&mut dl, &tree.root, canvas, false, None),
+        Some(sheet) => paint_box(&mut dl, &tree.root, canvas, backgrounds, false, Some(sheet)),
+        None => paint_box(&mut dl, &tree.root, canvas, backgrounds, false, None),
     }
     // The walk has asked for every glyph the page holds, so the sheet it filled and the count of
     // what it placed can go on the list it just finished.
@@ -143,11 +164,14 @@ fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
 /// true for a box that neither paints nor clips, since it has no background of its
 /// own to hide one behind (see [`LayoutBox::negative_layer`]).
 ///
+/// `backgrounds` holds the page's fetched background pictures, by [`BgImage::key`].
+///
 /// `glyphs` is the sheet to shape text into; `None` keeps the walk to rectangles.
 fn paint_box(
     dl: &mut DisplayList,
     b: &LayoutBox,
     canvas: Option<&LayoutBox>,
+    backgrounds: &Backgrounds,
     negatives_taken: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
@@ -179,7 +203,7 @@ fn paint_box(
     let below: Vec<&LayoutBox> =
         if negatives_taken { Vec::new() } else { b.negative_layer() };
     if !context {
-        paint_list(dl, b, &below, canvas, false, glyphs.as_deref_mut());
+        paint_list(dl, b, &below, canvas, backgrounds, false, glyphs.as_deref_mut());
     }
 
     if let Some(style) = b.style.as_ref() {
@@ -189,12 +213,12 @@ fn paint_box(
         // `visibility: hidden`: a descendant that sets `visibility: visible` paints
         // again, so the walk carries on below it either way.
         if element && style.visibility == Visibility::Visible {
-            paint_self(dl, b, style, bg_is_canvas);
+            paint_self(dl, b, style, bg_is_canvas, backgrounds);
         }
     }
 
     if context {
-        paint_list(dl, b, &below, canvas, false, glyphs.as_deref_mut());
+        paint_list(dl, b, &below, canvas, backgrounds, false, glyphs.as_deref_mut());
     }
     // The content pass holds no negatives: they were settled above, here or by an
     // ancestor that owns this box's layer.
@@ -203,7 +227,7 @@ fn paint_box(
         .map(|&i| &b.children[i])
         .filter(|c| c.paint_key(Some(b)).z >= 0)
         .collect();
-    paint_list(dl, b, &content, canvas, true, glyphs.as_deref_mut());
+    paint_list(dl, b, &content, canvas, backgrounds, true, glyphs.as_deref_mut());
     // Words come last: inside whatever clip the parent set, after the boxes they sit between,
     // so a letter paints over its own line and under anything stacked above it.
     paint_text(dl, b, glyphs);
@@ -225,6 +249,7 @@ fn paint_list(
     b: &LayoutBox,
     list: &[&LayoutBox],
     canvas: Option<&LayoutBox>,
+    backgrounds: &Backgrounds,
     taken: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
@@ -236,7 +261,7 @@ fn paint_list(
         dl.push(PaintItem::PushClip(clip));
     }
     for c in list {
-        paint_box(dl, c, canvas, taken && c.hides_nothing(), glyphs.as_deref_mut());
+        paint_box(dl, c, canvas, backgrounds, taken && c.hides_nothing(), glyphs.as_deref_mut());
     }
     if clip.is_some() {
         dl.push(PaintItem::PopClip);
@@ -300,7 +325,13 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
 /// `bg_is_canvas` marks the box whose background became [`DisplayList::backdrop`]:
 /// it keeps its gradient, if it has one, but not the colour that now clears the
 /// frame.
-fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_canvas: bool) {
+fn paint_self(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    style: &ComputedStyle,
+    bg_is_canvas: bool,
+    backgrounds: &Backgrounds,
+) {
     let radii = style.radii;
     // An outset shadow sits under the background it is cast from; an inset one is
     // clipped to the padding box, so it lands over the background and under the
@@ -318,6 +349,13 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
             angle: *angle,
             stops: stops.clone(),
         });
+    }
+    // A `background-image: url(…)` takes the same rung of the ladder a gradient takes — it
+    // *is* the background, so it covers the colour and is covered by the border. A picture
+    // the page has not got hold of yet (on the wire, refused, never asked for) is not here,
+    // and the box paints the colour behind it as it always has.
+    if let Some(bits) = background_picture(style, backgrounds) {
+        paint_tiling(dl, b, style, &bits);
     }
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
         dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
@@ -374,6 +412,52 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
             colors: [ring.color; 4],
             radii: if radii.any() { radii.outset(stand) } else { radii },
         });
+    }
+}
+
+/// The picture a box's `background-image: url(…)` names, when the page is holding it.
+///
+/// Looked up by [`BgImage::key`] — the address as the sheet wrote it, and the sheet — because
+/// that is the whole of what this walk can see. Joining the pair into a real address, and
+/// fetching what comes out, is whoever owns the network's business; this half only asks
+/// whether the picture is here.
+fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Option<Arc<ImageBits>> {
+    let key = style.background_image.as_ref()?.key()?;
+    backgrounds.get(&key).cloned()
+}
+
+/// The picture behind a box, laid out over it the way CSS tiling lays one out (§CSS-BG-3
+/// §3.10, §4.11): copies of the picture at its own size, side by side and stacked, starting at
+/// the top-left of the padding box (§`background-origin`: the padding box, not the border box
+/// the colour filled) and carried across the whole border box — into the border's own band, if
+/// the picture reaches that far, because the initial `background-clip` is `border-box` and the
+/// colour above which it paints fills the same rect.
+///
+/// `background-repeat: no-repeat` is that arrangement with one copy. A copy the box has no room
+/// for is cut at the box's edge rather than squashed to it: [`PaintItem::Tile`] hands the raster
+/// the area and lets it work out which part of the picture survives where. What the walk does
+/// add is the clip a rounded corner asks for — tiling cannot cut itself to a curve, and a
+/// wallpaper that ran past its box's corner is a wallpaper on its neighbour.
+///
+/// What is not here is a position or a size for the picture: `background-position` and
+/// `background-size` never reach [`ComputedStyle`], so every picture sits where tiling puts it,
+/// at the size its own pixels are.
+fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits: &Arc<ImageBits>) {
+    let area = b.rect;
+    if area.w <= 0.0 || area.h <= 0.0 {
+        return;
+    }
+    // Where the copies start: the padding box's top-left, which is the one rect layout left
+    // behind that says where the border ends — its `border` field is the rect inside it.
+    let origin = Pt { x: b.border.x, y: b.border.y };
+    let tile =
+        PaintItem::Tile { area, bits: bits.clone(), origin, repeat: style.background_repeat };
+    if style.radii.any() {
+        dl.push(PaintItem::PushClip(Clip { rect: area, radii: style.radii }));
+        dl.push(tile);
+        dl.push(PaintItem::PopClip);
+    } else {
+        dl.push(tile);
     }
 }
 
@@ -598,10 +682,42 @@ mod tests {
         images
     }
 
+    /// The same store, but filed the way a `background-image` looks a picture up: by the
+    /// pair its style carries. These tests parse a sheet with no address of its own, so
+    /// the pair is the empty base and the name as written.
+    fn wallpapers(src: &str, w: u32, h: u32) -> Backgrounds {
+        let mut images = pictures(src, w, h);
+        let bits = images.remove(src).expect("the store `pictures` just built");
+        let style = BgImage::Url { src: src.to_string(), base: None };
+        let mut out = Backgrounds::default();
+        out.insert(style.key().expect("a url carries a key"), bits);
+        out
+    }
+
+    /// As [`tree`], listed with the page's background pictures in hand — the pair the
+    /// engine's `relist` builds, and the reason [`display_list`] has a one-argument form.
+    fn listed(html: &str, css: &str, backgrounds: &Backgrounds) -> DisplayList {
+        display_list_with_glyphs(&tree(html, css, 400.0), None, backgrounds)
+    }
+
+    /// The tiled background a list paints, as `(area, origin, repeat, picture)`. One per
+    /// list, because one per page is what these tests ask for.
+    fn tiled(dl: &DisplayList) -> (Rect, Pt, bool, String) {
+        dl.items
+            .iter()
+            .find_map(|it| match it {
+                PaintItem::Tile { area, bits, origin, repeat } => {
+                    Some((*area, *origin, *repeat, bits.src.clone()))
+                }
+                _ => None,
+            })
+            .expect("the page asked for a background picture")
+    }
+
     /// The list as one short line, so a test can read the paint order straight off
     /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `i` a replaced box's
-    /// picture, `[` and `]` a clip, `(` and `)` an opacity group. `?` is an item
-    /// type no test here produces.
+    /// picture, `p` a tiled background, `[` and `]` a clip, `(` and `)` an opacity
+    /// group. `?` is an item type no test here produces.
     fn sketch(dl: &DisplayList) -> String {
         dl.items
             .iter()
@@ -611,6 +727,7 @@ mod tests {
                 PaintItem::Border { .. } => 'b',
                 PaintItem::Shadow { .. } => 's',
                 PaintItem::Image(_) => 'i',
+                PaintItem::Tile { .. } => 'p',
                 PaintItem::PushClip(_) => '[',
                 PaintItem::PopClip => ']',
                 PaintItem::PushOpacity(_) => '(',
@@ -1089,6 +1206,66 @@ mod tests {
         assert_eq!(sketch(&dl), "fg");
     }
 
+    /// A `background-image: url(…)` whose picture has arrived takes the same rung of the
+    /// ladder a gradient takes — over the colour, under the border — and is laid out the way
+    /// §CSS-BG-3 §3.10 and §4.11 say: copies of the picture's own size across the border box,
+    /// starting at the padding box's corner, so a wallpaper reaches into the border's band.
+    #[test]
+    fn a_background_picture_lands_between_the_colour_and_the_border() {
+        let dl = listed(
+            "<div id=a></div>",
+            "#a{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+             background:rgb(1,0,0) url(bg.png)}",
+            &wallpapers("bg.png", 8, 8),
+        );
+        assert_eq!(sketch(&dl), "fpb", "colour, picture, border: {:?}", dl.items);
+        let (area, origin, repeat, src) = tiled(&dl);
+        assert_eq!(src, "bg.png");
+        assert_eq!(
+            area,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "the border box — the same rect the colour filled"
+        );
+        assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "the copies start at the padding corner");
+        assert!(repeat, "`repeat` is the initial value, and both axes take it");
+    }
+
+    /// The corner cuts the wallpaper the same way it cuts the fill, and the clip is the only
+    /// mask the walk reaches for: a square box with the same picture painted no `[` at all.
+    #[test]
+    fn a_rounded_box_clips_its_wallpaper_to_the_corner() {
+        let dl = listed(
+            "<div id=a></div>",
+            "#a{width:20px;height:20px;border-radius:6px;background:url(bg.png) no-repeat}",
+            &wallpapers("bg.png", 8, 8),
+        );
+        assert_eq!(sketch(&dl), "[p]", "one clip, and it holds the picture alone");
+        let (area, origin, repeat, _) = tiled(&dl);
+        assert_eq!(area, Rect::new(0.0, 0.0, 20.0, 20.0));
+        assert_eq!(origin, Pt { x: 0.0, y: 0.0 }, "no border and no padding to start past");
+        assert!(!repeat, "`no-repeat` was read out of the shorthand");
+        match &dl.items[0] {
+            PaintItem::PushClip(clip) => {
+                assert_eq!(clip.rect, area, "the mask is the painting area");
+                assert_eq!(clip.radii.tl, 6.0, "with the box's own corner, not a smaller one");
+            }
+            other => panic!("expected the clip first, got {other:?}"),
+        }
+    }
+
+    /// An address the page has not got hold of — on the wire, refused, never asked for — is
+    /// not a hole in the page: the box paints exactly what it painted before backgrounds had
+    /// pictures, clip and all.
+    #[test]
+    fn a_wallpaper_that_never_arrives_paints_the_colour_behind_it() {
+        let dl = listed(
+            "<div id=a></div>",
+            "#a{width:20px;height:20px;background:rgb(1,0,0) url(bg.png);border-radius:6px}",
+            &Backgrounds::default(),
+        );
+        assert_eq!(sketch(&dl), "f", "the colour, and nothing that needs a picture");
+    }
+
     #[test]
     fn opacity_wraps_the_whole_subtree() {
         let dl = display_list(&tree(
@@ -1348,7 +1525,7 @@ mod glyph_tests {
             micro: 0,
         };
         let mut glyphs = text.glyphs();
-        let dl = display_list_with_glyphs(&tree, Some(&mut glyphs));
+        let dl = display_list_with_glyphs(&tree, Some(&mut glyphs), &Backgrounds::default());
         assert_eq!(dl.glyph_count, glyphs.placed(), "the list counts what the sheet placed");
         (dl, tree)
     }

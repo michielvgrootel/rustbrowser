@@ -6,7 +6,7 @@
 //! RGBA atlas, so the painter uploads one texture and issues instanced draws.
 
 use crate::color::Color;
-use crate::geometry::Rect;
+use crate::geometry::{Pt, Rect};
 use crate::style::{BorderStyle, BoxShadow, Corners};
 use std::sync::Arc;
 
@@ -39,6 +39,15 @@ pub struct ImageBits {
     /// Source URL, kept for the `images loaded` stat.
     pub src: String,
 }
+
+/// The page's fetched background pictures, keyed by [`crate::style::BgImage::key`] — the
+/// address a `url()` wrote and the stylesheet that wrote it.
+///
+/// Not keyed by address, because the walk that reads this map has no URL parser and no
+/// stylesheet to consult: the pair its style carries is the whole of what it can see, and
+/// the same name in two sheets is two different pictures. Whoever fetches joins the pair
+/// into an address, downloads that, and files the decoded result back under the key.
+pub type Backgrounds = rustc_hash::FxHashMap<String, Arc<ImageBits>>;
 
 /// A glyph to blit: `dst` in layer space, `src` in atlas pixels.
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +106,12 @@ pub enum PaintItem {
     Text(TextRun),
     /// Already-decoded image.
     Image(ImageInstance),
+    /// A decoded picture repeated over `area` — a `background-image` that tiles
+    /// (§CSS-BG-3 §3.10). One picture's own width and height at a time, laid out from
+    /// `origin`, and cut off at `area`'s edges: the tile that does not fit is a smaller
+    /// piece of the picture rather than a squashed one. `repeat: false` is the same with
+    /// one copy. Rounding is not this item's business — a rounded box clips it.
+    Tile { area: Rect, bits: Arc<ImageBits>, origin: Pt, repeat: bool },
     /// Enter a clip region.
     PushClip(Clip),
     /// Leave the innermost clip region.
@@ -131,6 +146,7 @@ impl PaintItem {
                 acc
             }
             PaintItem::Image(img) => Some(img.rect),
+            PaintItem::Tile { area, .. } => Some(*area),
             PaintItem::PushClip(c) => Some(c.rect),
             PaintItem::PopClip | PaintItem::PushOpacity(_) | PaintItem::PopOpacity => None,
         }
@@ -190,7 +206,7 @@ impl DisplayList {
 
     /// Structural summary for `orb-cli render --json`.
     pub fn stats(&self) -> Vec<(&'static str, usize)> {
-        let mut s = [0usize; 7];
+        let mut s = [0usize; 8];
         for it in &self.items {
             let i = match it {
                 PaintItem::Fill { .. } => 0,
@@ -200,6 +216,7 @@ impl DisplayList {
                 PaintItem::Line { .. } => 4,
                 PaintItem::Text(_) => 5,
                 PaintItem::Image(_) => 6,
+                PaintItem::Tile { .. } => 7,
                 _ => continue,
             };
             s[i] += 1;
@@ -212,6 +229,7 @@ impl DisplayList {
             ("lines", s[4]),
             ("text runs", s[5]),
             ("images", s[6]),
+            ("tiles", s[7]),
         ]
     }
 }

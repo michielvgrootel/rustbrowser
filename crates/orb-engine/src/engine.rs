@@ -42,15 +42,18 @@
 //!   the raster origin. A restyle does relayout: styles decide sizes, and the layout
 //!   pass is cheap precisely because [`TextMeasurer`] caches every shaping.
 //! * **Nothing pretends.** An `<img>` is fetched, decoded, sized from its own pixels and
-//!   painted, but a `background-image: url(…)` is parsed and never drawn, so a page that
-//!   leans on one shows the colour behind it; `evaluate` says so rather than returning an
-//!   empty string.
+//!   painted, and a `background-image: url(…)` is fetched and tiled behind its box — at the
+//!   picture's own size from the box's padding corner, since `background-position` and
+//!   `background-size` are read out of a declaration and then dropped; `evaluate` says so
+//!   rather than returning an empty string.
 
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
+
+use rustc_hash::FxHashMap;
 
 use orb_core::dom::{Document, NodeId};
 use orb_core::engine::{
@@ -60,7 +63,7 @@ use orb_core::engine::{
 };
 use orb_core::geometry::{Pt, Sz};
 use orb_core::layout::{LayoutBox, LayoutTree};
-use orb_core::paint::{DisplayList, ImageBits};
+use orb_core::paint::{Backgrounds, DisplayList, ImageBits};
 use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
@@ -759,6 +762,90 @@ impl Engine {
         out
     }
 
+    /// The pictures the display-list walk will be pointed at, keyed by
+    /// [`orb_core::style::BgImage::key`] rather than by address.
+    ///
+    /// A box's own `src` is a string the page wrote and the formatter can read on its own;
+    /// a background's `url()` is a string *plus the sheet that wrote it*, and the walk has
+    /// neither — so the pair the style carries is the key, and the address it joins to is
+    /// this half's secret. Two sheets that both say `bg.png` therefore hold two rows.
+    fn background_pictures(&self) -> Backgrounds {
+        let mut out = Backgrounds::default();
+        for (key, address) in self.background_needs() {
+            if let Some(bits) = self.resources.image(&address) {
+                out.insert(key, bits);
+            }
+        }
+        out
+    }
+
+    /// Every `background-image: url(…)` the laid-out page paints, as the key its picture is
+    /// filed under and the address it has to come from.
+    ///
+    /// The address is what the sheet wrote joined to the sheet (§CSS-BG-3 §3.10: a relative
+    /// URL belongs to the stylesheet that carries it), with the document's own base standing
+    /// in for the declarations written in the page — `style="…"`, and any sheet the caller
+    /// never gave an address. A box that does not exist because `display: none` never
+    /// reaches the layout tree and so asks for nothing; a picture no box paints is a picture
+    /// nobody downloads.
+    fn background_needs(&self) -> FxHashMap<String, String> {
+        fn walk(b: &LayoutBox, doc: &Url, out: &mut FxHashMap<String, String>) {
+            if let Some(image) = b.style.as_ref().and_then(|s| s.background_image.as_ref()) {
+                // A gradient carries no address, and one picture named twice is one fetch.
+                if let (Some(key), Some((src, base))) = (image.key(), image.url()) {
+                    // The sheet the declaration was written in, and the document for the
+                    // ones with no sheet of their own — `style="…"`, the UA sheet.
+                    let from = match base.and_then(|b| Url::parse(b).ok()) {
+                        Some(sheet) => sheet,
+                        None => doc.clone(),
+                    };
+                    if let Ok(url) = Url::parse_relative(src, Some(&from)) {
+                        out.entry(key).or_insert_with(|| url.serialize());
+                    }
+                }
+            }
+            for c in &b.children {
+                walk(c, doc, out);
+            }
+        }
+        let mut out = FxHashMap::default();
+        if let Some(tree) = self.page.tree.as_ref() {
+            let base = self.page.base.clone();
+            walk(&tree.root, &base, &mut out);
+        }
+        out
+    }
+
+    /// Put the page's background pictures on the wire, and say how many were not already.
+    ///
+    /// This cannot ride along with [`Engine::plan_and_queue`], which asks for everything the
+    /// document names: a `url()` in a stylesheet is only a picture once the cascade has read
+    /// that stylesheet and a box exists to paint it, and both happen after the plan. The
+    /// same reason lets a late stylesheet name one after the load looked finished — so the
+    /// load reopens rather than pretending, since `Complete` is a promise that nothing more
+    /// is expected and something more now is.
+    fn queue_backgrounds(&mut self) -> usize {
+        let gen = self.page.generation;
+        let mut asked = 0;
+        for address in self.background_needs().values() {
+            if !self.resources.want_image(address) {
+                continue;
+            }
+            let Ok(url) = Url::parse(address) else { continue };
+            self.resources.mark_image_pending(address);
+            self.request(url, What::Image, gen);
+            asked += 1;
+        }
+        if asked > 0 {
+            self.page.sub_expected += asked;
+            if self.page.state == LoadState::Complete {
+                self.page.state = LoadState::Loading;
+            }
+            self.emit(NavEvent::Progress(self.progress()));
+        }
+        asked
+    }
+
     /// Boxes.
     ///
     /// Only ever runs with a styled document: the constructor styles `about:blank` before
@@ -795,6 +882,9 @@ impl Engine {
             stage: "layout",
             micro: elapsed_micro(started),
         });
+        // Boxes are what turn a `url()` in a stylesheet into a picture somebody should be
+        // asking for, so this is the earliest the page's wallpapers can be on the wire.
+        self.queue_backgrounds();
     }
 
     /// The display list.
@@ -812,8 +902,14 @@ impl Engine {
             self.need_list = false;
             return;
         };
+        // The page's background pictures are gathered before the glyph session opens, because
+        // the session borrows the measurer for the whole walk and nothing else can ask the
+        // engine for anything while it is held. A `url()` still on the wire is simply not in
+        // the map, and its box paints the colour behind it until the reply lands and this
+        // pass runs again.
+        let backgrounds = self.background_pictures();
         let mut glyphs = self.text.glyphs();
-        let list = display_list_with_glyphs(tree, Some(&mut glyphs));
+        let list = display_list_with_glyphs(tree, Some(&mut glyphs), &backgrounds);
         let micro = elapsed_micro(started);
         self.list = Some(list);
         self.page.paint_ms = micro as f64 / 1000.0;
@@ -1425,7 +1521,9 @@ impl Engine {
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
     "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
-    "An `<img>` is fetched, decoded, sized from its own pixels and painted; a `background-image: url(…)` is parsed and never drawn.",
+    "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
+     background sits at its own size from the box's padding corner, because \
+     `background-position` and `background-size` never reach the style.",
     "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
 ];
 
@@ -1739,6 +1837,7 @@ mod tests {
 
     use super::*;
     use orb_core::engine::Modifiers;
+    use orb_core::paint::PaintItem;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1787,7 +1886,10 @@ mod tests {
     /// `orb_net` reads `file:` straight off the disk, which makes this the smallest honest way
     /// to give an engine a document: no socket, no server, no deadline — and still the real URL
     /// resolution, content sniffing and decoding, because nothing here stands in for the client.
-    fn workspace(files: &[(&str, &str)]) -> PathBuf {
+    ///
+    /// A name may carry directories (`css/site.css`), because which directory a fixture sits in
+    /// is often the thing under test: a stylesheet's `url()`s are relative to *it*.
+    fn workspace<B: AsRef<[u8]> + ?Sized>(files: &[(&str, &B)]) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let slot = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("orb-engine-{}-{slot}", std::process::id());
@@ -1795,12 +1897,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("somewhere to write the fixtures");
         for (name, body) in files {
-            std::fs::write(dir.join(name), body).expect("a fixture written");
+            let path = dir.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("a directory for the fixture");
+            }
+            std::fs::write(path, body.as_ref()).expect("a fixture written");
         }
         // On macOS the temp directory is a symlink, and a URL is built from the path it was
         // asked for — canonicalising here means the address a fixture is reached by is the
         // address the engine resolves its links against.
         std::fs::canonicalize(&dir).expect("the fixtures are where they were written")
+    }
+
+    /// A solid `w` × `h` PNG, for a fixture that has to survive a real decoder.
+    fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        let pixel = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        let pixels = pixel.repeat((w * h) as usize);
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(&pixels, w, h, image::ColorType::Rgba8.into())
+            .expect("encoding a buffer this test made");
+        out
     }
 
     fn address(dir: &Path, name: &str) -> String {
@@ -1911,6 +2029,73 @@ mod tests {
         let target = FrameTarget::MetalLayer { layer: 0, width: 800, height: 600, scale: 1.0 };
         let metal = engine.snapshot(target);
         assert!(matches!(metal, Err(EngineError::Unimplemented(_))), "no Core Animation here");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A `url()` in a stylesheet is a picture of *that sheet's* directory, and the engine is
+    /// the half that owns both addresses: `../img/wall.png` written in `css/site.css` is the
+    /// file beside the page rather than one beside the sheet. Once it has arrived, the picture
+    /// has to be findable by the pair the style carries, because that pair is all the
+    /// display-list walk has to look a background up by.
+    #[test]
+    fn a_background_picture_comes_from_where_the_sheet_lives() {
+        let page = "<title>Wall</title><link rel=stylesheet href=css/site.css><div id=w></div>";
+        let sheet = "#w { width: 20px; height: 20px; background-image: url(../img/wall.png) }";
+        let wall = png(2, 2, [200, 40, 40, 255]);
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("css/site.css", sheet.as_bytes()),
+            ("img/wall.png", wall.as_slice()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+
+        let needs = engine.background_needs();
+        assert_eq!(needs.len(), 1, "one box paints one background");
+        let (key, asked) = needs.iter().next().expect("the picture the sheet named");
+        assert_eq!(asked, &address(&dir, "img/wall.png"), "joined against the sheet, not the page");
+        assert!(
+            engine.background_pictures().contains_key(key),
+            "and what came back is filed under the pair the style carries"
+        );
+        let list = engine.list.as_ref().expect("the page was listed");
+        assert!(
+            list.items.iter().any(|it| matches!(it, PaintItem::Tile { .. })),
+            "the walk found it there and drew it: {:?}",
+            list.stats()
+        );
+        // The picture was not in the document, so it joined the load late — and the load
+        // waited for it rather than calling itself finished without it.
+        assert_eq!(engine.page.requests, 3, "document, sheet, picture");
+        assert_eq!(engine.page.state, LoadState::Complete, "the load came back for the picture");
+        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "and said so when it had");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A background whose address names nothing is a box without a wallpaper, not a page that
+    /// never finishes: the failed reply counts exactly as an arrived one, and a picture that
+    /// is not in the store is a box that paints the colour behind it.
+    #[test]
+    fn a_background_that_is_not_there_leaves_the_page_finished() {
+        let page = concat!(
+            "<title>No wall</title>",
+            "<style>#w{width:20px;height:20px;background:url(gone.png)}</style>",
+            "<div id=w></div>",
+        );
+        let dir = workspace(&[("page.html", page)]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            engine.page.state,
+            LoadState::Complete,
+            "a missing picture is answered, not waited on"
+        );
+        assert_eq!(engine.background_needs().len(), 1, "the `<style>` block asked for one");
+        assert!(engine.background_pictures().is_empty(), "nothing arrived, so nothing is filed");
+        let list = engine.list.as_ref().expect("the page was listed");
+        assert!(
+            !list.items.iter().any(|it| matches!(it, PaintItem::Tile { .. })),
+            "and the walk painted no wallpaper"
+        );
+        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "the load still finished");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

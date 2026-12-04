@@ -54,7 +54,8 @@ fn tall() -> String {
 
 /// Write the fixtures to a directory of their own and hand back the canonical path — on macOS
 /// the temp directory is a symlink, and a page resolves its links against the address it was
-/// reached by.
+/// reached by. A name may carry directories (`css/sheet.css`), because where a fixture sits is
+/// the thing a stylesheet's relative `url()`s are resolved against.
 fn workspace(files: &[(&str, &str)]) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let slot = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -62,7 +63,11 @@ fn workspace(files: &[(&str, &str)]) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("somewhere to write the fixtures");
     for (name, body) in files {
-        std::fs::write(dir.join(name), body).expect("a fixture written");
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("a directory for the fixture");
+        }
+        std::fs::write(path, body).expect("a fixture written");
     }
     std::fs::canonicalize(&dir).expect("the fixtures are where they were written")
 }
@@ -589,6 +594,61 @@ fn a_broken_image_costs_the_picture_and_not_the_page() {
     assert_eq!(at(0, 20), [255, 255, 255, 255], "and nothing under it");
     assert_eq!(inked(&picture), 800, "the blue block is the only ink: no placeholder, no icon");
 }
+
+/// A wallpaper named by a stylesheet that lives somewhere else: `../img/cells.png` written in
+/// `css/sheet.css` is the picture beside the page, not one beside the sheet, and pixels are
+/// the proof the sheet's own address was the one joined to. Two cells wide in a box six wide,
+/// so the same four colours have to come back three times across and three down — a picture
+/// fetched but never tiled, or stretched instead of tiled, cannot produce this grid.
+#[test]
+fn a_background_picture_tiles_the_box_and_comes_from_where_the_sheet_lives() {
+    let dir = workspace(&[
+        ("wall.html", WALL),
+        ("css/sheet.css", "#w{width:6px;height:6px;background-image:url(../img/cells.png)}"),
+    ]);
+    // Red and green across the top row, blue and yellow across the bottom: four corners no
+    // single stretched copy could imitate.
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    std::fs::create_dir_all(dir.join("img")).expect("a directory for the picture");
+    std::fs::write(dir.join("img/cells.png"), png).expect("a png on the disk");
+
+    let page = orb(&dir, &["render", &address(&dir, "wall.html"), "-o", "wall.png"]);
+    assert!(page.status.success(), "a page with a wallpaper still loads: {}", err(&page));
+    let picture = image::open(dir.join("wall.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+
+    assert_eq!(at(0, 0), [255, 0, 0, 255], "the first copy, from its own corner");
+    assert_eq!(at(1, 0), [0, 255, 0, 255]);
+    assert_eq!(at(0, 1), [0, 0, 255, 255]);
+    assert_eq!(at(1, 1), [255, 255, 0, 255]);
+    assert_eq!(at(2, 0), [255, 0, 0, 255], "the second copy starts where the first ended");
+    assert_eq!(at(3, 1), [255, 255, 0, 255], "and carries the whole picture with it");
+    assert_eq!(at(4, 4), [255, 0, 0, 255], "the third row of copies starts over too");
+    assert_eq!(at(5, 5), [255, 255, 0, 255], "the last cell of the last copy");
+    assert_eq!(at(6, 0), [255, 255, 255, 255], "nothing past the six pixels the page fixed");
+    assert_eq!(at(0, 6), [255, 255, 255, 255], "or past their height");
+    // Nine copies of four cells, and nothing else on the page.
+    assert_eq!(inked(&picture), 36, "the wallpaper is the only ink: {:?}", at(0, 0));
+}
+
+/// [`a_background_picture_tiles_the_box_and_comes_from_where_the_sheet_lives`]'s page: the
+/// stylesheet it links is in a directory of its own, and the picture is in another.
+const WALL: &str = concat!(
+    "<title>Wall fixture</title>",
+    "<style>html,body{margin:0;padding:0;background:rgb(255,255,255)}</style>",
+    "<link rel=stylesheet href=css/sheet.css>",
+    "<div id=w></div>",
+);
 
 #[test]
 fn scrolling_moves_the_page_under_the_window() {

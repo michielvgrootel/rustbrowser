@@ -132,6 +132,14 @@ fn describe(it: &PaintItem) -> String {
             run.chars
         ),
         PaintItem::Image(img) => format!("image   {}  {}", at(img.rect), img.bits.src),
+        PaintItem::Tile { area, bits, origin, repeat } => format!(
+            "tile    {}  {} from [{}, {}]{}",
+            at(*area),
+            bits.src,
+            origin.x,
+            origin.y,
+            if *repeat { "" } else { ", once" }
+        ),
         PaintItem::PushClip(c) => format!("clip in {}{}", at(c.rect), round(c.radii.tl)),
         PaintItem::PopClip => "clip out".to_string(),
         PaintItem::PushOpacity(a) => format!("fade in {a}"),
@@ -140,8 +148,8 @@ fn describe(it: &PaintItem) -> String {
 }
 
 /// The one-letter reading of a list, so a long page still fits on a line: `f` fill,
-/// `g` gradient, `b` border, `s` shadow, `l` line, `t` text, `i` image, `[` and `]`
-/// a clip, `(` and `)` an opacity group.
+/// `g` gradient, `b` border, `s` shadow, `l` line, `t` text, `i` image, `p` a tiled
+/// background, `[` and `]` a clip, `(` and `)` an opacity group.
 fn sketch(dl: &DisplayList) -> String {
     dl.items
         .iter()
@@ -153,6 +161,7 @@ fn sketch(dl: &DisplayList) -> String {
             PaintItem::Line { .. } => 'l',
             PaintItem::Text(_) => 't',
             PaintItem::Image(_) => 'i',
+            PaintItem::Tile { .. } => 'p',
             PaintItem::PushClip(_) => '[',
             PaintItem::PopClip => ']',
             PaintItem::PushOpacity(_) => '(',
