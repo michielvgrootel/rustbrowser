@@ -173,6 +173,127 @@ fn render_writes_a_picture_with_the_words_in_it() {
     assert_eq!(picture.get_pixel(0, 0).0, [240, 240, 240, 255], "the page's own background");
 }
 
+/// A page of seven lines, none of them wrapped by accident: a paragraph forty pixels
+/// wide, which gives each of its three words a line and an underline of its own; a
+/// `pre` whose three lines come from newlines in the markup; and a `<br>` that makes the
+/// last paragraph two. Asked for with and without the `<u>`, the two pictures hold the
+/// same words and only one of them holds rules.
+fn lines_page(underlined: bool) -> String {
+    let (open, close) = if underlined { ("<u>", "</u>") } else { ("", "") };
+    format!(
+        "<title>Lines fixture</title>\
+         <style>html,body{{margin:0;padding:0;background:#fff}}\
+         p,pre{{margin:0;color:#000;font-family:sans-serif;font-size:20px;line-height:24px}}\
+         .n{{width:40px}}</style>\
+         <p class=n>{open}alphabetical beta gamma{close}</p>\
+         <pre>one\ntwo\nthree</pre>\
+         <p>short<br>also short</p>"
+    )
+}
+
+/// The longest unbroken run of ink in every row, top to bottom. Ink is what is not the
+/// white these fixtures paint their words on.
+fn ink_runs(picture: &image::RgbaImage) -> Vec<u32> {
+    (0..picture.height())
+        .map(|y| {
+            let (mut best, mut run) = (0u32, 0u32);
+            for x in 0..picture.width() {
+                if picture.get_pixel(x, y).0[0] < 128 {
+                    run += 1;
+                    best = best.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            best
+        })
+        .collect()
+}
+
+/// The decoration rules a picture carries, top to bottom, each one as the row it sits on
+/// and how far it reaches: a row of ink unbroken for `span` pixels is a rule, because no
+/// letter at the size these fixtures are set in puts down a stroke that wide. The rows of
+/// one antialiased rule are reported once, at its widest.
+fn rules(picture: &image::RgbaImage, span: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut run: Option<(u32, u32)> = None;
+    for (y, best) in ink_runs(picture).into_iter().enumerate() {
+        if best >= span {
+            run = Some(match run {
+                Some((top, wide)) => (top, wide.max(best)),
+                None => (y as u32, best),
+            });
+        } else if let Some(rule) = run.take() {
+            out.push(rule);
+        }
+    }
+    if let Some(rule) = run {
+        out.push(rule);
+    }
+    out
+}
+
+/// The bands a line of words covers: inked rows run together, and only those with real
+/// height survive, so a rule under a line does not count as another line above it.
+fn text_bands(picture: &image::RgbaImage) -> Vec<(u32, u32)> {
+    let runs = ink_runs(picture);
+    let mut out = Vec::new();
+    let mut band: Option<(u32, u32)> = None;
+    for y in 0..=runs.len() {
+        match runs.get(y).copied().filter(|best| *best > 0) {
+            Some(_) => {
+                band = Some(match band {
+                    Some((top, _)) => (top, y as u32),
+                    None => (y as u32, y as u32),
+                })
+            }
+            None => {
+                if let Some((top, bottom)) = band.take() {
+                    if bottom > top + 2 {
+                        out.push((top, bottom));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn every_line_of_a_page_is_drawn_and_a_decoration_follows_each_fragment() {
+    let words = lines_page(true);
+    let bare = lines_page(false);
+    let dir = workspace(&[("lines.html", words.as_str()), ("plain.html", bare.as_str())]);
+    let decorated = orb(&dir, &["render", &address(&dir, "lines.html"), "-o", "lines.png"]);
+    assert!(decorated.status.success(), "{}", err(&decorated));
+    assert!(orb(&dir, &["render", &address(&dir, "plain.html"), "-o", "plain.png"]).status.success());
+    let drawn = image::open(dir.join("lines.png")).expect("a PNG").to_rgba8();
+    let undecorated = image::open(dir.join("plain.png")).expect("a PNG").to_rgba8();
+
+    // Eight lines: the three words that each took a line of the forty-pixel box, the
+    // three the newlines in the `pre` made, and the two the `<br>` left. A walk that
+    // stopped at the first line of a block — or a run placed on one baseline whatever the
+    // markup said — would leave five of them out of the picture.
+    assert_eq!(text_bands(&drawn).len(), 8, "bands of the decorated page: {:?}", text_bands(&drawn));
+    assert_eq!(text_bands(&undecorated).len(), 8, "the same words, no decoration on them");
+
+    // One rule for each fragment the underline broke into — three fragments, three rules,
+    // and not one for the page as a whole.
+    let lines = rules(&drawn, 24);
+    assert_eq!(lines.len(), 3, "one rule per fragment, top to bottom: {lines:?}");
+    assert!(rules(&undecorated, 24).is_empty(), "a page with no decoration draws no rule");
+
+    // Each rule rides the line it belongs to, a line-height apart, and is as wide as the
+    // word under it rather than as wide as the line box: `alphabetical` reaches over
+    // `beta` by the difference between them, which no font draws the same.
+    for pair in lines.windows(2) {
+        let gap = pair[1].0 - pair[0].0;
+        assert!((20..=28).contains(&gap), "a rule per line, not per box: {lines:?}");
+    }
+    assert!(lines[0].1 > lines[1].1 + 20, "the long word keeps the long rule: {lines:?}");
+    assert!(inked(&drawn) > inked(&undecorated), "the rules put down ink the plain page has not got");
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
