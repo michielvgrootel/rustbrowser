@@ -132,10 +132,12 @@ fn describe(it: &PaintItem) -> String {
             run.chars
         ),
         PaintItem::Image(img) => format!("image   {}  {}", at(img.rect), img.bits.src),
-        PaintItem::Tile { area, bits, origin, repeat } => format!(
-            "tile    {}  {} from [{}, {}]{}",
+        PaintItem::Tile { area, bits, origin, size, repeat } => format!(
+            "tile    {}  {} copy {}x{} from [{}, {}]{}",
             at(*area),
             bits.src,
+            size.w,
+            size.h,
             origin.x,
             origin.y,
             if *repeat { "" } else { ", once" }

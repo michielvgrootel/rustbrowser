@@ -13,10 +13,10 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, Clear, ComputedStyle, Corners,
-    Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection, FontStyle,
-    Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, ResolveCtx,
-    Sides, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, BgSize, Clear, ComputedStyle,
+    Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection,
+    FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis,
+    ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
 };
 use std::sync::Arc;
 
@@ -340,6 +340,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "background-image" => style.background_image = src.background_image.clone(),
         "background-repeat" => style.background_repeat = src.background_repeat,
         "background-position" => style.background_position = src.background_position,
+        "background-size" => style.background_size = src.background_size,
         "box-shadow" => style.box_shadow = src.box_shadow.clone(),
         "transform" => style.transform = src.transform,
         "cursor" => style.cursor = src.cursor,
@@ -417,6 +418,7 @@ const KNOWN: &[&str] = &[
     "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
     "outline-width", "outline-style", "outline-color", "outline-offset", "color",
     "background-color", "background-image", "background-repeat", "background-position",
+    "background-size",
     "box-shadow", "transform",
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
@@ -1123,6 +1125,7 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
         "object-fit" => kw_into(t, OBJECT_FIT, |f| style.object_fit = f),
         "object-position" => return Some(object_position(style, v, ctx)),
         "background-position" => return Some(background_position(style, v, ctx)),
+        "background-size" => return Some(background_size(style, v, ctx)),
         _ => return None,
     })
 }
@@ -1163,6 +1166,54 @@ fn background_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> 
         }
         None => false,
     }
+}
+
+/// `background-size: 50% 20px` — how big one copy of a background picture is drawn, and
+/// therefore how far apart its neighbours stand (§CSS-BG-3 §3.9).
+fn background_size(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(raw.trim());
+    match bg_size_value(&parts, ctx) {
+        Some(size) => {
+            style.background_size = size;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The `<bg-size>` both `background-size` and the shorthand read (§CSS-BG-3 §3.9): `cover`,
+/// `contain`, or one or two of `auto` and `<length-percentage>`.
+///
+/// A second value nobody wrote is `auto`, which is what makes one token a whole value and
+/// `background-size: 100px` a width with the picture's own ratio hanging off it. A pair of
+/// `auto` comes back as [`BgSize::Auto`] rather than as a pair of nothing, because the initial
+/// value already has a spelling and two of them is one more than a test needs to know.
+fn bg_size_value(toks: &[&str], ctx: &ValueCtx) -> Option<BgSize> {
+    if toks.is_empty() || toks.len() > 2 {
+        return None;
+    }
+    // The two keywords that ask for the picture's own ratio instead of a distance are whole
+    // values and never one axis of a pair: `cover 20px` is a size nobody writes.
+    if toks.len() == 1 {
+        match toks[0].to_ascii_lowercase().as_str() {
+            "cover" => return Some(BgSize::Fit(ObjectFit::Cover)),
+            "contain" => return Some(BgSize::Fit(ObjectFit::Contain)),
+            _ => {}
+        }
+    }
+    // The distances are the same `<length-percentage>` a `<position>` takes, and just as
+    // unwilling to go below zero — what differs is what a percentage of one is a share *of*,
+    // which is a question for whoever has the positioning area.
+    let mut sides: [Option<AxisOffset>; 2] = [None, None];
+    for (axis, tok) in sides.iter_mut().zip(toks) {
+        let low = tok.to_ascii_lowercase();
+        *axis =
+            if low == "auto" { None } else { Some(axis_offset(&low, ctx, Negative::No)?) };
+    }
+    if sides[0].is_none() && sides[1].is_none() {
+        return Some(BgSize::Auto);
+    }
+    Some(BgSize::Sides { w: sides[0], h: sides[1] })
 }
 
 /// The `<position>` both of those are written in (§CSS-VALUES-3 §position).
@@ -1250,17 +1301,24 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 
 /// `background: #fff url(x.png) no-repeat center / cover`.
 ///
-/// The position is kept: it is where the picture goes and what the tiling is anchored to.
-/// Attachment, origin and size are read, then dropped — a size wants a copy of the picture
-/// at a size that is not its own, and this engine's copies are the picture's own pixels —
-/// which keeps the rest of such a value valid instead of throwing the whole declaration
-/// away. Only the first layer survives.
+/// The position and the size are both kept: one puts the first copy, the other says how big a
+/// copy is and how far apart they stand. Attachment and origin are read, then dropped, which
+/// keeps the rest of such a value valid instead of throwing the whole declaration away. Only
+/// the first layer survives.
+///
+/// What the shorthand does not do is start the layer over: a `background` reads as one more
+/// declaration on top of whatever the longhands already said, so `background: url(a.png)` after a
+/// `background-size: cover` keeps the cover. A browser resets every part the shorthand leaves
+/// out, which would put the size, the position, the repeat and the colour back at their initial
+/// values. The difference only shows in a page that writes a longhand and a shorthand of the same
+/// layer to each other, and settling it means settling it for all four parts at once.
 fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     if raw.trim().eq_ignore_ascii_case("none") {
         style.background_color = Color::TRANSPARENT;
         style.background_image = None;
         style.background_repeat = true;
         style.background_position = ObjectPosition::CORNER;
+        style.background_size = BgSize::Auto;
         return true;
     }
     let first = values::split_top(raw, ',').into_iter().next().unwrap_or("").to_string();
@@ -1276,6 +1334,10 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     // one side of that slash and a size on the other: `center / 50%` asks for the middle of
     // the box and then a picture half as wide as it, and the `50%` is no second place.
     let (mut placed, mut past_slash, mut sizes) = (false, false, 2usize);
+    // The size tokens, kept as they arrive because a pair means something neither half does
+    // on its own — `50% auto` is a width and the picture's ratio, not two separate answers.
+    let mut sized: [&str; 2] = ["", ""];
+    let mut nsized = 0usize;
     let mut i = 0;
     while i < toks.len() {
         let tok = toks[i];
@@ -1290,15 +1352,23 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
             }
             // Not a position, then, and on to the single-token grammars below. Among them
             // are the size keywords arriving with no slash to hang them on — `background:
-            // cover` — which this engine lets through as it always has, having nowhere to
-            // put a size whether the slash was written or not.
+            // cover` — which is not a size CSS recognizes and so is let through as the word
+            // it is rather than read as a size the declaration never arranged to carry.
         } else if past_slash && sizes > 0 {
-            // The size, which this engine has nowhere to put. It is still *recognised*:
-            // `center / cover` is a position and a size, not a broken declaration.
+            // The size, which says how big each copy is drawn and how far apart its
+            // neighbours stand. The pair is settled as it arrives, so `center / cover` lands
+            // on the first token and `center / 50% 20px` on the second; a pair that turns out
+            // to mean nothing — `cover 20px` — leaves the first answer standing rather than
+            // losing both.
             if matches!(low.as_str(), "auto" | "cover" | "contain")
                 || axis_offset(&low, ctx, Negative::No).is_some()
             {
+                sized[nsized] = tok;
+                nsized += 1;
                 sizes -= 1;
+                if let Some(size) = bg_size_value(&sized[..nsized], ctx) {
+                    style.background_size = size;
+                }
                 i += 1;
                 recognised = true;
                 continue;
@@ -2385,9 +2455,9 @@ mod tests {
         assert!(!verdict("background-position: left right"), "one edge or the other");
         assert!(!verdict("background-position: middle"), "there is no `middle`; there is `center`");
 
-        // The shorthand, which is where a position is usually written and used to read this
-        // one and throw it away. The size on the far side of the `/` is still read and left
-        // behind — glued to the position or standing on its own, either way.
+        // The shorthand, which is where a position is usually written. The size on the far side
+        // of the `/` is kept alongside it now — glued to the position or standing on its own,
+        // either way — and what it is kept for is the next test.
         let at = |text: &str| {
             applied(&[&format!("background: url(a.png) {text}")]).background_position
         };
@@ -2401,6 +2471,11 @@ mod tests {
         assert_eq!(s.background_position, ObjectPosition { x: middle, y: middle });
         assert!(!s.background_repeat, "and the rest of the shorthand still arrived");
         assert_eq!(
+            s.background_size,
+            BgSize::Fit(ObjectFit::Cover),
+            "and the size behind the slash is kept, not dropped"
+        );
+        assert_eq!(
             applied(&["background: url(a.png) center/cover"]).background_position,
             ObjectPosition { x: middle, y: middle },
             "the same value with the `/` glued to it"
@@ -2408,12 +2483,28 @@ mod tests {
         assert_eq!(
             applied(&["background: url(a.png) 25% / 50% 20px"]).background_position,
             ObjectPosition { x: pinned(Pin::Start, Some((0.0, 0.25))), y: middle },
-            "one token of position, then the slash, then two of size it has no use for"
+            "one token of position, then the slash, then two of size"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) 25% / 50% 20px"]).background_size,
+            BgSize::Sides {
+                w: Some(AxisOffset { px: 0.0, share: 0.5 }),
+                h: Some(AxisOffset { px: 20.0, share: 0.0 })
+            },
+            "and the two size tokens are read as one pair, not as two answers"
         );
 
-        // `background: none` puts the whole lot back, position with it.
+        // `background: none` puts the whole lot back, position and size with it.
         let s = applied(&["background-position: right bottom", "background: none"]);
         assert_eq!(s.background_position, ObjectPosition::CORNER);
+        let s = applied(&["background-size: cover", "background: url(a.png)"]);
+        assert_eq!(
+            s.background_size,
+            BgSize::Fit(ObjectFit::Cover),
+            "a `background` that names no size leaves the one the longhand gave"
+        );
+        let s = applied(&["background-size: cover", "background: none"]);
+        assert_eq!(s.background_size, BgSize::Auto, "and `none` is where every part starts over");
 
         // A lone distance in a shorthand is a position — which it always was in CSS and was
         // not here, where `50%` matched none of the words the loop knew and failed the rule.
@@ -2423,6 +2514,80 @@ mod tests {
             "across the box at half its room, down at the middle of it"
         );
         assert!(verdict("background: cover"), "and a size with no slash is still a known word");
+        assert_eq!(
+            applied(&["background: url(a.png) cover"]).background_size,
+            BgSize::Auto,
+            "recognised as the word it is, not read as a size: CSS puts one behind a slash"
+        );
+    }
+
+    /// `background-size`, the other half of where a wallpaper goes: how big one copy is, and so
+    /// how far its neighbours stand. The distances are the `<length-percentage>` a `<position>`
+    /// takes, negatives included on neither side, and `auto` on an axis is the picture's own
+    /// ratio — a fact about the file, which is why the answer stays a share until the painter has
+    /// the picture in hand.
+    #[test]
+    fn a_wallpaper_is_as_big_as_the_page_says() {
+        let off = |px: f32, share: f32| AxisOffset { px, share };
+        let size = |text: &str| applied(&[&format!("background-size: {text}")]).background_size;
+
+        assert_eq!(ComputedStyle::default().background_size, BgSize::Auto);
+        assert_eq!(size("cover"), BgSize::Fit(ObjectFit::Cover));
+        assert_eq!(size("contain"), BgSize::Fit(ObjectFit::Contain));
+        assert_eq!(size("COVER"), BgSize::Fit(ObjectFit::Cover), "a keyword like any other");
+        assert_eq!(
+            size("20px 40%"),
+            BgSize::Sides { w: Some(off(20.0, 0.0)), h: Some(off(0.0, 0.4)) },
+            "a distance and a share, the share of the area's own side rather than of spare room"
+        );
+        assert_eq!(
+            size("50%"),
+            BgSize::Sides { w: Some(off(0.0, 0.5)), h: None },
+            "an axis nobody wrote is `auto`, and the ratio fills it in later"
+        );
+        assert_eq!(size("auto 10px"), BgSize::Sides { w: None, h: Some(off(10.0, 0.0)) });
+        assert_eq!(size("auto auto"), BgSize::Auto, "which is what nobody sizing anything said");
+        assert_eq!(
+            size("0px"),
+            BgSize::Sides { w: Some(off(0.0, 0.0)), h: None },
+            "zero is a size, and one the painter paints nothing for"
+        );
+
+        // What it refuses: a copy of negative width (`<length-percentage [0,∞]>`), a third axis,
+        // and the keywords that are whole values rather than one side of a pair.
+        assert!(!verdict("background-size: -10px"), "a copy has no negative width");
+        assert!(!verdict("background-size: 10px -20px"));
+        assert!(!verdict("background-size: 10px 20px 30px"), "two axes at most");
+        assert!(!verdict("background-size: cover 20px"), "`cover` is a whole value, not an axis");
+        assert!(!verdict("background-size: fill"), "`fill` is an `object-fit` word, not a size");
+        assert!(!verdict("background-size: auto auto auto"));
+
+        // Like its neighbour, it belongs to the one box it was written for.
+        let parent = applied(&["background-size: cover"]);
+        let child = ComputedStyle::generated_from(&parent);
+        assert_eq!(child.background_size, BgSize::Auto, "not an inherited property");
+
+        // The shorthand, which reaches the same answer by way of its slash — one token, a pair,
+        // glued to the position or spaced from it.
+        assert_eq!(
+            applied(&["background: url(a.png) center / contain"]).background_size,
+            BgSize::Fit(ObjectFit::Contain)
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) 10px / 25% auto"]).background_size,
+            BgSize::Sides { w: Some(off(0.0, 0.25)), h: None },
+            "the pair read together, with the `auto` on the far side of it"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) center/50%"]).background_size,
+            BgSize::Sides { w: Some(off(0.0, 0.5)), h: None },
+            "glued to the position is the same slash"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) center / cover 20px"]).background_size,
+            BgSize::Fit(ObjectFit::Cover),
+            "a pair that means nothing leaves the answer the first token gave"
+        );
     }
 
     #[test]

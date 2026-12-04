@@ -715,6 +715,105 @@ fn a_positioned_wallpaper_goes_where_its_rule_says() {
     assert_eq!(inked(&shift), 36, "the box is still covered wall to wall: {:?}", at(0, 0));
 }
 
+/// The same wallpaper again, sized. Three pages, three ways a copy stops being the file's own
+/// pixels: an explicit size, which also moves the tiling's stride along with it; `cover`, which
+/// scales the picture over the box so its four cells land three pixels wide apiece; and
+/// `contain`, which scales it the other way and leaves the room the copy did not reach the box's
+/// own. A page that only stretched its wallpaper, or only tiled it, could not produce all three.
+#[test]
+fn a_sized_wallpaper_is_drawn_at_the_size_its_rule_asks_for() {
+    let dir = workspace(&[
+        (
+            "size.html",
+            "<title>Size fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:6px;background:url(cells.png);background-size:4px 4px}</style>\
+             <div id=w></div>",
+        ),
+        (
+            "cover.html",
+            "<title>Cover fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:6px;background:url(cells.png) no-repeat center / cover}</style>\
+             <div id=w></div>",
+        ),
+        (
+            "contain.html",
+            "<title>Contain fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:4px;background:url(cells.png) no-repeat;\
+             background-size:contain}</style>\
+             <div id=w></div>",
+        ),
+    ]);
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let bare = [255, 255, 255, 255];
+
+    // A copy four pixels wide is the whole 2 × 2 picture twice over in each direction, and the
+    // grid steps four along, so the second copy begins at the fourth pixel and not the third.
+    let sized = shot("size.html", "size.png");
+    let at = |x: u32, y: u32| sized.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "one texel of the picture over each two pixels");
+    assert_eq!(at(1, 1), red);
+    assert_eq!(at(2, 0), green, "and the next texel at the half of the copy, not the end of it");
+    assert_eq!(at(3, 1), green);
+    assert_eq!(at(0, 2), blue);
+    assert_eq!(at(1, 3), blue);
+    assert_eq!(at(2, 2), yellow, "the far corner of the copy is the far cell of the picture");
+    assert_eq!(at(3, 3), yellow);
+    assert_eq!(at(4, 0), red, "the next copy begins four pixels along, at its own corner");
+    assert_eq!(at(5, 3), blue, "and is cut by the box's edge without losing its own place");
+    assert_eq!(at(2, 4), green, "the row below starts over as the row above did");
+    assert_eq!(at(5, 5), red, "and so does the copy in the far corner");
+    assert_eq!(inked(&sized), 36, "copies four apart cover the box wall to wall: {:?}", at(0, 0));
+
+    // `cover` scales the picture until it is over the whole box — the same four cells, three
+    // pixels apiece, and one copy because a copy that big needs no neighbours.
+    let cover = shot("cover.html", "cover.png");
+    let at = |x: u32, y: u32| cover.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the picture grown over a box three times its size");
+    assert_eq!(at(2, 0), red, "each cell three pixels wide, so the seam is at the third");
+    assert_eq!(at(3, 0), green);
+    assert_eq!(at(5, 1), green);
+    assert_eq!(at(0, 3), blue);
+    assert_eq!(at(2, 5), blue);
+    assert_eq!(at(3, 3), yellow);
+    assert_eq!(at(5, 5), yellow, "and the last pixel of the box is still inside the copy");
+    assert_eq!(inked(&cover), 36, "one scaled copy is the whole wallpaper: {:?}", at(0, 0));
+
+    // `contain` scales it the other way: a copy four pixels square in a box six wide, and the two
+    // pixels it did not reach are the box's own colour, not a stretched remainder.
+    let contain = shot("contain.html", "contain.png");
+    let at = |x: u32, y: u32| contain.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the picture kept inside a box taller and wider than it");
+    assert_eq!(at(1, 1), red);
+    assert_eq!(at(2, 0), green, "two pixels to a texel, as the smaller scale says");
+    assert_eq!(at(3, 3), yellow);
+    assert_eq!(at(4, 0), bare, "and the room the copy left is the box's, not more picture");
+    assert_eq!(at(5, 3), bare);
+    assert_eq!(inked(&contain), 16, "four pixels square of copy, and nothing beyond it");
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

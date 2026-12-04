@@ -43,9 +43,8 @@
 //!   pass is cheap precisely because [`TextMeasurer`] caches every shaping.
 //! * **Nothing pretends.** An `<img>` is fetched, decoded, sized from its own pixels and
 //!   painted, and a `background-image: url(…)` is fetched and tiled behind its box — put where
-//!   `background-position` puts it, at the size its own pixels are, since `background-size` is
-//!   read out of a declaration and then dropped; `evaluate` says so rather than returning an
-//!   empty string.
+//!   `background-position` puts it and drawn at the size `background-size` asks for; `evaluate`
+//!   says so rather than returning an empty string.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -1522,8 +1521,8 @@ impl Engine {
 const NOTES: &[&str] = &[
     "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
-     background goes where `background-position` puts it and stays the size its own pixels \
-     are, because `background-size` never reaches the style.",
+     background goes where `background-position` puts it at the size `background-size` asks \
+     for, while `background-repeat` still only decides whether it tiles at all.",
     "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
 ];
 
@@ -2071,16 +2070,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
-    /// A position written in a sheet is a paint fact by the time the page is listed: the
-    /// cascade carries it to the style, the walk answers it against the box's padding corner,
-    /// and the item that comes out is a picture at the far edge rather than at the near one.
-    /// That is the whole chain — a file's `right bottom` to a copy in the corner — with nothing
-    /// but real code between the two ends.
+    /// A position and a size written in a sheet are paint facts by the time the page is listed:
+    /// the cascade carries them to the style, the walk answers them against the box's padding box
+    /// and the picture's own pixels, and the item that comes out is a copy of the size the sheet
+    /// asked for in the corner it asked for. That is the whole chain — a file's `right bottom /
+    /// 10px 4px` to a copy in the corner — with nothing but real code between the two ends.
     #[test]
-    fn a_sheet_position_moves_the_wallpaper_it_shares_a_rule_with() {
+    fn a_sheet_sizes_and_places_the_wallpaper_it_shares_a_rule_with() {
         let page = "<title>Corner</title><link rel=stylesheet href=css/site.css><div id=w></div>";
         let sheet = "#w { width: 20px; height: 20px; \
-                     background: url(../img/wall.png) no-repeat right bottom }";
+                     background: url(../img/wall.png) no-repeat right bottom / 10px 4px }";
         let wall = png(2, 2, [200, 40, 40, 255]);
         let dir = workspace(&[
             ("page.html", page.as_bytes()),
@@ -2090,21 +2089,26 @@ mod tests {
         let (engine, _) = open(&address(&dir, "page.html"));
 
         let list = engine.list.as_ref().expect("the page was listed");
-        let (area, origin) = list
+        let (area, origin, size) = list
             .items
             .iter()
             .find_map(|it| match it {
-                PaintItem::Tile { area, origin, repeat, .. } => {
+                PaintItem::Tile { area, origin, size, repeat, .. } => {
                     assert!(!repeat, "and `no-repeat` came along with the position");
-                    Some((*area, *origin))
+                    Some((*area, *origin, *size))
                 }
                 _ => None,
             })
             .expect("the sheet's wallpaper was listed");
         assert_eq!(
             (origin.x, origin.y),
-            (area.right() - 2.0, area.bottom() - 2.0),
-            "the 2 × 2 picture against the far edges, not the padding corner it used to start at"
+            (area.right() - 10.0, area.bottom() - 4.0),
+            "a copy of the size the sheet wrote, against the far edges of the padding box"
+        );
+        assert_eq!(
+            (size.w, size.h),
+            (10.0, 4.0),
+            "and the picture is drawn at that size, not at the 2 × 2 it came as"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }

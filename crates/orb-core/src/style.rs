@@ -553,6 +553,31 @@ impl ObjectPosition {
     };
 }
 
+/// `background-size`: how big one copy of a background picture is drawn, and therefore how
+/// wide the tiling's stride is (§CSS-BG-3 §3.9). The initial value is the picture's own
+/// pixels, which is every copy this engine has ever drawn.
+///
+/// The distances are [`AxisOffset`] again, but read against another reference than the one a
+/// position uses them for: a percentage here is a plain share of the positioning area's own
+/// side, not a share of the room the picture leaves over. Both kinds wait for the painter,
+/// which is the only thing that has the area — and, for an `auto` axis, the picture's own
+/// ratio, which is the one answer here that cannot be given without the picture.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum BgSize {
+    /// `auto auto`, and the initial value: a copy is the picture as it came.
+    #[default]
+    Auto,
+    /// `cover` or `contain`: the picture's own ratio, scaled over the positioning area or
+    /// kept inside it. Two of [`ObjectFit`]'s five words, asked for the size of a copy rather
+    /// than for the part of a box that copy covers — a wallpaper is never cropped to its box,
+    /// it is tiled from whatever size it was scaled to.
+    Fit(ObjectFit),
+    /// A width and a height, either of them `auto` and therefore whatever the picture's own
+    /// ratio makes of the other. `auto` on both is [`BgSize::Auto`], which is why the parser
+    /// answers with that rather than a pair of nothing.
+    Sides { w: Option<AxisOffset>, h: Option<AxisOffset> },
+}
+
 /// What `background-image` can hold in this engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
@@ -714,6 +739,9 @@ pub struct ComputedStyle {
     /// positioning area's corner, not its middle — and that the picture is a wallpaper rather
     /// than the box's own content, so the box is under no obligation to keep it.
     pub background_position: ObjectPosition,
+    /// How big each of those copies is drawn, which is also how far apart they stand
+    /// (§CSS-BG-3 §3.9). `auto auto` to begin with: the picture's own pixels.
+    pub background_size: BgSize,
     pub box_shadow: Vec<BoxShadow>,
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
@@ -795,6 +823,9 @@ impl Default for ComputedStyle {
             background_image: None,
             background_repeat: true,
             background_position: ObjectPosition::CORNER,
+            // The picture's own pixels, which is the only size that needs nothing asked of
+            // the box or the picture.
+            background_size: BgSize::Auto,
             box_shadow: Vec::new(),
             transform: None,
             cursor: Cursor::Default,

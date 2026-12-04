@@ -50,14 +50,13 @@
 //!   `text-decoration-thickness` and `text-decoration-style` never reach [`ComputedStyle`], so
 //!   every rule takes `currentColor` — the initial value of the first — at the font's own
 //!   thickness, solid. Dashed, wavy and double are the style's to carry first.
-//! * **Where a background picture goes** is the page's business, and has been: the walk answers
-//!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
-//!   and the tiling is anchored wherever that puts the first copy. **How big it is** is not:
-//!   `background-size` is read out of a `background` shorthand and then dropped, so a copy is
-//!   the picture's own pixels. `background-repeat` reaches the style as one bool — whether to
-//!   tile at all — so `repeat-x`, `repeat-y`, `space` and `round` all tile both axes. And no
-//!   picture is picked or scaled for the device's pixels, whatever `image-set(…)` may one day
-//!   offer.
+//! * **Where a background picture goes, and how big a copy of it is**, are the page's business
+//!   and both are answered: the walk settles `background-position` with the same `<position>`
+//!   arithmetic that pins an `<img>`'s picture, `background-size` against the same padding box,
+//!   and anchors the tiling to the copy those two describe. **Which pictures** are not:
+//!   `background-repeat` reaches the style as one bool — whether to tile at all — so
+//!   `repeat-x`, `repeat-y`, `space` and `round` all tile both axes. And no picture is picked
+//!   for the device's own pixels, whatever `image-set(…)` may one day offer.
 //! * **`background-attachment: fixed` and table borders.** Neither the style nor the
 //!   layout tree carries them yet. And a background picture that a browser propagates to the
 //!   *canvas* — the one on a plain `body` — still paints here on the box that declared it, so
@@ -69,13 +68,13 @@
 //!   this engine has not got, which leaves no ring to draw for it.
 
 use orb_core::color::Color;
-use orb_core::geometry::{Pt, Rect};
+use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
 use orb_core::paint::{
     Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
 use orb_core::style::{
-    BgImage, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition, Visibility,
+    BgImage, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition, Visibility,
 };
 use orb_layout::Glyphs;
 use std::sync::Arc;
@@ -428,23 +427,25 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 }
 
 /// The picture behind a box, laid out over it the way CSS tiling lays one out (§CSS-BG-3
-/// §3.10, §4.11): copies of the picture at its own size, side by side and stacked, the first
-/// one put where `background-position` puts it inside the padding box (§`background-origin`:
-/// the padding box, not the border box the colour filled) and the rest of them hung off that
-/// at the picture's own stride — which is why a position moves the whole pattern and not just
-/// its leading copy. The copies are carried across the whole border box, into the border's own
-/// band if the picture reaches that far, because the initial `background-clip` is `border-box`
-/// and the colour above which it paints fills the same rect.
+/// §3.10, §4.11): copies of the picture at the size `background-size` asks for — its own pixels
+/// until a page says otherwise — side by side and stacked, the first one put where
+/// `background-position` puts it inside the padding box (§`background-origin`: the padding box,
+/// not the border box the colour filled) and the rest of them hung off that at the size's own
+/// stride, which is why a position moves the whole pattern rather than just its leading copy,
+/// and why a size moves it the same way. The copies are carried across the whole border box,
+/// into the border's own band if the picture reaches that far, because the initial
+/// `background-clip` is `border-box` and the colour above which it paints fills the same rect.
 ///
 /// `background-repeat: no-repeat` is that arrangement with one copy. A copy the box has no room
 /// for is cut at the box's edge rather than squashed to it: [`PaintItem::Tile`] hands the raster
-/// the area and lets it work out which part of the picture survives where. What the walk does
-/// add is the clip a rounded corner asks for — tiling cannot cut itself to a curve, and a
-/// wallpaper that ran past its box's corner is a wallpaper on its neighbour.
+/// the area and the size and lets it work out which part of the picture survives where. What the
+/// walk does add is the clip a rounded corner asks for — tiling cannot cut itself to a curve,
+/// and a wallpaper that ran past its box's corner is a wallpaper on its neighbour.
 ///
-/// What is not here is a size for the picture: `background-size` never reaches [`ComputedStyle`]
-/// (it wants the padding box as its percentage reference and a copy of the picture scaled to
-/// that), so every copy is the picture's own pixels and only its place is the page's.
+/// How big a copy is, and how far apart the copies stand, is [`bg_size`]: `background-size`
+/// says one picture's own pixels is not the size the page wanted, and the position is then
+/// settled against *that* size, since the room a percentage is a share of is what the picture
+/// leaves over rather than what the file happens to be.
 fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits: &Arc<ImageBits>) {
     let area = b.rect;
     if area.w <= 0.0 || area.h <= 0.0 {
@@ -455,17 +456,67 @@ fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits
     // percentage is a share of are the room that area leaves over once the picture is laid
     // down in it, which is what [`PositionAxis::place`] already settles for `object-position`.
     let pad = b.border;
-    let (w, h) = (bits.width as f32, bits.height as f32);
+    let size = bg_size(style.background_size, pad, bits);
     let pos = style.background_position;
-    let origin = Pt { x: pos.x.place(pad.x, pad.w, w), y: pos.y.place(pad.y, pad.h, h) };
-    let tile =
-        PaintItem::Tile { area, bits: bits.clone(), origin, repeat: style.background_repeat };
+    let origin = Pt {
+        x: pos.x.place(pad.x, pad.w, size.w),
+        y: pos.y.place(pad.y, pad.h, size.h),
+    };
+    let tile = PaintItem::Tile {
+        area,
+        bits: bits.clone(),
+        origin,
+        size,
+        repeat: style.background_repeat,
+    };
     if style.radii.any() {
         dl.push(PaintItem::PushClip(Clip { rect: area, radii: style.radii }));
         dl.push(tile);
         dl.push(PaintItem::PopClip);
     } else {
         dl.push(tile);
+    }
+}
+
+/// How big one copy of a background picture is drawn (§CSS-BG-3 §3.9), given the positioning
+/// area `area` the copies go over and the picture's own pixels. The answer is also the grid's
+/// stride, which is why a size moves the whole pattern the way a position does.
+///
+/// A percentage is a share of that area's own side — the plain kind of percentage, measured
+/// against the box rather than against the room left over — so [`AxisOffset::at`] is asked the
+/// same question with a different reference each time. What cannot be answered without the
+/// picture is the `auto` axis: a page that gives one side and `auto` the other wants the
+/// picture's own ratio kept, and that ratio is only in the decoded file.
+///
+/// `cover` and `contain` are that ratio asked the way [`fit_picture`] asks it — the scale a
+/// texel is worth — but for a copy's size rather than for the part of a box a copy covers: a
+/// wallpaper is never cropped to its box, it is tiled out from whatever size it was scaled to.
+/// A picture with no pixels has no ratio and no size, and a copy of it paints nothing either
+/// way, which is what lets the divisions below go unworried.
+fn bg_size(size: BgSize, area: Rect, bits: &ImageBits) -> Sz {
+    let (pw, ph) = (bits.width as f32, bits.height as f32);
+    if pw <= 0.0 || ph <= 0.0 {
+        return Sz::ZERO;
+    }
+    let (fit_w, fit_h) = (area.w / pw, area.h / ph);
+    match size {
+        BgSize::Auto => Sz::new(pw, ph),
+        BgSize::Fit(fit) => {
+            // `cover` takes the scale that gets a copy over all of the area, `contain` the one
+            // that keeps it inside — and only those two of `object-fit`'s five words reach a
+            // `background-size`, which has no box to fill and nothing to crop against.
+            let scale =
+                if fit == ObjectFit::Cover { fit_w.max(fit_h) } else { fit_w.min(fit_h) };
+            Sz::new(pw * scale, ph * scale)
+        }
+        BgSize::Sides { w, h } => match (w.map(|o| o.at(area.w)), h.map(|o| o.at(area.h))) {
+            (Some(w), Some(h)) => Sz::new(w, h),
+            // One side and the picture's own ratio off it, which is the same trade the
+            // `Fit` arm makes with both sides left to the ratio.
+            (Some(w), None) => Sz::new(w, w * ph / pw),
+            (None, Some(h)) => Sz::new(h * pw / ph, h),
+            (None, None) => Sz::new(pw, ph),
+        },
     }
 }
 
@@ -708,14 +759,14 @@ mod tests {
         display_list_with_glyphs(&tree(html, css, 400.0), None, backgrounds)
     }
 
-    /// The tiled background a list paints, as `(area, origin, repeat, picture)`. One per
+    /// The tiled background a list paints, as `(area, origin, size, repeat, picture)`. One per
     /// list, because one per page is what these tests ask for.
-    fn tiled(dl: &DisplayList) -> (Rect, Pt, bool, String) {
+    fn tiled(dl: &DisplayList) -> (Rect, Pt, Sz, bool, String) {
         dl.items
             .iter()
             .find_map(|it| match it {
-                PaintItem::Tile { area, bits, origin, repeat } => {
-                    Some((*area, *origin, *repeat, bits.src.clone()))
+                PaintItem::Tile { area, bits, origin, size, repeat } => {
+                    Some((*area, *origin, *size, *repeat, bits.src.clone()))
                 }
                 _ => None,
             })
@@ -1227,7 +1278,7 @@ mod tests {
             &wallpapers("bg.png", 8, 8),
         );
         assert_eq!(sketch(&dl), "fpb", "colour, picture, border: {:?}", dl.items);
-        let (area, origin, repeat, src) = tiled(&dl);
+        let (area, origin, size, repeat, src) = tiled(&dl);
         assert_eq!(src, "bg.png");
         assert_eq!(
             area,
@@ -1235,6 +1286,7 @@ mod tests {
             "the border box — the same rect the colour filled"
         );
         assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "the copies start at the padding corner");
+        assert_eq!(size, Sz::new(8.0, 8.0), "nobody sized it, so a copy is the picture");
         assert!(repeat, "`repeat` is the initial value, and both axes take it");
     }
 
@@ -1258,29 +1310,117 @@ mod tests {
         };
         // The positioning area is the padding box: 44 × 24 beginning two pixels inside a
         // border box of 48 × 28. An 8 × 8 picture leaves 36 across and 16 down to be shared.
-        let (area, origin, repeat, _) = pinned_to("no-repeat");
+        let (area, origin, _, repeat, _) = pinned_to("no-repeat");
         assert_eq!(area, Rect::new(0.0, 0.0, 48.0, 28.0), "positioned or not, it paints the box");
         assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "`0% 0%` is the padding corner");
         assert!(!repeat);
 
-        let (_, origin, _, _) = pinned_to("no-repeat center");
+        let (_, origin, _, _, _) = pinned_to("no-repeat center");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "half the room left over, on both axes");
-        let (_, origin, _, _) = pinned_to("no-repeat 50% 50%");
+        let (_, origin, _, _, _) = pinned_to("no-repeat 50% 50%");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "which is what `center` is");
-        let (_, origin, _, _) = pinned_to("no-repeat right bottom");
+        let (_, origin, _, _, _) = pinned_to("no-repeat right bottom");
         assert_eq!(origin, Pt { x: 38.0, y: 18.0 }, "the whole of the room, against the far edges");
-        let (_, origin, _, _) = pinned_to("no-repeat right 10px");
+        let (_, origin, _, _, _) = pinned_to("no-repeat right 10px");
         assert_eq!(origin, Pt { x: 28.0, y: 10.0 }, "ten of the 36 back from the right edge");
-        let (_, origin, _, _) = pinned_to("no-repeat 10px 5px");
+        let (_, origin, _, _, _) = pinned_to("no-repeat 10px 5px");
         assert_eq!(origin, Pt { x: 12.0, y: 7.0 }, "a distance is measured in from the near edge");
-        let (_, origin, _, _) = pinned_to("no-repeat -10px 0");
+        let (_, origin, _, _, _) = pinned_to("no-repeat -10px 0");
         assert_eq!(origin, Pt { x: -8.0, y: 2.0 }, "and may pull the picture back over that edge");
 
         // The rest of the copies hang off wherever the position put the first, so a positioned
         // tiling moves the whole pattern rather than leading the pattern with a gap.
-        let (_, origin, repeat, _) = pinned_to("center");
+        let (_, origin, _, repeat, _) = pinned_to("center");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 });
         assert!(repeat, "`repeat` is still the initial value, position and all");
+    }
+
+    /// `background-size` says how big a copy is drawn, and the grid's stride is that same size,
+    /// so a size moves the whole pattern the way a position does. A percentage is a share of the
+    /// positioning area's own side — the plain kind, not the `background-position` share of the
+    /// room left over — and it is the sized copy, not the file, that decides how much room a
+    /// position has left to share.
+    #[test]
+    fn a_sized_wallpaper_copies_the_picture_at_the_size_the_page_asked() {
+        let sized_to = |size: &str| {
+            let dl = listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     background:url(bg.png) no-repeat;{size}}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            );
+            tiled(&dl).2
+        };
+        // The positioning area is the padding box: 44 × 24. The picture is 8 × 8.
+        assert_eq!(sized_to("background-size:16px 8px"), Sz::new(16.0, 8.0));
+        assert_eq!(
+            sized_to("background-size:22px"),
+            Sz::new(22.0, 22.0),
+            "one side given leaves the other to the picture's own ratio"
+        );
+        assert_eq!(
+            sized_to("background-size:50%"),
+            Sz::new(22.0, 22.0),
+            "half the area's own side, not half the room a position would share"
+        );
+        assert_eq!(sized_to("background-size:50% 25%"), Sz::new(22.0, 6.0));
+        assert_eq!(sized_to("background-size:auto 12px"), Sz::new(12.0, 12.0));
+        assert_eq!(
+            sized_to("background-size:auto auto"),
+            Sz::new(8.0, 8.0),
+            "which is what a page that sized nothing asked for"
+        );
+        // `cover` takes the scale that gets a copy over the area and `contain` the one that
+        // keeps it inside: 44/8 is 5.5 and 24/8 is 3, and the picture keeps its square.
+        assert_eq!(sized_to("background-size:cover"), Sz::new(44.0, 44.0));
+        assert_eq!(sized_to("background-size:contain"), Sz::new(24.0, 24.0));
+
+        // A shorthand writes the same size behind its slash, where a second `<position>`
+        // might otherwise have been read.
+        let dl = listed(
+            "<div id=a></div>",
+            "#a{width:36px;height:16px;padding:4px;background:url(bg.png) center / contain}",
+            &wallpapers("bg.png", 8, 8),
+        );
+        let (_, origin, size, _, _) = tiled(&dl);
+        assert_eq!(size, Sz::new(24.0, 24.0), "`/ contain` is a size, not a second place");
+        assert_eq!(origin, Pt { x: 10.0, y: 0.0 }, "and the position is settled against it");
+
+        // A copy as big as the area leaves a position nothing to share, so the far corner it
+        // was pinned to is the corner the area starts at.
+        let dl = listed(
+            "<div id=a></div>",
+            "#a{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+             background:url(bg.png) no-repeat right bottom;background-size:44px 24px}",
+            &wallpapers("bg.png", 8, 8),
+        );
+        assert_eq!(tiled(&dl).1, Pt { x: 2.0, y: 2.0 }, "no room left over, so nowhere to move");
+    }
+
+    /// An `auto` side is the picture's own ratio of the side the page did give, and that ratio
+    /// is only in the file: a 4 × 8 sheet is twice as tall as it is wide at any size, which is
+    /// what turns `cover` into a copy taller than the box it was meant to cover.
+    #[test]
+    fn an_auto_side_takes_the_picture_s_own_ratio() {
+        let sized_to = |size: &str| {
+            let dl = listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     background:url(tall.png) no-repeat;{size}}}"
+                ),
+                &wallpapers("tall.png", 4, 8),
+            );
+            tiled(&dl).2
+        };
+        assert_eq!(sized_to("background-size:50%"), Sz::new(22.0, 44.0));
+        assert_eq!(sized_to("background-size:auto 10px"), Sz::new(5.0, 10.0));
+        // 44/4 is 11 and 24/8 is 3, and the ratio the picture came in decides the side neither
+        // keyword names.
+        assert_eq!(sized_to("background-size:cover"), Sz::new(44.0, 88.0));
+        assert_eq!(sized_to("background-size:contain"), Sz::new(12.0, 24.0));
     }
 
     /// The corner cuts the wallpaper the same way it cuts the fill, and the clip is the only
@@ -1293,7 +1433,7 @@ mod tests {
             &wallpapers("bg.png", 8, 8),
         );
         assert_eq!(sketch(&dl), "[p]", "one clip, and it holds the picture alone");
-        let (area, origin, repeat, _) = tiled(&dl);
+        let (area, origin, _, repeat, _) = tiled(&dl);
         assert_eq!(area, Rect::new(0.0, 0.0, 20.0, 20.0));
         assert_eq!(origin, Pt { x: 0.0, y: 0.0 }, "no border and no padding to start past");
         assert!(!repeat, "`no-repeat` was read out of the shorthand");

@@ -37,7 +37,7 @@
 //! noted again where it is drawn.
 
 use orb_core::color::Color;
-use orb_core::geometry::{Pt, Rect};
+use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::paint::{
     Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
@@ -167,8 +167,8 @@ impl<'a> Painter<'a> {
             PaintItem::Line { from, to, width, color } => self.paint_line(*from, *to, *width, *color),
             PaintItem::Text(run) => self.paint_text(run),
             PaintItem::Image(img) => self.paint_image(img),
-            PaintItem::Tile { area, bits, origin, repeat } => {
-                self.paint_tiled(*area, bits, *origin, *repeat)
+            PaintItem::Tile { area, bits, origin, size, repeat } => {
+                self.paint_tiled(*area, bits, *origin, *size, *repeat)
             }
             PaintItem::PushClip(_)
             | PaintItem::PopClip
@@ -736,19 +736,29 @@ impl<'a> Painter<'a> {
     /// whole picture into the strip that is left is the difference between a wallpaper and
     /// a smear. `repeat: false` is the same walk after its first copy.
     ///
-    /// A copy is the picture's own size in CSS pixels whatever the frame's scale, which is
-    /// what makes a 16-pixel tile cover sixteen CSS pixels at 2× rather than eight.
+    /// `size` is how big a copy is drawn and how far the grid steps — the picture's own pixels
+    /// until `background-size` says otherwise — and a picture is sampled *into* a copy rather
+    /// than stretched by the cut: one texel is `size / picture` CSS pixels of the copy wide, so
+    /// an edge that takes part of a copy takes that many texels off the picture, which is one
+    /// arithmetic for a 1:1 copy and for an upscaled one.
+    ///
+    /// A copy is `size` CSS pixels wide whatever the frame's scale, which is what makes a
+    /// 16-pixel tile cover sixteen CSS pixels at 2× rather than eight.
     ///
     /// The copies run off the grid `origin` anchors them to, and that grid runs both ways:
     /// `background-position` puts one copy and the rest hang off it in either direction, so a
     /// picture pushed across the area still shows the tail of its predecessor at the area's
     /// leading edge rather than a band of bare background colour.
-    fn paint_tiled(&mut self, area: Rect, bits: &ImageBits, origin: Pt, repeat: bool) {
-        let (tw, th) = (bits.width as f32, bits.height as f32);
+    fn paint_tiled(&mut self, area: Rect, bits: &ImageBits, origin: Pt, size: Sz, repeat: bool) {
+        let (tw, th) = (size.w, size.h);
         let area = area.norm();
         if tw <= 0.0 || th <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
             return;
         }
+        // How many texels one CSS pixel of a copy is worth: one apiece when a copy is the
+        // picture's own size, which is every tiling nobody sized, and the sampling below
+        // settles back to the plain subtraction it was in that case on its own.
+        let (sx, sy) = (bits.width as f32 / tw, bits.height as f32 / th);
         let (x0, y0) = if repeat {
             (grid_start(area.x, origin.x, tw), grid_start(area.y, origin.y, th))
         } else {
@@ -760,9 +770,15 @@ impl<'a> Painter<'a> {
             while x < area.right() {
                 let copy = Rect::new(x, y, tw, th);
                 if let Some(part) = copy.intersect(&area) {
-                    // `src` is in texels and a texel is one CSS pixel of this picture wide,
-                    // so the part the area cut away is measured the same way on both sides.
-                    let src = Rect::new(part.x - copy.x, part.y - copy.y, part.w, part.h);
+                    // The part of the *picture* the area left standing, in texels: the copy's
+                    // own scale applied to how far the area's edge bit into it and to how much
+                    // of it is still inside.
+                    let src = Rect::new(
+                        (part.x - copy.x) * sx,
+                        (part.y - copy.y) * sy,
+                        part.w * sx,
+                        part.h * sy,
+                    );
                     self.blit(bits.width, bits.height, &bits.rgba, src, part, image_ink);
                 }
                 if !repeat {
@@ -1258,8 +1274,15 @@ mod tests {
         })
     }
 
+    /// A tiling of the 2×2 sheet at the sheet's own size, which is every tiling nobody sized.
     fn tile(area: Rect, origin: Pt, repeat: bool) -> PaintItem {
-        PaintItem::Tile { area, bits: four_cell(), origin, repeat }
+        tile_at(area, origin, Sz::new(2.0, 2.0), repeat)
+    }
+
+    /// As [`tile`], but with each copy drawn `size` wide and tall — what `background-size`
+    /// hands the raster, and the reason the sheet is sampled into a copy instead of laid over it.
+    fn tile_at(area: Rect, origin: Pt, size: Sz, repeat: bool) -> PaintItem {
+        PaintItem::Tile { area, bits: four_cell(), origin, size, repeat }
     }
 
     /// A background picture repeats at its own size: two CSS pixels here, so a six-by-four
@@ -1327,6 +1350,78 @@ mod tests {
         let f = render(&dl, 4, 4);
         assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the sheet's right-hand column, not its left");
         assert_eq!(f.pixel(1, 0), WHITE, "and that is the only copy the box gets");
+    }
+
+    /// A copy drawn bigger than the sheet it came from shows the picture at that size, not the
+    /// sheet's own pixels floating in the middle of it: a 2×2 sheet over four CSS pixels is four
+    /// cells of two pixels apiece, sampled nearest-texel like every other scaled picture here.
+    #[test]
+    fn an_upscaled_copy_spreads_the_picture_over_the_room_it_was_given() {
+        let dl =
+            list(vec![tile_at(Rect::new(0.0, 0.0, 4.0, 4.0), Pt::ZERO, Sz::new(4.0, 4.0), false)]);
+        let f = render(&dl, 4, 4);
+        let (r, g, b) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+        let cells = [
+            [r, r, g, g], //
+            [r, r, g, g],
+            [b, b, WHITE, WHITE],
+            [b, b, WHITE, WHITE],
+        ];
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                assert_eq!(
+                    f.pixel(x, y),
+                    cells[y as usize][x as usize],
+                    "one texel over the two pixels it was scaled to, at {x},{y}"
+                );
+            }
+        }
+    }
+
+    /// The grid steps by the size the page asked for, not by the file: a 2×2 sheet drawn four
+    /// pixels wide covers an eight-by-four area with two copies, not four across.
+    #[test]
+    fn a_sized_copy_steps_the_grid_at_its_own_size() {
+        let dl =
+            list(vec![tile_at(Rect::new(0.0, 0.0, 8.0, 4.0), Pt::ZERO, Sz::new(4.0, 4.0), true)]);
+        let f = render(&dl, 8, 4);
+        for x in [0, 4] {
+            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy begins every four pixels, not two");
+            assert_eq!(f.pixel(x + 1, 0), [255, 0, 0, 255]);
+            assert_eq!(f.pixel(x + 2, 0), [0, 255, 0, 255], "each copy is the picture, scaled");
+            assert_eq!(f.pixel(x + 3, 1), [0, 255, 0, 255]);
+            assert_eq!(f.pixel(x + 3, 3), WHITE, "and the copies stack in rows of four as well");
+        }
+    }
+
+    /// Scaled, the seam an area's edge cuts a copy at is measured on the copy's own scale: the
+    /// third pixel of a four-pixel-wide copy squeezed into three is already the sheet's second
+    /// column, because half a pixel of the copy is a whole texel of the picture. Cutting the
+    /// *pixels* instead would leave that third one showing the sheet's first column.
+    #[test]
+    fn a_cut_copy_loses_its_part_of_the_picture_at_the_scaled_seam() {
+        let dl =
+            list(vec![tile_at(Rect::new(0.0, 0.0, 3.0, 4.0), Pt::ZERO, Sz::new(4.0, 4.0), false)]);
+        let f = render(&dl, 3, 4);
+        assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "the copy's first column is the sheet's first");
+        assert_eq!(f.pixel(2, 0), [0, 255, 0, 255], "and the last pixel standing is past the seam");
+        assert_eq!(f.pixel(2, 2), WHITE, "which holds down the copy as well as across it");
+        assert_eq!(f.pixel(0, 3), [0, 0, 255, 255], "and the row it was cut from is still its own");
+    }
+
+    /// Scaled the other way, one pixel of a copy is worth more than one texel and the sample
+    /// still lands on a single texel: the pixel's centre decides which, so a 2×2 sheet drawn one
+    /// pixel wide shows its bottom-right cell and not a blur of all four — and not the red the
+    /// unscaled arithmetic would have picked.
+    #[test]
+    fn a_downscaled_copy_samples_the_texel_it_lands_on() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 2.0, 2.0, RED),
+            tile_at(Rect::new(0.0, 0.0, 2.0, 2.0), Pt::ZERO, Sz::new(1.0, 1.0), false),
+        ]);
+        let f = render(&dl, 2, 2);
+        assert_eq!(f.pixel(0, 0), WHITE, "the texel the copy's one pixel is centred on");
+        assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "and no copy beyond it");
     }
 
     /// `origin` is the scroll offset: it moves the viewport, not the page.

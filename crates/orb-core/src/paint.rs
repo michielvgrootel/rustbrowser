@@ -6,7 +6,7 @@
 //! RGBA atlas, so the painter uploads one texture and issues instanced draws.
 
 use crate::color::Color;
-use crate::geometry::{Pt, Rect};
+use crate::geometry::{Pt, Rect, Sz};
 use crate::style::{BorderStyle, BoxShadow, Corners};
 use std::sync::Arc;
 
@@ -107,13 +107,15 @@ pub enum PaintItem {
     /// Already-decoded image.
     Image(ImageInstance),
     /// A decoded picture repeated over `area` — a `background-image` that tiles
-    /// (§CSS-BG-3 §3.10). One picture's own width and height at a time, laid out on the grid
-    /// `origin` anchors, and cut off at `area`'s edges: the tile that does not fit is a smaller
-    /// piece of the picture rather than a squashed one. The grid runs both ways from `origin`,
-    /// because `origin` is where `background-position` put the picture and the copies on either
-    /// side of it belong to the same pattern. `repeat: false` is the same with one copy.
-    /// Rounding is not this item's business — a rounded box clips it.
-    Tile { area: Rect, bits: Arc<ImageBits>, origin: Pt, repeat: bool },
+    /// (§CSS-BG-3 §3.10). `size` is how big one copy is drawn and how far apart the copies
+    /// stand: the picture's own width and height until `background-size` says otherwise, and
+    /// then that, with the picture sampled to fit rather than squeezed at the cut. The copies
+    /// are laid out on the grid `origin` anchors, and cut off at `area`'s edges: the copy that
+    /// does not fit is a smaller piece of the picture rather than a squashed one. The grid runs
+    /// both ways from `origin`, because `origin` is where `background-position` put the picture
+    /// and the copies on either side of it belong to the same pattern. `repeat: false` is the
+    /// same with one copy. Rounding is not this item's business — a rounded box clips it.
+    Tile { area: Rect, bits: Arc<ImageBits>, origin: Pt, size: Sz, repeat: bool },
     /// Enter a clip region.
     PushClip(Clip),
     /// Leave the innermost clip region.
