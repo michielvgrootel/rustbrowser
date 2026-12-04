@@ -738,15 +738,25 @@ impl<'a> Painter<'a> {
     ///
     /// A copy is the picture's own size in CSS pixels whatever the frame's scale, which is
     /// what makes a 16-pixel tile cover sixteen CSS pixels at 2× rather than eight.
+    ///
+    /// The copies run off the grid `origin` anchors them to, and that grid runs both ways:
+    /// `background-position` puts one copy and the rest hang off it in either direction, so a
+    /// picture pushed across the area still shows the tail of its predecessor at the area's
+    /// leading edge rather than a band of bare background colour.
     fn paint_tiled(&mut self, area: Rect, bits: &ImageBits, origin: Pt, repeat: bool) {
         let (tw, th) = (bits.width as f32, bits.height as f32);
         let area = area.norm();
         if tw <= 0.0 || th <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
             return;
         }
-        let mut y = origin.y;
+        let (x0, y0) = if repeat {
+            (grid_start(area.x, origin.x, tw), grid_start(area.y, origin.y, th))
+        } else {
+            (origin.x, origin.y)
+        };
+        let mut y = y0;
         while y < area.bottom() {
-            let mut x = origin.x;
+            let mut x = x0;
             while x < area.right() {
                 let copy = Rect::new(x, y, tw, th);
                 if let Some(part) = copy.intersect(&area) {
@@ -814,6 +824,19 @@ impl<'a> Painter<'a> {
             }
         }
     }
+}
+
+/// Where a tiling's first copy of a `step`-wide grid begins in an axis whose area starts at
+/// `at`, given that the copy the page positioned sits at `anchor` (§CSS-BG-3 §3.10).
+///
+/// The copies step back from the anchor as far as the grid goes, not just forward from it, so
+/// the one that begins before the area is the copy the area cuts rather than a copy the area
+/// never sees: a wallpaper pushed twenty pixels along a box still has a copy running off that
+/// box's left edge. When the anchor is exactly on `at` — every tiling nobody positioned — the
+/// answer is one whole step before the area, and the copy that would begin there has no room
+/// left in it to paint; the caller cuts every copy against the area, so it costs one test.
+fn grid_start(at: f32, anchor: f32, step: f32) -> f32 {
+    at + (anchor - at).rem_euclid(step) - step
 }
 
 /// What one texel of a decoded picture contributes to the frame: the picture's own colour,
@@ -1277,6 +1300,33 @@ mod tests {
         assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "the copy starts at the origin");
         assert_eq!(f.pixel(2, 1), [0, 255, 0, 255], "and shows its own second cell");
         assert_eq!(f.pixel(3, 3), WHITE, "and it is the only copy");
+    }
+
+    /// A picture pushed along its box moves the tiling's grid with it, and the grid runs both
+    /// ways from where the position put it (§CSS-BG-3 §3.10). So the area's leading edge shows
+    /// the tail of the copy that began before it — a wallpaper shifted right by three pixels
+    /// does not begin with three pixels of bare background colour, it begins mid-picture.
+    #[test]
+    fn a_positioned_tiling_runs_backwards_as_well_as_forwards() {
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 2.0), Pt { x: 3.0, y: 0.0 }, true)]);
+        let f = render(&dl, 6, 2);
+        assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the copy that started off the left edge");
+        assert_eq!(f.pixel(0, 1), WHITE, "shows its second cell, then its second row");
+        assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "and the stride carries on from there");
+        assert_eq!(f.pixel(3, 0), [255, 0, 0, 255], "the copy the page positioned is there too");
+        assert_eq!(f.pixel(4, 0), [0, 255, 0, 255]);
+        assert_eq!(f.pixel(5, 0), [255, 0, 0, 255], "and the last copy is cut at the far edge");
+    }
+
+    /// `no-repeat` takes the anchored copy and no other: pulled past the edge, it loses the
+    /// part of itself that falls outside — the column of the picture that survives is the one
+    /// still over the box — and no second copy appears to fill the gap it left.
+    #[test]
+    fn one_copy_pulled_past_the_edge_loses_its_own_part() {
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 4.0, 4.0), Pt { x: -1.0, y: 0.0 }, false)]);
+        let f = render(&dl, 4, 4);
+        assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the sheet's right-hand column, not its left");
+        assert_eq!(f.pixel(1, 0), WHITE, "and that is the only copy the box gets");
     }
 
     /// `origin` is the scroll offset: it moves the viewport, not the page.

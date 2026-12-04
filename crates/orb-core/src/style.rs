@@ -531,10 +531,26 @@ impl PositionAxis {
 /// `object-position`: where the picture a fit has kept sits in the box it was kept for
 /// (§CSS-IMAGES-3 §o-object-position). The initial value is the middle of the box on
 /// both axes, which is what every fit has been doing since it was written.
+///
+/// `background-position` is the same `<position>` written out again — same keywords, same
+/// distances, and the same rule that a percentage is a share of the room the picture leaves
+/// over rather than of the box — so it is carried in this type too and answered by the same
+/// [`PositionAxis::place`]. Only the initial value differs, and that is [`ObjectPosition::CORNER`].
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct ObjectPosition {
     pub x: PositionAxis,
     pub y: PositionAxis,
+}
+
+impl ObjectPosition {
+    /// `background-position`'s initial value, `0% 0%`: the positioning area's own top-left
+    /// corner (§CSS-BG-3 §3.8). A share of the room left over is nothing, so a pinned-to-the-
+    /// start edge with no distance is that corner written the other way — and it is decidedly
+    /// not `default()`, which is the middle that `object-position` starts from.
+    pub const CORNER: ObjectPosition = ObjectPosition {
+        x: PositionAxis { pin: Pin::Start, off: None },
+        y: PositionAxis { pin: Pin::Start, off: None },
+    };
 }
 
 /// What `background-image` can hold in this engine.
@@ -692,6 +708,12 @@ pub struct ComputedStyle {
     pub background_image: Option<BgImage>,
     /// `background-repeat: repeat` on both axes.
     pub background_repeat: bool,
+    /// Where in the box the first copy of that picture is put, and where the tiling is
+    /// therefore anchored (§CSS-BG-3 §3.8). The same `<position>` as `object_position`, and
+    /// answered by the same arithmetic; what differs is the starting place — `0% 0%`, the
+    /// positioning area's corner, not its middle — and that the picture is a wallpaper rather
+    /// than the box's own content, so the box is under no obligation to keep it.
+    pub background_position: ObjectPosition,
     pub box_shadow: Vec<BoxShadow>,
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
@@ -772,6 +794,7 @@ impl Default for ComputedStyle {
             background_color: Color::TRANSPARENT,
             background_image: None,
             background_repeat: true,
+            background_position: ObjectPosition::CORNER,
             box_shadow: Vec::new(),
             transform: None,
             cursor: Cursor::Default,

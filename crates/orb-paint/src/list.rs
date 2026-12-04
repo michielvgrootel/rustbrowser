@@ -50,13 +50,14 @@
 //!   `text-decoration-thickness` and `text-decoration-style` never reach [`ComputedStyle`], so
 //!   every rule takes `currentColor` — the initial value of the first — at the font's own
 //!   thickness, solid. Dashed, wavy and double are the style's to carry first.
-//! * **Where a background picture goes, and how big it is.** A `url()` paints at the size its
-//!   own pixels are, starting at the padding box's top-left, tiled or not as
-//!   `background-repeat` says — and that is all it says, since the style carries one bool, so
-//!   `repeat-x`, `repeat-y`, `space` and `round` all tile both axes. `background-position` and
-//!   `background-size` are read out of a `background` shorthand and then dropped, so there is
-//!   nothing for the walk to place a picture by — and no picture is picked or scaled for the
-//!   device's pixels, whatever `image-set(…)` may one day offer.
+//! * **Where a background picture goes** is the page's business, and has been: the walk answers
+//!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
+//!   and the tiling is anchored wherever that puts the first copy. **How big it is** is not:
+//!   `background-size` is read out of a `background` shorthand and then dropped, so a copy is
+//!   the picture's own pixels. `background-repeat` reaches the style as one bool — whether to
+//!   tile at all — so `repeat-x`, `repeat-y`, `space` and `round` all tile both axes. And no
+//!   picture is picked or scaled for the device's pixels, whatever `image-set(…)` may one day
+//!   offer.
 //! * **`background-attachment: fixed` and table borders.** Neither the style nor the
 //!   layout tree carries them yet. And a background picture that a browser propagates to the
 //!   *canvas* — the one on a plain `body` — still paints here on the box that declared it, so
@@ -427,11 +428,13 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 }
 
 /// The picture behind a box, laid out over it the way CSS tiling lays one out (§CSS-BG-3
-/// §3.10, §4.11): copies of the picture at its own size, side by side and stacked, starting at
-/// the top-left of the padding box (§`background-origin`: the padding box, not the border box
-/// the colour filled) and carried across the whole border box — into the border's own band, if
-/// the picture reaches that far, because the initial `background-clip` is `border-box` and the
-/// colour above which it paints fills the same rect.
+/// §3.10, §4.11): copies of the picture at its own size, side by side and stacked, the first
+/// one put where `background-position` puts it inside the padding box (§`background-origin`:
+/// the padding box, not the border box the colour filled) and the rest of them hung off that
+/// at the picture's own stride — which is why a position moves the whole pattern and not just
+/// its leading copy. The copies are carried across the whole border box, into the border's own
+/// band if the picture reaches that far, because the initial `background-clip` is `border-box`
+/// and the colour above which it paints fills the same rect.
 ///
 /// `background-repeat: no-repeat` is that arrangement with one copy. A copy the box has no room
 /// for is cut at the box's edge rather than squashed to it: [`PaintItem::Tile`] hands the raster
@@ -439,17 +442,22 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 /// add is the clip a rounded corner asks for — tiling cannot cut itself to a curve, and a
 /// wallpaper that ran past its box's corner is a wallpaper on its neighbour.
 ///
-/// What is not here is a position or a size for the picture: `background-position` and
-/// `background-size` never reach [`ComputedStyle`], so every picture sits where tiling puts it,
-/// at the size its own pixels are.
+/// What is not here is a size for the picture: `background-size` never reaches [`ComputedStyle`]
+/// (it wants the padding box as its percentage reference and a copy of the picture scaled to
+/// that), so every copy is the picture's own pixels and only its place is the page's.
 fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits: &Arc<ImageBits>) {
     let area = b.rect;
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
-    // Where the copies start: the padding box's top-left, which is the one rect layout left
-    // behind that says where the border ends — its `border` field is the rect inside it.
-    let origin = Pt { x: b.border.x, y: b.border.y };
+    // The positioning area is the padding box, which is the one rect layout left behind that
+    // says where the border ends — its `border` field is the rect inside it. The distances a
+    // percentage is a share of are the room that area leaves over once the picture is laid
+    // down in it, which is what [`PositionAxis::place`] already settles for `object-position`.
+    let pad = b.border;
+    let (w, h) = (bits.width as f32, bits.height as f32);
+    let pos = style.background_position;
+    let origin = Pt { x: pos.x.place(pad.x, pad.w, w), y: pos.y.place(pad.y, pad.h, h) };
     let tile =
         PaintItem::Tile { area, bits: bits.clone(), origin, repeat: style.background_repeat };
     if style.radii.any() {
@@ -1228,6 +1236,51 @@ mod tests {
         );
         assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "the copies start at the padding corner");
         assert!(repeat, "`repeat` is the initial value, and both axes take it");
+    }
+
+    /// `background-position` is a wallpaper's own `<position>`, and the walk answers it with the
+    /// same arithmetic that pins an `<img>`'s picture: the picture is laid down inside the
+    /// padding box, and the room that leaves over is what a percentage is a share of. Where that
+    /// puts the first copy is where the tiling is anchored; the painting area is still the whole
+    /// border box, position or no position.
+    #[test]
+    fn a_wallpaper_sits_where_the_page_pins_it() {
+        let pinned_to = |css: &str| {
+            let dl = listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     background:rgb(1,0,0) url(bg.png) {css}}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            );
+            tiled(&dl)
+        };
+        // The positioning area is the padding box: 44 × 24 beginning two pixels inside a
+        // border box of 48 × 28. An 8 × 8 picture leaves 36 across and 16 down to be shared.
+        let (area, origin, repeat, _) = pinned_to("no-repeat");
+        assert_eq!(area, Rect::new(0.0, 0.0, 48.0, 28.0), "positioned or not, it paints the box");
+        assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "`0% 0%` is the padding corner");
+        assert!(!repeat);
+
+        let (_, origin, _, _) = pinned_to("no-repeat center");
+        assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "half the room left over, on both axes");
+        let (_, origin, _, _) = pinned_to("no-repeat 50% 50%");
+        assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "which is what `center` is");
+        let (_, origin, _, _) = pinned_to("no-repeat right bottom");
+        assert_eq!(origin, Pt { x: 38.0, y: 18.0 }, "the whole of the room, against the far edges");
+        let (_, origin, _, _) = pinned_to("no-repeat right 10px");
+        assert_eq!(origin, Pt { x: 28.0, y: 10.0 }, "ten of the 36 back from the right edge");
+        let (_, origin, _, _) = pinned_to("no-repeat 10px 5px");
+        assert_eq!(origin, Pt { x: 12.0, y: 7.0 }, "a distance is measured in from the near edge");
+        let (_, origin, _, _) = pinned_to("no-repeat -10px 0");
+        assert_eq!(origin, Pt { x: -8.0, y: 2.0 }, "and may pull the picture back over that edge");
+
+        // The rest of the copies hang off wherever the position put the first, so a positioned
+        // tiling moves the whole pattern rather than leading the pattern with a gap.
+        let (_, origin, repeat, _) = pinned_to("center");
+        assert_eq!(origin, Pt { x: 20.0, y: 10.0 });
+        assert!(repeat, "`repeat` is still the initial value, position and all");
     }
 
     /// The corner cuts the wallpaper the same way it cuts the fill, and the clip is the only

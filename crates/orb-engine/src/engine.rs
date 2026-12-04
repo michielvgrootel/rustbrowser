@@ -42,10 +42,10 @@
 //!   the raster origin. A restyle does relayout: styles decide sizes, and the layout
 //!   pass is cheap precisely because [`TextMeasurer`] caches every shaping.
 //! * **Nothing pretends.** An `<img>` is fetched, decoded, sized from its own pixels and
-//!   painted, and a `background-image: url(…)` is fetched and tiled behind its box — at the
-//!   picture's own size from the box's padding corner, since `background-position` and
-//!   `background-size` are read out of a declaration and then dropped; `evaluate` says so
-//!   rather than returning an empty string.
+//!   painted, and a `background-image: url(…)` is fetched and tiled behind its box — put where
+//!   `background-position` puts it, at the size its own pixels are, since `background-size` is
+//!   read out of a declaration and then dropped; `evaluate` says so rather than returning an
+//!   empty string.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -1522,8 +1522,8 @@ impl Engine {
 const NOTES: &[&str] = &[
     "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
-     background sits at its own size from the box's padding corner, because \
-     `background-position` and `background-size` never reach the style.",
+     background goes where `background-position` puts it and stays the size its own pixels \
+     are, because `background-size` never reaches the style.",
     "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
 ];
 
@@ -2068,6 +2068,44 @@ mod tests {
         assert_eq!(engine.page.requests, 3, "document, sheet, picture");
         assert_eq!(engine.page.state, LoadState::Complete, "the load came back for the picture");
         assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "and said so when it had");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A position written in a sheet is a paint fact by the time the page is listed: the
+    /// cascade carries it to the style, the walk answers it against the box's padding corner,
+    /// and the item that comes out is a picture at the far edge rather than at the near one.
+    /// That is the whole chain — a file's `right bottom` to a copy in the corner — with nothing
+    /// but real code between the two ends.
+    #[test]
+    fn a_sheet_position_moves_the_wallpaper_it_shares_a_rule_with() {
+        let page = "<title>Corner</title><link rel=stylesheet href=css/site.css><div id=w></div>";
+        let sheet = "#w { width: 20px; height: 20px; \
+                     background: url(../img/wall.png) no-repeat right bottom }";
+        let wall = png(2, 2, [200, 40, 40, 255]);
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("css/site.css", sheet.as_bytes()),
+            ("img/wall.png", wall.as_slice()),
+        ]);
+        let (engine, _) = open(&address(&dir, "page.html"));
+
+        let list = engine.list.as_ref().expect("the page was listed");
+        let (area, origin) = list
+            .items
+            .iter()
+            .find_map(|it| match it {
+                PaintItem::Tile { area, origin, repeat, .. } => {
+                    assert!(!repeat, "and `no-repeat` came along with the position");
+                    Some((*area, *origin))
+                }
+                _ => None,
+            })
+            .expect("the sheet's wallpaper was listed");
+        assert_eq!(
+            (origin.x, origin.y),
+            (area.right() - 2.0, area.bottom() - 2.0),
+            "the 2 × 2 picture against the far edges, not the padding corner it used to start at"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

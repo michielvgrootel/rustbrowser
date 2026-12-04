@@ -334,10 +334,12 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.background_color = src.background_color;
             style.background_image = src.background_image.clone();
             style.background_repeat = src.background_repeat;
+            style.background_position = src.background_position;
         }
         "background-color" => style.background_color = src.background_color,
         "background-image" => style.background_image = src.background_image.clone(),
         "background-repeat" => style.background_repeat = src.background_repeat,
+        "background-position" => style.background_position = src.background_position,
         "box-shadow" => style.box_shadow = src.box_shadow.clone(),
         "transform" => style.transform = src.transform,
         "cursor" => style.cursor = src.cursor,
@@ -414,7 +416,8 @@ const KNOWN: &[&str] = &[
     "border-bottom-color", "border-left-color", "border-top-left-radius",
     "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
     "outline-width", "outline-style", "outline-color", "outline-offset", "color",
-    "background-color", "background-image", "background-repeat", "box-shadow", "transform",
+    "background-color", "background-image", "background-repeat", "background-position",
+    "box-shadow", "transform",
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
     "text-decoration-line", "text-transform", "vertical-align", "list-style-type",
@@ -1119,12 +1122,50 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
         // picture then sits is a whole `<position>` of its own, next door.
         "object-fit" => kw_into(t, OBJECT_FIT, |f| style.object_fit = f),
         "object-position" => return Some(object_position(style, v, ctx)),
+        "background-position" => return Some(background_position(style, v, ctx)),
         _ => return None,
     })
 }
 
+/// Whether a `<position>`'s distances may be negative — see [`position`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Negative {
+    No,
+    Yes,
+}
+
 /// `object-position: left 10px top 20%` — the two axes the kept part of a picture is
 /// pinned along (§CSS-IMAGES-3 §o-object-position).
+fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(raw.trim());
+    match position(&parts, ctx, Negative::No) {
+        Some(at) => {
+            style.object_position = at;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `background-position: right 10px` — where in the box the first copy of a background
+/// picture goes, and therefore where the tiling is anchored (§CSS-BG-3 §3.8).
+///
+/// The value is a `<position>`, which is to say the same grammar `object-position` is
+/// written in and the same arithmetic that settles it. The one difference is that a
+/// wallpaper is not the box's own content and is quite allowed to hang over its edge, so
+/// a distance here may be negative where an `<img>`'s may not.
+fn background_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(raw.trim());
+    match position(&parts, ctx, Negative::Yes) {
+        Some(at) => {
+            style.background_position = at;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The `<position>` both of those are written in (§CSS-VALUES-3 §position).
 ///
 /// The grammar's one trick is that a length belongs to the side keyword *in front of*
 /// it rather than to whichever axis it happens to land on, so a keyword has to read the
@@ -1133,10 +1174,9 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
 /// distance can be measured from and so has already spent itself on the x axis. An axis
 /// the value never speaks for is the middle of the box, which is what makes a lone
 /// `bottom` mean centred across and pinned down.
-fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
-    let parts = values::split_ws(raw.trim());
+fn position(parts: &[&str], ctx: &ValueCtx, negative: Negative) -> Option<ObjectPosition> {
     if parts.is_empty() {
-        return false;
+        return None;
     }
     // The two axes in the order `ObjectPosition` keeps them: x, then y.
     let mut axis: [Option<PositionAxis>; 2] = [None, None];
@@ -1154,12 +1194,8 @@ fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool
             _ => {
                 // A lone `<length-percentage>`, measured in from the start edge of the
                 // first axis the value has not settled.
-                let Some(off) = axis_offset(&tok, ctx) else {
-                    return false;
-                };
-                let Some(open) = axis.iter().position(Option::is_none) else {
-                    return false;
-                };
+                let off = axis_offset(&tok, ctx, negative)?;
+                let open = axis.iter().position(Option::is_none)?;
                 axis[open] = Some(PositionAxis { pin: Pin::Start, off: Some(off) });
                 i += 1;
                 continue;
@@ -1169,45 +1205,43 @@ fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool
         // second value for the other one. A keyword that cannot take one — or whose
         // next token turns out to be another keyword — simply takes nothing.
         let off = match side {
-            Some(_) => parts.get(i + 1).and_then(|next| axis_offset(next, ctx)),
+            Some(_) => parts.get(i + 1).and_then(|next| axis_offset(next, ctx, negative)),
             None => None,
         };
         let at = match side {
             Some(horizontal) => usize::from(!horizontal),
-            None => match axis.iter().position(Option::is_none) {
-                Some(open) => open,
-                // Both axes are settled: there is no middle left to be named.
-                None => return false,
-            },
+            // The middle of whichever axis is still open — and if both are settled,
+            // there is no middle left to be named.
+            None => axis.iter().position(Option::is_none)?,
         };
         if axis[at].is_some() {
             // `left right` says which edge twice over and which edge never.
-            return false;
+            return None;
         }
         axis[at] = Some(PositionAxis { pin, off });
         i += if off.is_some() { 2 } else { 1 };
     }
-    style.object_position = ObjectPosition {
+    Some(ObjectPosition {
         // An axis the value never spoke for is the middle of the box.
         x: axis[0].unwrap_or_default(),
         y: axis[1].unwrap_or_default(),
-    };
-    true
+    })
 }
 
-/// One `<length-percentage [0,∞]>` of an `object-position`. A length folds to pixels
-/// like any other — `em` and the viewport units do have a value at computed-value time
-/// — but a percentage does not, because what it is a share of is the room the picture
-/// leaves over rather than the box, so it travels as a share for the painter to settle
-/// (§CSS-IMAGES-3 §o-object-position). A negative one is not a value this property
-/// takes, whatever unit it is written in.
-fn axis_offset(raw: &str, ctx: &ValueCtx) -> Option<AxisOffset> {
+/// One `<length-percentage>` of a `<position>`. A length folds to pixels like any other —
+/// `em` and the viewport units do have a value at computed-value time — but a percentage
+/// does not, because what it is a share of is the room the picture leaves over rather than
+/// the box, so it travels as a share for the painter to settle (§CSS-IMAGES-3
+/// §o-object-position). Whether a negative one is a value at all is the property's business,
+/// not the unit's, and `background-position` says yes where `object-position` says no.
+fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffset> {
+    let signed = negative == Negative::Yes;
     if let Some(px) = ctx.px(raw) {
-        return (px >= 0.0).then_some(AxisOffset { px, share: 0.0 });
+        return (signed || px >= 0.0).then_some(AxisOffset { px, share: 0.0 });
     }
     match ctx.len(raw)? {
-        Length::Percent(p) if p >= 0.0 => Some(AxisOffset { px: 0.0, share: p }),
-        Length::Calc { px, percent } if px >= 0.0 && percent >= 0.0 => {
+        Length::Percent(p) if signed || p >= 0.0 => Some(AxisOffset { px: 0.0, share: p }),
+        Length::Calc { px, percent } if signed || (px >= 0.0 && percent >= 0.0) => {
             Some(AxisOffset { px, share: percent })
         }
         _ => None,
@@ -1216,46 +1250,110 @@ fn axis_offset(raw: &str, ctx: &ValueCtx) -> Option<AxisOffset> {
 
 /// `background: #fff url(x.png) no-repeat center / cover`.
 ///
-/// Position, attachment, origin and size are recognised but not stored — layout
-/// does not use them — which keeps the rest of such a value valid instead of
-/// throwing the whole declaration away. Only the first layer survives.
+/// The position is kept: it is where the picture goes and what the tiling is anchored to.
+/// Attachment, origin and size are read, then dropped — a size wants a copy of the picture
+/// at a size that is not its own, and this engine's copies are the picture's own pixels —
+/// which keeps the rest of such a value valid instead of throwing the whole declaration
+/// away. Only the first layer survives.
 fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     if raw.trim().eq_ignore_ascii_case("none") {
         style.background_color = Color::TRANSPARENT;
         style.background_image = None;
         style.background_repeat = true;
+        style.background_position = ObjectPosition::CORNER;
         return true;
     }
     let first = values::split_top(raw, ',').into_iter().next().unwrap_or("").to_string();
+    // The `/` between a position and a size means the same glued (`center/cover`) or spaced
+    // (`center / cover`), so it is given room of its own before the tokens are read.
+    // `split_top` minds the parentheses, so the slashes a URL carries inside its `url(…)`
+    // are none of its business.
+    let first = values::split_top(&first, '/').join(" / ");
+    let toks = values::split_ws(&first);
     let mut recognised = false;
-    for tok in values::split_ws(&first) {
+    // Whether this layer's `<position>` has had its turn and whether the `/` after it has
+    // been passed, both of which matter because the same `<length-percentage>` is a place on
+    // one side of that slash and a size on the other: `center / 50%` asks for the middle of
+    // the box and then a picture half as wide as it, and the `50%` is no second place.
+    let (mut placed, mut past_slash, mut sizes) = (false, false, 2usize);
+    let mut i = 0;
+    while i < toks.len() {
+        let tok = toks[i];
         let low = tok.to_ascii_lowercase();
+        if !placed {
+            if let Some((wide, at)) = leading_position(&toks[i..], ctx) {
+                style.background_position = at;
+                placed = true;
+                i += wide;
+                recognised = true;
+                continue;
+            }
+            // Not a position, then, and on to the single-token grammars below. Among them
+            // are the size keywords arriving with no slash to hang them on — `background:
+            // cover` — which this engine lets through as it always has, having nowhere to
+            // put a size whether the slash was written or not.
+        } else if past_slash && sizes > 0 {
+            // The size, which this engine has nowhere to put. It is still *recognised*:
+            // `center / cover` is a position and a size, not a broken declaration.
+            if matches!(low.as_str(), "auto" | "cover" | "contain")
+                || axis_offset(&low, ctx, Negative::No).is_some()
+            {
+                sizes -= 1;
+                i += 1;
+                recognised = true;
+                continue;
+            }
+        } else if low == "/" {
+            past_slash = true;
+            i += 1;
+            recognised = true;
+            continue;
+        }
         if low == "none" {
             style.background_image = None;
-        } else if let Some(img) = bg_url(&tok, ctx) {
+        } else if let Some(img) = bg_url(tok, ctx) {
             style.background_image = Some(img);
         } else if low.starts_with("linear-gradient(") {
-            match parse_gradient(&tok, ctx) {
+            match parse_gradient(tok, ctx) {
                 Some(img) => style.background_image = Some(img),
                 None => return false,
             }
         } else if matches!(low.as_str(), "no-repeat" | "repeat" | "repeat-x" | "repeat-y" | "space" | "round") {
             style.background_repeat = low != "no-repeat";
-        } else if let Some(c) = ctx.color(&tok) {
+        } else if let Some(c) = ctx.color(tok) {
             style.background_color = c;
         } else if matches!(
             low.as_str(),
             "top" | "bottom" | "left" | "right" | "center" | "fixed" | "scroll" | "local"
                 | "border-box" | "padding-box" | "content-box" | "cover" | "contain" | "auto"
-        ) || low.contains('/')
-        {
-            // Position, attachment, origin and size: parsed, then dropped.
+                | "/"
+        ) {
+            // Attachment and origin, and any position or size this loop has already spent
+            // or talked itself out of: read off the value, and off the declaration's back.
         } else {
             return false;
         }
         recognised = true;
+        i += 1;
     }
     recognised
+}
+
+/// The `<position>` a `background` shorthand's tokens open with, and how many of them it
+/// took (§CSS-BG-3 §3.8).
+///
+/// Longest first, because a position is between one and four tokens long and the tokens
+/// behind it belong to other properties: `center no-repeat` is a position and a repeat, and
+/// taking three tokens would read a `no-repeat` that is not there. A value that parses as
+/// nothing — `red`, `url(a.png)`, `fixed` — is not a position at all, which is how the
+/// shorthand tells the two apart without a keyword list of its own.
+fn leading_position(toks: &[&str], ctx: &ValueCtx) -> Option<(usize, ObjectPosition)> {
+    for wide in (1..=toks.len().min(4)).rev() {
+        if let Some(at) = position(&toks[..wide], ctx, Negative::Yes) {
+            return Some((wide, at));
+        }
+    }
+    None
 }
 
 /// `background-image: url(a.png)` or `linear-gradient(…)`, first layer only.
@@ -2249,6 +2347,82 @@ mod tests {
         let parent = applied(&["object-position: right bottom"]);
         let child = ComputedStyle::generated_from(&parent);
         assert_eq!(child.object_position, ObjectPosition::default(), "not an inherited property");
+    }
+
+    /// `background-position` is the same `<position>` written out again, so most of what the
+    /// test above settles settles it too. Two things are its own: where it starts from, and
+    /// what it does with a distance below zero — a wallpaper is not the box's own content and
+    /// is quite allowed to hang over the edge, which is the whole point of a negative offset.
+    #[test]
+    fn a_wallpaper_goes_where_the_page_puts_it() {
+        let at = |text: &str| {
+            applied(&[&format!("background-position: {text}")]).background_position
+        };
+        let middle = pinned(Pin::Center, None);
+
+        assert_eq!(
+            at("right bottom"),
+            ObjectPosition { x: pinned(Pin::End, None), y: pinned(Pin::End, None) }
+        );
+        assert_eq!(
+            at("right 10px bottom"),
+            ObjectPosition { x: pinned(Pin::End, Some((10.0, 0.0))), y: pinned(Pin::End, None) }
+        );
+        // The initial value is the corner — `0% 0%`, a share of the room left over being
+        // nothing — and emphatically not the middle `object-position` starts at.
+        assert_eq!(ComputedStyle::default().background_position, ObjectPosition::CORNER);
+
+        // The distance the neighbouring property refuses.
+        assert_eq!(
+            at("-10px 20px"),
+            ObjectPosition {
+                x: pinned(Pin::Start, Some((-10.0, 0.0))),
+                y: pinned(Pin::Start, Some((20.0, 0.0)))
+            },
+            "a picture pulled back over the edge it was measured from"
+        );
+        assert!(!verdict("object-position: -10px"), "and an `<img>`'s picture stays put");
+        assert!(!verdict("background-position: left right"), "one edge or the other");
+        assert!(!verdict("background-position: middle"), "there is no `middle`; there is `center`");
+
+        // The shorthand, which is where a position is usually written and used to read this
+        // one and throw it away. The size on the far side of the `/` is still read and left
+        // behind — glued to the position or standing on its own, either way.
+        let at = |text: &str| {
+            applied(&[&format!("background: url(a.png) {text}")]).background_position
+        };
+        assert_eq!(at("center"), ObjectPosition { x: middle, y: middle }, "one token");
+        assert_eq!(
+            at("right bottom no-repeat"),
+            ObjectPosition { x: pinned(Pin::End, None), y: pinned(Pin::End, None) },
+            "two tokens, and the `no-repeat` behind them is not a third"
+        );
+        let s = applied(&["background: url(a.png) no-repeat center / cover"]);
+        assert_eq!(s.background_position, ObjectPosition { x: middle, y: middle });
+        assert!(!s.background_repeat, "and the rest of the shorthand still arrived");
+        assert_eq!(
+            applied(&["background: url(a.png) center/cover"]).background_position,
+            ObjectPosition { x: middle, y: middle },
+            "the same value with the `/` glued to it"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) 25% / 50% 20px"]).background_position,
+            ObjectPosition { x: pinned(Pin::Start, Some((0.0, 0.25))), y: middle },
+            "one token of position, then the slash, then two of size it has no use for"
+        );
+
+        // `background: none` puts the whole lot back, position with it.
+        let s = applied(&["background-position: right bottom", "background: none"]);
+        assert_eq!(s.background_position, ObjectPosition::CORNER);
+
+        // A lone distance in a shorthand is a position — which it always was in CSS and was
+        // not here, where `50%` matched none of the words the loop knew and failed the rule.
+        assert_eq!(
+            applied(&["background: url(a.png) 50%"]).background_position,
+            ObjectPosition { x: pinned(Pin::Start, Some((0.0, 0.5))), y: middle },
+            "across the box at half its room, down at the middle of it"
+        );
+        assert!(verdict("background: cover"), "and a size with no slash is still a known word");
     }
 
     #[test]

@@ -107,10 +107,12 @@ pub enum PaintItem {
     /// Already-decoded image.
     Image(ImageInstance),
     /// A decoded picture repeated over `area` — a `background-image` that tiles
-    /// (§CSS-BG-3 §3.10). One picture's own width and height at a time, laid out from
-    /// `origin`, and cut off at `area`'s edges: the tile that does not fit is a smaller
-    /// piece of the picture rather than a squashed one. `repeat: false` is the same with
-    /// one copy. Rounding is not this item's business — a rounded box clips it.
+    /// (§CSS-BG-3 §3.10). One picture's own width and height at a time, laid out on the grid
+    /// `origin` anchors, and cut off at `area`'s edges: the tile that does not fit is a smaller
+    /// piece of the picture rather than a squashed one. The grid runs both ways from `origin`,
+    /// because `origin` is where `background-position` put the picture and the copies on either
+    /// side of it belong to the same pattern. `repeat: false` is the same with one copy.
+    /// Rounding is not this item's business — a rounded box clips it.
     Tile { area: Rect, bits: Arc<ImageBits>, origin: Pt, repeat: bool },
     /// Enter a clip region.
     PushClip(Clip),

@@ -650,6 +650,71 @@ const WALL: &str = concat!(
     "<div id=w></div>",
 );
 
+/// The same wallpaper and the same box, positioned: once with no tiling and a corner to sit in,
+/// once shifted along by one pixel so the pattern's own phase moves with it. The first is the
+/// plain proof that a position reaches the pixels — four cells in the far corner of a thirty-six
+/// pixel box, and nothing anywhere else. The second is the subtler one: a picture one pixel
+/// along a tiling does not leave a bare column at the left edge, it starts mid-picture, because
+/// the copies run off a grid anchored where the page put the first.
+#[test]
+fn a_positioned_wallpaper_goes_where_its_rule_says() {
+    let dir = workspace(&[
+        (
+            "corner.html",
+            "<title>Corner fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:6px;background:url(cells.png) no-repeat right bottom}</style>\
+             <div id=w></div>",
+        ),
+        (
+            "shift.html",
+            "<title>Shift fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:6px;background:url(cells.png) 1px 0}</style>\
+             <div id=w></div>",
+        ),
+    ]);
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let corner = shot("corner.html", "corner.png");
+    let at = |x: u32, y: u32| corner.get_pixel(x, y).0;
+    assert_eq!(at(4, 4), red, "the one copy the page asked for, in the far corner");
+    assert_eq!(at(5, 4), green);
+    assert_eq!(at(4, 5), blue);
+    assert_eq!(at(5, 5), yellow);
+    assert_eq!(at(0, 0), [255, 255, 255, 255], "and no tiling behind it to fill the rest");
+    assert_eq!(at(3, 3), [255, 255, 255, 255], "not even where a copy would have started");
+    assert_eq!(inked(&corner), 4, "four cells, and the page's own white: {:?}", at(0, 0));
+
+    let shift = shot("shift.html", "shift.png");
+    let at = |x: u32, y: u32| shift.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), green, "the copy that began a pixel before the box, cut to it");
+    assert_eq!(at(0, 1), yellow, "which is the picture's right-hand column, both rows");
+    assert_eq!(at(1, 0), red, "and the stride carries on from where the position put it");
+    assert_eq!(at(2, 0), green);
+    assert_eq!(at(3, 1), blue, "so the phase is the shifted one all the way across");
+    assert_eq!(inked(&shift), 36, "the box is still covered wall to wall: {:?}", at(0, 0));
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
