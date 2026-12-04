@@ -466,6 +466,77 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
+/// Which edge of the box one axis of [`ObjectPosition`] measures from. The CSS
+/// keywords come in pairs — `left`/`right` across, `top`/`bottom` down — and the pair
+/// only says which end; the axis is whichever the keyword was written on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Pin {
+    /// The middle of the box, which is what `center` says and what an axis the value
+    /// never spoke for falls back to.
+    #[default]
+    Center,
+    /// `left` or `top`.
+    Start,
+    /// `right` or `bottom`.
+    End,
+}
+
+/// How far in from the edge a picture is set. A length, plus a share of the room the
+/// picture leaves over: the percentage here is not a share of the box but of what is
+/// left once the picture is drawn, which is nobody's business until the picture has
+/// been scaled (§CSS-IMAGES-3 §o-object-position) — so it stays a share rather than
+/// being folded into the length like every other percentage on the style.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct AxisOffset {
+    pub px: f32,
+    /// 0..1 of the spare room, as [`Length::Percent`] keeps 0..1 of its reference.
+    pub share: f32,
+}
+
+impl AxisOffset {
+    /// The distance, once the painter says how much room the picture leaves over. That
+    /// goes negative when the picture is the bigger of the two, and a pinned-to-the-end
+    /// picture is then pulled further past the start — which is how a percentage crops
+    /// instead of letterboxing, without any special case for it.
+    pub fn at(&self, spare: f32) -> f32 {
+        self.px + self.share * spare
+    }
+}
+
+/// One axis of where the kept part of a replaced box's picture sits in its box.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct PositionAxis {
+    pub pin: Pin,
+    /// How far in from the pinned edge. `center` is a place, not an edge to measure
+    /// from, so the parser never gives it one.
+    pub off: Option<AxisOffset>,
+}
+
+impl PositionAxis {
+    /// Where a picture `drawn` wide begins inside the box that runs from `at` for
+    /// `span`. Nothing here knows whether the picture then overruns the box or leaves
+    /// it half empty — that is the fit's doing, and this answers both the same way.
+    pub fn place(&self, at: f32, span: f32, drawn: f32) -> f32 {
+        let spare = span - drawn;
+        match self.pin {
+            Pin::Start => at + self.off.map(|o| o.at(spare)).unwrap_or(0.0),
+            Pin::End => at + spare - self.off.map(|o| o.at(spare)).unwrap_or(0.0),
+            // The middle, which has no edge to be measured in from: an offset written
+            // against `center` belongs to the other axis, and the parser puts it there.
+            Pin::Center => at + spare / 2.0,
+        }
+    }
+}
+
+/// `object-position`: where the picture a fit has kept sits in the box it was kept for
+/// (§CSS-IMAGES-3 §o-object-position). The initial value is the middle of the box on
+/// both axes, which is what every fit has been doing since it was written.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct ObjectPosition {
+    pub x: PositionAxis,
+    pub y: PositionAxis,
+}
+
 /// What `background-image` can hold in this engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
@@ -596,6 +667,10 @@ pub struct ComputedStyle {
     /// already settled the box's own size — `object-fit` is the picture's business,
     /// and the picture lives in the paint tree, so nothing here moves.
     pub object_fit: ObjectFit,
+    /// Where in the box that picture then sits, once its fit has kept what it keeps.
+    /// The same arrangement: the middle of the box on both axes is the initial value,
+    /// and no amount of it moves a single box of the page.
+    pub object_position: ObjectPosition,
 
     // ---- text ----
     pub font: FontSpec,
@@ -669,6 +744,9 @@ impl Default for ComputedStyle {
             // The picture takes the box as it comes, which is the only fit that needs
             // no room of its own to talk about.
             object_fit: ObjectFit::Fill,
+            // Middle of the box on both axes, which is where a picture with nowhere
+            // else to be goes.
+            object_position: ObjectPosition::default(),
             font: FontSpec::default(),
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,

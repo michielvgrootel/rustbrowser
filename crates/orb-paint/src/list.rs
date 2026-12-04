@@ -20,10 +20,11 @@
 //! painting into it.
 //!
 //! A replaced box's picture rides along with the box's own paint, drawn into the content
-//! box over its background and under its border, placed there by the `object-fit` the box
-//! carries: a letterbox is a smaller rect and a crop a smaller `src`, so neither needs a
-//! clip to be drawn. The bits come from [`LayoutBox::image`], which layout filled in —
-//! the walk has no document to read a `src` out of and no cache to resolve one against.
+//! box over its background and under its border, sized there by the `object-fit` the box
+//! carries and pinned where its `object-position` says: a letterbox is a smaller rect and
+//! a crop a smaller `src`, so neither needs a clip to be drawn. The bits come from
+//! [`LayoutBox::image`], which layout filled in — the walk has no document to read a `src`
+//! out of and no cache to resolve one against.
 //!
 //! Text comes out too, but only through [`display_list_with_glyphs`]: a run needs glyph quads,
 //! and those need a font, which is the business of [`orb_layout::Glyphs`] — the measurer's sheet,
@@ -59,7 +60,9 @@ use orb_core::color::Color;
 use orb_core::geometry::Rect;
 use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
 use orb_core::paint::{Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun};
-use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, ObjectFit, Visibility};
+use orb_core::style::{
+    BgImage, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition, Visibility,
+};
 use orb_layout::Glyphs;
 
 /// Flatten a laid-out page into the items of one frame, back to front.
@@ -322,10 +325,12 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
     // box's disagree, `object-fit` decides which of them gives way (§CSS-IMAGES-3):
     // `fill`, the initial value, stretches the picture to the box, and the four fits that
     // keep the picture's ratio trade either the box's spare room or the picture's spare
-    // pixels. Rounded corners do not clip it: the walk has no clip to push for a box
-    // that does not `overflow`.
+    // pixels. `object-position` then says where in the box what survives of it lands.
+    // Nothing cuts the picture back to the box, neither its rounded corner nor the room
+    // a position can push it past: the walk has no clip to push for a box that does not
+    // `overflow`.
     if let Some(bits) = b.image.as_ref() {
-        let (rect, src) = fit_picture(style.object_fit, b.content(), bits);
+        let (rect, src) = fit_picture(style.object_fit, style.object_position, b.content(), bits);
         dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src }));
     }
     let widths = painted_widths(style);
@@ -369,7 +374,17 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
 /// be drawn — the room the picture does not cover is simply not in `rect`, and the
 /// pixels the box cannot show are simply not in `src`. `Fill` hands back the whole of
 /// each, which is the picture pulled to the box's own ratio.
-fn fit_picture(fit: ObjectFit, into: Rect, bits: &ImageBits) -> (Rect, Rect) {
+///
+/// The fit decides how big the picture is drawn; `pos` is where that lands along each
+/// axis, and the two are deliberately independent — `object-position: bottom` means the
+/// same thing to a letterboxed `contain` and to a cropped `cover`, and asking the fit
+/// about it would mean answering it five times over.
+fn fit_picture(
+    fit: ObjectFit,
+    pos: ObjectPosition,
+    into: Rect,
+    bits: &ImageBits,
+) -> (Rect, Rect) {
     let (pw, ph) = (bits.width as f32, bits.height as f32);
     let whole = Rect::new(0.0, 0.0, pw, ph);
     // Nothing to fit, either because there is no picture or because the box has no
@@ -393,25 +408,28 @@ fn fit_picture(fit: ObjectFit, into: Rect, bits: &ImageBits) -> (Rect, Rect) {
         ObjectFit::Fill => 1.0, // answered above, before any of this arithmetic
     };
     // Then each axis settles for itself, because a picture wider than its box and
-    // taller than its box are two different trades.
-    let (x, w, sx, sw) = fit_axis(into.x, into.w, pw * scale, pw);
-    let (y, h, sy, sh) = fit_axis(into.y, into.h, ph * scale, ph);
+    // taller than its box are two different trades — and two different positions too,
+    // which is why `left` and `bottom` are not the same decision made twice.
+    let (dw, dh) = (pw * scale, ph * scale);
+    let (x, w, sx, sw) = fit_axis(pos.x.place(into.x, into.w, dw), into.x, into.w, dw, pw);
+    let (y, h, sy, sh) = fit_axis(pos.y.place(into.y, into.h, dh), into.y, into.h, dh, ph);
     (Rect::new(x, y, w, h), Rect::new(sx, sy, sw, sh))
 }
 
-/// One axis of [`fit_picture`]: a box starting at `at` and `span` wide, a picture
-/// `drawn` wide once scaled, out of `full` texels. A picture that fits is centred in
-/// the box and kept whole; one that does not fills the box and loses the texels that
-/// fall outside it, from both ends — centring is what cuts both ends. `object-position`,
-/// which is the property that would move it off the middle, is not on the style yet.
-fn fit_axis(at: f32, span: f32, drawn: f32, full: f32) -> (f32, f32, f32, f32) {
+/// One axis of [`fit_picture`]: a picture `drawn` wide out of `full` texels, let in at
+/// `start` inside a box running from `at` for `span`. A picture no wider than its box is
+/// kept whole and sits where the position put it; one wider than it covers all the box
+/// and loses the texels that fall outside, at whichever end the position put them — the
+/// ends rather than the middle being the difference between `left` and `center`.
+fn fit_axis(start: f32, at: f32, span: f32, drawn: f32, full: f32) -> (f32, f32, f32, f32) {
     if drawn <= span {
-        (at + (span - drawn) / 2.0, drawn, 0.0, full)
-    } else {
-        // A texel is `drawn / full` CSS pixels wide, so the box shows this many of them.
-        let kept = full * span / drawn;
-        (at, span, (full - kept) / 2.0, kept)
+        return (start, drawn, 0.0, full);
     }
+    // A texel is `drawn / full` CSS pixels wide, so the room the box gives the picture
+    // is this many of them, and the ones before it are those it slid past on the way.
+    let (from, to) = (start.max(at), (start + drawn).min(at + span));
+    let shown = (to - from).max(0.0);
+    (from, shown, (from - start) * full / drawn, shown * full / drawn)
 }
 
 /// Border widths as they actually paint, in CSS order (top, right, bottom, left):
@@ -812,14 +830,17 @@ mod tests {
     }
 
     /// Where a `pw` × `ph` picture lands in a box the page fixed at `bw` × `bh`, asked
-    /// to fit one way. The pair is the part of the box it covers and the part of the
-    /// picture it kept, which is the whole of what the walk decided: the item's rect and
-    /// its `src`.
-    fn fitted(fit: &str, pw: u32, ph: u32, bw: f32, bh: f32) -> (Rect, Rect) {
+    /// to fit one way and sit in it another. The pair is the part of the box it covers
+    /// and the part of the picture it kept, which is the whole of what the walk decided:
+    /// the item's rect and its `src`.
+    fn placed(fit: &str, pos: &str, pw: u32, ph: u32, bw: f32, bh: f32) -> (Rect, Rect) {
         let images = pictures("p.png", pw, ph);
         let dl = display_list(&tree_with(
             "<img src=p.png>",
-            &format!("img{{display:block;width:{bw}px;height:{bh}px;object-fit:{fit}}}"),
+            &format!(
+                "img{{display:block;width:{bw}px;height:{bh}px;object-fit:{fit};\
+                   object-position:{pos}}}"
+            ),
             400.0,
             &images,
         ));
@@ -827,6 +848,12 @@ mod tests {
             [PaintItem::Image(img)] => (img.rect, img.src),
             other => panic!("one picture and nothing else, got {other:?}"),
         }
+    }
+
+    /// [`placed`] with the position left unsaid — the middle of the box, which is where
+    /// every fit puts a picture when the page asks for nothing.
+    fn fitted(fit: &str, pw: u32, ph: u32, bw: f32, bh: f32) -> (Rect, Rect) {
+        placed(fit, "center", pw, ph, bw, bh)
     }
 
     #[test]
@@ -866,6 +893,63 @@ mod tests {
             fitted("contain", 20, 10, 40.0, 20.0).0,
             Rect::new(0.0, 0.0, 40.0, 20.0),
             "where `contain` takes the box whole instead"
+        );
+    }
+
+    #[test]
+    fn a_picture_sits_where_the_page_pins_it() {
+        // A square picture in a box twice as wide as it is tall: `contain` draws it at
+        // its own size, which leaves a strip of the box it does not cover — twenty pixels
+        // of room to be moved around in, and nothing to spare off the picture.
+        let (rect, src) = placed("contain", "left", 20, 20, 40.0, 20.0);
+        assert_eq!(
+            rect,
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+            "against one edge, with all the room at its back"
+        );
+        assert_eq!(
+            src,
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+            "nothing of the picture given up to get there"
+        );
+        assert_eq!(
+            placed("contain", "right", 20, 20, 40.0, 20.0).0,
+            Rect::new(20.0, 0.0, 20.0, 20.0),
+            "the other edge, the other side of the room"
+        );
+        // The distance an edge is given measures inward from it, so `right 5px` stops
+        // five short of the far edge rather than five past the near one.
+        assert_eq!(
+            placed("contain", "right 5px", 20, 20, 40.0, 20.0).0,
+            Rect::new(15.0, 0.0, 20.0, 20.0)
+        );
+        // A percentage is a share of the room the picture leaves over, not of the box:
+        // a quarter of the twenty spare, where a quarter of the box would have been ten.
+        assert_eq!(placed("contain", "25%", 20, 20, 40.0, 20.0).0, Rect::new(5.0, 0.0, 20.0, 20.0));
+
+        // The same pins where the fit draws the picture bigger than the box, which is the
+        // other trade: the box stays exactly where it is and what moves is which part of
+        // the picture survives to fill it.
+        let (rect, src) = placed("cover", "top", 20, 20, 40.0, 20.0);
+        assert_eq!(rect, Rect::new(0.0, 0.0, 40.0, 20.0), "the box keeps itself, pinned or no");
+        assert_eq!(src, Rect::new(0.0, 0.0, 20.0, 10.0), "the top half of the picture");
+        assert_eq!(
+            placed("cover", "bottom", 20, 20, 40.0, 20.0).1,
+            Rect::new(0.0, 10.0, 20.0, 10.0),
+            "the bottom half, with the other half slid out of the box instead of out of the picture"
+        );
+
+        // Both axes at once, on the fit that scales nothing: a picture twice its box in
+        // both directions, and whichever corner the page names is the corner left over.
+        assert_eq!(
+            placed("none", "left top", 20, 20, 10.0, 10.0).1,
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            "the corner the box and the picture share"
+        );
+        assert_eq!(
+            placed("none", "right bottom", 20, 20, 10.0, 10.0).1,
+            Rect::new(10.0, 10.0, 10.0, 10.0),
+            "and the opposite one"
         );
     }
 

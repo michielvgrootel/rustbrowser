@@ -417,10 +417,18 @@ fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
     // distinct colours is what tells a crop from a stretch.
     let (fill, contain, cover) =
         (fitted(""), fitted(";object-fit:contain"), fitted(";object-fit:cover"));
+    // The two pages that take the room `contain` leaves and ask where it goes: the same
+    // two rows of picture, at the top of the box and at the bottom of it.
+    let (top, bottom) = (
+        fitted(";object-fit:contain;object-position:top"),
+        fitted(";object-fit:contain;object-position:bottom"),
+    );
     let dir = workspace(&[
         ("fill.html", fill.as_str()),
         ("contain.html", contain.as_str()),
         ("cover.html", cover.as_str()),
+        ("top.html", top.as_str()),
+        ("bottom.html", bottom.as_str()),
     ]);
     let (red, green, blue, white) =
         ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]);
@@ -480,6 +488,23 @@ fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
     assert_eq!(at(1, 0), red, "the middle of what is left");
     assert_eq!(at(2, 0), green, "cut from this end as well");
     assert_eq!(at(0, 3), blue, "and no bare row anywhere in it");
+
+    // And the room `contain` leaves is not tied to the middle of the box: pinned to the
+    // top edge, the two rows are the first two of the box and the bare ones below them;
+    // pinned to the bottom, the other way round. Same picture, same fit, same room — the
+    // position only says which of the box's rows it costs.
+    let up = shot("top.html", "top.png");
+    let at = |x: u32, y: u32| up.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), green, "the picture up against the top edge");
+    assert_eq!(at(0, 1), green, "its two rows");
+    assert_eq!(at(0, 2), white, "and the room it left, all of it below");
+    assert_eq!(at(0, 3), white, "to the bottom of the box");
+    let down = shot("bottom.html", "bottom.png");
+    let at = |x: u32, y: u32| down.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), white, "the room moved above it instead");
+    assert_eq!(at(0, 1), white, "both rows of it");
+    assert_eq!(at(0, 2), green, "and the picture down at the bottom edge");
+    assert_eq!(at(0, 3), green, "the last row of the box included");
 }
 
 #[test]

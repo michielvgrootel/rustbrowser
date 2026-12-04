@@ -13,10 +13,10 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, BorderStyle, BoxShadow, BoxSizing, BgImage, Clear, ComputedStyle, Corners, Cursor,
-    DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection, FontStyle, Length,
-    ObjectFit, Overflow, Position, ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace,
+    Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, Clear, ComputedStyle, Corners,
+    Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection, FontStyle,
+    Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, ResolveCtx,
+    Sides, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
 };
 
 use crate::parser::Declaration;
@@ -333,6 +333,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "transform" => style.transform = src.transform,
         "cursor" => style.cursor = src.cursor,
         "object-fit" => style.object_fit = src.object_fit,
+        "object-position" => style.object_position = src.object_position,
         // ---- text ----
         "font" => style.font = src.font.clone(),
         "font-family" => style.font.families = src.font.families.clone(),
@@ -407,7 +408,8 @@ const KNOWN: &[&str] = &[
     "background-color", "background-image", "background-repeat", "box-shadow", "transform",
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
-    "text-decoration-line", "text-transform", "vertical-align", "list-style-type", "object-fit",
+    "text-decoration-line", "text-transform", "vertical-align", "list-style-type",
+    "object-fit", "object-position",
     "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
     "align-items", "align-self", "row-gap", "column-gap",
 ];
@@ -1104,12 +1106,103 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
             }
         }
         "cursor" => kw_into(t, CURSOR, |c| style.cursor = c),
-        // Which of these keywords `object-fit` takes; `object-position` — where the
-        // kept part of the picture sits in the box — is not on the style yet, so every
-        // fit centres.
+        // Which of these keywords `object-fit` takes. Where the kept part of the
+        // picture then sits is a whole `<position>` of its own, next door.
         "object-fit" => kw_into(t, OBJECT_FIT, |f| style.object_fit = f),
+        "object-position" => return Some(object_position(style, v, ctx)),
         _ => return None,
     })
+}
+
+/// `object-position: left 10px top 20%` — the two axes the kept part of a picture is
+/// pinned along (§CSS-IMAGES-3 §o-object-position).
+///
+/// The grammar's one trick is that a length belongs to the side keyword *in front of*
+/// it rather than to whichever axis it happens to land on, so a keyword has to read the
+/// token behind it before either axis can settle: `left 10px` is ten across, `top 10px`
+/// is ten down, and `center 10px` is ten down too because `center` is not an edge a
+/// distance can be measured from and so has already spent itself on the x axis. An axis
+/// the value never speaks for is the middle of the box, which is what makes a lone
+/// `bottom` mean centred across and pinned down.
+fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(raw.trim());
+    if parts.is_empty() {
+        return false;
+    }
+    // The two axes in the order `ObjectPosition` keeps them: x, then y.
+    let mut axis: [Option<PositionAxis>; 2] = [None, None];
+    let mut i = 0;
+    while i < parts.len() {
+        let tok = parts[i].to_ascii_lowercase();
+        // Which edge the keyword pins to and which axis it speaks for — `center` is the
+        // middle of the one still open, since a page writing it alone has one in mind.
+        let (pin, side) = match tok.as_str() {
+            "left" => (Pin::Start, Some(true)),
+            "right" => (Pin::End, Some(true)),
+            "top" => (Pin::Start, Some(false)),
+            "bottom" => (Pin::End, Some(false)),
+            "center" => (Pin::Center, None),
+            _ => {
+                // A lone `<length-percentage>`, measured in from the start edge of the
+                // first axis the value has not settled.
+                let Some(off) = axis_offset(&tok, ctx) else {
+                    return false;
+                };
+                let Some(open) = axis.iter().position(Option::is_none) else {
+                    return false;
+                };
+                axis[open] = Some(PositionAxis { pin: Pin::Start, off: Some(off) });
+                i += 1;
+                continue;
+            }
+        };
+        // The distance a side keyword may carry, which is its own axis's and not a
+        // second value for the other one. A keyword that cannot take one — or whose
+        // next token turns out to be another keyword — simply takes nothing.
+        let off = match side {
+            Some(_) => parts.get(i + 1).and_then(|next| axis_offset(next, ctx)),
+            None => None,
+        };
+        let at = match side {
+            Some(horizontal) => usize::from(!horizontal),
+            None => match axis.iter().position(Option::is_none) {
+                Some(open) => open,
+                // Both axes are settled: there is no middle left to be named.
+                None => return false,
+            },
+        };
+        if axis[at].is_some() {
+            // `left right` says which edge twice over and which edge never.
+            return false;
+        }
+        axis[at] = Some(PositionAxis { pin, off });
+        i += if off.is_some() { 2 } else { 1 };
+    }
+    style.object_position = ObjectPosition {
+        // An axis the value never spoke for is the middle of the box.
+        x: axis[0].unwrap_or_default(),
+        y: axis[1].unwrap_or_default(),
+    };
+    true
+}
+
+/// One `<length-percentage [0,∞]>` of an `object-position`. A length folds to pixels
+/// like any other — `em` and the viewport units do have a value at computed-value time
+/// — but a percentage does not, because what it is a share of is the room the picture
+/// leaves over rather than the box, so it travels as a share for the painter to settle
+/// (§CSS-IMAGES-3 §o-object-position). A negative one is not a value this property
+/// takes, whatever unit it is written in.
+fn axis_offset(raw: &str, ctx: &ValueCtx) -> Option<AxisOffset> {
+    if let Some(px) = ctx.px(raw) {
+        return (px >= 0.0).then_some(AxisOffset { px, share: 0.0 });
+    }
+    match ctx.len(raw)? {
+        Length::Percent(p) if p >= 0.0 => Some(AxisOffset { px: 0.0, share: p }),
+        Length::Calc { px, percent } if px >= 0.0 && percent >= 0.0 => {
+            Some(AxisOffset { px, share: percent })
+        }
+        _ => None,
+    }
 }
 
 /// `background: #fff url(x.png) no-repeat center / cover`.
@@ -2055,6 +2148,89 @@ mod tests {
         let parent = applied(&["object-fit: cover"]);
         let child = ComputedStyle::generated_from(&parent);
         assert_eq!(child.object_fit, ObjectFit::Fill, "not an inherited property");
+    }
+
+    /// One axis of the `object-position` a value ought to settle to: which edge it pins
+    /// the picture to, and how far in from it. `None` is the edge itself; a `(px, share)`
+    /// is the length and the share of the room the picture leaves over.
+    fn pinned(pin: Pin, off: Option<(f32, f32)>) -> PositionAxis {
+        PositionAxis { pin, off: off.map(|(px, share)| AxisOffset { px, share }) }
+    }
+
+    /// `object-position` is a `<position>`, which says the same place in more than one
+    /// way: a keyword for the edge, a length for the distance in from it, and an axis the
+    /// value never mentions left at the middle of the box.
+    #[test]
+    fn a_picture_is_pinned_to_the_edge_it_is_given() {
+        let at = |text: &str| applied(&[&format!("object-position: {text}")]).object_position;
+        let middle = pinned(Pin::Center, None);
+
+        // One keyword settles one axis and leaves the other the middle, which is what
+        // makes a lone `top` mean across the box and down against its edge.
+        assert_eq!(at("center"), ObjectPosition { x: middle, y: middle });
+        assert_eq!(
+            at("top"),
+            ObjectPosition { x: middle, y: pinned(Pin::Start, None) },
+            "the whole horizontal middle, and the top edge"
+        );
+        assert_eq!(
+            at("left bottom"),
+            ObjectPosition { x: pinned(Pin::Start, None), y: pinned(Pin::End, None) }
+        );
+
+        // A distance belongs to the edge written in front of it, which is all that tells
+        // `left 10px` from `top 10px` — ten across against ten down.
+        assert_eq!(
+            at("left 10px"),
+            ObjectPosition { x: pinned(Pin::Start, Some((10.0, 0.0))), y: middle }
+        );
+        assert_eq!(
+            at("top 10px"),
+            ObjectPosition { x: middle, y: pinned(Pin::Start, Some((10.0, 0.0))) }
+        );
+        // `center` is a place rather than an edge a distance could be measured from, so
+        // the distance after it is the other axis's — which is what `center 10px` means.
+        assert_eq!(at("center 10px"), at("top 10px"), "the middle takes no distance");
+        // Both edges with a distance of their own, and the value that says nothing about
+        // edges at all: each axis measured in from its own start.
+        assert_eq!(
+            at("right 10px bottom 20%"),
+            ObjectPosition {
+                x: pinned(Pin::End, Some((10.0, 0.0))),
+                y: pinned(Pin::End, Some((0.0, 0.2)))
+            }
+        );
+        assert_eq!(
+            at("25% 50%"),
+            ObjectPosition {
+                x: pinned(Pin::Start, Some((0.0, 0.25))),
+                y: pinned(Pin::Start, Some((0.0, 0.5)))
+            }
+        );
+
+        // The percentage is kept a share rather than folded, because what it is a share
+        // of is the room a fit leaves over and no size on the style knows that yet. A
+        // font-relative length has a size to go by and is folded here like anywhere.
+        let folded = applied(&["font-size: 12px", "object-position: left 2em"]);
+        assert_eq!(
+            folded.object_position.x,
+            pinned(Pin::Start, Some((24.0, 0.0))),
+            "two of the element's own em"
+        );
+
+        // The refusals: an axis pinned to two edges, a distance the property does not
+        // take, and a word that is a keyword of some other property.
+        assert!(!verdict("object-position: left right"), "one edge or the other, not both");
+        assert!(!verdict("object-position: top bottom"));
+        assert!(!verdict("object-position: -5px"), "a distance in from an edge is not negative");
+        assert!(!verdict("object-position: middle"), "there is no `middle`; there is `center`");
+        assert!(!verdict("object-position: 10px 10px 10px"), "three lengths are not a position");
+        assert!(verdict("object-position: center"), "the initial value is still a value");
+
+        // And, like the fit beside it, it belongs to the one picture it was written for.
+        let parent = applied(&["object-position: right bottom"]);
+        let child = ComputedStyle::generated_from(&parent);
+        assert_eq!(child.object_position, ObjectPosition::default(), "not an inherited property");
     }
 
     #[test]

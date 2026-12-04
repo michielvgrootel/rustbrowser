@@ -1442,9 +1442,9 @@ impl EngineBackend for Engine {
             javascript: false,
             dom_events: false,
             // A picture is fetched, decoded, sized from its own pixels and blitted into
-            // its box, `object-fit` and all — what is not here is the *choosing* of a
-            // picture (`srcset`, `<picture>`) and the drawing of a CSS `url()`, both of
-            // which the first note spells out.
+            // its box, `object-fit` and `object-position` and all — what is not here is
+            // the *choosing* of a picture (`srcset`, `<picture>`) and the drawing of a
+            // CSS `url()`, both of which the first note spells out.
             images: true,
             gpu_raster: false,
             notes: NOTES,
