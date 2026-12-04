@@ -1493,6 +1493,100 @@ fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
     assert_eq!(inked(&apart), 8 * 4, "a copy painted, and cut to nothing");
 }
 
+/// A `background` with commas in it is a stack of layers, and the raster is where a stack shows:
+/// the layer listed last goes down first and the ones listed over it go over that, each cut back to
+/// the area *its own* `background-clip` names and counted from the area its own
+/// `background-origin` names. The two layers are two files in the same directory — one a solid
+/// colour that tiles seamlessly, one a 2 × 2 of four colours whose corners a test can point at — so
+/// a single pixel says which layer painted it (§CSS-BG-3 §3.10, §4.1, §4.2).
+#[test]
+fn a_background_paints_one_layer_over_another() {
+    // The box of the test above: 16 × 12 all told, a 2px transparent border, 2px of padding and the
+    // box's own 8 × 4 inside them — border box 0,0 16×12, padding box 2,2 12×8, content 4,4 8×4.
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let solid: [u8; 16] = [
+        0, 128, 128, 255, 0, 128, 128, 255, //
+        0, 128, 128, 255, 0, 128, 128, 255,
+    ];
+    let encode = |pixels: &[u8]| {
+        let mut png = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(pixels, 2, 2, image::ColorType::Rgba8.into())
+                .expect("encoding the cells this test made");
+        }
+        png
+    };
+    let page = |name: &str, stack: &str| {
+        format!(
+            "<title>{name} fixture</title>\
+             <style>html,body{{margin:0;padding:0;background:rgb(255,255,255)}}\
+             #w{{width:8px;height:4px;padding:2px;border:2px solid rgb(0,0,0,0);\
+             background:{stack}}}</style>\
+             <div id=w></div>"
+        )
+    };
+    let stacked =
+        page("Stacked", "url(top.png) no-repeat right bottom content-box, url(bottom.png)");
+    let apart = page(
+        "Apart",
+        "url(top.png) no-repeat right bottom border-box, url(bottom.png) content-box",
+    );
+    let gapped = page("Gapped", "url(top.png) no-repeat right bottom, none, url(bottom.png)");
+    let dir = workspace(&[
+        ("stacked.html", stacked.as_str()),
+        ("apart.html", apart.as_str()),
+        ("gapped.html", gapped.as_str()),
+    ]);
+    std::fs::write(dir.join("top.png"), encode(&cells)).expect("the top layer's picture");
+    std::fs::write(dir.join("bottom.png"), encode(&solid)).expect("the bottom layer's picture");
+    let shot = |name: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", "shot.png"]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join("shot.png")).expect("a PNG").to_rgba8()
+    };
+    let at = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0;
+    let (white, teal) = ([255, 255, 255, 255], [0, 128, 128, 255]);
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+
+    // A copy of the top layer in the content box's far corner — 10,6, where a 2 × 2 copy spends
+    // the 8 × 4 the content holds — over a bottom layer tiled across the whole border box.
+    let over = shot("stacked.html");
+    assert_eq!(at(&over, 10, 6), red, "the top layer's copy, in the content box's corner");
+    assert_eq!(at(&over, 11, 6), green);
+    assert_eq!(at(&over, 10, 7), blue);
+    assert_eq!(at(&over, 11, 7), yellow);
+    assert_eq!(at(&over, 0, 0), teal, "and the layer under it, filling all of its own area");
+    assert_eq!(at(&over, 15, 11), teal, "the border box's own far corner, border and all");
+    assert_eq!(at(&over, 16, 11), white, "one pixel past the box is the page");
+    assert_eq!(inked(&over), 16 * 12, "no colour in either layer, and the box is still full");
+
+    // The two layers cut to different areas: the top one painted as far as the border goes and the
+    // one under it stopped at the content, which no part of a stack can do to its neighbour.
+    let apart = shot("apart.html");
+    assert_eq!(at(&apart, 0, 0), white, "the bottom layer never reaches the border's band");
+    assert_eq!(at(&apart, 4, 4), teal, "it begins where its own clip says");
+    assert_eq!(at(&apart, 11, 7), teal);
+    assert_eq!(at(&apart, 12, 7), white, "and stops there, whatever the layer over it does");
+    assert_eq!(at(&apart, 14, 10), red, "the top layer's copy stands at the border box's corner");
+    assert_eq!(at(&apart, 15, 11), yellow);
+    assert_eq!(inked(&apart), 8 * 4 + 4, "32 pixels of one layer and the 4 of the other");
+
+    // A layer that names no picture paints nothing and leaves the layers under it showing, so three
+    // layers can be two pictures and a gap — and the copy is still counted from the padding box,
+    // which is the area the top layer was written with and no other layer's.
+    let gapped = shot("gapped.html");
+    assert_eq!(at(&gapped, 12, 8), red, "the padding box's corner, the top layer's own area");
+    assert_eq!(at(&gapped, 13, 9), yellow);
+    assert_eq!(at(&gapped, 0, 0), teal, "the empty layer painted nothing over the tiled one");
+    assert_eq!(inked(&gapped), 16 * 12);
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

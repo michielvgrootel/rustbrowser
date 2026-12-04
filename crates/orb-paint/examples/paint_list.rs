@@ -14,8 +14,10 @@
 //! With no arguments it uses a small built-in page that puts each painting rule on
 //! show — a negative `z-index` under a parent that forms no stacking context, a
 //! float, a scroll port, an opacity group, a background under each of the three
-//! `background-attachment` values, and one whose background is cut to and counted
-//! from its content box — so it doubles as a smoke test. The page holds one
+//! `background-attachment` values, one whose background is cut to and counted from its content
+//! box, and one whose background is a stack of two layers, the top one counted and cut to the
+//! content box and the one under it tiled across the border box — so it doubles as a smoke test.
+//! The page holds one
 //! 4 × 4 checkerboard under `//w.png`: a wallpaper that was never fetched paints
 //! nothing, and then the four rules above would print nothing to tell them apart.
 
@@ -30,7 +32,8 @@ use std::sync::Arc;
 
 /// Enough page to show every rule at once, without needing a file at hand. The last
 /// four rules are one wallpaper read four ways: pinned to the viewport from `body` and
-/// from a box, tiled with the page, and tiled with its own box.
+/// from a box, tiled with the page, and tiled with its own box. `#stack` is the same
+/// wallpaper twice over in one declaration, which is how a page asks for two layers.
 const DEMO_HTML: &str = "\
 <body>
 <div id=page>
@@ -39,6 +42,7 @@ const DEMO_HTML: &str = "\
   <p>Text that has to wrap beside the float and carry on underneath it.</p>
   <div id=cut><div id=wall2></div><div id=far></div></div>
   <div id=box></div>
+  <div id=stack></div>
   <div id=wall></div>
   <div id=tall></div>
 </div>
@@ -54,6 +58,9 @@ body  { background: #ffffff url(//w.png) fixed 0 0/40px 40px }
 #box  { width: 60px; height: 20px; padding: 6px; border: 4px solid #44444488; \
          background: #ff00ff url(//w.png) no-repeat right bottom; \
          background-origin: content-box; background-clip: content-box }
+#stack { width: 60px; height: 20px; padding: 6px; border: 4px solid #44444488; \
+         background: url(//w.png) no-repeat right bottom content-box, \
+                     #00aaaa url(//w.png) 0 0/20px 20px }
 #wall { position: absolute; inset: 0; background: #00000000 url(//w.png) fixed 0 0/40px 40px }
 #wall2 { position: absolute; inset: 0; background: #00000000 url(//w.png) local 0 0/40px 40px }
 #tall { clear: both; width: 40px; height: 600px; background: #00000000 url(//w.png) 0 0/40px 40px }";

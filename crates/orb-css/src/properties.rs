@@ -13,7 +13,8 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, AxisOffset, BgAttachment, BgBox, BgImage, BgRepeat, BgSize, BorderStyle, BoxShadow,
+    Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderStyle,
+    BoxShadow,
     BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection, Float,
     FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, RepeatAxis,
     ResolveCtx, Sides, SkipInk, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
@@ -349,6 +350,10 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.background_attachment = src.background_attachment;
             style.background_origin = src.background_origin;
             style.background_clip = src.background_clip;
+            // The shorthand speaks for the whole stack, so its CSS-wide keywords carry the layers
+            // written over the bottom one with the rest of the parts: `initial` leaves the single
+            // layer every box starts with, and `inherit` brings a parent's whole stack down.
+            style.background_over = src.background_over.clone();
         }
         "background-color" => style.background_color = src.background_color,
         "background-image" => style.background_image = src.background_image.clone(),
@@ -437,7 +442,9 @@ pub fn copy_known(style: &mut ComputedStyle, src: &ComputedStyle) -> bool {
 }
 
 /// Every property `all:` may reset — longhands, because resetting a shorthand
-/// and resetting its longhands mean the same thing.
+/// and resetting its longhands mean the same thing. The one exception is `background`
+/// itself: the layers a `background` value stacked over the bottom one are reached by no
+/// longhand of theirs, so `all:` has to name the shorthand to reset them with the rest.
 const KNOWN: &[&str] = &[
     "display", "position", "top", "right", "bottom", "left", "z-index", "order", "float", "clear",
     "overflow-x", "overflow-y", "visibility", "opacity", "box-sizing", "width", "height",
@@ -449,7 +456,8 @@ const KNOWN: &[&str] = &[
     "border-bottom-color", "border-left-color", "border-top-left-radius",
     "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
     "outline-width", "outline-style", "outline-color", "outline-offset", "color",
-    "background-color", "background-image", "background-repeat", "background-position",
+    "background", "background-color", "background-image", "background-repeat",
+    "background-position",
     "background-size",
     "background-attachment",
     "background-origin",
@@ -1395,7 +1403,7 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 /// way, since a layer pinned to two things at once is no layer either. A box is kept too, and up to
 /// two of them: the first is the origin the copies are counted against and the clip they are cut
 /// back to both at once, and a second says what to clip to rather than what to count against. A
-/// third is a value CSS does not have, and throws the layer. Only the first layer survives.
+/// third is a value CSS does not have, and throws the layer.
 ///
 /// What a shorthand says is the whole of a layer, and everything it does not say is that part's
 /// initial value over again (§CSS-BG-3 §3.10): a `background: red` also says `background-image:
@@ -1405,20 +1413,78 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 /// is what a browser does, and what a page writing the two means by it. `background: none` was the
 /// one value that already worked this way, and is now simply the case of a value naming nothing.
 ///
-/// The layer is therefore built beside the style and handed over once every token has been read,
+/// Commas make a stack of layers, topmost first, and every one of them is read: the last goes on
+/// the style where a single layer has always gone, since that is the layer the longhands reach and
+/// the one the colour belongs to, and the rest go on over it in [`ComputedStyle::background_over`],
+/// in the order the page listed them. One layer is what nearly every page writes, and is the case
+/// none of this changes; two are what a page means when it wants a picture over a picture. A layer
+/// this engine cannot read takes the whole declaration with it, the way a second `<repeat-style>`
+/// inside one layer has always taken the value.
+///
+/// The stack is therefore built beside the style and handed over once every layer has been read,
 /// which is also what keeps a bad value from costing the parts before it: a `background` that turns
 /// out to be no value at all leaves the style as it was rather than half a layer down. `outline`
 /// has reset this way all along; `border` has not, because a border's widths are measurements the
 /// layout has spent by the time a second declaration arrives, and an outline's are not.
 fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    // The commas separate layers and are nothing else: `split_top` minds the parentheses, so a
+    // `url(…)` with a comma in its address is one picture and no new layer. An empty piece between
+    // two of them is let go the way `box-shadow` has always let one go, since a page that wrote
+    // `background: red,` meant the layer it wrote and no second one beside it.
+    let mut stack: Vec<BgLayer> = Vec::new();
+    // The colour and which layer of the list carried it. CSS's grammar gives a colour to the last
+    // layer and to none before it — its `<final-bg-layer>` — and what that colour fills is the area
+    // under every picture in the stack rather than the layer it was written on, which is why it
+    // waits beside the stack instead of riding inside a [`BgLayer`].
+    let mut colour: Option<(usize, Color)> = None;
+    for text in values::split_top(raw, ',') {
+        let Some((layer, painted)) = bg_layer(text, ctx) else { return false };
+        if let Some(c) = painted {
+            colour = Some((stack.len(), c));
+        }
+        stack.push(layer);
+    }
+    // The last of the list is the bottom of the stack: the layer seen through all the others, and
+    // the one the seven fields hold. A value that named no layer at all is no value, which is what
+    // a page writing `background:` and nothing after the colon is left with.
+    let Some(bottom) = stack.pop() else { return false };
+    // Popping leaves the bottom layer's own index behind as the list's length, so this is the
+    // question of whether the colour arrived on the one layer allowed to carry it.
+    if colour.is_some_and(|(layer, _)| layer != stack.len()) {
+        return false;
+    }
+    style.background_color = colour.map_or(Color::TRANSPARENT, |(_, c)| c);
+    style.background_image = bottom.image;
+    style.background_repeat = bottom.repeat;
+    style.background_position = bottom.position;
+    style.background_size = bottom.size;
+    style.background_attachment = bottom.attachment;
+    style.background_origin = bottom.origin;
+    style.background_clip = bottom.clip;
+    // What is left is everything written over that bottom layer, still topmost first — the order
+    // the page listed them in and a reader sees them, and the reverse of how they are painted.
+    style.background_over = stack;
+    true
+}
+
+/// One layer of a `background` value: what stands between two of its commas or, a value with no
+/// comma in it being a stack of one, the whole of the value. Every part a layer can name is read in
+/// whatever order the page wrote them in and kept in a [`BgLayer`] beside the style, which this
+/// touches and writes nothing of.
+///
+/// The `/` between a position and a size means the same glued (`center/cover`) or spaced
+/// (`center / cover`), so it is given room of its own before the tokens are read — `split_top`
+/// minds the parentheses again, so the slashes a URL carries inside its `url(…)` are none of its
+/// business.
+///
+/// `None` is a layer this engine has no reading of, and a value carrying one is no value: the whole
+/// declaration goes, not the layer alone. The colour comes back beside the layer rather than inside
+/// it, since which layer of a stack may carry one is a question only the stack can answer.
+fn bg_layer(text: &str, ctx: &ValueCtx) -> Option<(BgLayer, Option<Color>)> {
     let mut layer = BgLayer::initial();
-    let first = values::split_top(raw, ',').into_iter().next().unwrap_or("").to_string();
-    // The `/` between a position and a size means the same glued (`center/cover`) or spaced
-    // (`center / cover`), so it is given room of its own before the tokens are read.
-    // `split_top` minds the parentheses, so the slashes a URL carries inside its `url(…)`
-    // are none of its business.
-    let first = values::split_top(&first, '/').join(" / ");
-    let toks = values::split_ws(&first);
+    let mut colour: Option<Color> = None;
+    let text = values::split_top(text, '/').join(" / ");
+    let toks = values::split_ws(&text);
     let mut recognised = false;
     // Whether this layer's `<position>` has had its turn and whether the `/` after it has
     // been passed, both of which matter because the same `<length-percentage>` is a place on
@@ -1479,10 +1545,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
         } else if let Some(img) = bg_url(tok, ctx) {
             layer.image = Some(img);
         } else if low.starts_with("linear-gradient(") {
-            match parse_gradient(tok, ctx) {
-                Some(img) => layer.image = Some(img),
-                None => return false,
-            }
+            layer.image = Some(parse_gradient(tok, ctx)?);
         } else if is_repeat_word(&low) {
             // What each axis does with the copies it is handed. Two tokens when the axes were
             // answered apart — `repeat round` — and one when they were not, `repeat-x` naming
@@ -1499,18 +1562,18 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
                 }
                 // One `<repeat-style>` to a layer is what makes a layer one: a second, or a
                 // `repeat-x` with an axis written behind it, is a value CSS does not have.
-                _ => return false,
+                _ => return None,
             }
         } else if let Some(a) = values::kw(&low, BG_ATTACHMENT) {
             // What the copies are anchored to, and one of them to a layer: `fixed scroll` between
             // them names two things for one picture to stand still for, and CSS has no such value.
             if attached {
-                return false;
+                return None;
             }
             layer.attachment = a;
             attached = true;
         } else if let Some(c) = ctx.color(tok) {
-            layer.color = c;
+            colour = Some(c);
         } else if let Some(b) = values::kw(&low, BG_BOX) {
             // `<visual-box>`, which is what the grammar of a layer puts first and CSS does not let
             // appear more than twice: the first box is the origin the copies are counted from, and
@@ -1523,7 +1586,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
                     layer.clip = b;
                 }
                 1 => layer.clip = b,
-                _ => return false,
+                _ => return None,
             }
             boxed += 1;
         } else if matches!(
@@ -1533,63 +1596,17 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
             // A position or size this loop has already spent or talked itself out of: read off the
             // value, and off the declaration's back.
         } else {
-            return false;
+            return None;
         }
         recognised = true;
         i += 1;
     }
-    if !recognised {
-        return false;
-    }
-    layer.write_to(style);
-    true
-}
-
-/// The parts of one background layer a `background` value can name, and where each of them stands
-/// when the value does not name it. A shorthand speaks for a whole layer, so these eight travel
-/// together and land on the style together — the parts nobody wrote included, each at the initial
-/// value CSS gives it (§CSS-BG-3 §3.10).
-struct BgLayer {
-    color: Color,
-    image: Option<BgImage>,
-    repeat: BgRepeat,
-    position: ObjectPosition,
-    size: BgSize,
-    attachment: BgAttachment,
-    origin: BgBox,
-    clip: BgBox,
-}
-
-impl BgLayer {
-    /// A layer before any token has been read: every longhand the shorthand owns at its initial
-    /// value, which is also the whole of what `background: none` says. The two boxes are the pair a
-    /// background starts apart — counted from inside the border, painted as far as it goes — so
-    /// unlike the rest they are not one default shared between them.
-    fn initial() -> BgLayer {
-        BgLayer {
-            color: Color::TRANSPARENT,
-            image: None,
-            repeat: BgRepeat::BOTH,
-            position: ObjectPosition::CORNER,
-            size: BgSize::Auto,
-            attachment: BgAttachment::Scroll,
-            origin: BgBox::ORIGIN,
-            clip: BgBox::CLIP,
-        }
-    }
-
-    /// Hand the finished layer to the style — every part of it, the ones the value left out
-    /// included, since leaving a part out is how a shorthand writes that part's initial value.
-    fn write_to(self, style: &mut ComputedStyle) {
-        style.background_color = self.color;
-        style.background_image = self.image;
-        style.background_repeat = self.repeat;
-        style.background_position = self.position;
-        style.background_size = self.size;
-        style.background_attachment = self.attachment;
-        style.background_origin = self.origin;
-        style.background_clip = self.clip;
-    }
+    // A layer that recognised no token is no layer: the empty stretch of a value between two of its
+    // commas, or a value made of a word this grammar has no part for. `None` from here costs the
+    // whole declaration, the layers read before it included — a stack with a layer missing from it
+    // is not the stack the page described, and painting the layers that were readable would be
+    // painting a background nobody asked for.
+    recognised.then_some((layer, colour))
 }
 
 /// The `<position>` a `background` shorthand's tokens open with, and how many of them it
@@ -3307,6 +3324,107 @@ mod tests {
             BgBox::ContentBox,
             "the box the parent's layer was written with among it"
         );
+    }
+
+    /// A `background` value with commas in it is not one layer with stray punctuation on it but a
+    /// stack of them, topmost first, and every one is read: the last lands where a single layer has
+    /// always landed — the layer the longhands reach, and the one the colour belongs to — and the
+    /// rest stand over it, each carrying the position, size, repeat, anchor and pair of boxes
+    /// written for it and for no other layer (§CSS-BG-3 §3.10).
+    #[test]
+    fn a_background_value_lists_a_stack_of_layers() {
+        let url = |src: &str| Some(BgImage::Url { src: src.into(), base: None });
+        fn src(image: &Option<BgImage>) -> Option<&str> {
+            image.as_ref().and_then(|i| i.url()).map(|(s, _)| s)
+        }
+        let pinned = |pin| PositionAxis { pin, off: None };
+
+        // A value with no comma in it is a stack of one, and that one layer is the seven fields.
+        let s = applied(&["background: url(a.png) red"]);
+        assert!(s.background_over.is_empty(), "no commas, no layer over the bottom one");
+        assert_eq!(s.background_image, url("a.png"));
+        assert_eq!(s.background_color, Color::rgb(255, 0, 0));
+
+        // Two, and the layer the page wrote first is the one a reader sees first: it rides
+        // over the second, which is the layer the fields hold.
+        let two = "background: url(top.png) no-repeat right bottom, url(bottom.png) #f00";
+        let s = applied(&[two]);
+        assert_eq!(src(&s.background_image), Some("bottom.png"), "the last layer is the bottom");
+        assert_eq!(s.background_color, Color::rgb(255, 0, 0), "and the colour belongs to it");
+        assert_eq!(s.background_over.len(), 1, "one layer written over that one");
+        assert_eq!(src(&s.background_over[0].image), Some("top.png"));
+        assert_eq!(s.background_over[0].repeat, BgRepeat::NONE, "the repeat that layer carried");
+        assert_eq!(
+            s.background_over[0].position,
+            ObjectPosition { x: pinned(Pin::End), y: pinned(Pin::End) },
+            "and the `right bottom` it carried with it"
+        );
+        assert_eq!(s.background_repeat, BgRepeat::BOTH, "the bottom layer keeps its own repeat");
+        assert_eq!(s.background_size, BgSize::Auto, "and its own size, and its own boxes");
+        assert_eq!(s.background_origin, BgBox::ORIGIN);
+        assert_eq!(s.background_clip, BgBox::CLIP);
+
+        // Three layers, each with boxes of its own, the pair going in the order the grammar
+        // has them: origin first, then the box to clip to.
+        let three = "background: url(a.png) content-box, url(b.png) padding-box border-box, \
+                     url(c.png) fixed";
+        let s = applied(&[three]);
+        assert_eq!(s.background_over.len(), 2, "two layers over the one the fields hold");
+        assert_eq!(src(&s.background_over[0].image), Some("a.png"), "topmost first, as listed");
+        assert_eq!(s.background_over[0].origin, BgBox::ContentBox);
+        assert_eq!(s.background_over[0].clip, BgBox::ContentBox, "one box answers both questions");
+        assert_eq!(s.background_over[1].origin, BgBox::PaddingBox);
+        assert_eq!(s.background_over[1].clip, BgBox::BorderBox, "two answer them apart");
+        assert_eq!(src(&s.background_image), Some("c.png"));
+        assert_eq!(
+            s.background_attachment,
+            BgAttachment::Fixed,
+            "the anchor a layer carries is that layer's own"
+        );
+        assert_eq!(
+            s.background_over[1].attachment,
+            BgAttachment::Scroll,
+            "and not the one the layer under it was written with"
+        );
+
+        // A colour belongs to the last layer of the list and to none before it — CSS's grammar
+        // calls that last one `<final-bg-layer>` — and a colour in the wrong place is no value at
+        // all, which costs the whole background rather than the layer it happened to be on.
+        assert!(!verdict("background: red, url(a.png)"), "a colour with a layer under it");
+        assert!(verdict("background: url(a.png), red"), "the same colour last of them is ordinary");
+        // One layer this engine cannot read takes the layers that read cleanly down with it.
+        assert!(!verdict("background: url(a.png), url(b.png) content-box padding-box border-box"));
+
+        // The CSS-wide keywords of the shorthand carry the stack with the rest of its parts.
+        let parent = applied(&["background: url(a.png) content-box, url(b.png)"]);
+        let s = applied_from(&parent, &["background: inherit"]);
+        assert_eq!(s.background_over.len(), 1, "`inherit` brings the parent's whole stack down");
+        assert_eq!(s.background_over[0].origin, BgBox::ContentBox);
+        let s = applied_from(&parent, &["background: initial"]);
+        assert!(s.background_over.is_empty(), "`initial` is the one layer every box starts with");
+
+        // `all:` carries the stack too, and only by way of the shorthand: no longhand of the
+        // background's reaches a layer written over the one those longhands own.
+        let mut s = applied(&["background: url(a.png), url(b.png)"]);
+        let all = parse_declarations("all: initial");
+        assert!(apply(&mut s, &ComputedStyle::default(), &all[0], &mut ValueCtx::default()));
+        assert!(
+            s.background_over.is_empty(),
+            "`all: initial` clears the layers no longhand of its own resets"
+        );
+
+        // A second shorthand speaks for the whole background, so a one-layer value arriving over a
+        // stack leaves nothing of the layers the earlier one stacked up.
+        let s = applied(&["background: url(a.png), url(b.png)", "background: url(c.png)"]);
+        assert!(s.background_over.is_empty(), "a later shorthand clears the stack with the rest");
+        assert_eq!(s.background_image, url("c.png"));
+
+        // A longhand behind a stack writes the bottom layer and leaves the layers over it standing,
+        // since it has one value and no way of naming the layer it was meant for.
+        let s = applied(&["background: url(a.png), url(b.png)", "background-size: cover"]);
+        assert_eq!(s.background_over.len(), 1, "the longhand reaches the bottom layer only");
+        assert_eq!(s.background_size, BgSize::Fit(ObjectFit::Cover));
+        assert_eq!(s.background_over[0].size, BgSize::Auto, "and nothing of the layer over it");
     }
 
     #[test]

@@ -73,6 +73,13 @@
 //!   `background-clip: text`, CSS's fourth box — cutting a background to the shape of the letters
 //!   above it wants a mask of those glyphs, which no item in this list can hold — so that one
 //!   declaration is refused where the sheet is read rather than painted as something else.
+//! * **How many backgrounds a box has** is the page's doing too, up to the layers a `background`
+//!   value lists between its commas. They go down bottom-up — the layer the longhands reach under
+//!   the ones written over it — and each is cut to the area *its own* `background-clip` names and
+//!   counted from the area its own `background-origin` names, so one picture can be measured in
+//!   the content box while the one under it fills the border box (§CSS-BG-3 §3.10). The colour is
+//!   the one part that does not travel with a layer: CSS gives it to the last of them, under all
+//!   of them.
 //! * **Table borders.** The layout tree has no table to hang them on yet: `display: table` lays
 //!   itself out as a block. What a background is anchored to is read, on the other hand:
 //!   `background-attachment` reaches [`ComputedStyle`], a `fixed` picture is counted against the
@@ -95,7 +102,7 @@ use orb_core::paint::{
     Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
 use orb_core::style::{
-    BgAttachment, BgBox, BgImage, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit,
+    BgAttachment, BgBox, BgImage, BgLayer, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit,
     ObjectPosition, Visibility,
 };
 use orb_layout::Glyphs;
@@ -206,7 +213,14 @@ pub fn display_list_with_glyphs(
 /// gradient [`paint_canvas`] lays over the canvas.
 fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
     let owns_one = |b: &LayoutBox| {
-        b.style.as_ref().is_some_and(|s| s.background_color.a != 0 || s.background_image.is_some())
+        b.style.as_ref().is_some_and(|s| {
+            // A stack travels whole, so a box whose bottom layer carries neither colour nor picture
+            // and whose only picture sits a layer up still owns the background the canvas is made
+            // from (§CSS-BG-3 §3.11).
+            s.background_color.a != 0
+                || s.background_image.is_some()
+                || !s.background_over.is_empty()
+        })
     };
     if owns_one(root) {
         Some(root)
@@ -238,41 +252,50 @@ fn paint_canvas(
     window: Rect,
     backgrounds: &Backgrounds,
 ) {
-    // The canvas's own rect, or the window's: `fixed` is the page asking for the second, both as
-    // the room the copies are counted in and as the room they are carried across.
-    let fixed = matches!(style.background_attachment, BgAttachment::Fixed);
-    let area = if fixed { window } else { area };
-    if area.w <= 0.0 || area.h <= 0.0 {
-        return;
-    }
-    // The picture the canvas has, if it has one: a gradient of its own, or a wallpaper the
-    // page is holding. A colour is not one — that is the backdrop the layer is cleared to —
-    // and an address the page has not got hold of is not here either, which leaves the canvas
-    // the same colour it was before backgrounds had pictures.
-    let picture = match style.background_image.as_ref() {
-        Some(BgImage::LinearGradient { angle, stops }) => Some(PaintItem::Gradient {
-            rect: area,
-            radii: Corners::default(),
-            angle: *angle,
-            stops: stops.clone(),
-        }),
-        Some(BgImage::Url { .. }) => {
-            background_picture(style, backgrounds).map(|bits| tiling(style, area, area, &bits))
+    // The stack goes down bottom-up — the layer every longhand reaches under whatever a
+    // `background` value's commas put over it — which is the order a box's own background goes
+    // down as well, the canvas being that background with no box left to keep it to
+    // (§CSS-BG-3 §3.10, §3.11).
+    let bottom = style.background_layer();
+    for layer in std::iter::once(&bottom).chain(style.background_over.iter().rev()) {
+        // The canvas's own rect, or the window's: `fixed` is the page asking for the second,
+        // both as the room the copies are counted in and as the room they are carried across.
+        // The question is asked of the layer rather than of the background, since a stack may
+        // pin one picture to the window and leave the one under it standing with the page.
+        let fixed = matches!(layer.attachment, BgAttachment::Fixed);
+        let area = if fixed { window } else { area };
+        if area.w <= 0.0 || area.h <= 0.0 {
+            continue;
         }
-        None => None,
-    };
-    let Some(picture) = picture else { return };
-    // A pinned canvas background stands on the frame's own ground rather than the page's, which is
-    // what carries the same picture down to whatever part of the page the frame has reached. The
-    // ground is entered once there is something to stand on it: a page that asked for a picture it
-    // never got writes no bracket around nothing, which is the answer the same page gives with no
-    // `fixed` on it at all.
-    if fixed {
-        dl.push(PaintItem::PushFixed);
-    }
-    dl.push(picture);
-    if fixed {
-        dl.push(PaintItem::PopFixed);
+        // The picture this layer holds, if it holds one: a gradient of its own, or a wallpaper the
+        // page is holding. A colour is not one — that is the backdrop the layer is cleared to —
+        // and an address the page has not got hold of is not here either, which leaves the canvas
+        // the same colour it was before backgrounds had pictures.
+        let picture = match layer.image.as_ref() {
+            Some(BgImage::LinearGradient { angle, stops }) => Some(PaintItem::Gradient {
+                rect: area,
+                radii: Corners::default(),
+                angle: *angle,
+                stops: stops.clone(),
+            }),
+            Some(BgImage::Url { .. }) => {
+                background_picture(layer, backgrounds).map(|bits| tiling(layer, area, area, &bits))
+            }
+            None => None,
+        };
+        let Some(picture) = picture else { continue };
+        // A pinned canvas background stands on the frame's own ground rather than the page's, which
+        // is what carries the same picture down to whatever part of the page the frame has reached.
+        // The ground is entered once there is something to stand on it: a page that asked for a
+        // picture it never got writes no bracket around nothing, which is the answer the same page
+        // gives with no `fixed` on it at all.
+        if fixed {
+            dl.push(PaintItem::PushFixed);
+        }
+        dl.push(picture);
+        if fixed {
+            dl.push(PaintItem::PopFixed);
+        }
     }
 }
 
@@ -530,39 +553,16 @@ fn paint_self(
     // page has not got hold of yet (on the wire, refused, never asked for) is not here, and the
     // box paints the colour behind it as it always has.
     if !bg_is_canvas {
-        if let Some(BgImage::LinearGradient { angle, stops }) = style.background_image.as_ref() {
-            // A `fixed` gradient is drawn the size of the window and the box keeps the slice of it
-            // that lands inside — which costs a clip, the one thing a wallpaper of this kind is not
-            // asked for otherwise: the item knows the one rect it fills, so the part of the window
-            // the box may not claim has to be cut away rather than left standing on its neighbours.
-            if matches!(style.background_attachment, BgAttachment::Fixed) {
-                // The clip is the box's and stands on the page; only the gradient is drawn from
-                // the frame's own corner. Nesting the two is what keeps a scrolled frame showing
-                // the box where layout put it and the window's colours where the frame reaches.
-                dl.push(PaintItem::PushClip(Clip {
-                    rect: paper,
-                    radii: paper_radii,
-                }));
-                dl.push(PaintItem::PushFixed);
-                dl.push(PaintItem::Gradient {
-                    rect: window,
-                    radii: Corners::default(),
-                    angle: *angle,
-                    stops: stops.clone(),
-                });
-                dl.push(PaintItem::PopFixed);
-                dl.push(PaintItem::PopClip);
-            } else {
-                dl.push(PaintItem::Gradient {
-                    rect: paper,
-                    radii: paper_radii,
-                    angle: *angle,
-                    stops: stops.clone(),
-                });
-            }
-        }
-        if let Some(bits) = background_picture(style, backgrounds) {
-            paint_tiling(dl, b, style, &bits, window);
+        // A background is a stack and it goes down bottom-up: the layer every longhand reaches,
+        // then whatever a `background` value's commas stacked over it — which the style carries
+        // topmost first, so the walk takes it backwards and the picture underneath gets laid
+        // first (§CSS-BG-3 §3.10). Each layer brings its own two boxes with it, which is how one
+        // page can count a wallpaper from the content box and paint it to the border box while
+        // the picture
+        // under it is neither.
+        let bottom = style.background_layer();
+        for layer in std::iter::once(&bottom).chain(style.background_over.iter().rev()) {
+            paint_layer(dl, b, style, layer, backgrounds, window);
         }
     }
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
@@ -623,14 +623,71 @@ fn paint_self(
     }
 }
 
-/// The picture a box's `background-image: url(…)` names, when the page is holding it.
+/// One layer of a box's background — its gradient or its wallpaper — laid over the box and cut back
+/// to the area that layer names (§CSS-BG-3 §3.10).
+///
+/// Which area that is comes out of the layer and not out of the box, because a stack is free to
+/// give each of its layers a different `background-clip` to paint to and a different
+/// `background-origin` to be counted from. The border, the shadows and the ring round the box are
+/// asked of the box whatever any of the layers was cut to — see [`paint_self`].
+///
+/// A `fixed` gradient is drawn the size of the window and the box keeps the slice of it that lands
+/// inside — which costs a clip, the one thing a wallpaper of this kind is not asked for otherwise:
+/// the item knows the one rect it fills, so the part of the window the box may not claim has to be
+/// cut away rather than left standing on its neighbours.
+fn paint_layer(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    style: &ComputedStyle,
+    layer: &BgLayer,
+    backgrounds: &Backgrounds,
+    window: Rect,
+) {
+    let (paper, paper_radii) = bg_box(b, style, layer.clip);
+    match layer.image.as_ref() {
+        Some(BgImage::LinearGradient { angle, stops }) => {
+            if matches!(layer.attachment, BgAttachment::Fixed) {
+                // The clip is the box's and stands on the page; only the gradient is drawn from
+                // the frame's own corner. Nesting the two is what keeps a scrolled frame showing
+                // the box where layout put it and the window's colours where the frame reaches.
+                dl.push(PaintItem::PushClip(Clip { rect: paper, radii: paper_radii }));
+                dl.push(PaintItem::PushFixed);
+                dl.push(PaintItem::Gradient {
+                    rect: window,
+                    radii: Corners::default(),
+                    angle: *angle,
+                    stops: stops.clone(),
+                });
+                dl.push(PaintItem::PopFixed);
+                dl.push(PaintItem::PopClip);
+            } else {
+                dl.push(PaintItem::Gradient {
+                    rect: paper,
+                    radii: paper_radii,
+                    angle: *angle,
+                    stops: stops.clone(),
+                });
+            }
+        }
+        Some(BgImage::Url { .. }) => {
+            if let Some(bits) = background_picture(layer, backgrounds) {
+                paint_tiling(dl, b, style, layer, &bits, window);
+            }
+        }
+        // A layer with no picture paints nothing and lets the layers below it through, so
+        // `background: none, url(a.png)` is a wallpaper one layer down and not no wallpaper.
+        None => {}
+    }
+}
+
+/// The picture one layer's `url(…)` names, when the page is holding it.
 ///
 /// Looked up by [`BgImage::key`] — the address as the sheet wrote it, and the sheet — because
 /// that is the whole of what this walk can see. Joining the pair into a real address, and
 /// fetching what comes out, is whoever owns the network's business; this half only asks
 /// whether the picture is here.
-fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Option<Arc<ImageBits>> {
-    let key = style.background_image.as_ref()?.key()?;
+fn background_picture(layer: &BgLayer, backgrounds: &Backgrounds) -> Option<Arc<ImageBits>> {
+    let key = layer.image.as_ref()?.key()?;
     backgrounds.get(&key).cloned()
 }
 
@@ -670,14 +727,15 @@ fn paint_tiling(
     dl: &mut DisplayList,
     b: &LayoutBox,
     style: &ComputedStyle,
+    layer: &BgLayer,
     bits: &Arc<ImageBits>,
     window: Rect,
 ) {
-    // The painting area is what `background-clip` names and the positioning area what
-    // `background-origin` does; a background starts the pair on the border box and the padding box
-    // respectively, which is why the two are asked separately rather than one serving both.
-    let (area, area_radii) = bg_box(b, style, style.background_clip);
-    let (mut pad, _) = bg_box(b, style, style.background_origin);
+    // The painting area is what the layer's `background-clip` names and the positioning area what
+    // its `background-origin` does; a background starts the pair on the border box and the padding
+    // box respectively, which is why the two are asked separately rather than one serving both.
+    let (area, area_radii) = bg_box(b, style, layer.clip);
+    let (mut pad, _) = bg_box(b, style, layer.origin);
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
@@ -687,10 +745,10 @@ fn paint_tiling(
     // answers back — about a different room, and no box's room at all, which is why it leaves
     // `background-origin` out of the counting while keeping the box's own area to be painted
     // over and cut to (§CSS-BG-3 §3.11).
-    if matches!(style.background_attachment, BgAttachment::Fixed) {
+    if matches!(layer.attachment, BgAttachment::Fixed) {
         pad = window;
     }
-    let tile = tiling(style, area, pad, bits);
+    let tile = tiling(layer, area, pad, bits);
     // Two scopes, and deliberately nested rather than merged: the corner cuts the page's own way,
     // since the box stands where layout put it, and only the picture inside that cut is drawn from
     // the frame's corner.
@@ -721,9 +779,9 @@ fn paint_tiling(
 /// `background-position` is a share of is the room that copy leaves over inside `pad` rather than
 /// `pad`'s whole side — which is what [`PositionAxis::place`] already settles for an `<img>`'s
 /// `object-position`.
-fn tiling(style: &ComputedStyle, area: Rect, pad: Rect, bits: &Arc<ImageBits>) -> PaintItem {
-    let size = bg_size(style.background_size, pad, bits);
-    let pos = style.background_position;
+fn tiling(layer: &BgLayer, area: Rect, pad: Rect, bits: &Arc<ImageBits>) -> PaintItem {
+    let size = bg_size(layer.size, pad, bits);
+    let pos = layer.position;
     PaintItem::Tile {
         area,
         pad,
@@ -733,7 +791,7 @@ fn tiling(style: &ComputedStyle, area: Rect, pad: Rect, bits: &Arc<ImageBits>) -
             y: pos.y.place(pad.y, pad.h, size.h),
         },
         size,
-        repeat: style.background_repeat,
+        repeat: layer.repeat,
     }
 }
 
@@ -1063,6 +1121,33 @@ mod tests {
                 _ => None,
             })
             .expect("the page asked for a background picture")
+    }
+
+    /// Two wallpapers, filed the way a background looks a picture up, so a page can put one picture
+    /// over another and a test can still tell which layer painted which.
+    fn stacked(w: u32, h: u32) -> Backgrounds {
+        let mut out = Backgrounds::default();
+        for src in ["top.png", "bottom.png"] {
+            let mut images = pictures(src, w, h);
+            let bits = images.remove(src).expect("the store `pictures` just built");
+            let style = BgImage::Url { src: src.to_string(), base: None };
+            out.insert(style.key().expect("a url carries a key"), bits);
+        }
+        out
+    }
+
+    /// Every tiled background a list paints, in paint order — which for a stack of layers is
+    /// bottom-up, the order the stack is seen through.
+    fn tiles(dl: &DisplayList) -> Vec<(String, Rect, Rect, Pt, BgRepeat)> {
+        dl.items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::Tile { area, pad, bits, origin, repeat, .. } => {
+                    Some((bits.src.clone(), *area, *pad, *origin, *repeat))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The list as one short line, so a test can read the paint order straight off
@@ -2272,6 +2357,88 @@ mod tests {
             "the window, whatever box the page counted from"
         );
         assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the box is still the mask");
+    }
+
+    /// A `background` with commas in it is a stack, and the painter walks it bottom-up: the layer
+    /// the longhands reach goes first and whatever the page listed above it goes over that, each of
+    /// them asked of its own two boxes — one to count its copies in, one to be cut back to. The
+    /// colour under all of them follows the last layer of the list, which is the layer CSS gives it
+    /// to (§CSS-BG-3 §3.10, §4.1, §4.2).
+    #[test]
+    fn a_background_stacks_one_wallpaper_over_another() {
+        // The same box the two tests above use: 48 × 28 outside, a 2px border, 4px of padding, and
+        // the content box beginning at 6,6 and 36 × 16 across.
+        let papered = |extra: &str| {
+            listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);{extra}}}"
+                ),
+                &stacked(8, 8),
+            )
+        };
+
+        let dl = papered(
+            "background:url(top.png) no-repeat right bottom content-box, \
+             url(bottom.png) border-box",
+        );
+        assert_eq!(sketch(&dl), "ppb", "no colour in the stack, two wallpapers bottom-up, border");
+        let painted = tiles(&dl);
+        assert_eq!(painted.len(), 2, "one item for every layer with a picture");
+        assert_eq!(painted[0].0, "bottom.png", "the layer listed last is painted first");
+        assert_eq!(painted[0].1, Rect::new(0.0, 0.0, 48.0, 28.0), "and it paints all of the box");
+        assert_eq!(painted[0].2, Rect::new(0.0, 0.0, 48.0, 28.0), "counted from the same");
+        assert_eq!(painted[0].4, BgRepeat::BOTH, "its repeat is its own, and left at `repeat`");
+        assert_eq!(painted[1].0, "top.png", "the layer listed first rides over it");
+        assert_eq!(painted[1].1, Rect::new(6.0, 6.0, 36.0, 16.0), "cut to its own content box");
+        assert_eq!(painted[1].2, Rect::new(6.0, 6.0, 36.0, 16.0), "and counted from it as well");
+        assert_eq!(painted[1].3, Pt { x: 34.0, y: 14.0 }, "its `right bottom` is the content's");
+        assert_eq!(painted[1].4, BgRepeat::NONE, "and its `no-repeat` is its own");
+
+        // A layer with no picture paints nothing and lets the layers under it through, so three
+        // commas' worth of layers can be two pictures and a gap between them.
+        let dl = papered("background:url(top.png), none, url(bottom.png) rgb(1,0,0)");
+        assert_eq!(sketch(&dl), "fppb", "the middle layer writes no item and leaves no hole");
+        assert_eq!(tiles(&dl).len(), 2);
+
+        // The colour is the last layer's and goes where that layer's clip puts it, wherever the
+        // topmost layer of the same stack is painted.
+        let dl = papered("background:url(top.png) border-box, rgb(1,0,0) content-box");
+        assert_eq!(sketch(&dl), "fpb", "the bottom layer holds the colour and no picture");
+        match &dl.items[0] {
+            PaintItem::Fill { rect, .. } => assert_eq!(
+                rect,
+                &Rect::new(6.0, 6.0, 36.0, 16.0),
+                "the bottom layer's content box, not the border box the layer over it paints to"
+            ),
+            other => panic!("expected the colour first, got {other:?}"),
+        }
+
+        // A propagated background carries its whole stack: the canvas is painted from every
+        // layer of the box it came from, and that box paints none of them a second time
+        // (§CSS-BG-3 §3.11).
+        let dl = listed(
+            "<div id=a></div>",
+            "body{background:url(top.png) no-repeat right bottom, url(bottom.png) rgb(1,0,0)}\
+             #a{width:20px;height:20px;background:rgb(0,0,3)}",
+            &stacked(8, 8),
+        );
+        assert_eq!(
+            dl.backdrop,
+            Color::rgb(1, 0, 0),
+            "the frame is cleared to the colour the last layer carries"
+        );
+        assert_eq!(sketch(&dl), "ppf", "both layers on the canvas, then the box: {:?}", dl.items);
+        let painted = tiles(&dl);
+        assert_eq!(painted[0].0, "bottom.png", "bottom-up, as a box's own stack goes down");
+        assert_eq!(painted[0].1, dl.layer, "the canvas is the area a propagated layer paints");
+        assert_eq!(painted[1].0, "top.png");
+        assert_eq!(painted[1].2, dl.layer, "and the room its copies are counted in");
+        assert_eq!(
+            painted[1].3,
+            Pt { x: dl.layer.w - 8.0, y: dl.layer.h - 8.0 },
+            "so `right bottom` is the far corner of the page and not of the body's box"
+        );
     }
 
     /// An address the page has not got hold of — on the wire, refused, never asked for — is

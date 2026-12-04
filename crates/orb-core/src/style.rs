@@ -729,6 +729,60 @@ impl BgImage {
     }
 }
 
+/// One layer of a background: what a `background` value says about one picture, and where in the
+/// box that picture goes (§CSS-BG-3 §3.10).
+///
+/// A background is a stack, and the value lists it topmost first — `background: a.png, b.png` is
+/// `a` over `b` — so one layer on its own says nothing about the ones under it. This engine keeps
+/// the bottom layer spread out among [`ComputedStyle`]'s seven `background_*` fields, because that
+/// is what every longhand writes to and what a page with one layer means, and the layers above it
+/// in [`ComputedStyle::background_over`], which only a shorthand's commas can fill: a longhand has
+/// one value and no way of saying which layer of the stack it belongs to.
+///
+/// The colour is deliberately not among these seven. CSS's grammar gives it to the last layer and
+/// only the last one (`<final-bg-layer>`), and it fills the area under every picture in the stack
+/// rather than riding with any of them, so it stays the longhand it has always been.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgLayer {
+    /// This layer's own picture. A layer without one is not a hole punched in the layers under it:
+    /// it paints nothing and lets them through, which is what makes `background: none, url(a.png)`
+    /// a wallpaper rather than no wallpaper.
+    pub image: Option<BgImage>,
+    /// Where in this layer's positioning area its first copy stands, and where its tiling is
+    /// therefore anchored (§CSS-BG-3 §3.8).
+    pub position: ObjectPosition,
+    /// How big this layer's copies are drawn, and therefore how far apart they stand
+    /// (§CSS-BG-3 §3.9).
+    pub size: BgSize,
+    /// What each of this layer's axes does with the copies it is handed (§CSS-BG-3 §3.10).
+    pub repeat: BgRepeat,
+    /// Which area this layer stands still for. `fixed` is asked of the layer and not of the
+    /// background as a whole, which is why it travels with the layer (§CSS-BG-3 §3.11).
+    pub attachment: BgAttachment,
+    /// The area this layer's copies are counted from (§CSS-BG-3 §4.2).
+    pub origin: BgBox,
+    /// The area this layer is painted over and cut back to (§CSS-BG-3 §4.1).
+    pub clip: BgBox,
+}
+
+impl BgLayer {
+    /// A layer no token has been read for: every part at the initial value CSS gives it, which is
+    /// also the whole of what `background: none` says about one layer. The two boxes are the pair a
+    /// background starts apart — counted from inside the border, painted as far as it goes — so
+    /// unlike the rest they are not one default shared between them.
+    pub fn initial() -> BgLayer {
+        BgLayer {
+            image: None,
+            position: ObjectPosition::CORNER,
+            size: BgSize::Auto,
+            repeat: BgRepeat::BOTH,
+            attachment: BgAttachment::Scroll,
+            origin: BgBox::ORIGIN,
+            clip: BgBox::CLIP,
+        }
+    }
+}
+
 /// One `box-shadow` entry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoxShadow {
@@ -900,6 +954,17 @@ pub struct ComputedStyle {
     /// has here, and the one this painter cannot do: cutting a background to the shape of the
     /// letters over it wants a mask of those letters.
     pub background_clip: BgBox,
+    /// The layers a `background` value stacked over the one every `background_*` longhand reaches:
+    /// `background: a.png, b.png` is a stack of two, of which this holds `a` — topmost first, the
+    /// way the value lists them — while the seven fields above hold `b` and the colour both
+    /// (§CSS-BG-3 §3.10).
+    ///
+    /// Only the shorthand can fill it. A longhand has one value and no way of naming the layer it
+    /// belongs to, so the longhands stay what they have always been, writers of the bottom layer;
+    /// and a `background` that names one layer clears this again. It is empty for nearly every box
+    /// on nearly every page, which is why the bottom layer is spread through the fields above
+    /// rather than kept in here along with the rest.
+    pub background_over: Vec<BgLayer>,
     pub box_shadow: Vec<BoxShadow>,
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
@@ -1016,6 +1081,9 @@ impl Default for ComputedStyle {
             // answers a background starts out with apart.
             background_origin: BgBox::ORIGIN,
             background_clip: BgBox::CLIP,
+            // One layer to a background until a shorthand's commas ask for more, and the bottom
+            // one is what the seven fields above already hold.
+            background_over: Vec::new(),
             box_shadow: Vec::new(),
             transform: None,
             cursor: Cursor::Default,
@@ -1075,11 +1143,31 @@ impl ComputedStyle {
         .any(|(width, edge)| width > 0.0 && !matches!(edge, BorderStyle::None | BorderStyle::Hidden));
         self.background_color.a == 0
             && self.background_image.is_none()
+            // A layer written over the bottom one paints whatever the bottom one leaves, so an
+            // otherwise bare box with a stack on it is not a box that paints nothing.
+            && self.background_over.is_empty()
             && self.box_shadow.is_empty()
             && !framed
             // An outline paints even where a border of the same width would not: it
             // takes no room, so there is no used width for a style to zero out.
             && self.outline().is_none()
+    }
+
+    /// The bottom layer of the box's background, gathered from the seven fields every longhand
+    /// writes to. A box with one layer has only this one; a box with a stack has this one under
+    /// [`ComputedStyle::background_over`], and whoever paints the whole of it starts here — a
+    /// background's pictures go down bottom-up, the order the stack is seen through
+    /// (§CSS-BG-3 §3.10).
+    pub fn background_layer(&self) -> BgLayer {
+        BgLayer {
+            image: self.background_image.clone(),
+            position: self.background_position,
+            size: self.background_size,
+            repeat: self.background_repeat,
+            attachment: self.background_attachment,
+            origin: self.background_origin,
+            clip: self.background_clip,
+        }
     }
 
     /// The style of a box the cascade never styled: an anonymous box, generated to

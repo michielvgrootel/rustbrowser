@@ -789,17 +789,26 @@ impl Engine {
     /// nobody downloads.
     fn background_needs(&self) -> FxHashMap<String, String> {
         fn walk(b: &LayoutBox, doc: &Url, out: &mut FxHashMap<String, String>) {
-            if let Some(image) = b.style.as_ref().and_then(|s| s.background_image.as_ref()) {
-                // A gradient carries no address, and one picture named twice is one fetch.
-                if let (Some(key), Some((src, base))) = (image.key(), image.url()) {
-                    // The sheet the declaration was written in, and the document for the
-                    // ones with no sheet of their own — `style="…"`, the UA sheet.
-                    let from = match base.and_then(|b| Url::parse(b).ok()) {
-                        Some(sheet) => sheet,
-                        None => doc.clone(),
-                    };
-                    if let Ok(url) = Url::parse_relative(src, Some(&from)) {
-                        out.entry(key).or_insert_with(|| url.serialize());
+            // Every layer of a box's background names a picture of its own, and every one of
+            // them is painted, so a page that wrote `background: a.png, b.png` is holding two
+            // files and not the one it happened to list first (§CSS-BG-3 §3.10).
+            if let Some(style) = b.style.as_ref() {
+                let pictures = style
+                    .background_image
+                    .iter()
+                    .chain(style.background_over.iter().filter_map(|layer| layer.image.as_ref()));
+                for image in pictures {
+                    // A gradient carries no address, and one picture named twice is one fetch.
+                    if let (Some(key), Some((src, base))) = (image.key(), image.url()) {
+                        // The sheet the declaration was written in, and the document for the
+                        // ones with no sheet of their own — `style="…"`, the UA sheet.
+                        let from = match base.and_then(|b| Url::parse(b).ok()) {
+                            Some(sheet) => sheet,
+                            None => doc.clone(),
+                        };
+                        if let Ok(url) = Url::parse_relative(src, Some(&from)) {
+                            out.entry(key).or_insert_with(|| url.serialize());
+                        }
                     }
                 }
             }
@@ -2068,6 +2077,55 @@ mod tests {
         assert_eq!(engine.page.requests, 3, "document, sheet, picture");
         assert_eq!(engine.page.state, LoadState::Complete, "the load came back for the picture");
         assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "and said so when it had");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A `background` that lists two layers names two files, and the load waits on both: the walk
+    /// paints one over the other rather than only the one it happened to read first, which is what
+    /// the page means and the opposite of what a stack with a layer missing from it would look like
+    /// (§CSS-BG-3 §3.10).
+    #[test]
+    fn every_layer_of_a_background_asks_for_its_own_picture() {
+        let page = concat!(
+            "<title>Stack</title>",
+            "<style>#w{width:20px;height:20px;background:",
+            "url(top.png) no-repeat right bottom / 6px 6px, url(bottom.png)}</style>",
+            "<div id=w></div>",
+        );
+        let top = png(2, 2, [200, 40, 40, 255]);
+        let bottom = png(2, 2, [40, 40, 200, 255]);
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("top.png", top.as_slice()),
+            ("bottom.png", bottom.as_slice()),
+        ]);
+        let (engine, _) = open(&address(&dir, "page.html"));
+
+        let needs = engine.background_needs();
+        assert_eq!(needs.len(), 2, "two layers, two files, and one of them is not the whole ask");
+        assert!(
+            needs.keys().any(|k| k.ends_with("top.png"))
+                && needs.keys().any(|k| k.ends_with("bottom.png")),
+            "each layer's own address is asked for: {needs:?}"
+        );
+        let filed = engine.background_pictures();
+        assert_eq!(filed.len(), 2, "and both answers are filed under the pair their layer carries");
+
+        let list = engine.list.as_ref().expect("the page was listed");
+        let copies: Vec<(f32, f32)> = list
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::Tile { size, .. } => Some((size.w, size.h)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            vec![(2.0, 2.0), (6.0, 6.0)],
+            "the layer listed last is painted first, and the one listed first rides over it"
+        );
+        assert_eq!(engine.page.requests, 3, "the document and the two pictures it stands on");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
