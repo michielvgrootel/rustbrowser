@@ -908,6 +908,78 @@ fn a_repeated_wallpaper_runs_as_far_as_its_rule_asks() {
     assert_eq!(inked(&rounded), 24, "rounded copies leave no gap and cut nothing: {:?}", at(0, 0));
 }
 
+/// The same wallpaper, and rules that take parts of it back. A `background` writes a whole layer,
+/// so every part its value does not name goes back to where CSS starts a layer, and these two pages
+/// are the two parts a page is most likely to lose that way. The first paints a colour and then a
+/// shorthand that names none: the blue is gone, and what shows round the one copy is the page's own
+/// white. The second sizes the wallpaper, then writes a shorthand that names no size: the copy is
+/// the file's own two pixels again, and the box's other twelve are nobody's.
+#[test]
+fn a_shorthand_takes_back_the_parts_its_value_leaves_out() {
+    let dir = workspace(&[
+        (
+            "colour.html",
+            "<title>Colour fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:4px;height:2px;background-color:rgb(0,0,255);\
+             background:url(cells.png) no-repeat}</style>\
+             <div id=w></div>",
+        ),
+        (
+            "sized.html",
+            "<title>Sized fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:4px;height:4px;background-size:4px 4px;\
+             background:url(cells.png) no-repeat}</style>\
+             <div id=w></div>",
+        ),
+    ]);
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let bare = [255, 255, 255, 255];
+
+    // The colour arrived first and the shorthand after it named none, so there is no blue left to
+    // paint: the four cells of one copy, and the page's own white where a blue box had been.
+    let colour = shot("colour.html", "colour.png");
+    let at = |x: u32, y: u32| colour.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the copy the shorthand did ask for");
+    assert_eq!(at(1, 0), green);
+    assert_eq!(at(1, 1), yellow);
+    assert_eq!(at(2, 0), bare, "and no colour of its own left beside the copy");
+    assert_eq!(at(3, 1), bare, "not even at the far edge of the box it was painted on");
+    assert_eq!(inked(&colour), 4, "one copy, and nothing else on the page: {:?}", at(0, 0));
+
+    // The size went the same way: four pixels wide from a longhand the shorthand came behind, and
+    // drawn at the two the file is — one texel to a pixel, and the box's own room left to itself.
+    let sized = shot("sized.html", "sized.png");
+    let at = |x: u32, y: u32| sized.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the copy at the size nobody asked it to be stretched to");
+    assert_eq!(at(1, 0), green);
+    assert_eq!(at(0, 1), blue);
+    assert_eq!(at(1, 1), yellow);
+    assert_eq!(at(2, 2), bare, "a copy of two pixels, and twelve of them left unpainted");
+    assert_eq!(inked(&sized), 4, "one copy, at the size the reset left it: {:?}", at(0, 0));
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

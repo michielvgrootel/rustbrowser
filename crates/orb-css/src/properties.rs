@@ -336,6 +336,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.background_image = src.background_image.clone();
             style.background_repeat = src.background_repeat;
             style.background_position = src.background_position;
+            style.background_size = src.background_size;
         }
         "background-color" => style.background_color = src.background_color,
         "background-image" => style.background_image = src.background_image.clone(),
@@ -1310,21 +1311,21 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 /// read, then dropped, which keeps the rest of such a value valid instead of throwing the whole
 /// declaration away. Only the first layer survives.
 ///
-/// What the shorthand does not do is start the layer over: a `background` reads as one more
-/// declaration on top of whatever the longhands already said, so `background: url(a.png)` after a
-/// `background-size: cover` keeps the cover. A browser resets every part the shorthand leaves
-/// out, which would put the size, the position, the repeat and the colour back at their initial
-/// values. The difference only shows in a page that writes a longhand and a shorthand of the same
-/// layer to each other, and settling it means settling it for all four parts at once.
+/// What a shorthand says is the whole of a layer, and everything it does not say is that part's
+/// initial value over again (§CSS-BG-3 §3.10): a `background: red` also says `background-image:
+/// none`, `background-repeat: repeat`, `background-position: 0% 0%` and `background-size: auto`. So
+/// a page that writes `background-size: cover` and then `background: url(a.png)` gets a picture at
+/// the file's own size, and one that paints a colour over a wallpaper loses the wallpaper — which
+/// is what a browser does, and what a page writing the two means by it. `background: none` was the
+/// one value that already worked this way, and is now simply the case of a value naming nothing.
+///
+/// The layer is therefore built beside the style and handed over once every token has been read,
+/// which is also what keeps a bad value from costing the parts before it: a `background` that turns
+/// out to be no value at all leaves the style as it was rather than half a layer down. `outline`
+/// has reset this way all along; `border` has not, because a border's widths are measurements the
+/// layout has spent by the time a second declaration arrives, and an outline's are not.
 fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
-    if raw.trim().eq_ignore_ascii_case("none") {
-        style.background_color = Color::TRANSPARENT;
-        style.background_image = None;
-        style.background_repeat = BgRepeat::BOTH;
-        style.background_position = ObjectPosition::CORNER;
-        style.background_size = BgSize::Auto;
-        return true;
-    }
+    let mut layer = BgLayer::initial();
     let first = values::split_top(raw, ',').into_iter().next().unwrap_or("").to_string();
     // The `/` between a position and a size means the same glued (`center/cover`) or spaced
     // (`center / cover`), so it is given room of its own before the tokens are read.
@@ -1350,7 +1351,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
         let low = tok.to_ascii_lowercase();
         if !placed {
             if let Some((wide, at)) = leading_position(&toks[i..], ctx) {
-                style.background_position = at;
+                layer.position = at;
                 placed = true;
                 i += wide;
                 recognised = true;
@@ -1373,7 +1374,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
                 nsized += 1;
                 sizes -= 1;
                 if let Some(size) = bg_size_value(&sized[..nsized], ctx) {
-                    style.background_size = size;
+                    layer.size = size;
                 }
                 i += 1;
                 recognised = true;
@@ -1386,12 +1387,12 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
             continue;
         }
         if low == "none" {
-            style.background_image = None;
+            layer.image = None;
         } else if let Some(img) = bg_url(tok, ctx) {
-            style.background_image = Some(img);
+            layer.image = Some(img);
         } else if low.starts_with("linear-gradient(") {
             match parse_gradient(tok, ctx) {
-                Some(img) => style.background_image = Some(img),
+                Some(img) => layer.image = Some(img),
                 None => return false,
             }
         } else if is_repeat_word(&low) {
@@ -1402,7 +1403,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
             // take two wherever it feels like it.
             match repeat_style(&toks[i..]) {
                 Some((wide, rep)) if !repeated => {
-                    style.background_repeat = rep;
+                    layer.repeat = rep;
                     repeated = true;
                     i += wide;
                     recognised = true;
@@ -1413,7 +1414,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
                 _ => return false,
             }
         } else if let Some(c) = ctx.color(tok) {
-            style.background_color = c;
+            layer.color = c;
         } else if matches!(
             low.as_str(),
             "top" | "bottom" | "left" | "right" | "center" | "fixed" | "scroll" | "local"
@@ -1428,7 +1429,48 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
         recognised = true;
         i += 1;
     }
-    recognised
+    if !recognised {
+        return false;
+    }
+    layer.write_to(style);
+    true
+}
+
+/// The parts of one background layer a `background` value can name, and where each of them stands
+/// when the value does not name it. A shorthand speaks for a whole layer, so these five travel
+/// together and land on the style together — the parts nobody wrote included, each at the initial
+/// value CSS gives it (§CSS-BG-3 §3.10).
+struct BgLayer {
+    color: Color,
+    image: Option<BgImage>,
+    repeat: BgRepeat,
+    position: ObjectPosition,
+    size: BgSize,
+}
+
+impl BgLayer {
+    /// A layer before any token has been read: every longhand the shorthand owns at its initial
+    /// value, which is also the whole of what `background: none` says. `background-attachment` and
+    /// `-origin` are read off a value and dropped, so they have nothing here to go back to.
+    fn initial() -> BgLayer {
+        BgLayer {
+            color: Color::TRANSPARENT,
+            image: None,
+            repeat: BgRepeat::BOTH,
+            position: ObjectPosition::CORNER,
+            size: BgSize::Auto,
+        }
+    }
+
+    /// Hand the finished layer to the style — every part of it, the ones the value left out
+    /// included, since leaving a part out is how a shorthand writes that part's initial value.
+    fn write_to(self, style: &mut ComputedStyle) {
+        style.background_color = self.color;
+        style.background_image = self.image;
+        style.background_repeat = self.repeat;
+        style.background_position = self.position;
+        style.background_size = self.size;
+    }
 }
 
 /// The `<position>` a `background` shorthand's tokens open with, and how many of them it
@@ -2566,17 +2608,18 @@ mod tests {
             "and the two size tokens are read as one pair, not as two answers"
         );
 
-        // `background: none` puts the whole lot back, position and size with it.
+        // A shorthand is the whole of a layer, so every part this value does not name goes back to
+        // where CSS starts it: `none` and `url(a.png)` differ in the picture and in nothing else.
         let s = applied(&["background-position: right bottom", "background: none"]);
         assert_eq!(s.background_position, ObjectPosition::CORNER);
         let s = applied(&["background-size: cover", "background: url(a.png)"]);
         assert_eq!(
             s.background_size,
-            BgSize::Fit(ObjectFit::Cover),
-            "a `background` that names no size leaves the one the longhand gave"
+            BgSize::Auto,
+            "a `background` that names no size says `auto`, rather than saying nothing"
         );
         let s = applied(&["background-size: cover", "background: none"]);
-        assert_eq!(s.background_size, BgSize::Auto, "and `none` is where every part starts over");
+        assert_eq!(s.background_size, BgSize::Auto, "and `none` says the same, with no picture");
 
         // A lone distance in a shorthand is a position — which it always was in CSS and was
         // not here, where `50%` matched none of the words the loop knew and failed the rule.
@@ -2733,6 +2776,71 @@ mod tests {
         assert_eq!(s.background_repeat, BgRepeat::BOTH, "every part of the layer starts over");
         let parent = applied(&["background-repeat: round"]);
         assert_eq!(ComputedStyle::generated_from(&parent).background_repeat, BgRepeat::BOTH);
+    }
+
+    /// A `background` writes a layer, and a layer has five parts whether the value named them or
+    /// not: each part a value leaves out is that part's initial value over again (§CSS-BG-3 §3.10).
+    /// Two things fall out of writing a layer whole rather than patching one. A longhand behind the
+    /// shorthand still has its own turn, because a reset is not an override. And a value that turns
+    /// out to be no value leaves the style as it was, the parts its own tokens had read included —
+    /// half a layer is no declaration, and a bad token at the end of a line does not empty a box.
+    #[test]
+    fn a_background_writes_the_whole_layer() {
+        let url = |src: &str| Some(BgImage::Url { src: src.into(), base: None });
+        let space = BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Space };
+
+        // The one part the value named, and the four it did not: all five land, and the four that
+        // did not land where CSS starts a layer.
+        let s = applied(&[
+            "background-color: rgb(1, 2, 3)",
+            "background-image: url(a.png)",
+            "background-repeat: space",
+            "background-position: right bottom",
+            "background-size: cover",
+            "background: rgb(9, 9, 9)",
+        ]);
+        assert_eq!(s.background_color, Color::rgb(9, 9, 9), "the part it did name");
+        assert_eq!(s.background_image, None, "and no wallpaper left standing under it");
+        assert_eq!(s.background_repeat, BgRepeat::BOTH, "back to a tiling both ways");
+        assert_eq!(s.background_position, ObjectPosition::CORNER, "back to the corner");
+        assert_eq!(s.background_size, BgSize::Auto, "back to the file's own size");
+
+        // Two shorthands in a row, and the second starts a layer rather than patching the first.
+        let s = applied(&["background: url(a.png) round", "background: url(b.png)"]);
+        assert_eq!(s.background_image, url("b.png"));
+        assert_eq!(s.background_repeat, BgRepeat::BOTH, "the `round` went back with the picture");
+
+        // A reset is not an override: a longhand written behind the shorthand is a later
+        // declaration, and wins the way any later declaration does.
+        let s = applied(&["background: url(a.png)", "background-size: cover"]);
+        assert_eq!(s.background_size, BgSize::Fit(ObjectFit::Cover));
+        assert_eq!(s.background_image, url("a.png"), "and the picture the shorthand put stands");
+
+        // What a value that is no value leaves behind: nothing, its own half-read tokens and the
+        // reset waiting behind them both included.
+        let mut s = applied(&["background-color: rgb(1, 2, 3)", "background-repeat: space"]);
+        let bad = parse_declarations("background: url(a.png) round nonsense");
+        assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
+        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
+        assert_eq!(s.background_color, Color::rgb(1, 2, 3));
+        assert_eq!(s.background_repeat, space);
+        assert_eq!(
+            s.background_image,
+            None,
+            "and the picture named before the bad token is no more painted than the rest"
+        );
+
+        // The CSS-wide keywords of the shorthand carry all five parts with them, the size among
+        // them — it was the one part they left behind.
+        let parent = applied(&["background: url(a.png) right bottom / cover repeat-x"]);
+        let s = applied_from(&parent, &["background-size: cover", "background: initial"]);
+        assert_eq!(s.background_size, BgSize::Auto, "`initial` resets the size with the rest");
+        let s = applied_from(&parent, &["background: inherit"]);
+        assert_eq!(
+            s.background_size,
+            BgSize::Fit(ObjectFit::Cover),
+            "and `inherit` brings it down from the parent"
+        );
     }
 
     #[test]
