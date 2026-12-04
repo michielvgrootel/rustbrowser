@@ -41,7 +41,7 @@ use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::paint::{
     Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
-use orb_core::style::{BorderStyle, BoxShadow, Corners};
+use orb_core::style::{BgRepeat, BorderStyle, BoxShadow, Corners, RepeatAxis};
 
 /// Samples per axis inside one device pixel.
 const SUB: usize = 4;
@@ -167,8 +167,8 @@ impl<'a> Painter<'a> {
             PaintItem::Line { from, to, width, color } => self.paint_line(*from, *to, *width, *color),
             PaintItem::Text(run) => self.paint_text(run),
             PaintItem::Image(img) => self.paint_image(img),
-            PaintItem::Tile { area, bits, origin, size, repeat } => {
-                self.paint_tiled(*area, bits, *origin, *size, *repeat)
+            PaintItem::Tile { area, pad, bits, origin, size, repeat } => {
+                self.paint_tiled(*area, *pad, bits, *origin, *size, *repeat)
             }
             PaintItem::PushClip(_)
             | PaintItem::PopClip
@@ -734,7 +734,7 @@ impl<'a> Painter<'a> {
     /// cut. A copy the area has no room for loses the part of the *picture* that falls
     /// outside it, exactly as an `<img>` cropped by `object-fit: cover` does; squeezing the
     /// whole picture into the strip that is left is the difference between a wallpaper and
-    /// a smear. `repeat: false` is the same walk after its first copy.
+    /// a smear.
     ///
     /// `size` is how big a copy is drawn and how far the grid steps — the picture's own pixels
     /// until `background-size` says otherwise — and a picture is sampled *into* a copy rather
@@ -745,30 +745,44 @@ impl<'a> Painter<'a> {
     /// A copy is `size` CSS pixels wide whatever the frame's scale, which is what makes a
     /// 16-pixel tile cover sixteen CSS pixels at 2× rather than eight.
     ///
-    /// The copies run off the grid `origin` anchors them to, and that grid runs both ways:
+    /// What each axis then does with the copies it is handed is [`RepeatAxis`]'s business and
+    /// [`tile_axis`]'s answer: they run off the grid `origin` anchors them to and past the area's
+    /// far edge, or stop at the one the page positioned, or are counted against the positioning
+    /// area and spaced out over it or scaled to fill it. That grid runs both ways from `origin` —
     /// `background-position` puts one copy and the rest hang off it in either direction, so a
     /// picture pushed across the area still shows the tail of its predecessor at the area's
-    /// leading edge rather than a band of bare background colour.
-    fn paint_tiled(&mut self, area: Rect, bits: &ImageBits, origin: Pt, size: Sz, repeat: bool) {
-        let (tw, th) = (size.w, size.h);
+    /// leading edge rather than a band of bare background colour — and an axis that fills its
+    /// area is the one axis with no room left for a position in.
+    fn paint_tiled(
+        &mut self,
+        area: Rect,
+        pad: Rect,
+        bits: &ImageBits,
+        origin: Pt,
+        size: Sz,
+        repeat: BgRepeat,
+    ) {
         let area = area.norm();
-        if tw <= 0.0 || th <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+        if size.w <= 0.0 || size.h <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
             return;
         }
+        let (x, y) = (
+            tile_axis(repeat.x, area.x, pad.x, pad.w, origin.x, size.w),
+            tile_axis(repeat.y, area.y, pad.y, pad.h, origin.y, size.h),
+        );
         // How many texels one CSS pixel of a copy is worth: one apiece when a copy is the
         // picture's own size, which is every tiling nobody sized, and the sampling below
-        // settles back to the plain subtraction it was in that case on its own.
-        let (sx, sy) = (bits.width as f32 / tw, bits.height as f32 / th);
-        let (x0, y0) = if repeat {
-            (grid_start(area.x, origin.x, tw), grid_start(area.y, origin.y, th))
-        } else {
-            (origin.x, origin.y)
-        };
-        let mut y = y0;
-        while y < area.bottom() {
-            let mut x = x0;
-            while x < area.right() {
-                let copy = Rect::new(x, y, tw, th);
+        // settles back to the plain subtraction it was in that case on its own. Asked of the
+        // copy as it is finally drawn, which is the size the page gave it everywhere but along
+        // an axis that was rounded to fit, where the drawing and the stride went together.
+        let (sx, sy) = (bits.width as f32 / x.copy, bits.height as f32 / y.copy);
+        let mut row = 0;
+        let mut top = y.first;
+        while top < area.bottom() && row < y.copies {
+            let mut col = 0;
+            let mut left = x.first;
+            while left < area.right() && col < x.copies {
+                let copy = Rect::new(left, top, x.copy, y.copy);
                 if let Some(part) = copy.intersect(&area) {
                     // The part of the *picture* the area left standing, in texels: the copy's
                     // own scale applied to how far the area's edge bit into it and to how much
@@ -781,15 +795,11 @@ impl<'a> Painter<'a> {
                     );
                     self.blit(bits.width, bits.height, &bits.rgba, src, part, image_ink);
                 }
-                if !repeat {
-                    break;
-                }
-                x += tw;
+                left += x.pitch;
+                col += 1;
             }
-            if !repeat {
-                break;
-            }
-            y += th;
+            top += y.pitch;
+            row += 1;
         }
     }
 
@@ -853,6 +863,86 @@ impl<'a> Painter<'a> {
 /// left in it to paint; the caller cuts every copy against the area, so it costs one test.
 fn grid_start(at: f32, anchor: f32, step: f32) -> f32 {
     at + (anchor - at).rem_euclid(step) - step
+}
+
+/// One axis of a tiling, worked out: where its copies begin, how big along that axis one of them
+/// is, how far the next one stands, and how many of them there are — `u32::MAX` for as many as
+/// reach the area's far edge, which is what a tiling that runs on asks for (§CSS-BG-3 §3.10).
+struct Axis {
+    first: f32,
+    copy: f32,
+    pitch: f32,
+    copies: u32,
+}
+
+impl Axis {
+    /// The copy the page positioned and nobody beside it: `no-repeat`, and what `space` and
+    /// `round` come back to when the area has no room to space or round anything in.
+    fn one(anchor: f32, asked: f32) -> Axis {
+        Axis { first: anchor, copy: asked, pitch: asked, copies: 1 }
+    }
+}
+
+/// One axis of a background tiling (§CSS-BG-3 §3.10): what `background-repeat` written on this
+/// axis means once the room and the size the page asked for are known.
+///
+/// `paint_at` is where the copies may be drawn — the border box, a background painting under its
+/// own border — while `room_at` and `room` are the positioning area the copies are counted
+/// against, the padding box. Running a pattern past the first edge and counting the copies that fit
+/// the other are two different questions: a tiling that runs on asks the first and never the
+/// second, and one that fills its area asks the second and stops there, leaving the border's band
+/// to the colour under it. `anchor` is where `background-position` put the copy the page
+/// positioned, and `asked` how big `background-size` said a copy is.
+fn tile_axis(
+    axis: RepeatAxis,
+    paint_at: f32,
+    room_at: f32,
+    room: f32,
+    anchor: f32,
+    asked: f32,
+) -> Axis {
+    match axis {
+        // The grid the position anchors, stepped back from it as far as it goes: the copies on
+        // either side of the positioned one belong to the same pattern, and it is the area's far
+        // edge that stops them rather than the picture running out.
+        RepeatAxis::Repeat => Axis {
+            first: grid_start(paint_at, anchor, asked),
+            copy: asked,
+            pitch: asked,
+            copies: u32::MAX,
+        },
+        // As many whole copies as the positioning area holds and the room they leave over shared
+        // out between them, the first pinned to the area's near edge and the last to its far one.
+        // Sharing room out is the whole of the answer, so the page's own position has nothing to
+        // say — except where there is only one copy's worth of room, and then it is the copy the
+        // page positioned after all.
+        RepeatAxis::Space => {
+            let whole = (room / asked).floor();
+            if whole >= 2.0 {
+                let n = whole as u32;
+                Axis {
+                    first: room_at,
+                    copy: asked,
+                    pitch: (room - asked) / (n - 1) as f32,
+                    copies: n,
+                }
+            } else {
+                Axis::one(anchor, asked)
+            }
+        }
+        // The nearest whole number of copies, each then scaled along this axis until those copies
+        // fill the area exactly, gaps and all — the one repeat that bends a picture's own ratio,
+        // and only along the axis it was written on. Room for less than one copy is that one copy
+        // scaled down to the room rather than a copy cut in half.
+        RepeatAxis::Round if room > 0.0 => {
+            let n = (room / asked).round().max(1.0) as u32;
+            let copy = room / n as f32;
+            Axis { first: room_at, copy, pitch: copy, copies: n }
+        }
+        // `no-repeat` — and `round` over an area no wider than the borders that own it, which
+        // leaves nothing to round a copy to.
+        _ => Axis::one(anchor, asked),
+    }
 }
 
 /// What one texel of a decoded picture contributes to the frame: the picture's own colour,
@@ -1274,15 +1364,23 @@ mod tests {
         })
     }
 
-    /// A tiling of the 2×2 sheet at the sheet's own size, which is every tiling nobody sized.
-    fn tile(area: Rect, origin: Pt, repeat: bool) -> PaintItem {
+    /// A tiling of the 2×2 sheet at the sheet's own size, which is every tiling nobody sized,
+    /// over an area that is its own positioning area — a box with no border to paint under.
+    fn tile(area: Rect, origin: Pt, repeat: BgRepeat) -> PaintItem {
         tile_at(area, origin, Sz::new(2.0, 2.0), repeat)
     }
 
     /// As [`tile`], but with each copy drawn `size` wide and tall — what `background-size`
     /// hands the raster, and the reason the sheet is sampled into a copy instead of laid over it.
-    fn tile_at(area: Rect, origin: Pt, size: Sz, repeat: bool) -> PaintItem {
-        PaintItem::Tile { area, bits: four_cell(), origin, size, repeat }
+    fn tile_at(area: Rect, origin: Pt, size: Sz, repeat: BgRepeat) -> PaintItem {
+        tile_within(area, area, origin, size, repeat)
+    }
+
+    /// As [`tile_at`], with a positioning area `pad` inside the `area` the background paints
+    /// over — the pair a bordered box hands the raster, and the two rects an axis that *fills* its
+    /// room counts its copies against rather than runs past.
+    fn tile_within(area: Rect, pad: Rect, origin: Pt, size: Sz, repeat: BgRepeat) -> PaintItem {
+        PaintItem::Tile { area, pad, bits: four_cell(), origin, size, repeat }
     }
 
     /// A background picture repeats at its own size: two CSS pixels here, so a six-by-four
@@ -1290,7 +1388,7 @@ mod tests {
     /// the same order (§CSS-BG-3 §3.10).
     #[test]
     fn a_tiled_background_repeats_at_its_own_size() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 4.0), Pt::ZERO, true)]);
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 4.0), Pt::ZERO, BgRepeat::BOTH)]);
         let f = render(&dl, 6, 4);
         for x in (0..6).step_by(2) {
             assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "every copy starts red at x {x}");
@@ -1306,7 +1404,7 @@ mod tests {
     /// running off the edge of a box looks like.
     #[test]
     fn a_copy_that_does_not_fit_is_cut_rather_than_squeezed() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 3.0, 3.0), Pt::ZERO, true)]);
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 3.0, 3.0), Pt::ZERO, BgRepeat::BOTH)]);
         let f = render(&dl, 3, 3);
         assert_eq!(f.pixel(2, 0), [255, 0, 0, 255], "the cut copy still leads with its own corner");
         assert_eq!(f.pixel(2, 1), [0, 0, 255, 255], "and not its neighbour's colour");
@@ -1317,7 +1415,7 @@ mod tests {
     /// rather than where its border does — which is why the corner of the area can be bare.
     #[test]
     fn one_copy_starts_where_the_box_told_it_to() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 6.0), Pt { x: 1.0, y: 1.0 }, false)]);
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 6.0), Pt { x: 1.0, y: 1.0 }, BgRepeat::NONE)]);
         let f = render(&dl, 6, 6);
         assert_eq!(f.pixel(0, 0), WHITE, "the band before the origin is the colour behind");
         assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "the copy starts at the origin");
@@ -1331,7 +1429,7 @@ mod tests {
     /// does not begin with three pixels of bare background colour, it begins mid-picture.
     #[test]
     fn a_positioned_tiling_runs_backwards_as_well_as_forwards() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 2.0), Pt { x: 3.0, y: 0.0 }, true)]);
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 2.0), Pt { x: 3.0, y: 0.0 }, BgRepeat::BOTH)]);
         let f = render(&dl, 6, 2);
         assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the copy that started off the left edge");
         assert_eq!(f.pixel(0, 1), WHITE, "shows its second cell, then its second row");
@@ -1346,7 +1444,7 @@ mod tests {
     /// still over the box — and no second copy appears to fill the gap it left.
     #[test]
     fn one_copy_pulled_past_the_edge_loses_its_own_part() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 4.0, 4.0), Pt { x: -1.0, y: 0.0 }, false)]);
+        let dl = list(vec![tile(Rect::new(0.0, 0.0, 4.0, 4.0), Pt { x: -1.0, y: 0.0 }, BgRepeat::NONE)]);
         let f = render(&dl, 4, 4);
         assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the sheet's right-hand column, not its left");
         assert_eq!(f.pixel(1, 0), WHITE, "and that is the only copy the box gets");
@@ -1357,8 +1455,12 @@ mod tests {
     /// cells of two pixels apiece, sampled nearest-texel like every other scaled picture here.
     #[test]
     fn an_upscaled_copy_spreads_the_picture_over_the_room_it_was_given() {
-        let dl =
-            list(vec![tile_at(Rect::new(0.0, 0.0, 4.0, 4.0), Pt::ZERO, Sz::new(4.0, 4.0), false)]);
+        let dl = list(vec![tile_at(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Pt::ZERO,
+            Sz::new(4.0, 4.0),
+            BgRepeat::NONE,
+        )]);
         let f = render(&dl, 4, 4);
         let (r, g, b) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
         let cells = [
@@ -1382,8 +1484,12 @@ mod tests {
     /// pixels wide covers an eight-by-four area with two copies, not four across.
     #[test]
     fn a_sized_copy_steps_the_grid_at_its_own_size() {
-        let dl =
-            list(vec![tile_at(Rect::new(0.0, 0.0, 8.0, 4.0), Pt::ZERO, Sz::new(4.0, 4.0), true)]);
+        let dl = list(vec![tile_at(
+            Rect::new(0.0, 0.0, 8.0, 4.0),
+            Pt::ZERO,
+            Sz::new(4.0, 4.0),
+            BgRepeat::BOTH,
+        )]);
         let f = render(&dl, 8, 4);
         for x in [0, 4] {
             assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy begins every four pixels, not two");
@@ -1400,8 +1506,12 @@ mod tests {
     /// *pixels* instead would leave that third one showing the sheet's first column.
     #[test]
     fn a_cut_copy_loses_its_part_of_the_picture_at_the_scaled_seam() {
-        let dl =
-            list(vec![tile_at(Rect::new(0.0, 0.0, 3.0, 4.0), Pt::ZERO, Sz::new(4.0, 4.0), false)]);
+        let dl = list(vec![tile_at(
+            Rect::new(0.0, 0.0, 3.0, 4.0),
+            Pt::ZERO,
+            Sz::new(4.0, 4.0),
+            BgRepeat::NONE,
+        )]);
         let f = render(&dl, 3, 4);
         assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "the copy's first column is the sheet's first");
         assert_eq!(f.pixel(2, 0), [0, 255, 0, 255], "and the last pixel standing is past the seam");
@@ -1417,11 +1527,167 @@ mod tests {
     fn a_downscaled_copy_samples_the_texel_it_lands_on() {
         let dl = list(vec![
             fill(0.0, 0.0, 2.0, 2.0, RED),
-            tile_at(Rect::new(0.0, 0.0, 2.0, 2.0), Pt::ZERO, Sz::new(1.0, 1.0), false),
+            tile_at(Rect::new(0.0, 0.0, 2.0, 2.0), Pt::ZERO, Sz::new(1.0, 1.0), BgRepeat::NONE),
         ]);
         let f = render(&dl, 2, 2);
         assert_eq!(f.pixel(0, 0), WHITE, "the texel the copy's one pixel is centred on");
         assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "and no copy beyond it");
+    }
+
+    /// `repeat-x` is `repeat no-repeat` written as one word: the copies run the area's whole width
+    /// and the pattern is one row deep, so the second row down stays the colour behind however far
+    /// the area goes down (§CSS-BG-3 §3.10).
+    #[test]
+    fn repeating_along_one_axis_leaves_the_other_a_single_row() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 6.0, 4.0, BLACK),
+            tile(Rect::new(0.0, 0.0, 6.0, 4.0), Pt::ZERO, BgRepeat::X),
+        ]);
+        let f = render(&dl, 6, 4);
+        for x in (0..6).step_by(2) {
+            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy starts every two pixels, at {x}");
+            assert_eq!(f.pixel(x + 1, 1), WHITE, "and the row shows all four of its cells");
+        }
+        assert_eq!(f.pixel(0, 2), [0, 0, 0, 255], "and the row below it is the colour behind");
+        assert_eq!(f.pixel(5, 3), [0, 0, 0, 255], "right down to the area's far corner");
+    }
+
+    /// The same written the other way: copies down, and one column of them across.
+    #[test]
+    fn repeating_down_one_axis_leaves_the_other_a_single_column() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 4.0, 6.0, BLACK),
+            tile(Rect::new(0.0, 0.0, 4.0, 6.0), Pt::ZERO, BgRepeat::Y),
+        ]);
+        let f = render(&dl, 4, 6);
+        for y in (0..6).step_by(2) {
+            assert_eq!(f.pixel(0, y), [255, 0, 0, 255], "a copy starts every two rows, at {y}");
+            assert_eq!(f.pixel(1, y + 1), WHITE, "and the column shows all four of its cells");
+        }
+        assert_eq!(f.pixel(2, 0), [0, 0, 0, 255], "and the column beside it is the colour behind");
+    }
+
+    /// `space` takes the copies the positioning area holds whole and shares the room they leave
+    /// over out between them, the first pinned to the area's near edge and the last to its far one
+    /// (§CSS-BG-3 §3.10). Three four-pixel copies over fourteen pixels therefore stand five pixels
+    /// apart and leave a pixel of background colour at each seam — and the position the page wrote
+    /// asks nothing, because an axis that fills its area has no room left to put one in.
+    #[test]
+    fn a_spaced_axis_shares_the_leftover_room_between_its_copies() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 14.0, 4.0, BLACK),
+            tile_at(
+                Rect::new(0.0, 0.0, 14.0, 4.0),
+                Pt { x: 6.0, y: 0.0 },
+                Sz::new(4.0, 4.0),
+                BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::NoRepeat },
+            ),
+        ]);
+        let f = render(&dl, 14, 4);
+        for x in [0, 5, 10] {
+            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy begins at {x}, position or none");
+            assert_eq!(f.pixel(x + 1, 0), [255, 0, 0, 255]);
+            assert_eq!(f.pixel(x + 2, 0), [0, 255, 0, 255], "and is the picture, four pixels wide");
+            assert_eq!(f.pixel(x, 2), [0, 0, 255, 255], "down its full height as well");
+        }
+        assert_eq!(f.pixel(4, 0), [0, 0, 0, 255], "the room between the first two copies");
+        assert_eq!(f.pixel(9, 0), [0, 0, 0, 255], "and the room between the last two");
+        assert_eq!(f.pixel(13, 0), [0, 255, 0, 255], "the last copy ends on the area's own edge");
+    }
+
+    /// Room for one copy is room to share out among nothing, and `space` comes back to the copy the
+    /// page positioned — the one case left where its position is asked, and the reason the copy
+    /// starts at the pixel the page asked for rather than at the area's edge (§CSS-BG-3 §3.10).
+    #[test]
+    fn a_spaced_axis_with_room_for_one_copy_is_the_positioned_copy() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 8.0, 2.0, BLACK),
+            tile_within(
+                Rect::new(0.0, 0.0, 8.0, 2.0),
+                Rect::new(0.0, 0.0, 3.0, 2.0),
+                Pt { x: 1.0, y: 0.0 },
+                Sz::new(2.0, 2.0),
+                BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::NoRepeat },
+            ),
+        ]);
+        let f = render(&dl, 8, 2);
+        assert_eq!(f.pixel(0, 0), [0, 0, 0, 255], "the room before the copy is the colour behind");
+        assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "the copy is where the page put it");
+        assert_eq!(f.pixel(2, 0), [0, 255, 0, 255]);
+        assert_eq!(f.pixel(3, 0), [0, 0, 0, 255], "and no copy runs on into the rest of the area");
+        assert_eq!(f.pixel(7, 0), [0, 0, 0, 255], "however far the area goes");
+    }
+
+    /// `round` counts the copies as `space` does and then scales them, along its own axis only,
+    /// until they fill the area exactly — gaps and all (§CSS-BG-3 §3.10). Five-pixel copies over
+    /// twelve pixels fit two of them with a pixel and a half to spare, so two copies of six pixels
+    /// are drawn instead: no third copy starts at five, and the area's far edge is picture rather
+    /// than background colour.
+    #[test]
+    fn a_rounded_axis_scales_whole_copies_until_the_area_is_full() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 12.0, 6.0, BLACK),
+            tile_at(
+                Rect::new(0.0, 0.0, 12.0, 6.0),
+                Pt::ZERO,
+                Sz::new(5.0, 5.0),
+                BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round },
+            ),
+        ]);
+        let f = render(&dl, 12, 6);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the first copy, wider than it was asked");
+        assert_eq!(f.pixel(3, 0), [0, 255, 0, 255], "its second column now beginning at three");
+        assert_eq!(f.pixel(5, 0), [0, 255, 0, 255], "and running to the area's middle");
+        assert_eq!(f.pixel(6, 0), [255, 0, 0, 255], "where the second copy starts over");
+        assert_eq!(f.pixel(11, 5), WHITE, "and the second fills to the far corner");
+        assert_eq!(f.pixel(0, 3), [0, 0, 255, 255], "the height rounded the same way");
+    }
+
+    /// An area with room for less than one copy is not an area with room for none: `round` scales
+    /// that one copy down to the room it was given (§CSS-BG-3 §3.10). A copy cut at the edge
+    /// instead would leave the picture's own right-hand column off the area altogether.
+    #[test]
+    fn a_rounded_axis_with_room_for_less_than_one_copy_shrinks_it_to_fit() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 3.0, 3.0, BLACK),
+            tile_at(
+                Rect::new(0.0, 0.0, 3.0, 3.0),
+                Pt::ZERO,
+                Sz::new(5.0, 5.0),
+                BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round },
+            ),
+        ]);
+        let f = render(&dl, 3, 3);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the copy still starts with its own corner");
+        assert_eq!(f.pixel(2, 0), [0, 255, 0, 255], "and gives the area's far edge its far column");
+        assert_eq!(f.pixel(0, 2), [0, 0, 255, 255], "down as well as across");
+        assert_eq!(f.pixel(2, 2), WHITE, "the whole picture inside three pixels");
+    }
+
+    /// The copies `space` and `round` count are counted against the positioning area and stop
+    /// there, while a tiling that runs on paints under the border as well (§CSS-BG-3 §3.10, §4.6).
+    /// Eight pixels of padding box inside twelve of border box is four copies of two, and the
+    /// border's own band on either side stays the colour behind it.
+    #[test]
+    fn a_rounded_axis_fills_the_positioning_area_and_not_the_border() {
+        let dl = list(vec![
+            fill(0.0, 0.0, 12.0, 2.0, BLACK),
+            tile_within(
+                Rect::new(0.0, 0.0, 12.0, 2.0),
+                Rect::new(2.0, 0.0, 8.0, 2.0),
+                Pt { x: 2.0, y: 0.0 },
+                Sz::new(2.0, 2.0),
+                BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round },
+            ),
+        ]);
+        let f = render(&dl, 12, 2);
+        assert_eq!(f.pixel(0, 0), [0, 0, 0, 255], "the border's band is not the copies' to fill");
+        assert_eq!(f.pixel(1, 0), [0, 0, 0, 255]);
+        for x in [2, 4, 6, 8] {
+            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy at {x}, none of them cut");
+            assert_eq!(f.pixel(x + 1, 0), [0, 255, 0, 255]);
+        }
+        assert_eq!(f.pixel(10, 0), [0, 0, 0, 255], "and the band past the padding box is bare too");
     }
 
     /// `origin` is the scroll offset: it moves the viewport, not the page.

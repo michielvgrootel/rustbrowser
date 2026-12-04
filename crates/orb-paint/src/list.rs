@@ -50,13 +50,13 @@
 //!   `text-decoration-thickness` and `text-decoration-style` never reach [`ComputedStyle`], so
 //!   every rule takes `currentColor` — the initial value of the first — at the font's own
 //!   thickness, solid. Dashed, wavy and double are the style's to carry first.
-//! * **Where a background picture goes, and how big a copy of it is**, are the page's business
-//!   and both are answered: the walk settles `background-position` with the same `<position>`
-//!   arithmetic that pins an `<img>`'s picture, `background-size` against the same padding box,
-//!   and anchors the tiling to the copy those two describe. **Which pictures** are not:
-//!   `background-repeat` reaches the style as one bool — whether to tile at all — so
-//!   `repeat-x`, `repeat-y`, `space` and `round` all tile both axes. And no picture is picked
-//!   for the device's own pixels, whatever `image-set(…)` may one day offer.
+//! * **Where a background picture goes, how big a copy of it is, and what each axis does with
+//!   those copies** are the page's business, and all three are answered: the walk settles
+//!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
+//!   `background-size` against the same padding box, and `background-repeat` per axis — the
+//!   copies run on past the area, stop at one, have the room between them shared out, or are
+//!   scaled to fill it. What is not answered is **which picture** to draw: none is picked for the
+//!   device's own pixels, whatever `image-set(…)` may one day offer.
 //! * **`background-attachment: fixed` and table borders.** Neither the style nor the
 //!   layout tree carries them yet. And a background picture that a browser propagates to the
 //!   *canvas* — the one on a plain `body` — still paints here on the box that declared it, so
@@ -436,11 +436,14 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 /// into the border's own band if the picture reaches that far, because the initial
 /// `background-clip` is `border-box` and the colour above which it paints fills the same rect.
 ///
-/// `background-repeat: no-repeat` is that arrangement with one copy. A copy the box has no room
-/// for is cut at the box's edge rather than squashed to it: [`PaintItem::Tile`] hands the raster
-/// the area and the size and lets it work out which part of the picture survives where. What the
-/// walk does add is the clip a rounded corner asks for — tiling cannot cut itself to a curve,
-/// and a wallpaper that ran past its box's corner is a wallpaper on its neighbour.
+/// What each axis then does with those copies is `background-repeat`'s, and it travels to the
+/// raster as the style wrote it: [`PaintItem::Tile`] is handed the painting area, the positioning
+/// area, the size and the two axes, and whoever paints counts the copies from them. A copy the area
+/// has no room for is cut at the area's edge rather than squashed to it, and an axis that fills its
+/// area instead of running past it counts its copies against the positioning area and stops there,
+/// which is why both rects travel. What the walk does add is the clip a rounded corner asks for —
+/// tiling cannot cut itself to a curve, and a wallpaper that ran past its box's corner is a
+/// wallpaper on its neighbour.
 ///
 /// How big a copy is, and how far apart the copies stand, is [`bg_size`]: `background-size`
 /// says one picture's own pixels is not the size the page wanted, and the position is then
@@ -464,6 +467,7 @@ fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits
     };
     let tile = PaintItem::Tile {
         area,
+        pad,
         bits: bits.clone(),
         origin,
         size,
@@ -693,6 +697,7 @@ mod tests {
     use super::*;
     use orb_core::geometry::{Pt, Sz};
     use orb_core::paint::ImageBits;
+    use orb_core::style::{BgRepeat, RepeatAxis};
     use orb_css::{StyleEngine, Stylesheet};
     use orb_layout::TextMeasurer;
 
@@ -761,13 +766,25 @@ mod tests {
 
     /// The tiled background a list paints, as `(area, origin, size, repeat, picture)`. One per
     /// list, because one per page is what these tests ask for.
-    fn tiled(dl: &DisplayList) -> (Rect, Pt, Sz, bool, String) {
+    fn tiled(dl: &DisplayList) -> (Rect, Pt, Sz, BgRepeat, String) {
         dl.items
             .iter()
             .find_map(|it| match it {
-                PaintItem::Tile { area, bits, origin, size, repeat } => {
+                PaintItem::Tile { area, bits, origin, size, repeat, .. } => {
                     Some((*area, *origin, *size, *repeat, bits.src.clone()))
                 }
+                _ => None,
+            })
+            .expect("the page asked for a background picture")
+    }
+
+    /// The positioning area of that tiling — the rect the copies are counted against, which is the
+    /// padding box and not the wider border box the picture is painted over.
+    fn positioned_over(dl: &DisplayList) -> Rect {
+        dl.items
+            .iter()
+            .find_map(|it| match it {
+                PaintItem::Tile { pad, .. } => Some(*pad),
                 _ => None,
             })
             .expect("the page asked for a background picture")
@@ -1287,7 +1304,7 @@ mod tests {
         );
         assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "the copies start at the padding corner");
         assert_eq!(size, Sz::new(8.0, 8.0), "nobody sized it, so a copy is the picture");
-        assert!(repeat, "`repeat` is the initial value, and both axes take it");
+        assert_eq!(repeat, BgRepeat::BOTH, "`repeat` is the initial value, and both axes take it");
     }
 
     /// `background-position` is a wallpaper's own `<position>`, and the walk answers it with the
@@ -1313,7 +1330,7 @@ mod tests {
         let (area, origin, _, repeat, _) = pinned_to("no-repeat");
         assert_eq!(area, Rect::new(0.0, 0.0, 48.0, 28.0), "positioned or not, it paints the box");
         assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "`0% 0%` is the padding corner");
-        assert!(!repeat);
+        assert_eq!(repeat, BgRepeat::NONE);
 
         let (_, origin, _, _, _) = pinned_to("no-repeat center");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "half the room left over, on both axes");
@@ -1332,7 +1349,43 @@ mod tests {
         // tiling moves the whole pattern rather than leading the pattern with a gap.
         let (_, origin, _, repeat, _) = pinned_to("center");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 });
-        assert!(repeat, "`repeat` is still the initial value, position and all");
+        assert_eq!(repeat, BgRepeat::BOTH, "`repeat` is still the initial value, position and all");
+    }
+
+    /// `background-repeat` reaches the tiling as the two axes it is written on: `repeat-x` is
+    /// `repeat no-repeat` and nothing else, a pair of keywords is one axis each in the order they
+    /// were written, and the room an axis fills is the positioning area rather than the border box
+    /// the picture paints over — which is why both rects travel (§CSS-BG-3 §3.10).
+    #[test]
+    fn each_axis_of_the_repeat_travels_with_the_tiling() {
+        let repeated = |css: &str| {
+            let dl = listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     background:rgb(1,0,0) url(bg.png) {css}}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            );
+            (tiled(&dl).3, positioned_over(&dl))
+        };
+
+        let (both, pad) = repeated("repeat");
+        assert_eq!(both, BgRepeat::BOTH, "one keyword both axes take");
+        assert_eq!(
+            pad,
+            Rect::new(2.0, 2.0, 44.0, 24.0),
+            "the room an axis fills is the padding box, inside the box it paints"
+        );
+
+        assert_eq!(repeated("repeat-x").0, BgRepeat::X, "`repeat-x` is `repeat no-repeat`");
+        assert_eq!(repeated("repeat-y").0, BgRepeat::Y, "and `repeat-y` the other way round");
+        assert_eq!(
+            repeated("space round").0,
+            BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Round },
+            "two keywords are two axes, in the order they were written"
+        );
+        assert_eq!(repeated("no-repeat").0, BgRepeat::NONE, "and one keyword leaves no axis one");
     }
 
     /// `background-size` says how big a copy is drawn, and the grid's stride is that same size,
@@ -1436,7 +1489,7 @@ mod tests {
         let (area, origin, _, repeat, _) = tiled(&dl);
         assert_eq!(area, Rect::new(0.0, 0.0, 20.0, 20.0));
         assert_eq!(origin, Pt { x: 0.0, y: 0.0 }, "no border and no padding to start past");
-        assert!(!repeat, "`no-repeat` was read out of the shorthand");
+        assert_eq!(repeat, BgRepeat::NONE, "`no-repeat` was read out of the shorthand");
         match &dl.items[0] {
             PaintItem::PushClip(clip) => {
                 assert_eq!(clip.rect, area, "the mask is the painting area");

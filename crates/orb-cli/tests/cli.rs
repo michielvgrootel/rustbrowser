@@ -814,6 +814,100 @@ fn a_sized_wallpaper_is_drawn_at_the_size_its_rule_asks_for() {
     assert_eq!(inked(&contain), 16, "four pixels square of copy, and nothing beyond it");
 }
 
+/// The same wallpaper and box again, this time with the axes told apart. Three pages: a tiling
+/// that runs along one axis only, one that spaces its copies out with the room between them left
+/// the box's own colour, and one that scales the copies it fits until they fill the box exactly.
+/// A page that reads `background-repeat` as a yes-or-no — the tiling either running both ways or
+/// stopping at one copy — could produce none of the three.
+#[test]
+fn a_repeated_wallpaper_runs_as_far_as_its_rule_asks() {
+    let dir = workspace(&[
+        (
+            "along.html",
+            "<title>Along fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:6px;background:url(cells.png) repeat-x}</style>\
+             <div id=w></div>",
+        ),
+        (
+            "spaced.html",
+            "<title>Spaced fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:5px;height:2px;background:url(cells.png) space no-repeat}</style>\
+             <div id=w></div>",
+        ),
+        (
+            "rounded.html",
+            "<title>Rounded fixture</title>\
+             <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+             #w{width:6px;height:4px;background:url(cells.png) round no-repeat;\
+             background-size:4px 4px}</style>\
+             <div id=w></div>",
+        ),
+    ]);
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let bare = [255, 255, 255, 255];
+
+    // `repeat-x` is `repeat no-repeat`: the copies run the box's whole width and the pattern is
+    // one row deep, so four of the six pixels are the box's own colour.
+    let along = shot("along.html", "along.png");
+    let at = |x: u32, y: u32| along.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the first copy, at the box's own corner");
+    assert_eq!(at(2, 0), red, "the second copy starts where the first ended");
+    assert_eq!(at(5, 1), yellow, "and the third carries the whole picture with it");
+    assert_eq!(at(0, 2), bare, "the row under it is not a copy of anything");
+    assert_eq!(at(5, 5), bare, "nor is the box's far corner");
+    assert_eq!(inked(&along), 12, "one row of three copies, and nothing under it: {:?}", at(0, 0));
+
+    // `space` fits two whole copies in five pixels and shares the pixel left over between the
+    // box's own edges, so the first copy is against the near edge, the last against the far one,
+    // and the pixel between them is the page showing through.
+    let spaced = shot("spaced.html", "spaced.png");
+    let at = |x: u32, y: u32| spaced.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the first copy pinned to the near edge");
+    assert_eq!(at(1, 1), yellow);
+    assert_eq!(at(2, 0), bare, "the room the copies left is shared out between them");
+    assert_eq!(at(3, 0), red, "and the second copy ends on the box's own edge");
+    assert_eq!(at(4, 1), yellow);
+    assert_eq!(inked(&spaced), 8, "two copies of four cells and a bare column: {:?}", at(0, 0));
+
+    // Two four-pixel copies do not fit a six-pixel box whole — three of them do not either — so
+    // `round` draws two of three pixels apiece: the box filled wall to wall, and the picture's
+    // own right-hand cell arriving at the second pixel rather than the fourth. The height, which
+    // the page asked for and the box has room for, is left exactly as it was.
+    let rounded = shot("rounded.html", "rounded.png");
+    let at = |x: u32, y: u32| rounded.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the first copy, a pixel narrower than it was asked");
+    assert_eq!(at(1, 0), green, "its second cell arriving at the second pixel, not the fourth");
+    assert_eq!(at(2, 0), green);
+    assert_eq!(at(3, 0), red, "where the second copy starts over");
+    assert_eq!(at(5, 0), green, "and fills the box to its own edge");
+    assert_eq!(at(0, 2), blue, "the height was rounded to the one copy the box holds");
+    assert_eq!(at(3, 3), blue, "and the second copy carries the same picture down");
+    assert_eq!(at(5, 3), yellow, "ending on the box's own far corner");
+    assert_eq!(inked(&rounded), 24, "rounded copies leave no gap and cut nothing: {:?}", at(0, 0));
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

@@ -7,7 +7,7 @@
 
 use crate::color::Color;
 use crate::geometry::{Pt, Rect, Sz};
-use crate::style::{BorderStyle, BoxShadow, Corners};
+use crate::style::{BgRepeat, BorderStyle, BoxShadow, Corners};
 use std::sync::Arc;
 
 /// Uploaded glyph sheet: raw RGBA8, row-major.
@@ -106,16 +106,30 @@ pub enum PaintItem {
     Text(TextRun),
     /// Already-decoded image.
     Image(ImageInstance),
-    /// A decoded picture repeated over `area` — a `background-image` that tiles
-    /// (§CSS-BG-3 §3.10). `size` is how big one copy is drawn and how far apart the copies
-    /// stand: the picture's own width and height until `background-size` says otherwise, and
-    /// then that, with the picture sampled to fit rather than squeezed at the cut. The copies
-    /// are laid out on the grid `origin` anchors, and cut off at `area`'s edges: the copy that
-    /// does not fit is a smaller piece of the picture rather than a squashed one. The grid runs
-    /// both ways from `origin`, because `origin` is where `background-position` put the picture
-    /// and the copies on either side of it belong to the same pattern. `repeat: false` is the
-    /// same with one copy. Rounding is not this item's business — a rounded box clips it.
-    Tile { area: Rect, bits: Arc<ImageBits>, origin: Pt, size: Sz, repeat: bool },
+    /// A decoded picture repeated over `area` — a `background-image` that tiles (§CSS-BG-3
+    /// §3.10). `size` is how big one copy is drawn and how far apart the copies stand: the
+    /// picture's own width and height until `background-size` says otherwise, and then that, with
+    /// the picture sampled to fit rather than squeezed at the cut. The copies are laid out on the
+    /// grid `origin` anchors, and cut off at `area`'s edges: the copy that does not fit is a
+    /// smaller piece of the picture rather than a squashed one. The grid runs both ways from
+    /// `origin`, because `origin` is where `background-position` put the picture and the copies on
+    /// either side of it belong to the same pattern. `repeat` is what each axis then does with the
+    /// copies it is handed: every one of them, or one, or as many as fit with the room between
+    /// them shared out, or as many as fit scaled to fill. Rounding is not this item's business —
+    /// a rounded box clips it.
+    ///
+    /// `pad` is the positioning area the copies are counted against, the padding box, and `area`
+    /// the wider rect a background may be painted over, the border box. One rect for a box with no
+    /// border; asked apart only by the two axes that fill an area instead of running past it, whose
+    /// room is the positioning area and none of the border's business.
+    Tile {
+        area: Rect,
+        pad: Rect,
+        bits: Arc<ImageBits>,
+        origin: Pt,
+        size: Sz,
+        repeat: BgRepeat,
+    },
     /// Enter a clip region.
     PushClip(Clip),
     /// Leave the innermost clip region.

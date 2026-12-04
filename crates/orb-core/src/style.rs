@@ -578,6 +578,53 @@ pub enum BgSize {
     Sides { w: Option<AxisOffset>, h: Option<AxisOffset> },
 }
 
+/// One axis of `background-repeat`: what happens to the copies along it once the first of them
+/// has been put where `background-position` put it (§CSS-BG-3 §3.10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RepeatAxis {
+    /// Copies at the size they were given, shoulder to shoulder and cut at the area's edge. The
+    /// initial value, and the only one of these four a page could ask for while the property was
+    /// one bool.
+    #[default]
+    Repeat,
+    /// The one copy the position put here, and no others.
+    NoRepeat,
+    /// As many copies as the area holds without cutting one, with the room they leave shared out
+    /// between them and the outer edges of the first and last pinned to the area's own. There is
+    /// no room to share out among one copy, so an area that holds only one has this answer turn
+    /// into [`RepeatAxis::NoRepeat`] and the page's position is asked after all.
+    Space,
+    /// As many copies as the area holds, and then those copies scaled along this axis until they
+    /// fill it exactly, gaps and all. The one repeat that can bend a picture's own ratio, and
+    /// only along the axis it was written on; an area with room for less than one copy gets that
+    /// one copy scaled down to it rather than a copy cut in half.
+    Round,
+}
+
+/// `background-repeat`: what each axis of a tiling does with the copies it is handed
+/// (§CSS-BG-3 §3.10). `repeat repeat` to begin with, which is a picture covering its box.
+///
+/// `repeat-x` and `repeat-y` are not tilings of their own but pairs — `repeat no-repeat` and
+/// `no-repeat repeat` — which is why the style holds two axes and whoever parses the shorthand
+/// writes a pair for those two words rather than the tiling carrying a third kind of repeat.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct BgRepeat {
+    pub x: RepeatAxis,
+    pub y: RepeatAxis,
+}
+
+impl BgRepeat {
+    /// `repeat repeat`, the initial value: the copies run the area's whole width and stack down
+    /// it as far as it goes.
+    pub const BOTH: BgRepeat = BgRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::Repeat };
+    /// `repeat no-repeat`: copies across, and one row of them.
+    pub const X: BgRepeat = BgRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::NoRepeat };
+    /// `no-repeat repeat`: copies down, and one column of them.
+    pub const Y: BgRepeat = BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::Repeat };
+    /// `no-repeat no-repeat`: the copy the page positioned, and nobody beside it.
+    pub const NONE: BgRepeat = BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::NoRepeat };
+}
+
 /// What `background-image` can hold in this engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
@@ -731,8 +778,9 @@ pub struct ComputedStyle {
     pub color: Color,
     pub background_color: Color,
     pub background_image: Option<BgImage>,
-    /// `background-repeat: repeat` on both axes.
-    pub background_repeat: bool,
+    /// `background-repeat`: what each axis does with the copies — `repeat repeat`, so a picture
+    /// fills its box, until a page says otherwise (§CSS-BG-3 §3.10).
+    pub background_repeat: BgRepeat,
     /// Where in the box the first copy of that picture is put, and where the tiling is
     /// therefore anchored (§CSS-BG-3 §3.8). The same `<position>` as `object_position`, and
     /// answered by the same arithmetic; what differs is the starting place — `0% 0%`, the
@@ -821,7 +869,7 @@ impl Default for ComputedStyle {
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             background_image: None,
-            background_repeat: true,
+            background_repeat: BgRepeat::BOTH,
             background_position: ObjectPosition::CORNER,
             // The picture's own pixels, which is the only size that needs nothing asked of
             // the box or the picture.

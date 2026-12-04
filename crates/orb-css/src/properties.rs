@@ -13,10 +13,11 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, BgSize, Clear, ComputedStyle,
-    Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection,
-    FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis,
-    ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, BgRepeat, BgSize, Clear,
+    ComputedStyle, Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float,
+    FlexDirection, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position,
+    PositionAxis, RepeatAxis, ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign,
+    Visibility, WhiteSpace,
 };
 use std::sync::Arc;
 
@@ -1079,16 +1080,18 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
         }
         "background-repeat" => {
             let parts = values::split_ws(t);
-            if parts.is_empty()
-                || parts
-                    .iter()
-                    .any(|p| !matches!(*p, "repeat" | "repeat-x" | "repeat-y" | "space" | "round" | "no-repeat"))
-            {
-                return Some(false);
+            // One `<repeat-style>` and nothing beside it: one keyword both axes take, one
+            // keyword per axis, or one of the two that name a single axis and leave the other
+            // at `repeat`.
+            match repeat_style(&parts) {
+                Some((wide, rep)) if wide == parts.len() => {
+                    style.background_repeat = rep;
+                    true
+                }
+                // A third token, or one that names no axis: `repeat-x repeat-y` between them
+                // spells both and CSS lets neither stand behind the other.
+                _ => false,
             }
-            // The style keeps one bool: does the image tile at all?
-            style.background_repeat = parts.iter().any(|p| *p != "no-repeat");
-            true
         }
         "background" => return Some(background(style, v, ctx)),
         "box-shadow" => {
@@ -1302,9 +1305,10 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 /// `background: #fff url(x.png) no-repeat center / cover`.
 ///
 /// The position and the size are both kept: one puts the first copy, the other says how big a
-/// copy is and how far apart they stand. Attachment and origin are read, then dropped, which
-/// keeps the rest of such a value valid instead of throwing the whole declaration away. Only
-/// the first layer survives.
+/// copy is and how far apart they stand. The repeat is kept as well, and once: a layer carrying
+/// two of them is thrown away whole, which is what CSS does with it. Attachment and origin are
+/// read, then dropped, which keeps the rest of such a value valid instead of throwing the whole
+/// declaration away. Only the first layer survives.
 ///
 /// What the shorthand does not do is start the layer over: a `background` reads as one more
 /// declaration on top of whatever the longhands already said, so `background: url(a.png)` after a
@@ -1316,7 +1320,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     if raw.trim().eq_ignore_ascii_case("none") {
         style.background_color = Color::TRANSPARENT;
         style.background_image = None;
-        style.background_repeat = true;
+        style.background_repeat = BgRepeat::BOTH;
         style.background_position = ObjectPosition::CORNER;
         style.background_size = BgSize::Auto;
         return true;
@@ -1333,7 +1337,9 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     // been passed, both of which matter because the same `<length-percentage>` is a place on
     // one side of that slash and a size on the other: `center / 50%` asks for the middle of
     // the box and then a picture half as wide as it, and the `50%` is no second place.
-    let (mut placed, mut past_slash, mut sizes) = (false, false, 2usize);
+    // `<repeat-style>` is the third part of a layer that gets exactly one turn, and a layer
+    // that turns up with two of them is not a layer at all.
+    let (mut placed, mut past_slash, mut sizes, mut repeated) = (false, false, 2usize, false);
     // The size tokens, kept as they arrive because a pair means something neither half does
     // on its own — `50% auto` is a width and the picture's ratio, not two separate answers.
     let mut sized: [&str; 2] = ["", ""];
@@ -1388,8 +1394,24 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
                 Some(img) => style.background_image = Some(img),
                 None => return false,
             }
-        } else if matches!(low.as_str(), "no-repeat" | "repeat" | "repeat-x" | "repeat-y" | "space" | "round") {
-            style.background_repeat = low != "no-repeat";
+        } else if is_repeat_word(&low) {
+            // What each axis does with the copies it is handed. Two tokens when the axes were
+            // answered apart — `repeat round` — and one when they were not, `repeat-x` naming
+            // both axes from a single word. The token behind is read as an axis and as nothing
+            // else: `repeat center` is a repeat and a position, which is why this cannot simply
+            // take two wherever it feels like it.
+            match repeat_style(&toks[i..]) {
+                Some((wide, rep)) if !repeated => {
+                    style.background_repeat = rep;
+                    repeated = true;
+                    i += wide;
+                    recognised = true;
+                    continue;
+                }
+                // One `<repeat-style>` to a layer is what makes a layer one: a second, or a
+                // `repeat-x` with an axis written behind it, is a value CSS does not have.
+                _ => return false,
+            }
         } else if let Some(c) = ctx.color(tok) {
             style.background_color = c;
         } else if matches!(
@@ -1424,6 +1446,52 @@ fn leading_position(toks: &[&str], ctx: &ValueCtx) -> Option<(usize, ObjectPosit
         }
     }
     None
+}
+
+/// One axis of a `<repeat-style>`: the keywords that can hold an axis of a pair, which is not
+/// every keyword the property takes (§CSS-BG-3 §3.10).
+fn repeat_axis(word: &str) -> Option<RepeatAxis> {
+    match word {
+        "repeat" => Some(RepeatAxis::Repeat),
+        "no-repeat" => Some(RepeatAxis::NoRepeat),
+        "space" => Some(RepeatAxis::Space),
+        "round" => Some(RepeatAxis::Round),
+        _ => None,
+    }
+}
+
+/// Whether a token is a repeat keyword at all, pair-worthy or not — how the shorthand knows a
+/// second one has arrived, and that the layer with two of them is not a layer.
+fn is_repeat_word(word: &str) -> bool {
+    repeat_axis(word).is_some() || matches!(word, "repeat-x" | "repeat-y")
+}
+
+/// The `<repeat-style>` a value opens with, and how many of its tokens that took
+/// (§CSS-BG-3 §3.10): one keyword both axes take, one keyword for each axis, or one of the two
+/// keywords that name a single axis and leave the other at `repeat`.
+///
+/// `repeat-x` and `repeat-y` are one token and never one axis of a pair: they each name both
+/// axes between them, so neither can stand behind the other, nor behind a second copy of itself.
+/// That is why the pair is read from the keywords that hold one axis rather than from all six
+/// that name one — and why a value that opens with one of the two answers with one token, leaving
+/// whatever stands behind it for the caller to find wanting.
+///
+/// A second axis nobody wrote is the first over again, which is what makes a lone `space` the
+/// tiling `space space` and `repeat-x` not the tiling `repeat repeat`.
+fn repeat_style(toks: &[&str]) -> Option<(usize, BgRepeat)> {
+    let low = toks.first()?.to_ascii_lowercase();
+    if low == "repeat-x" {
+        return Some((1, BgRepeat::X));
+    } else if low == "repeat-y" {
+        return Some((1, BgRepeat::Y));
+    }
+    let x = repeat_axis(&low)?;
+    if let Some(second) = toks.get(1) {
+        if let Some(y) = repeat_axis(&second.to_ascii_lowercase()) {
+            return Some((2, BgRepeat { x, y }));
+        }
+    }
+    Some((1, BgRepeat { x, y: x }))
 }
 
 /// `background-image: url(a.png)` or `linear-gradient(…)`, first layer only.
@@ -2469,7 +2537,11 @@ mod tests {
         );
         let s = applied(&["background: url(a.png) no-repeat center / cover"]);
         assert_eq!(s.background_position, ObjectPosition { x: middle, y: middle });
-        assert!(!s.background_repeat, "and the rest of the shorthand still arrived");
+        assert_eq!(
+            s.background_repeat,
+            BgRepeat::NONE,
+            "and the rest of the shorthand still arrived"
+        );
         assert_eq!(
             s.background_size,
             BgSize::Fit(ObjectFit::Cover),
@@ -2590,6 +2662,79 @@ mod tests {
         );
     }
 
+    /// `background-repeat` says what each axis does with the copies it is handed, and the value is
+    /// one keyword both axes take, one keyword per axis, or one of the two keywords that name a
+    /// single axis and leave the other at `repeat` (§CSS-BG-3 §3.10). Those two are the only ones
+    /// that cannot stand behind another keyword: `repeat-x repeat-y` names both axes between them,
+    /// and CSS lets neither of them answer for the other.
+    #[test]
+    fn a_wallpaper_repeats_as_far_as_the_page_asks() {
+        let repeated =
+            |text: &str| applied(&[&format!("background-repeat: {text}")]).background_repeat;
+
+        assert_eq!(ComputedStyle::default().background_repeat, BgRepeat::BOTH);
+        assert_eq!(repeated("repeat"), BgRepeat::BOTH);
+        assert_eq!(repeated("no-repeat"), BgRepeat::NONE);
+        assert_eq!(
+            repeated("space"),
+            BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Space },
+            "one keyword is both axes taking it"
+        );
+        assert_eq!(repeated("ROUND"), BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round });
+        assert_eq!(repeated("repeat-x"), BgRepeat::X, "`repeat-x` is `repeat no-repeat`");
+        assert_eq!(repeated("repeat-y"), BgRepeat::Y, "and `repeat-y` the other way round");
+        assert_eq!(
+            repeated("no-repeat round"),
+            BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::Round },
+            "two keywords are two axes, in the order they were written"
+        );
+        assert_eq!(
+            repeated("round space"),
+            BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Space },
+            "and the order is part of the answer, not the pair of words"
+        );
+
+        // What it refuses: a third axis, a word that names none, and the one pair of keywords that
+        // each already answer both axes on their own.
+        assert!(!verdict("background-repeat: repeat repeat repeat"), "two axes at most");
+        assert!(!verdict("background-repeat: space no-repeat round"));
+        assert!(
+            !verdict("background-repeat: repeat-x repeat-y"),
+            "neither of the two-axis keywords can stand behind another"
+        );
+        assert!(!verdict("background-repeat: repeat stretch"), "`stretch` is nobody's repeat");
+
+        // The shorthand reaches the same answer, and takes the pair wherever in the layer the page
+        // put it — the token behind being an axis and nothing else, since a layer carries a
+        // `<position>` and a `<repeat-style>` in any order.
+        assert_eq!(
+            applied(&["background: url(a.png) repeat-x"]).background_repeat,
+            BgRepeat::X,
+            "one word naming both axes"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) space round center"]).background_repeat,
+            BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Round },
+            "a pair, with the position behind it still a position"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) repeat center"]).background_repeat,
+            BgRepeat::BOTH,
+            "`center` is the layer's position, not its second axis"
+        );
+        assert!(
+            !verdict("background: url(a.png) repeat-x no-repeat"),
+            "one repeat to a layer is what makes a layer one"
+        );
+
+        // `background: none` puts the tiling back where it started, and the property belongs to
+        // the one box it was written for.
+        let s = applied(&["background-repeat: space", "background: none"]);
+        assert_eq!(s.background_repeat, BgRepeat::BOTH, "every part of the layer starts over");
+        let parent = applied(&["background-repeat: round"]);
+        assert_eq!(ComputedStyle::generated_from(&parent).background_repeat, BgRepeat::BOTH);
+    }
+
     #[test]
     fn an_outline_takes_width_style_and_colour_in_any_order() {
         let s = applied(&["outline: 2px dashed #ff0000"]);
@@ -2660,7 +2805,11 @@ mod tests {
             Some(BgImage::Url { src: "a.png".into(), base: None }),
             "no sheet to be relative to, so nothing is kept alongside it"
         );
-        assert!(!s.background_repeat, "`no-repeat` was read out of the shorthand");
+        assert_eq!(
+            s.background_repeat,
+            BgRepeat::NONE,
+            "`no-repeat` was read out of the shorthand"
+        );
 
         let s = applied(&["background: linear-gradient(90deg, red, blue 25%, green)"]);
         match s.background_image {

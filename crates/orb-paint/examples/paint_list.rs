@@ -18,6 +18,7 @@
 use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::LayoutTree;
 use orb_core::paint::{DisplayList, PaintItem};
+use orb_core::style::{BgRepeat, RepeatAxis};
 use orb_css::{StyleEngine, Stylesheet};
 use orb_layout::{layout_flow, TextMeasurer};
 use orb_paint::display_list;
@@ -132,7 +133,7 @@ fn describe(it: &PaintItem) -> String {
             run.chars
         ),
         PaintItem::Image(img) => format!("image   {}  {}", at(img.rect), img.bits.src),
-        PaintItem::Tile { area, bits, origin, size, repeat } => format!(
+        PaintItem::Tile { area, bits, origin, size, repeat, .. } => format!(
             "tile    {}  {} copy {}x{} from [{}, {}]{}",
             at(*area),
             bits.src,
@@ -140,7 +141,7 @@ fn describe(it: &PaintItem) -> String {
             size.h,
             origin.x,
             origin.y,
-            if *repeat { "" } else { ", once" }
+            repeat_note(*repeat)
         ),
         PaintItem::PushClip(c) => format!("clip in {}{}", at(c.rect), round(c.radii.tl)),
         PaintItem::PopClip => "clip out".to_string(),
@@ -191,5 +192,28 @@ fn plural(n: usize) -> &'static str {
         ""
     } else {
         "s"
+    }
+}
+
+/// What a tiling's two axes do with the copies they are handed — and nothing at all when both
+/// take `repeat`, which is the tiling every background starts from and the one this line already
+/// reads as one copy after another.
+fn repeat_note(repeat: BgRepeat) -> String {
+    if repeat == BgRepeat::BOTH {
+        String::new()
+    } else if repeat == BgRepeat::NONE {
+        ", once".to_string()
+    } else {
+        format!(", {} {}", axis_word(repeat.x), axis_word(repeat.y))
+    }
+}
+
+/// One axis of `background-repeat`, in the one word a page would have written it in.
+fn axis_word(axis: RepeatAxis) -> &'static str {
+    match axis {
+        RepeatAxis::Repeat => "repeating",
+        RepeatAxis::NoRepeat => "once",
+        RepeatAxis::Space => "spaced",
+        RepeatAxis::Round => "rounded",
     }
 }

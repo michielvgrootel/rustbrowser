@@ -1521,8 +1521,8 @@ impl Engine {
 const NOTES: &[&str] = &[
     "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
-     background goes where `background-position` puts it at the size `background-size` asks \
-     for, while `background-repeat` still only decides whether it tiles at all.",
+     background goes where `background-position` puts it, at the size `background-size` asks \
+     for, and as far along each axis as `background-repeat` carries it.",
     "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
 ];
 
@@ -1837,6 +1837,7 @@ mod tests {
     use super::*;
     use orb_core::engine::Modifiers;
     use orb_core::paint::PaintItem;
+    use orb_core::style::BgRepeat;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2094,7 +2095,7 @@ mod tests {
             .iter()
             .find_map(|it| match it {
                 PaintItem::Tile { area, origin, size, repeat, .. } => {
-                    assert!(!repeat, "and `no-repeat` came along with the position");
+                    assert_eq!(*repeat, BgRepeat::NONE, "and `no-repeat` came along with it");
                     Some((*area, *origin, *size))
                 }
                 _ => None,
