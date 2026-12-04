@@ -46,11 +46,13 @@
 //!
 //! # What does not, and why
 //!
-//! * **The look of a decoration.** Its position and weight come from the font and paint; its
-//!   *colour*, thickness and shape do not exist yet. `text-decoration-color`,
-//!   `text-decoration-thickness` and `text-decoration-style` never reach [`ComputedStyle`], so
-//!   every rule takes `currentColor` — the initial value of the first — at the font's own
-//!   thickness, solid. Dashed, wavy and double are the style's to carry first.
+//! * **How far a decoration stands off its letters.** Its colour, its weight and its shape are the
+//!   page's business and all three are read: `text-decoration-color`, `-thickness` and `-style`
+//!   reach [`ComputedStyle`], and a rule the page set no weight for is drawn at the one its own
+//!   font carries. What cannot be said is where the rule starts from: `text-underline-offset` and
+//!   `text-decoration-skip-ink` never reach the style, so every rule sits exactly where the font's
+//!   underline or strikethrough metric puts it, and `from-font` is the only weight that asks the
+//!   font at all.
 //! * **Where a background picture goes, how big a copy of it is, and what each axis does with
 //!   those copies** are the page's business, and all three are answered: the walk settles
 //!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
@@ -358,15 +360,19 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
         return;
     }
     dl.push(PaintItem::Text(TextRun { color: style.color, quads, chars: words.chars().count() }));
-    // A decoration paints with, and over, the text it belongs to (§CSS-TEXT-DECOR-4 §3.1). Its
-    // offset and weight came from the font that drew the letters; `text-decoration-color` is not
-    // on the style yet, so each rule takes `currentColor` as the initial value has it do.
+    // A decoration paints with, and over, the text it belongs to (§CSS-TEXT-DECOR-4 §3.1). Where
+    // it sits, and how thick its font would have it, came out of the shaping above; what it looks
+    // like came from the page — except in the two places the page may ask for what the font has:
+    // `currentColor`, which is the text's own colour, and `auto`, which is the weight this same
+    // shaping just measured.
+    let color = style.text_decoration_color.unwrap_or(style.color);
     for rule in rules {
         dl.push(PaintItem::Line {
             from: (rule.x, rule.y),
             to: (rule.x + rule.w, rule.y),
-            width: rule.thickness,
-            color: style.color,
+            width: style.text_decoration_thickness.unwrap_or(rule.thickness),
+            color,
+            style: style.text_decoration_style,
         });
     }
 }
@@ -1867,6 +1873,7 @@ mod glyph_tests {
 
     use super::*;
     use orb_core::geometry::{Pt, Sz};
+    use orb_core::style::DecoStyle;
     use orb_css::{StyleEngine, Stylesheet};
     use orb_layout::{layout_flow, TextMeasurer};
 
@@ -1914,14 +1921,15 @@ mod glyph_tests {
             .collect()
     }
 
-    /// Every rule the list drew — `(x, y, w, thickness, colour)`, a decoration's segment in layer
-    /// space. Nothing else in these pages pushes a `Line`, so a rule here is a decoration.
-    fn rules(dl: &DisplayList) -> Vec<(f32, f32, f32, f32, Color)> {
+    /// Every rule the list drew — `(x, y, w, thickness, colour, shape)`, a decoration's segment in
+    /// layer space and the look the page asked for. Nothing else in these pages pushes a `Line`, so
+    /// a rule here is a decoration.
+    fn rules(dl: &DisplayList) -> Vec<(f32, f32, f32, f32, Color, DecoStyle)> {
         dl.items
             .iter()
             .filter_map(|item| match item {
-                PaintItem::Line { from, to, width, color } => {
-                    Some((from.0, from.1, to.0 - from.0, *width, *color))
+                PaintItem::Line { from, to, width, color, style } => {
+                    Some((from.0, from.1, to.0 - from.0, *width, *color, *style))
                 }
                 _ => None,
             })
@@ -2014,7 +2022,7 @@ mod glyph_tests {
         assert_eq!(words[0].0, "Inked");
         let r = rules(&dl);
         assert_eq!(r.len(), 1, "one rule, for the underlined word alone: {r:?}");
-        let (x, y, w, thickness, color) = r[0];
+        let (x, y, w, thickness, color, _) = r[0];
         assert_eq!(color, Color::rgb(10, 20, 30), "a decoration paints in the text's colour");
         assert!(thickness >= 1.0, "a rule is at least a device pixel: {thickness}");
         assert!(thickness < 6.0, "and not a slab at 24px: {thickness}");
@@ -2040,7 +2048,7 @@ mod glyph_tests {
         assert_eq!(r.len(), words.len(), "one rule per decorated word: {r:?}");
         assert_eq!(runs(&dl).len(), words.len(), "and one run to go with each");
         let mut lowest = 0.0f32;
-        for (i, &(x, y, w, thickness, _)) in r.iter().enumerate() {
+        for (i, &(x, y, w, thickness, _, _)) in r.iter().enumerate() {
             let (word, baseline, line) = words[i];
             assert!(
                 y > baseline && y - baseline < 9.0 && y < line.bottom(),
@@ -2070,14 +2078,80 @@ mod glyph_tests {
         );
         let r = rules(&dl);
         assert_eq!(r.len(), 2, "one rule per decorated word: {r:?}");
-        let (_, strike, _, _, _) = r[0];
-        let (_, over, _, _, _) = r[1];
+        let (_, strike, _, _, _, _) = r[0];
+        let (_, over, _, _, _, _) = r[1];
         assert!(over < strike, "the overline is the higher of the two: {over} vs {strike}");
         // Both take the colour of the text they run through, and neither one spans the whole
         // paragraph: a decoration belongs to the word that asked for it.
-        for (x, _, w, _, color) in &r {
+        for (x, _, w, _, color, _) in &r {
             assert_eq!(*color, Color::rgb(1, 2, 3), "currentColor, which is what it inherited");
             assert!(*w > 20.0 && *w < 160.0, "one word wide from {x}: {w}");
         }
+    }
+
+    /// The three longhands of a decoration's look, written in one shorthand: the rule the walk
+    /// hands the painter is the one the page described, and not the font's own solid rule in the
+    /// text's colour that a page with nothing in it would have got.
+    #[test]
+    fn a_decoration_takes_the_look_the_page_asked_for() {
+        let dl = listed(
+            "<p>Ruled</p>",
+            "p{margin:0;font-size:24px;color:rgb(10,20,30);\
+             text-decoration:underline 3px dashed rgb(200,30,40)}",
+        );
+        let r = rules(&dl);
+        assert_eq!(r.len(), 1, "one rule for the one word: {r:?}");
+        let (x, y, w, thickness, color, shape) = r[0];
+        assert_eq!(color, Color::rgb(200, 30, 40), "the rule's own colour, not the text's");
+        assert_eq!(thickness, 3.0, "the weight the page asked for, not the font's");
+        assert_eq!(shape, DecoStyle::Dashed, "and the shape it asked for");
+        assert!(w > 20.0, "still one word wide, however it is drawn: {x}+{w} at {y}");
+    }
+
+    /// A rule the page gave no weight to — `auto`, or `from-font` spelled out — is drawn at the
+    /// metric the font carries for it, which is what the shaping measured when it placed the
+    /// letters. Spelling the initial value out changes nothing about the rule.
+    #[test]
+    fn a_weight_that_was_not_asked_for_comes_from_the_font() {
+        let plain = rules(&listed(
+            "<p>Ruled</p>",
+            "p{margin:0;font-size:24px;text-decoration:underline}",
+        ));
+        let spelled = rules(&listed(
+            "<p>Ruled</p>",
+            "p{margin:0;font-size:24px;text-decoration:underline from-font}",
+        ));
+        assert_eq!(plain.len(), 1, "and {} to compare", spelled.len());
+        let (_, _, _, plain_w, _, shape) = plain[0];
+        let (_, _, _, spelled_w, _, _) = spelled[0];
+        assert_eq!(plain_w, spelled_w, "`from-font` is the initial value, written out");
+        assert_eq!(shape, DecoStyle::Solid, "which is a solid rule until the page says otherwise");
+        assert!(plain_w >= 1.0 && plain_w < 6.0, "the font's own weight at 24px: {plain_w}");
+    }
+
+    /// The line and its look come down the tree together. `text-decoration-color` is not an
+    /// inherited property, but the rule a paragraph asks for runs on over its descendants' words,
+    /// and the colour, weight and shape it runs on in are the paragraph's — while the letters
+    /// themselves keep the colour their own cascade settled on.
+    #[test]
+    fn a_rule_keeps_the_look_of_the_box_that_drew_it() {
+        let dl = listed(
+            "<p>plain <span class=c>inked</span></p>",
+            "p{margin:0;font-size:24px;color:rgb(10,20,30);\
+             text-decoration:underline double rgb(200,0,0)}\
+             .c{color:rgb(0,0,120)}",
+        );
+        let r = rules(&dl);
+        assert_eq!(r.len(), 2, "one rule per word of the decorated paragraph: {r:?}");
+        for (_, _, _, _, color, shape) in &r {
+            assert_eq!(*color, Color::rgb(200, 0, 0), "the paragraph's red, over both words");
+            assert_eq!(*shape, DecoStyle::Double, "and the paragraph's shape");
+        }
+        let inks: Vec<Color> = runs(&dl).iter().map(|run| run.color).collect();
+        assert!(
+            inks.contains(&Color::rgb(0, 0, 120)),
+            "the span's letters still paint in the span's own colour: {inks:?}"
+        );
+        assert!(inks.contains(&Color::rgb(10, 20, 30)), "and the paragraph's in the paragraph's");
     }
 }

@@ -7,7 +7,7 @@
 
 use crate::color::Color;
 use crate::geometry::{Pt, Rect, Sz};
-use crate::style::{BgRepeat, BorderStyle, BoxShadow, Corners};
+use crate::style::{BgRepeat, BorderStyle, BoxShadow, Corners, DecoStyle};
 use std::sync::Arc;
 
 /// Uploaded glyph sheet: raw RGBA8, row-major.
@@ -100,8 +100,12 @@ pub enum PaintItem {
         colors: [Color; 4],
         radii: Corners,
     },
-    /// Underline / overline / line-through / `<hr>`.
-    Line { from: (f32, f32), to: (f32, f32), width: f32, color: Color },
+    /// Underline / overline / line-through / `<hr>`: a rule of `width` centred on the segment,
+    /// drawn in the `style` the page asked for. `Double` is the whole of one decoration — the pair
+    /// of rules and the gap between them — rather than a decoration that came to the list twice,
+    /// and `Dashed`, `Dotted` and `Wavy` break that same rule along its own length instead of
+    /// drawing a second one. Either way a decoration is one item, and one rung of the paint order.
+    Line { from: (f32, f32), to: (f32, f32), width: f32, color: Color, style: DecoStyle },
     /// Already-shaped glyphs.
     Text(TextRun),
     /// Already-decoded image.
@@ -277,7 +281,13 @@ mod tests {
 
     #[test]
     fn line_bounds_and_atlas_size() {
-        let it = PaintItem::Line { from: (5.0, 5.0), to: (1.0, 9.0), width: 1.0, color: Color::BLACK };
+        let it = PaintItem::Line {
+            from: (5.0, 5.0),
+            to: (1.0, 9.0),
+            width: 1.0,
+            color: Color::BLACK,
+            style: DecoStyle::Solid,
+        };
         assert_eq!(it.bounds(), Some(Rect::new(1.0, 5.0, 4.0, 4.0)));
         let a = Atlas::new(2, 1, vec![0u8; 8]);
         assert_eq!(a.bytes(), 8);

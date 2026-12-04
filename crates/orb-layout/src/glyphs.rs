@@ -141,8 +141,10 @@ impl<'a> Glyphs<'a> {
     /// ([`orb_core::style::DECO_UNDERLINE`], [`orb_core::style::DECO_THROUGH`],
     /// [`orb_core::style::DECO_OVERLINE`], or'd). Shaping is asked for the rules those bits name
     /// and the returned [`Rule`]s carry the offsets and thicknesses the font itself specifies;
-    /// zero bits shape nothing extra and return nothing. How many of them reach the screen, and
-    /// in what colour, is the painter's business — see [`orb_core::paint::PaintItem::Line`].
+    /// zero bits shape nothing extra and return nothing. How many of them reach the screen, in what
+    /// colour, at what weight and in what shape is the painter's business — a page overrules the
+    /// weight with `text-decoration-thickness`, or leaves it to the font written here by asking for
+    /// `auto` — see [`orb_core::paint::PaintItem::Line`].
     ///
     /// A glyph the sheet has no room for is left out, which costs a letter and not the page.
     /// The number of glyphs this session placed is on [`Glyphs::placed`].

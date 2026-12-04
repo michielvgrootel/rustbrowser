@@ -299,6 +299,93 @@ fn every_line_of_a_page_is_drawn_and_a_decoration_follows_each_fragment() {
     assert!(inked(&drawn) > inked(&undecorated), "the rules put down ink the plain page has not got");
 }
 
+/// The same four words, ruled four ways and once not at all. A rule takes no room in the page, so
+/// nothing about the words moves between these pictures: the only difference in them is the ink of
+/// the rules themselves, which is what makes the counts below mean something.
+fn ruled(cls: &str) -> String {
+    "<title>Ruled fixture</title>\
+     <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+     p{margin:0;color:rgb(0,0,0);font-family:sans-serif;font-size:24px;line-height:40px}\
+     .plain{text-decoration:none}\
+     .solid{text-decoration:underline 3px solid}\
+     .dashed{text-decoration:underline 3px dashed}\
+     .double{text-decoration:underline 3px double}\
+     .tinted{text-decoration:underline 3px solid rgb(0,0,255)}</style>\
+     <p class=%s>ruled words</p>"
+        .replace("%s", cls)
+}
+
+/// A decoration's colour, weight and shape, read off a picture of a page. The four rules are the
+/// same three pixels thick under the same word, so what separates these pictures is only how that
+/// ink is laid down and in what colour — and, since a rule is drawn where the font's own underline
+/// metric puts it, none of these numbers knows where that is.
+#[test]
+fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
+    let (plain, solid, dashed, double, tinted) =
+        (ruled("plain"), ruled("solid"), ruled("dashed"), ruled("double"), ruled("tinted"));
+    let dir = workspace(&[
+        ("plain.html", plain.as_str()),
+        ("solid.html", solid.as_str()),
+        ("dashed.html", dashed.as_str()),
+        ("double.html", double.as_str()),
+        ("tinted.html", tinted.as_str()),
+    ]);
+    let picture = |name: &str| -> image::RgbaImage {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", "ruled.png"]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join("ruled.png")).expect("a PNG").to_rgba8()
+    };
+    let (plain, solid, dashed, double, tinted) = (
+        picture("plain.html"),
+        picture("solid.html"),
+        picture("dashed.html"),
+        picture("double.html"),
+        picture("tinted.html"),
+    );
+    let rule_ink = |p: &image::RgbaImage, undecorated: &image::RgbaImage| {
+        inked(p).saturating_sub(inked(undecorated))
+    };
+
+    // A rule the page asked for is drawn, and is drawn in addition to the word under it.
+    let solid_ink = rule_ink(&solid, &plain);
+    assert!(solid_ink > 200, "a ruled page has ink the unruled one has not: {solid_ink}");
+    // Solid: unbroken the whole width of the word, which at this size no letter is — the rules a
+    // forty-pixel span filters for are rules and nothing else.
+    assert_eq!(rules(&solid, 40).len(), 1, "one unbroken rule: {:?}", rules(&solid, 40));
+    assert!(rules(&plain, 40).is_empty(), "and no such rule where the page asked for none");
+
+    // Dashed: three widths of dash and one of gap, so the same rule arrives in pieces. Nothing
+    // about it runs forty pixels, and a quarter of its ink is the page's own colour showing back
+    // through.
+    assert!(
+        rules(&dashed, 40).is_empty(),
+        "a dashed rule is never unbroken: {:?}",
+        rules(&dashed, 40)
+    );
+    let dashed_ink = rule_ink(&dashed, &plain);
+    assert!(
+        dashed_ink > solid_ink / 2 && dashed_ink < solid_ink * 95 / 100,
+        "three of every four widths inked: {dashed_ink} of {solid_ink}"
+    );
+
+    // Double: two rules where the solid one was, its own width apart, so near enough twice the ink.
+    let double_ink = rule_ink(&double, &plain);
+    assert!(
+        double_ink > solid_ink * 3 / 2 && double_ink < solid_ink * 5 / 2,
+        "a double is two rules, not one: {double_ink} against {solid_ink}"
+    );
+
+    // And the colour is the rule's own: the same rule in blue puts down exactly as much ink as the
+    // black one, none of it black and none of it the letters' colour.
+    let blues = |p: &image::RgbaImage| -> usize {
+        p.pixels().filter(|px| px.0[2] > 128 && px.0[0] < 128 && px.0[1] < 128).count()
+    };
+    assert_eq!(blues(&solid), 0, "nothing blue on a page that asked for no colour");
+    assert!(blues(&tinted) > solid_ink / 2, "the rule painted in the colour it was given");
+    let difference = inked(&tinted).abs_diff(inked(&solid));
+    assert!(difference <= 2, "the same rule in another colour covers the same pixels: {difference}");
+}
+
 #[test]
 fn an_outline_draws_outside_the_box_it_belongs_to() {
     // A ring of four pixels standing six clear of a box forty by twenty-four, and a second

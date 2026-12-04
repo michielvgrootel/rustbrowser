@@ -33,15 +33,16 @@
 //! Shadow blur is a linear falloff over `blur` rather than a Gaussian; the four
 //! bevelled border styles are two-tone shading of the specified colour instead of the
 //! lightening and darkening of the used one; dashed and dotted dash lengths are 3×
-//! and 1× the edge width. None of that moves an item in the paint order, and each is
-//! noted again where it is drawn.
+//! and 1× the edge width, for a rule as for an edge; and a wavy rule is a sine one
+//! thickness high, the shape CSS leaves to the implementation. None of that moves an
+//! item in the paint order, and each is noted again where it is drawn.
 
 use orb_core::color::Color;
 use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::paint::{
     Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
-use orb_core::style::{BgRepeat, BorderStyle, BoxShadow, Corners, RepeatAxis};
+use orb_core::style::{BgRepeat, BorderStyle, BoxShadow, Corners, DecoStyle, RepeatAxis};
 
 /// Samples per axis inside one device pixel.
 const SUB: usize = 4;
@@ -164,7 +165,9 @@ impl<'a> Painter<'a> {
                 self.paint_border(*rect, *widths, *styles, *colors, *radii)
             }
             PaintItem::Shadow { rect, radii, shadow } => self.paint_shadow(*rect, *radii, *shadow),
-            PaintItem::Line { from, to, width, color } => self.paint_line(*from, *to, *width, *color),
+            PaintItem::Line { from, to, width, color, style } => {
+                self.paint_line(*from, *to, *width, *color, *style)
+            }
             PaintItem::Text(run) => self.paint_text(run),
             PaintItem::Image(img) => self.paint_image(img),
             PaintItem::Tile { area, pad, bits, origin, size, repeat } => {
@@ -501,27 +504,82 @@ impl<'a> Painter<'a> {
         );
     }
 
-    /// A rule of `width`: the pixels within half a width of the segment. Text
-    /// decorations and `<hr>` are both horizontal, but the distance test costs nothing
-    /// extra and a rotated decoration comes out right for free.
-    fn paint_line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
+    /// A rule of `width`: the pixels within half a width of the segment, broken along its own
+    /// length as `style` asks. Text decorations and `<hr>` are both horizontal, but the distance
+    /// test costs nothing extra and a rotated decoration comes out right for free — a rotated dash
+    /// and a rotated wave with it, since both are measured along the rule rather than along `x`.
+    fn paint_line(
+        &mut self,
+        from: (f32, f32),
+        to: (f32, f32),
+        width: f32,
+        color: Color,
+        style: DecoStyle,
+    ) {
         if width <= 0.0 {
             return;
         }
         let (a, b) = (self.dev_pt(from), self.dev_pt(to));
-        let half = self.dev_len(width) * 0.5;
+        let width = self.dev_len(width);
+        let half = width * 0.5;
+        // The rule's own axes: `along` is how far down the rule a pixel sits and `cross` how far
+        // to one side of it, which is what makes a dash a distance along and a wave a distance
+        // across whatever way the rule points. A rule of no length has an axis of its own choosing.
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        let (ux, uy) = if len > 0.0 { (dx / len, dy / len) } else { (1.0, 0.0) };
+        let (px, py) = (-uy, ux);
+        // Dashes and dots take the lengths an edge of the same weight takes — 3 widths of dash and
+        // 1 of gap, 1 of dot and 1 of gap, as in `paint_border`. A wave's shape is the
+        // implementation's to choose (§CSS-TEXT-DECOR-4 §2.2); this one swings one width either
+        // side of its centre once every four widths, as often as a dash of that weight repeats.
+        let dash = match style {
+            DecoStyle::Dashed => Some((width * 4.0, width * 3.0)),
+            DecoStyle::Dotted => Some((width * 2.0, width)),
+            _ => None,
+        };
+        let swing = if matches!(style, DecoStyle::Wavy) { width } else { 0.0 };
+        // `double` is two rules of `width` with a gap of `width` between them, the pair centred
+        // where the single rule would have sat — the same thirds a `double` border cuts its band
+        // into, worked out here from a segment rather than out of an edge's width. It is therefore
+        // the widest of these by far, and how far the ink reaches decides the frame.
+        let double = matches!(style, DecoStyle::Double);
+        let limit = if double { width * 1.5 } else { half };
+        let reach = if double { limit } else { half + swing };
         let bounds = Rect::from_ltrb(
-            a.0.min(b.0) - half,
-            a.1.min(b.1) - half,
-            a.0.max(b.0) + half,
-            a.1.max(b.1) + half,
+            a.0.min(b.0) - reach,
+            a.1.min(b.1) - reach,
+            a.0.max(b.0) + reach,
+            a.1.max(b.1) + reach,
         );
         self.paint(bounds, color, move |x, y| {
-            if segment_distance(x, y, a, b) <= half {
-                1.0
+            let (vx, vy) = (x - a.0, y - a.1);
+            let (along, cross) = (vx * ux + vy * uy, vx * px + vy * py);
+            // A wave is the plain rule with its centre line swung aside, so a pixel is put back by
+            // the swing before it is measured against the straight segment. The width, the caps at
+            // either end and any dashing then stay exactly the ones a solid rule has.
+            let (sx, sy, cross) = if swing > 0.0 {
+                let off = swing * (std::f32::consts::TAU * along / (width * 4.0)).sin();
+                (x - off * px, y - off * py, cross - off)
             } else {
-                0.0
+                (x, y, cross)
+            };
+            if segment_distance(sx, sy, a, b) > limit {
+                return 0.0;
             }
+            if let Some((period, ink)) = dash {
+                // The pattern is anchored at the rule's own beginning, so a word at either end of
+                // a line starts on a dash rather than in the middle of a gap.
+                if along.rem_euclid(period) >= ink {
+                    return 0.0;
+                }
+            }
+            // The middle of a `double` is the gap between its two rules; every other style fills
+            // from its centre out to its own edge.
+            if double && cross.abs() < half {
+                return 0.0;
+            }
+            1.0
         });
     }
 
@@ -1721,11 +1779,107 @@ mod tests {
             fill(0.0, 0.0, 0.0, 10.0, RED),
             fill(5.0, 5.0, 4.0, 4.0, Color::TRANSPARENT),
             PaintItem::Text(TextRun { color: RED, quads: vec![], chars: 0 }),
-            PaintItem::Line { from: (0.0, 0.0), to: (0.0, 0.0), width: 0.0, color: RED },
+            PaintItem::Line {
+                from: (0.0, 0.0),
+                to: (0.0, 0.0),
+                width: 0.0,
+                color: RED,
+                style: DecoStyle::Solid,
+            },
             PaintItem::PushClip(clip(0.0, 0.0, 8.0, 8.0)),
             PaintItem::PopClip,
         ]);
         let f = render(&dl, 8, 8);
         assert!(f.rgba.chunks(4).all(|p| p == WHITE), "nothing landed anywhere");
+    }
+
+    /// One rule, three pixels thick and forty long, drawn in one of the shapes a decoration can
+    /// ask for. All four sit on the same segment — same columns at either end, same middle row —
+    /// and differ only in how the ink between them is arranged.
+    fn rule(style: DecoStyle) -> PaintItem {
+        PaintItem::Line {
+            from: (0.0, 5.0),
+            to: (40.0, 5.0),
+            width: 3.0,
+            color: BLACK,
+            style,
+        }
+    }
+
+    /// The lengths of the inked stretches of a row, with the clean columns between them dropped:
+    /// a solid rule reads as one stretch of its whole length, a dashed one as a pattern.
+    fn stretches(f: &Frame, y: u32, w: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut run = 0u32;
+        for x in 0..w {
+            if f.pixel(x, y) == WHITE {
+                if run > 0 {
+                    out.push(run);
+                    run = 0;
+                }
+            } else {
+                run += 1;
+            }
+        }
+        if run > 0 {
+            out.push(run);
+        }
+        out
+    }
+
+    /// The four shapes `text-decoration-style` has, read off a frame. The lengths of the dashes
+    /// are the ones an edge of the same weight dashes at, the pair of a `double` is the same three
+    /// thirds a `double` border splits into, and the wave is the one shape the spec leaves to say
+    /// nothing about — so what is checked here is that each is the rule it is named for, drawn on
+    /// the segment the letters gave it.
+    #[test]
+    fn a_rule_is_drawn_in_the_shape_the_page_asked_for() {
+        let (w, h) = (40u32, 12u32);
+
+        // `solid`: the three rows its own width covers, unbroken end to end, the outer two of them
+        // half-covered because a three-pixel rule centred on a row boundary straddles them.
+        let f = render(&list(vec![rule(DecoStyle::Solid)]), w, h);
+        for y in 3..7u32 {
+            assert_eq!(stretches(&f, y, w), vec![w], "a solid rule is unbroken, at row {y}");
+        }
+        assert_eq!(f.pixel(20, 4), [0, 0, 0, 255], "its middle rows are wholly its own");
+        let edge = f.pixel(20, 3)[0];
+        assert!((110..=145).contains(&edge), "and its edge rows are half: {edge}");
+        assert_eq!(f.pixel(20, 2), WHITE, "no thicker than the width it was given");
+        assert_eq!(f.pixel(20, 7), WHITE, "on either side of it");
+
+        // `dashed`: three widths of dash and one of gap, counted from the rule's own beginning —
+        // nine pixels of ink, three of canvas, from the first letter to the last.
+        let f = render(&list(vec![rule(DecoStyle::Dashed)]), w, h);
+        assert_eq!(stretches(&f, 5, w), vec![9, 9, 9, 4], "the dash, the gap, and the rule's end");
+        assert_eq!(stretches(&f, 4, w), vec![9, 9, 9, 4], "the whole width dashed alike");
+
+        // `dotted`: one width of dot and one of gap, so twice as many marks in the same room.
+        let f = render(&list(vec![rule(DecoStyle::Dotted)]), w, h);
+        assert_eq!(stretches(&f, 5, w), vec![3; 7], "a dot every two widths");
+
+        // `double`: two rules of its width with a gap of its width between them, the pair centred
+        // where the single rule sat — so the middle rows are the gap and both outsides are ink.
+        let f = render(&list(vec![rule(DecoStyle::Double)]), w, h);
+        assert_eq!(stretches(&f, 2, w), vec![w], "the upper of the two rules");
+        assert_eq!(stretches(&f, 7, w), vec![w], "and the lower");
+        assert_eq!(stretches(&f, 4, w), Vec::<u32>::new(), "the gap between them is the page's own");
+        assert_eq!(stretches(&f, 5, w), Vec::<u32>::new(), "which is where a solid rule sat");
+
+        // `wavy`: the same rule with its centre line swung one width either side. No row of it is
+        // straight, it reaches no further than the swing takes it, and it covers more rows than the
+        // plain rule does because of the way it goes up and down.
+        let f = render(&list(vec![rule(DecoStyle::Wavy)]), w, h);
+        for y in [10u32, 11] {
+            assert_eq!(stretches(&f, y, w), Vec::<u32>::new(), "half a width plus the swing: {y}");
+        }
+        let rows = (0..h).filter(|y| !stretches(&f, *y, w).is_empty()).count();
+        assert!(rows > 3, "a wave lies across more rows than a straight rule: {rows}");
+        for y in 0..h {
+            assert!(
+                stretches(&f, y, w).iter().all(|s| *s < w),
+                "no row of a wave is unbroken the whole length: row {y}"
+            );
+        }
     }
 }

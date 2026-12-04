@@ -18,7 +18,7 @@
 use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::LayoutTree;
 use orb_core::paint::{DisplayList, PaintItem};
-use orb_core::style::{BgRepeat, RepeatAxis};
+use orb_core::style::{BgRepeat, DecoStyle, RepeatAxis};
 use orb_css::{StyleEngine, Stylesheet};
 use orb_layout::{layout_flow, TextMeasurer};
 use orb_paint::display_list;
@@ -122,9 +122,13 @@ fn describe(it: &PaintItem) -> String {
             shadow.spread,
             shadow.color
         ),
-        PaintItem::Line { from, to, width, color } => format!(
-            "line    [{}, {}] to [{}, {}] w {width}  {color}",
-            from.0, from.1, to.0, to.1
+        PaintItem::Line { from, to, width, color, style } => format!(
+            "line    [{}, {}] to [{}, {}] w {width}  {color}{}",
+            from.0,
+            from.1,
+            to.0,
+            to.1,
+            deco_note(*style)
         ),
         PaintItem::Text(run) => format!(
             "text    {} glyph{} over {} chars",
@@ -192,6 +196,18 @@ fn plural(n: usize) -> &'static str {
         ""
     } else {
         "s"
+    }
+}
+
+/// What shape a rule is drawn in — and nothing at all when it is `solid`, which is the rule every
+/// decoration starts from and the one this line already reads as an unbroken one.
+fn deco_note(style: DecoStyle) -> &'static str {
+    match style {
+        DecoStyle::Solid => "",
+        DecoStyle::Double => ", double",
+        DecoStyle::Dotted => ", dotted",
+        DecoStyle::Dashed => ", dashed",
+        DecoStyle::Wavy => ", wavy",
     }
 }
 

@@ -14,10 +14,10 @@ use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, BgRepeat, BgSize, Clear,
-    ComputedStyle, Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float,
-    FlexDirection, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position,
-    PositionAxis, RepeatAxis, ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace,
+    ComputedStyle, Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, DecoStyle,
+    Display, Float, FlexDirection, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin,
+    Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, TextAlign, TextTransform,
+    VerticalAlign, Visibility, WhiteSpace,
 };
 use std::sync::Arc;
 
@@ -218,6 +218,10 @@ fn set(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> bo
 // ---------------------------------------------------------------------------
 
 /// Is `name` an inherited property? (`unset` and `all:` both ask.)
+///
+/// The four `text-decoration*` names are the ones CSS does *not* inherit; they answer yes here
+/// because [`ComputedStyle::inherit_from`] carries the line and its look down together, and
+/// `unset` has to agree with what inheritance already did.
 pub fn is_inherited(name: &str) -> bool {
     matches!(
         name,
@@ -231,6 +235,9 @@ pub fn is_inherited(name: &str) -> bool {
             | "vertical-align"
             | "text-decoration"
             | "text-decoration-line"
+            | "text-decoration-style"
+            | "text-decoration-color"
+            | "text-decoration-thickness"
             | "list-style"
             | "list-style-type"
             | "font"
@@ -360,7 +367,18 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "text-align" => style.text_align = src.text_align,
         "white-space" => style.white_space = src.white_space,
         "text-indent" => style.text_indent = src.text_indent,
-        "text-decoration" | "text-decoration-line" => style.text_decoration = src.text_decoration,
+        "text-decoration" => {
+            style.text_decoration = src.text_decoration;
+            style.text_decoration_style = src.text_decoration_style;
+            style.text_decoration_color = src.text_decoration_color;
+            style.text_decoration_thickness = src.text_decoration_thickness;
+        }
+        "text-decoration-line" => style.text_decoration = src.text_decoration,
+        "text-decoration-style" => style.text_decoration_style = src.text_decoration_style,
+        "text-decoration-color" => style.text_decoration_color = src.text_decoration_color,
+        "text-decoration-thickness" => {
+            style.text_decoration_thickness = src.text_decoration_thickness;
+        }
         "text-transform" => style.text_transform = src.text_transform,
         "vertical-align" => style.vertical_align = src.vertical_align,
         "list-style" | "list-style-type" => style.list_marker = src.list_marker,
@@ -424,7 +442,8 @@ const KNOWN: &[&str] = &[
     "box-shadow", "transform",
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
-    "text-decoration-line", "text-transform", "vertical-align", "list-style-type",
+    "text-decoration-line", "text-decoration-style", "text-decoration-color",
+    "text-decoration-thickness", "text-transform", "vertical-align", "list-style-type",
     "object-fit", "object-position",
     "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
     "align-items", "align-self", "row-gap", "column-gap",
@@ -1820,6 +1839,16 @@ const TEXT_TRANSFORM: &[(&str, TextTransform)] = &[
     ("capitalize", TextTransform::Capitalize),
 ];
 
+/// `text-decoration-style`, which is five keywords and nothing else (§CSS-TEXT-DECOR-4 §2.2) —
+/// `auto` belongs to `text-decoration-thickness` and to `text-decoration-skip-ink`, not here.
+const DECO_STYLE: &[(&str, DecoStyle)] = &[
+    ("solid", DecoStyle::Solid),
+    ("double", DecoStyle::Double),
+    ("dotted", DecoStyle::Dotted),
+    ("dashed", DecoStyle::Dashed),
+    ("wavy", DecoStyle::Wavy),
+];
+
 const VERTICAL_ALIGN: &[(&str, VerticalAlign)] = &[
     ("baseline", VerticalAlign::Baseline),
     ("top", VerticalAlign::Top),
@@ -1909,11 +1938,22 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
                 }
             }
         }
-        "text-decoration" | "text-decoration-line" => return Some(text_decoration(style, t, ctx)),
-        "text-decoration-style" | "text-decoration-color" | "text-decoration-thickness" => {
-            // Accepted and drawn as a solid line in the text colour.
-            !t.is_empty()
+        "text-decoration" => return Some(text_decoration(style, t, ctx)),
+        "text-decoration-line" => return Some(decoration_line(style, t)),
+        "text-decoration-style" => kw_into(t, DECO_STYLE, |s| style.text_decoration_style = s),
+        "text-decoration-color" => {
+            // Kept apart from a colour so that `currentColor` — the initial value, and the only
+            // one that cannot be written down before the element's own `color` is settled — stays
+            // `None` and is read as such by the painter, exactly as `outline-color` is.
+            color_into(ctx, t, |c| style.text_decoration_color = Some(c))
         }
+        "text-decoration-thickness" => match decoration_thickness(ctx, t) {
+            Some(px) => {
+                style.text_decoration_thickness = px;
+                true
+            }
+            None => false,
+        },
         "list-style" | "list-style-type" => {
             // Only the marker on/off distinction is modelled.
             style.list_marker = !values::split_ws(t).iter().any(|p| *p == "none");
@@ -2098,11 +2138,73 @@ fn font_shorthand(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool 
     true
 }
 
-/// `text-decoration: underline` and the full shorthand
-/// (`underline solid red 2px`), of which only the line bits are kept: style, colour and
-/// thickness have nowhere to live on a [`ComputedStyle`], so the painter draws every rule solid,
-/// in `currentColor`, at the weight its font asks for.
+/// The four parts a `text-decoration` shorthand writes, gathered before any of them reaches the
+/// style, so a value that turns out to mean nothing halfway through leaves nothing behind.
+///
+/// What the value does not name is written too, at its initial value (§CSS-TEXT-DECOR-4 §2.6) —
+/// which is how `text-decoration: underline` following a `text-decoration-color: red` asks for a
+/// rule in `currentColor` again, and how `text-decoration: wavy red` with no line in it draws no
+/// rule at all: `none` is that part's initial value.
+struct DecoRule {
+    lines: u8,
+    style: DecoStyle,
+    color: Option<Color>,
+    thickness: Option<f32>,
+}
+
+impl DecoRule {
+    /// Every part at its initial value, which is also the whole of what `text-decoration: none`
+    /// says.
+    fn initial() -> DecoRule {
+        DecoRule { lines: 0, style: DecoStyle::Solid, color: None, thickness: None }
+    }
+
+    /// Hand the finished rule to the style — every part of it, the ones the value left out
+    /// included.
+    fn write_to(self, style: &mut ComputedStyle) {
+        style.text_decoration = self.lines;
+        style.text_decoration_style = self.style;
+        style.text_decoration_color = self.color;
+        style.text_decoration_thickness = self.thickness;
+    }
+}
+
+/// `text-decoration: underline` and the full shorthand (`underline wavy red 2px`): a line, a
+/// shape, a colour and a weight, in any order, each token known by what it parses as, since the
+/// grammar lets them come in any of them (§CSS-TEXT-DECOR-4 §2.6).
 fn text_decoration(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(t);
+    if parts.is_empty() {
+        return false;
+    }
+    let mut rule = DecoRule::initial();
+    for p in parts {
+        match p {
+            "none" => rule.lines = 0,
+            "underline" => rule.lines |= DECO_UNDERLINE,
+            "overline" => rule.lines |= DECO_OVERLINE,
+            "line-through" => rule.lines |= DECO_THROUGH,
+            other => {
+                if let Some(s) = values::kw(other, DECO_STYLE) {
+                    rule.style = s;
+                } else if let Some(px) = decoration_thickness(ctx, other) {
+                    rule.thickness = px;
+                } else if let Some(c) = ctx.color(other) {
+                    rule.color = Some(c);
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    rule.write_to(style);
+    true
+}
+
+/// `text-decoration-line`: which rules to draw, or'd into the bits a [`ComputedStyle`] carries
+/// (§CSS-TEXT-DECOR-4 §2.1). A token that names a shape, a colour or a weight belongs to one of
+/// this property's siblings and is refused here — the shorthand is where those are read.
+fn decoration_line(style: &mut ComputedStyle, t: &str) -> bool {
     let parts = values::split_ws(t);
     if parts.is_empty() {
         return false;
@@ -2114,18 +2216,30 @@ fn text_decoration(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
             "underline" => bits |= DECO_UNDERLINE,
             "overline" => bits |= DECO_OVERLINE,
             "line-through" => bits |= DECO_THROUGH,
-            "solid" | "double" | "dotted" | "dashed" | "wavy" => {}
-            other
-                if other.ends_with("px")
-                    || other.ends_with('%')
-                    || other.ends_with("em")
-                    || other.ends_with("rem") => {}
-            other if ctx.color(other).is_some() => {}
             _ => return false,
         }
     }
     style.text_decoration = bits;
     true
+}
+
+/// `text-decoration-thickness`: the weight a rule is drawn at, or the one the font carries for it
+/// (§CSS-TEXT-DECOR-4 §2.4). `Some(None)` is `auto` or `from-font` — the value was understood, and
+/// what it asks for is the metric the shaping already measured, so there is nothing to store.
+///
+/// A percentage of this property is a share of the element's own font size and not of the box
+/// around it, which is why it cannot go the way of a `padding` percentage: [`ValueCtx::px`] has no
+/// such reference and declines one.
+fn decoration_thickness(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
+    if matches!(t, "auto" | "from-font") {
+        return Some(None);
+    }
+    let px = match ctx.len(t)? {
+        Length::Percent(p) => p * ctx.font_size,
+        Length::Calc { px, percent } => px + percent * ctx.font_size,
+        other => other.resolve(&ctx.resolve_ctx())?,
+    };
+    Some(Some(px))
 }
 
 // ---------------------------------------------------------------------------
@@ -2883,6 +2997,79 @@ mod tests {
         assert!(!verdict("outline: 2px wavy red"));
         assert!(!verdict("outline-width: huge"));
         assert!(!verdict("outline-color: notacolor"));
+    }
+
+    /// A decoration's four parts in one shorthand, in any order, and the longhands the shorthand
+    /// shares them with. As with a background, a value says what it says and nothing more: each
+    /// part it leaves out is that part's initial value over again, and a rule the page set no
+    /// weight for keeps the one its own font carries (§CSS-TEXT-DECOR-4 §2.1–§2.6).
+    #[test]
+    fn a_decoration_writes_its_line_its_shape_its_colour_and_its_weight() {
+        // Every part, in an order a page would not necessarily choose.
+        let s = applied(&["text-decoration: rgb(200, 0, 0) 2px wavy underline"]);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE);
+        assert_eq!(s.text_decoration_style, DecoStyle::Wavy);
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(200, 0, 0)));
+        assert_eq!(s.text_decoration_thickness, Some(2.0));
+
+        // Two lines and nothing else: the other three parts go back to where CSS starts a rule,
+        // rather than carrying over from the declaration in front of them.
+        let s = applied(&[
+            "text-decoration: red 4px solid underline",
+            "text-decoration: overline line-through",
+        ]);
+        assert_eq!(s.text_decoration, DECO_OVERLINE | DECO_THROUGH);
+        assert_eq!(s.text_decoration_color, None, "`currentColor` is the initial colour");
+        assert_eq!(s.text_decoration_thickness, None, "and `auto` the initial weight");
+        assert_eq!(s.text_decoration_style, DecoStyle::Solid, "as `solid` is the initial shape");
+
+        // A reset is not an override: a longhand written behind the shorthand is a later
+        // declaration, and wins the way any later declaration does.
+        let s = applied(&["text-decoration: underline", "text-decoration-color: rgb(0, 0, 200)"]);
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(0, 0, 200)));
+        assert_eq!(s.text_decoration, DECO_UNDERLINE, "and the line the shorthand put stands");
+        let s = applied(&["text-decoration: underline wavy", "text-decoration-line: line-through"]);
+        assert_eq!(s.text_decoration, DECO_THROUGH);
+        assert_eq!(s.text_decoration_style, DecoStyle::Wavy, "a line says nothing about a shape");
+
+        // The weight is a length of a kind of its own: a percentage is a share of the element's
+        // font size, and `from-font` is the metric the font carries, spelled out.
+        let s = applied(&["font-size: 20px", "text-decoration-thickness: 10%"]);
+        assert_eq!(s.text_decoration_thickness, Some(2.0), "ten percent of twenty pixels");
+        let s = applied(&["font-size: 20px", "text-decoration-thickness: 0.25em"]);
+        assert_eq!(s.text_decoration_thickness, Some(5.0), "an em is this element's own size");
+        let s = applied(&["text-decoration-thickness: 6px", "text-decoration-thickness: from-font"]);
+        assert_eq!(s.text_decoration_thickness, None, "`from-font` asks the font, not the page");
+
+        // `currentColor` is a colour here as anywhere else, and answers to the element's own.
+        let s = applied(&["color: rgb(1, 2, 3)", "text-decoration-color: currentColor"]);
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(1, 2, 3)));
+
+        // The line and its look come down the tree together, because the rule a block asks for
+        // runs on over its descendants' words.
+        let parent = applied(&["text-decoration: underline dotted rgb(0, 200, 0) 2px"]);
+        let s = applied_from(&parent, &[]);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE);
+        assert_eq!(s.text_decoration_style, DecoStyle::Dotted);
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(0, 200, 0)));
+        assert_eq!(s.text_decoration_thickness, Some(2.0), "the weight with the rest of it");
+
+        // Refused, and the whole declaration with it: a shape that is nobody's, a weight that is
+        // neither a keyword nor a length, and a shape written where only a line is read.
+        assert!(!verdict("text-decoration-style: squiggly"));
+        assert!(!verdict("text-decoration-thickness: thick"));
+        assert!(!verdict("text-decoration-line: wavy"));
+        assert!(!verdict("text-decoration: underline sideways"));
+
+        // What a value that is no value leaves behind: nothing, its own half-read parts and the
+        // reset waiting behind them both included.
+        let mut s = applied(&["text-decoration: underline solid", "text-decoration-color: red"]);
+        let bad = parse_declarations("text-decoration: underline wavy nonsense");
+        assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
+        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
+        assert_eq!(s.text_decoration_style, DecoStyle::Solid);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE, "and the line before the bad token stands");
     }
 
     #[test]
