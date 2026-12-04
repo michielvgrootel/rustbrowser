@@ -122,8 +122,9 @@ pub enum PaintItem {
     /// them shared out, or as many as fit scaled to fill. Rounding is not this item's business —
     /// a rounded box clips it.
     ///
-    /// `pad` is the positioning area the copies are counted against, the padding box, and `area`
-    /// the wider rect a background may be painted over, the border box. One rect for a box with no
+    /// `pad` is the positioning area the copies are counted against — the padding box, or the
+    /// viewport wherever `background-attachment` pins the picture to that instead — and `area` the
+    /// wider rect a background may be painted over, the border box. One rect for a box with no
     /// border; asked apart only by the two axes that fill an area instead of running past it, whose
     /// room is the positioning area and none of the border's business.
     Tile {
@@ -141,6 +142,14 @@ pub enum PaintItem {
     /// Group opacity applied until [`PaintItem::PopOpacity`].
     PushOpacity(f32),
     PopOpacity,
+    /// Enter the frame's own ground: everything until the matching [`PaintItem::PopFixed`] is drawn
+    /// where the frame sits on the layer rather than where the layer sits under the frame — one
+    /// scroll offset, and the whole of what a `background-attachment: fixed` picture stands still
+    /// for. The list is written once for a page and the frame after a wheel event costs the raster
+    /// something and nothing else, so the offset cannot be folded into these rects ahead of time.
+    PushFixed,
+    /// Leave [`PaintItem::PushFixed`].
+    PopFixed,
 }
 
 impl PaintItem {
@@ -170,7 +179,11 @@ impl PaintItem {
             PaintItem::Image(img) => Some(img.rect),
             PaintItem::Tile { area, .. } => Some(*area),
             PaintItem::PushClip(c) => Some(c.rect),
-            PaintItem::PopClip | PaintItem::PushOpacity(_) | PaintItem::PopOpacity => None,
+            PaintItem::PopClip
+            | PaintItem::PushOpacity(_)
+            | PaintItem::PopOpacity
+            | PaintItem::PushFixed
+            | PaintItem::PopFixed => None,
         }
     }
 }
@@ -203,17 +216,22 @@ impl DisplayList {
     }
 
     /// Items intersecting `viewport`. Items inside a clip are always kept so
-    /// the clip stack stays balanced when culling.
+    /// the clip stack stays balanced when culling, and items pinned to the frame are kept outright:
+    /// their rects are measured from the frame rather than the page, and the frame a reader is
+    /// looking through always holds the window it was measured against.
     pub fn visible(&self, viewport: &Rect) -> Vec<&PaintItem> {
         let mut depth = 0usize;
+        let mut pinned = 0usize;
         let mut out = Vec::with_capacity(self.items.len());
         for it in &self.items {
             match it {
                 PaintItem::PushClip(_) => depth += 1,
                 PaintItem::PopClip => depth = depth.saturating_sub(1),
+                PaintItem::PushFixed => pinned += 1,
+                PaintItem::PopFixed => pinned = pinned.saturating_sub(1),
                 _ => {}
             }
-            if depth > 0 {
+            if depth > 0 || pinned > 0 {
                 out.push(it);
                 continue;
             }

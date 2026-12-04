@@ -13,31 +13,45 @@
 //!
 //! With no arguments it uses a small built-in page that puts each painting rule on
 //! show — a negative `z-index` under a parent that forms no stacking context, a
-//! float, a scroll port, an opacity group — so it doubles as a smoke test.
+//! float, a scroll port, an opacity group, and a background under each of the three
+//! `background-attachment` values — so it doubles as a smoke test. The page holds one
+//! 4 × 4 checkerboard under `//w.png`: a wallpaper that was never fetched paints
+//! nothing, and then the four rules above would print nothing to tell them apart.
 
 use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::LayoutTree;
-use orb_core::paint::{DisplayList, PaintItem};
-use orb_core::style::{BgRepeat, DecoStyle, RepeatAxis};
+use orb_core::paint::{Backgrounds, DisplayList, ImageBits, PaintItem};
+use orb_core::style::{BgImage, BgRepeat, DecoStyle, RepeatAxis};
 use orb_css::{StyleEngine, Stylesheet};
 use orb_layout::{layout_flow, TextMeasurer};
-use orb_paint::display_list;
+use orb_paint::display_list_with_glyphs;
+use std::sync::Arc;
 
-/// Enough page to show every rule at once, without needing a file at hand.
+/// Enough page to show every rule at once, without needing a file at hand. The last
+/// four rules are one wallpaper read four ways: pinned to the viewport from `body` and
+/// from a box, tiled with the page, and tiled with its own box.
 const DEMO_HTML: &str = "\
+<body>
 <div id=page>
   <div id=back>behind the page</div>
   <div id=side>float</div>
   <p>Text that has to wrap beside the float and carry on underneath it.</p>
-  <div id=cut><div id=far></div></div>
-</div>";
+  <div id=cut><div id=wall2></div><div id=far></div></div>
+  <div id=wall></div>
+  <div id=tall></div>
+</div>
+</body>";
 
 const DEMO_CSS: &str = "\
-#page { position: relative; width: 320px; padding: 8px; border: 2px solid #444444; background: #eeeeee }
+body  { background: #ffffff url(//w.png) fixed 0 0/40px 40px }
+#page { position: relative; width: 320px; min-height: 600px; padding: 8px; border: 2px solid #444444; background: #eeeeee }
 #back { position: absolute; z-index: -1; left: 0; top: 0; width: 260px; height: 60px; background: #aa0000 }
 #side { float: left; width: 80px; height: 60px; margin-right: 8px; background: #00aa00; opacity: .6 }
 #cut  { overflow: hidden; width: 60px; height: 20px; background: #0000aa }
-#far  { width: 100px; height: 40px; margin-left: 40px; background: #aaaa00 }";
+#far  { width: 100px; height: 40px; margin-left: 40px; background: #aaaa00 }
+#wall { position: absolute; inset: 0; background: #00000000 url(//w.png) fixed 0 0/40px 40px }
+#wall2 { position: absolute; inset: 0; background: #00000000 url(//w.png) local 0 0/40px 40px }
+#tall { clear: both; width: 40px; height: 600px; background: #00000000 url(//w.png) 0 0/40px 40px }";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,7 +91,7 @@ fn main() {
         micro: 0,
     };
 
-    let dl = display_list(&tree);
+    let dl = display_list_with_glyphs(&tree, None, &wallpaper());
     let layer = dl.layer;
     println!(
         "layer {}x{}  backdrop {}  {} items",
@@ -90,6 +104,32 @@ fn main() {
         println!("{i:>3}  {}", describe(it));
     }
     println!("\norder: {}", sketch(&dl));
+}
+
+/// The one picture the built-in page holds: a 4 × 4 checkerboard, small enough that
+/// the copies and the stride between them show up in the rects printed above. Filed
+/// as whoever fetches files a picture — under [`BgImage::key`], the address as the
+/// sheet wrote it and the sheet it was written in, which for a page read out of a
+/// string is no sheet at all.
+fn wallpaper() -> Backgrounds {
+    let (width, height) = (4u32, 4u32);
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let shade: u8 = if (x + y) % 2 == 0 { 240 } else { 88 };
+            let i = ((y * width + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&[shade, shade, shade, 255]);
+        }
+    }
+    let src = "//w.png";
+    let key =
+        BgImage::Url { src: src.to_string(), base: None }.key().expect("a url carries a key");
+    let mut pictures = Backgrounds::default();
+    pictures.insert(
+        key,
+        Arc::new(ImageBits { width, height, rgba: Arc::new(rgba), src: src.to_string() }),
+    );
+    pictures
 }
 
 /// One item on one line: what it puts down, and where.
@@ -151,12 +191,15 @@ fn describe(it: &PaintItem) -> String {
         PaintItem::PopClip => "clip out".to_string(),
         PaintItem::PushOpacity(a) => format!("fade in {a}"),
         PaintItem::PopOpacity => "fade out".to_string(),
+        PaintItem::PushFixed => "pin in".to_string(),
+        PaintItem::PopFixed => "pin out".to_string(),
     }
 }
 
 /// The one-letter reading of a list, so a long page still fits on a line: `f` fill,
 /// `g` gradient, `b` border, `s` shadow, `l` line, `t` text, `i` image, `p` a tiled
-/// background, `[` and `]` a clip, `(` and `)` an opacity group.
+/// background, `[` and `]` a clip, `(` and `)` an opacity group, `{` and `}` the scope a
+/// background pinned to the frame is drawn in.
 fn sketch(dl: &DisplayList) -> String {
     dl.items
         .iter()
@@ -173,6 +216,8 @@ fn sketch(dl: &DisplayList) -> String {
             PaintItem::PopClip => ']',
             PaintItem::PushOpacity(_) => '(',
             PaintItem::PopOpacity => ')',
+            PaintItem::PushFixed => '{',
+            PaintItem::PopFixed => '}',
         })
         .collect()
 }

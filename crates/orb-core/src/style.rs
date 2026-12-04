@@ -622,7 +622,35 @@ impl BgRepeat {
     /// `no-repeat repeat`: copies down, and one column of them.
     pub const Y: BgRepeat = BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::Repeat };
     /// `no-repeat no-repeat`: the copy the page positioned, and nobody beside it.
-    pub const NONE: BgRepeat = BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::NoRepeat };
+    pub const NONE: BgRepeat = BgRepeat {
+        x: RepeatAxis::NoRepeat,
+        y: RepeatAxis::NoRepeat,
+    };
+}
+
+/// `background-attachment`: which area a background picture is counted against, and which one it
+/// stands still for (§CSS-BG-3 §3.11). The initial value anchors the picture to its own box, which
+/// is the only reading a box that cannot scroll and a page that has not moved can give.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BgAttachment {
+    /// The picture is fixed with regard to the box it belongs to: the padding box is what the
+    /// copies are counted against and the border box what they are carried across. The box moving
+    /// — the page scrolling under it — takes the picture with it, and on the canvas that is the
+    /// whole page moving.
+    #[default]
+    Scroll,
+    /// The picture is fixed with regard to the viewport. The viewport is then the area the copies
+    /// are counted against — what a `cover` gets over, what a percentage is a share of, and where
+    /// the first copy stands — while the box stays the rect they are painted over and cut to. A
+    /// page that scrolls under such a picture moves the box across the pattern rather than the
+    /// pattern along with the box.
+    Fixed,
+    /// The picture is fixed with regard to the box's own contents and scrolls with them. Only a box
+    /// with contents of its own to scroll tells this apart from [`BgAttachment::Scroll`], and this
+    /// engine's scroll offset is the document's rather than any box's, so the two are one picture
+    /// here — which is why `local` is read for the value it is rather than refused as one this
+    /// engine has not got.
+    Local,
 }
 
 /// What `background-image` can hold in this engine.
@@ -827,6 +855,9 @@ pub struct ComputedStyle {
     /// How big each of those copies is drawn, which is also how far apart they stand
     /// (§CSS-BG-3 §3.9). `auto auto` to begin with: the picture's own pixels.
     pub background_size: BgSize,
+    /// Which areas those two ask about — the box's own, or the viewport's — and so which of them a
+    /// picture stands still for while the page moves (§CSS-BG-3 §3.11).
+    pub background_attachment: BgAttachment,
     pub box_shadow: Vec<BoxShadow>,
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
@@ -936,6 +967,9 @@ impl Default for ComputedStyle {
             // The picture's own pixels, which is the only size that needs nothing asked of
             // the box or the picture.
             background_size: BgSize::Auto,
+            // The picture and its box move together, which is the arrangement nobody has to write
+            // down and the one a box that cannot scroll has to make do with.
+            background_attachment: BgAttachment::Scroll,
             box_shadow: Vec::new(),
             transform: None,
             cursor: Cursor::Default,

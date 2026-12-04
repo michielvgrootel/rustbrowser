@@ -1266,6 +1266,108 @@ fn a_canvas_background_covers_the_frame_and_not_the_box_that_named_it() {
     );
 }
 
+/// §CSS-BG-3 §3.11, on a frame that moved. Two pages, each a tall block on a `body` wallpaper: one
+/// anchored to the page it covers, the other to the frame it is seen through. At the top of the two
+/// the frames are one picture; three pixels down the first has slid a cell of its pattern under the
+/// frame and the second has not moved a pixel, which is all a page means when it writes `fixed`.
+#[test]
+fn a_fixed_wallpaper_stays_put_while_the_page_moves_under_it() {
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    let page = |name: &str, attachment: &str| {
+        format!(
+            "<title>{name} fixture</title>\
+             <style>body{{margin:0;background:url(cells.png){attachment}}}\
+             div{{height:900px}}</style>\
+             <div></div>"
+        )
+    };
+    let (moving, standing) = (page("Moving", ""), page("Standing", " fixed"));
+    let dir = workspace(&[("moving.html", &moving), ("standing.html", &standing)]);
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str, scroll: &str| {
+        let frame = orb(
+            &dir,
+            &[
+                "render",
+                &address(&dir, name),
+                "-o",
+                out,
+                "--scroll",
+                scroll,
+            ],
+        );
+        assert!(frame.status.success(), "{}", err(&frame));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+    let (red, yellow, blue) = ([255, 0, 0, 255], [255, 255, 0, 255], [0, 0, 255, 255]);
+
+    // At the top of the page the two are one picture: the grid of either starts at the frame's own
+    // corner, because at the top of a page that is where both the frame and the page are.
+    let moving_top = shot("moving.html", "moving-top.png", "0");
+    let standing_top = shot("standing.html", "standing-top.png", "0");
+    assert_eq!(
+        moving_top.get_pixel(0, 0).0,
+        red,
+        "the first cell at the frame's own corner"
+    );
+    assert_eq!(
+        moving_top.get_pixel(1, 1).0,
+        yellow,
+        "and the copies at the picture's own stride"
+    );
+    assert_eq!(
+        standing_top.as_raw(),
+        moving_top.as_raw(),
+        "the same frame at the top of either page"
+    );
+
+    // Three pixels down, and an odd three is enough: a copy is two pixels across, so a frame that
+    // moved shows a different part of the pattern than the one it started on.
+    let moving_low = shot("moving.html", "moving-low.png", "3");
+    assert_eq!(
+        moving_low.get_pixel(0, 0).0,
+        blue,
+        "the page's own wallpaper went down with the page, so the frame sits a cell into it"
+    );
+    assert_ne!(
+        moving_low.as_raw(),
+        moving_top.as_raw(),
+        "`scroll` moves with the page it belongs to"
+    );
+
+    // The fixed one did not move, and did not need to: the grid is anchored to the frame, and the
+    // frame is the only thing the picture was ever measured against.
+    let standing_low = shot("standing.html", "standing-low.png", "3");
+    assert_eq!(
+        standing_low.get_pixel(0, 0).0,
+        red,
+        "the grid came down with the frame"
+    );
+    assert_eq!(standing_low.get_pixel(1, 1).0, yellow);
+    assert_eq!(
+        standing_low.as_raw(),
+        standing_top.as_raw(),
+        "one picture of the same wallpaper at either end of the page"
+    );
+    assert_eq!(
+        inked(&standing_low),
+        192_000,
+        "and the frame is all wallpaper still: {:?}",
+        standing_low.get_pixel(0, 0).0
+    );
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

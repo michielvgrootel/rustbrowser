@@ -25,6 +25,9 @@
 //!   same size and composites that buffer back at the group's alpha, which is the
 //!   only way a group fades as one unit — children inside it must not darken each
 //!   other through the group's transparency.
+//! * [`PaintItem::PushFixed`] moves what follows onto the frame's own ground: the scroll offset
+//!   this frame sits at is not subtracted from it, which is all a background pinned to the window
+//!   has ever asked of a rasteriser.
 //! * Glyph and image items are sampled blits: they carry their own coverage or their
 //!   own pixels, so they are not masked.
 //!
@@ -87,6 +90,7 @@ pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scal
         clips: Vec::new(),
         atlas: dl.atlas.as_deref(),
         origin,
+        pinned: false,
         scale,
     };
     // The frame is cleared to the canvas colour rather than painted with it: the
@@ -105,6 +109,11 @@ struct Painter<'a> {
     atlas: Option<&'a Atlas>,
     /// The CSS-space point this frame's top left sits on.
     origin: Pt,
+    /// Whether what is being drawn now was measured from the frame rather than from the page. The
+    /// one difference between the two is `origin`, which is what [`PaintItem::PushFixed`] puts the
+    /// page back between: a background pinned to the window is drawn as though the frame had not
+    /// moved, because that is what "pinned" means.
+    pinned: bool,
     scale: f32,
 }
 
@@ -135,7 +144,15 @@ impl<'a> Painter<'a> {
                     i = end + 1;
                     continue;
                 }
-                PaintItem::PopClip | PaintItem::PopOpacity => {
+                PaintItem::PushFixed => {
+                    let end = scope_end(items, i);
+                    let was = std::mem::replace(&mut self.pinned, true);
+                    self.run(&items[i + 1..end]);
+                    self.pinned = was;
+                    i = end + 1;
+                    continue;
+                }
+                PaintItem::PopClip | PaintItem::PopOpacity | PaintItem::PopFixed => {
                     // Unreachable from a well-formed list: `scope_end` only hands
                     // back what sits inside an opener, so a stray close here is a
                     // producer bug rather than a pixel to decide about.
@@ -176,7 +193,9 @@ impl<'a> Painter<'a> {
             PaintItem::PushClip(_)
             | PaintItem::PopClip
             | PaintItem::PushOpacity(_)
-            | PaintItem::PopOpacity => {}
+            | PaintItem::PopOpacity
+            | PaintItem::PushFixed
+            | PaintItem::PopFixed => {}
         }
     }
 
@@ -185,13 +204,25 @@ impl<'a> Painter<'a> {
     // Every item's geometry is lifted into device space once, at the top of its own
     // handler, leaving the per-pixel code arithmetic on device coordinates alone.
 
+    /// The CSS-space point the rects being drawn now are measured from: the point this frame sits
+    /// on for the page's own paint, and the layer's corner for a background pinned to the frame,
+    /// which was measured from there in the first place.
+    #[inline]
+    fn shift(&self) -> Pt {
+        if self.pinned {
+            Pt::ZERO
+        } else {
+            self.origin
+        }
+    }
+
     /// A CSS-space rect in this frame's device space.
     #[inline]
     fn dev(&self, r: Rect) -> Rect {
-        let r = r.norm();
+        let (r, at) = (r.norm(), self.shift());
         Rect::new(
-            (r.x - self.origin.x) * self.scale,
-            (r.y - self.origin.y) * self.scale,
+            (r.x - at.x) * self.scale,
+            (r.y - at.y) * self.scale,
             r.w * self.scale,
             r.h * self.scale,
         )
@@ -204,7 +235,8 @@ impl<'a> Painter<'a> {
 
     #[inline]
     fn dev_pt(&self, p: (f32, f32)) -> (f32, f32) {
-        ((p.0 - self.origin.x) * self.scale, (p.1 - self.origin.y) * self.scale)
+        let at = self.shift();
+        ((p.0 - at.x) * self.scale, (p.1 - at.y) * self.scale)
     }
 
     fn dev_radii(&self, c: Corners) -> Corners {
@@ -364,8 +396,8 @@ fn scope_end(items: &[PaintItem], at: usize) -> usize {
     let mut i = at;
     while i < items.len() {
         match items[i] {
-            PaintItem::PushClip(_) | PaintItem::PushOpacity(_) => depth += 1,
-            PaintItem::PopClip | PaintItem::PopOpacity => {
+            PaintItem::PushClip(_) | PaintItem::PushOpacity(_) | PaintItem::PushFixed => depth += 1,
+            PaintItem::PopClip | PaintItem::PopOpacity | PaintItem::PopFixed => {
                 depth -= 1;
                 if depth == 0 {
                     return i;
@@ -1755,6 +1787,51 @@ mod tests {
         let f = render_scaled(&dl, Pt { x: 5.0, y: 5.0 }, 10, 10, 1.0);
         assert_eq!(f.pixel(2, 2), [255, 0, 0, 255], "layer 7,7 is still inside the fill");
         assert_eq!(f.pixel(6, 6), WHITE, "layer 11,11 is past its edge");
+    }
+
+    /// [`PaintItem::PushFixed`] is the scope that refuses to follow the frame: what it holds is
+    /// measured from the frame's own corner, which is all a background pinned to the window has
+    /// ever asked of a raster, and the reason a scroll cannot be folded into a list written once
+    /// for a whole page.
+    #[test]
+    fn a_pinned_item_stands_with_the_frame() {
+        let dl = list(vec![
+            PaintItem::PushFixed,
+            fill(0.0, 2.0, 2.0, 2.0, BLUE),
+            PaintItem::PopFixed,
+            fill(0.0, 6.0, 2.0, 2.0, RED),
+        ]);
+        // Two pixels down the page: the page's own rect has come up into the frame, and the pinned
+        // one has stayed exactly where the frame can see it.
+        let f = render_scaled(&dl, Pt { x: 0.0, y: 2.0 }, 4, 8, 1.0);
+        assert_eq!(
+            f.pixel(0, 3),
+            [0, 0, 255, 255],
+            "the pinned fill holds the frame's own ground"
+        );
+        assert_eq!(
+            f.pixel(0, 1),
+            WHITE,
+            "and none of it came up the frame with the page"
+        );
+        assert_eq!(
+            f.pixel(0, 5),
+            [255, 0, 0, 255],
+            "the page's own fill moved with the frame"
+        );
+        // At the top of the page the two grounds are one ground, and both rects stand where they
+        // stand — which is why a page that has not moved tells the two values nothing apart.
+        let f = render_scaled(&dl, Pt::ZERO, 4, 8, 1.0);
+        assert_eq!(
+            f.pixel(0, 3),
+            [0, 0, 255, 255],
+            "the pinned fill has nowhere else to be held at the top"
+        );
+        assert_eq!(
+            f.pixel(0, 7),
+            [255, 0, 0, 255],
+            "and the page's own keeps its own place"
+        );
     }
 
     /// A half-covered column stays half-covered at either scale — the finer grid

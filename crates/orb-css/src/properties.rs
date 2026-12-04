@@ -13,11 +13,11 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, BgRepeat, BgSize, Clear,
-    ComputedStyle, Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, DecoStyle,
-    Display, Float, FlexDirection, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin,
-    Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TextAlign, TextTransform,
-    VerticalAlign, Visibility, WhiteSpace,
+    Align, AxisOffset, BgAttachment, BgImage, BgRepeat, BgSize, BorderStyle, BoxShadow, BoxSizing,
+    Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection, Float, FontStyle,
+    Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, RepeatAxis,
+    ResolveCtx, Sides, SkipInk, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -346,12 +346,14 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.background_repeat = src.background_repeat;
             style.background_position = src.background_position;
             style.background_size = src.background_size;
+            style.background_attachment = src.background_attachment;
         }
         "background-color" => style.background_color = src.background_color,
         "background-image" => style.background_image = src.background_image.clone(),
         "background-repeat" => style.background_repeat = src.background_repeat,
         "background-position" => style.background_position = src.background_position,
         "background-size" => style.background_size = src.background_size,
+        "background-attachment" => style.background_attachment = src.background_attachment,
         "box-shadow" => style.box_shadow = src.box_shadow.clone(),
         "transform" => style.transform = src.transform,
         "cursor" => style.cursor = src.cursor,
@@ -445,15 +447,41 @@ const KNOWN: &[&str] = &[
     "outline-width", "outline-style", "outline-color", "outline-offset", "color",
     "background-color", "background-image", "background-repeat", "background-position",
     "background-size",
-    "box-shadow", "transform",
-    "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
-    "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
-    "text-decoration-line", "text-decoration-style", "text-decoration-color",
-    "text-decoration-thickness", "text-decoration-skip-ink", "text-underline-offset",
-    "text-transform", "vertical-align",
-    "list-style-type", "object-fit", "object-position",
-    "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
-    "align-items", "align-self", "row-gap", "column-gap",
+    "background-attachment",
+    "box-shadow",
+    "transform",
+    "cursor",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "line-height",
+    "letter-spacing",
+    "word-spacing",
+    "text-align",
+    "white-space",
+    "text-indent",
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-color",
+    "text-decoration-thickness",
+    "text-decoration-skip-ink",
+    "text-underline-offset",
+    "text-transform",
+    "vertical-align",
+    "list-style-type",
+    "object-fit",
+    "object-position",
+    "flex-direction",
+    "flex-wrap",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "justify-content",
+    "align-items",
+    "align-self",
+    "row-gap",
+    "column-gap",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1089,14 @@ fn outline_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool
 // Paint: colour, background, shadow, transform
 // ---------------------------------------------------------------------------
 
+/// `background-attachment`: the three areas a background picture is pinned to, and the one of them
+/// that is not the box it belongs to (§CSS-BG-3 §3.11).
+const BG_ATTACHMENT: &[(&str, BgAttachment)] = &[
+    ("scroll", BgAttachment::Scroll),
+    ("fixed", BgAttachment::Fixed),
+    ("local", BgAttachment::Local),
+];
+
 const CURSOR: &[(&str, Cursor)] = &[
     ("auto", Cursor::Default),
     ("default", Cursor::Default),
@@ -1120,6 +1156,7 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
                 _ => false,
             }
         }
+        "background-attachment" => kw_into(t, BG_ATTACHMENT, |a| style.background_attachment = a),
         "background" => return Some(background(style, v, ctx)),
         "box-shadow" => {
             if t == "none" {
@@ -1333,8 +1370,9 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 ///
 /// The position and the size are both kept: one puts the first copy, the other says how big a
 /// copy is and how far apart they stand. The repeat is kept as well, and once: a layer carrying
-/// two of them is thrown away whole, which is what CSS does with it. Attachment and origin are
-/// read, then dropped, which keeps the rest of such a value valid instead of throwing the whole
+/// two of them is thrown away whole, which is what CSS does with it — and the attachment the same
+/// way, since a layer pinned to two things at once is no layer either. Origin is read and then
+/// dropped, which keeps the rest of such a value valid instead of throwing the whole
 /// declaration away. Only the first layer survives.
 ///
 /// What a shorthand says is the whole of a layer, and everything it does not say is that part's
@@ -1364,9 +1402,10 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     // been passed, both of which matter because the same `<length-percentage>` is a place on
     // one side of that slash and a size on the other: `center / 50%` asks for the middle of
     // the box and then a picture half as wide as it, and the `50%` is no second place.
-    // `<repeat-style>` is the third part of a layer that gets exactly one turn, and a layer
-    // that turns up with two of them is not a layer at all.
-    let (mut placed, mut past_slash, mut sizes, mut repeated) = (false, false, 2usize, false);
+    // `<repeat-style>` and `<attachment>` are the third and fourth parts of a layer, and each is
+    // read once: a layer that turns up with two of either is not a layer at all.
+    let (mut placed, mut past_slash, mut sizes, mut repeated, mut attached) =
+        (false, false, 2usize, false, false);
     // The size tokens, kept as they arrive because a pair means something neither half does
     // on its own — `50% auto` is a width and the picture's ratio, not two separate answers.
     let mut sized: [&str; 2] = ["", ""];
@@ -1439,16 +1478,33 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
                 // `repeat-x` with an axis written behind it, is a value CSS does not have.
                 _ => return false,
             }
+        } else if let Some(a) = values::kw(&low, BG_ATTACHMENT) {
+            // What the copies are anchored to, and one of them to a layer: `fixed scroll` between
+            // them names two things for one picture to stand still for, and CSS has no such value.
+            if attached {
+                return false;
+            }
+            layer.attachment = a;
+            attached = true;
         } else if let Some(c) = ctx.color(tok) {
             layer.color = c;
         } else if matches!(
             low.as_str(),
-            "top" | "bottom" | "left" | "right" | "center" | "fixed" | "scroll" | "local"
-                | "border-box" | "padding-box" | "content-box" | "cover" | "contain" | "auto"
+            "top"
+                | "bottom"
+                | "left"
+                | "right"
+                | "center"
+                | "border-box"
+                | "padding-box"
+                | "content-box"
+                | "cover"
+                | "contain"
+                | "auto"
                 | "/"
         ) {
-            // Attachment and origin, and any position or size this loop has already spent
-            // or talked itself out of: read off the value, and off the declaration's back.
+            // Origin, and any position or size this loop has already spent or talked itself out
+            // of: read off the value, and off the declaration's back.
         } else {
             return false;
         }
@@ -1463,7 +1519,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
 }
 
 /// The parts of one background layer a `background` value can name, and where each of them stands
-/// when the value does not name it. A shorthand speaks for a whole layer, so these five travel
+/// when the value does not name it. A shorthand speaks for a whole layer, so these six travel
 /// together and land on the style together — the parts nobody wrote included, each at the initial
 /// value CSS gives it (§CSS-BG-3 §3.10).
 struct BgLayer {
@@ -1472,12 +1528,13 @@ struct BgLayer {
     repeat: BgRepeat,
     position: ObjectPosition,
     size: BgSize,
+    attachment: BgAttachment,
 }
 
 impl BgLayer {
     /// A layer before any token has been read: every longhand the shorthand owns at its initial
-    /// value, which is also the whole of what `background: none` says. `background-attachment` and
-    /// `-origin` are read off a value and dropped, so they have nothing here to go back to.
+    /// value, which is also the whole of what `background: none` says. `background-origin` is read
+    /// off a value and dropped, so it has nothing here to go back to.
     fn initial() -> BgLayer {
         BgLayer {
             color: Color::TRANSPARENT,
@@ -1485,6 +1542,7 @@ impl BgLayer {
             repeat: BgRepeat::BOTH,
             position: ObjectPosition::CORNER,
             size: BgSize::Auto,
+            attachment: BgAttachment::Scroll,
         }
     }
 
@@ -1496,6 +1554,7 @@ impl BgLayer {
         style.background_repeat = self.repeat;
         style.background_position = self.position;
         style.background_size = self.size;
+        style.background_attachment = self.attachment;
     }
 }
 
@@ -2939,7 +2998,96 @@ mod tests {
         assert_eq!(ComputedStyle::generated_from(&parent).background_repeat, BgRepeat::BOTH);
     }
 
-    /// A `background` writes a layer, and a layer has five parts whether the value named them or
+    /// `background-attachment` says what a wallpaper is pinned to, and three keywords answer it
+    /// (§CSS-BG-3 §3.11): the box it belongs to, the viewport, or that box's own contents. The last
+    /// is a value this engine reads and cannot yet tell from the first, since the only thing that
+    /// scrolls here is the page. Reading it is what keeps such a line from costing the page its
+    /// wallpaper, which is all a page writing it means by it.
+    #[test]
+    fn a_wallpaper_is_pinned_to_what_the_page_asks() {
+        let pinned = |text: &str| {
+            applied(&[&format!("background-attachment: {text}")]).background_attachment
+        };
+
+        assert_eq!(
+            ComputedStyle::default().background_attachment,
+            BgAttachment::Scroll
+        );
+        assert_eq!(pinned("scroll"), BgAttachment::Scroll);
+        assert_eq!(pinned("fixed"), BgAttachment::Fixed);
+        assert_eq!(
+            pinned("LOCAL"),
+            BgAttachment::Local,
+            "the keyword is caseless like the rest"
+        );
+        assert!(
+            !verdict("background-attachment: 3px"),
+            "no length pins a picture to anything"
+        );
+        assert!(
+            !verdict("background-attachment: fixed scroll"),
+            "one anchor to a layer"
+        );
+        assert!(
+            !verdict("background-attachment: local window"),
+            "`window` is nobody's attachment"
+        );
+
+        // The shorthand reaches the same keyword wherever in the layer the page wrote it, and a
+        // layer carrying two anchors is no layer at all.
+        assert_eq!(
+            applied(&["background: url(a.png) fixed"]).background_attachment,
+            BgAttachment::Fixed
+        );
+        assert_eq!(
+            applied(&["background: fixed url(a.png) no-repeat center / cover"])
+                .background_attachment,
+            BgAttachment::Fixed,
+            "an anchor written before the picture it belongs to"
+        );
+        assert_eq!(
+            applied(&["background: url(a.png) center / cover local"]).background_attachment,
+            BgAttachment::Local,
+            "and an anchor behind the size does not become a size"
+        );
+        assert!(
+            !verdict("background: url(a.png) fixed scroll"),
+            "one attachment to a layer is what makes a layer one"
+        );
+
+        // `background` writes the anchor whether the value named it or not, and the CSS-wide
+        // keywords carry it with the rest of the layer.
+        let s = applied(&["background-attachment: fixed", "background: url(a.png)"]);
+        assert_eq!(
+            s.background_attachment,
+            BgAttachment::Scroll,
+            "every part starts over"
+        );
+        let parent = applied(&["background: url(a.png) fixed"]);
+        let s = applied_from(&parent, &["background: initial"]);
+        assert_eq!(
+            s.background_attachment,
+            BgAttachment::Scroll,
+            "`initial` resets it with the rest"
+        );
+        let s = applied_from(&parent, &["background: inherit"]);
+        assert_eq!(
+            s.background_attachment,
+            BgAttachment::Fixed,
+            "and `inherit` brings it down"
+        );
+
+        // A wallpaper is the box's own and does not travel to the boxes inside it.
+        assert!(!is_inherited("background-attachment"));
+        let parent = applied(&["background-attachment: fixed"]);
+        assert_eq!(
+            ComputedStyle::generated_from(&parent).background_attachment,
+            BgAttachment::Scroll,
+            "a child papered over its parent's wallpaper and keeps its own"
+        );
+    }
+
+    /// A `background` writes a layer, and a layer has six parts whether the value named them or
     /// not: each part a value leaves out is that part's initial value over again (§CSS-BG-3 §3.10).
     /// Two things fall out of writing a layer whole rather than patching one. A longhand behind the
     /// shorthand still has its own turn, because a reset is not an override. And a value that turns
@@ -2950,7 +3098,7 @@ mod tests {
         let url = |src: &str| Some(BgImage::Url { src: src.into(), base: None });
         let space = BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Space };
 
-        // The one part the value named, and the four it did not: all five land, and the four that
+        // The one part the value named, and the five it did not: all six land, and the five that
         // did not land where CSS starts a layer.
         let s = applied(&[
             "background-color: rgb(1, 2, 3)",
@@ -2958,13 +3106,38 @@ mod tests {
             "background-repeat: space",
             "background-position: right bottom",
             "background-size: cover",
+            "background-attachment: fixed",
             "background: rgb(9, 9, 9)",
         ]);
-        assert_eq!(s.background_color, Color::rgb(9, 9, 9), "the part it did name");
-        assert_eq!(s.background_image, None, "and no wallpaper left standing under it");
-        assert_eq!(s.background_repeat, BgRepeat::BOTH, "back to a tiling both ways");
-        assert_eq!(s.background_position, ObjectPosition::CORNER, "back to the corner");
-        assert_eq!(s.background_size, BgSize::Auto, "back to the file's own size");
+        assert_eq!(
+            s.background_color,
+            Color::rgb(9, 9, 9),
+            "the part it did name"
+        );
+        assert_eq!(
+            s.background_image, None,
+            "and no wallpaper left standing under it"
+        );
+        assert_eq!(
+            s.background_repeat,
+            BgRepeat::BOTH,
+            "back to a tiling both ways"
+        );
+        assert_eq!(
+            s.background_position,
+            ObjectPosition::CORNER,
+            "back to the corner"
+        );
+        assert_eq!(
+            s.background_size,
+            BgSize::Auto,
+            "back to the file's own size"
+        );
+        assert_eq!(
+            s.background_attachment,
+            BgAttachment::Scroll,
+            "back to its own box"
+        );
 
         // Two shorthands in a row, and the second starts a layer rather than patching the first.
         let s = applied(&["background: url(a.png) round", "background: url(b.png)"]);
@@ -2991,7 +3164,7 @@ mod tests {
             "and the picture named before the bad token is no more painted than the rest"
         );
 
-        // The CSS-wide keywords of the shorthand carry all five parts with them, the size among
+        // The CSS-wide keywords of the shorthand carry all six parts with them, the size among
         // them — it was the one part they left behind.
         let parent = applied(&["background: url(a.png) right bottom / cover repeat-x"]);
         let s = applied_from(&parent, &["background-size: cover", "background: initial"]);
@@ -3217,9 +3390,16 @@ mod tests {
         assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "and `unset` agrees with the rule");
         let s = applied_from(
             &ComputedStyle::default(),
-            &["text-decoration-skip-ink: none", "text-decoration-skip-ink: unset"],
+            &[
+                "text-decoration-skip-ink: none",
+                "text-decoration-skip-ink: unset",
+            ],
         );
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::Auto, "with nothing inherited, it is `auto`");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::Auto,
+            "with nothing inherited, it is `auto`"
+        );
 
         // Refused, with the declaration after them: this is no distance, no number, and no keyword
         // the spec has not since taken back out.
@@ -3377,6 +3557,6 @@ mod tests {
         assert!(!supports_declaration("display", "table-column-x"));
         assert!(!supports_declaration("not-a-property", "1px"));
         assert!(!supports_declaration("color", ""));
-    }
 
+    }
 }

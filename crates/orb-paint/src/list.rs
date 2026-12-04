@@ -64,10 +64,15 @@
 //!   copies run on past the area, stop at one, have the room between them shared out, or are
 //!   scaled to fill it. What is not answered is **which picture** to draw: none is picked for the
 //!   device's own pixels, whatever `image-set(…)` may one day offer.
-//! * **`background-attachment: fixed` and table borders.** Neither the style nor the layout tree
-//!   carries them yet. `fixed` is also the value that would settle a propagated wallpaper against
-//!   the window rather than against the whole page it covers, so a `cover` picture on a plain
-//!   `body` grows with the document here and not with the viewport.
+//! * **Table borders.** The layout tree has no table to hang them on yet: `display: table` lays
+//!   itself out as a block. What a background is anchored to is read, on the other hand:
+//!   `background-attachment` reaches [`ComputedStyle`], a `fixed` picture is counted against the
+//!   window rather than the box it sits in, and it is drawn in the frame's own ground so the page
+//!   can scroll on without it. That is also what settles a propagated wallpaper against the window
+//!   rather than the whole page it covers, so a `cover` picture on a plain `body` grows with the
+//!   frame and not with the document. What the walk cannot do is hold a picture still while the
+//!   contents of *one box* scroll, the only scroll offset a page carries being the document's:
+//!   `local` is read for the value it is and answers as `scroll` does.
 //! * **Where a ring gets drawn.** An outline paints with the box it belongs to, so a box
 //!   stacked above covers it and a clip above takes it in. Browsers draw outlines in a
 //!   pass of their own, over everything and outside every ancestor's clip. And
@@ -81,7 +86,8 @@ use orb_core::paint::{
     Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
 use orb_core::style::{
-    BgImage, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition, Visibility,
+    BgAttachment, BgImage, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition,
+    Visibility,
 };
 use orb_layout::Glyphs;
 use std::sync::Arc;
@@ -132,16 +138,41 @@ pub fn display_list_with_glyphs(
         tree.scroll_extent.h.max(tree.viewport.h),
     );
     dl.layer = layer;
+    // The window the page is seen through, measured from the ground a pinned background stands on:
+    // the frame's own corner. The list is written once for a whole page and a scroll costs the
+    // raster alone, so what a `fixed` background is carried down the page with is
+    // [`PaintItem::PushFixed`] rather than a scroll offset folded into these rects.
+    let window = Rect::new(0.0, 0.0, tree.viewport.w, tree.viewport.h);
     // The rest of what that background holds — a picture, a gradient — is not a colour to clear
     // the frame to, so it goes down as the list's first items: under every box, every clip and
     // every group on the page, which is what a canvas is.
     if let Some(style) = canvas_style {
-        paint_canvas(&mut dl, style, layer, backgrounds);
+        paint_canvas(&mut dl, style, layer, window, backgrounds);
     }
     let mut glyphs = glyphs;
     match glyphs.as_deref_mut() {
-        Some(sheet) => paint_box(&mut dl, &tree.root, canvas, backgrounds, false, Some(sheet)),
-        None => paint_box(&mut dl, &tree.root, canvas, backgrounds, false, None),
+        Some(sheet) => {
+            paint_box(
+                &mut dl,
+                &tree.root,
+                canvas,
+                backgrounds,
+                window,
+                false,
+                Some(sheet),
+            );
+        }
+        None => {
+            paint_box(
+                &mut dl,
+                &tree.root,
+                canvas,
+                backgrounds,
+                window,
+                false,
+                None,
+            );
+        }
     }
     // The walk has asked for every glyph the page holds, so the sheet it filled and the count of
     // what it placed can go on the list it just finished.
@@ -183,34 +214,56 @@ fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
 /// box to lay out in; the canvas has no padding, no border and no corner, so the copies are
 /// counted against the canvas itself — which is why a `cover` wallpaper on a plain `body` grows to
 /// the whole page rather than to the window, and why a percentage of `background-position` is a
-/// share of the page's own room. `background-attachment: fixed`, the value that would hand the
-/// viewport that area instead, is not implemented. Counting the copies out across that area is the
-/// raster's business, and it counts every one of them whether the frame reaches that far or not,
-/// which is what a page of forty screens and a two-pixel tile pays for.
+/// share of the page's own room. `background-attachment: fixed` is the page writing otherwise: the
+/// window is then the area the copies are counted against *and* the area they are carried across,
+/// so a `cover` wallpaper is the size the frame is and a frame scrolled to the bottom of the page
+/// shows the picture it showed at the top — the page below the window showing none of it, which is
+/// how a fixed canvas background looks in a browser's own picture of a whole page. Counting the
+/// copies out across that area is the raster's business, and it counts every one of them whether
+/// the frame reaches that far or not, which is what a page of forty screens and a two-pixel tile
+/// pays for.
 fn paint_canvas(
     dl: &mut DisplayList,
     style: &ComputedStyle,
     area: Rect,
+    window: Rect,
     backgrounds: &Backgrounds,
 ) {
+    // The canvas's own rect, or the window's: `fixed` is the page asking for the second, both as
+    // the room the copies are counted in and as the room they are carried across.
+    let fixed = matches!(style.background_attachment, BgAttachment::Fixed);
+    let area = if fixed { window } else { area };
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
-    match style.background_image.as_ref() {
-        Some(BgImage::LinearGradient { angle, stops }) => dl.push(PaintItem::Gradient {
+    // The picture the canvas has, if it has one: a gradient of its own, or a wallpaper the
+    // page is holding. A colour is not one — that is the backdrop the layer is cleared to —
+    // and an address the page has not got hold of is not here either, which leaves the canvas
+    // the same colour it was before backgrounds had pictures.
+    let picture = match style.background_image.as_ref() {
+        Some(BgImage::LinearGradient { angle, stops }) => Some(PaintItem::Gradient {
             rect: area,
             radii: Corners::default(),
             angle: *angle,
             stops: stops.clone(),
         }),
         Some(BgImage::Url { .. }) => {
-            // A picture the page has not got hold of is not here, and the canvas is the colour it
-            // was cleared to — the same answer a box with no wallpaper gives.
-            if let Some(bits) = background_picture(style, backgrounds) {
-                dl.push(tiling(style, area, area, &bits));
-            }
+            background_picture(style, backgrounds).map(|bits| tiling(style, area, area, &bits))
         }
-        None => {}
+        None => None,
+    };
+    let Some(picture) = picture else { return };
+    // A pinned canvas background stands on the frame's own ground rather than the page's, which is
+    // what carries the same picture down to whatever part of the page the frame has reached. The
+    // ground is entered once there is something to stand on it: a page that asked for a picture it
+    // never got writes no bracket around nothing, which is the answer the same page gives with no
+    // `fixed` on it at all.
+    if fixed {
+        dl.push(PaintItem::PushFixed);
+    }
+    dl.push(picture);
+    if fixed {
+        dl.push(PaintItem::PopFixed);
     }
 }
 
@@ -224,12 +277,17 @@ fn paint_canvas(
 ///
 /// `backgrounds` holds the page's fetched background pictures, by [`BgImage::key`].
 ///
+/// `window` is the viewport measured from the frame's own corner — the area a `fixed` background is
+/// counted against instead of the box it belongs to, and the one a `cover` has to get over
+/// (§CSS-BG-3 §3.11). Every other wallpaper never looks at it.
+///
 /// `glyphs` is the sheet to shape text into; `None` keeps the walk to rectangles.
 fn paint_box(
     dl: &mut DisplayList,
     b: &LayoutBox,
     canvas: Option<&LayoutBox>,
     backgrounds: &Backgrounds,
+    window: Rect,
     negatives_taken: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
@@ -261,7 +319,16 @@ fn paint_box(
     let below: Vec<&LayoutBox> =
         if negatives_taken { Vec::new() } else { b.negative_layer() };
     if !context {
-        paint_list(dl, b, &below, canvas, backgrounds, false, glyphs.as_deref_mut());
+        paint_list(
+            dl,
+            b,
+            &below,
+            canvas,
+            backgrounds,
+            window,
+            false,
+            glyphs.as_deref_mut(),
+        );
     }
 
     if let Some(style) = b.style.as_ref() {
@@ -271,12 +338,21 @@ fn paint_box(
         // `visibility: hidden`: a descendant that sets `visibility: visible` paints
         // again, so the walk carries on below it either way.
         if element && style.visibility == Visibility::Visible {
-            paint_self(dl, b, style, bg_is_canvas, backgrounds);
+            paint_self(dl, b, style, bg_is_canvas, backgrounds, window);
         }
     }
 
     if context {
-        paint_list(dl, b, &below, canvas, backgrounds, false, glyphs.as_deref_mut());
+        paint_list(
+            dl,
+            b,
+            &below,
+            canvas,
+            backgrounds,
+            window,
+            false,
+            glyphs.as_deref_mut(),
+        );
     }
     // The content pass holds no negatives: they were settled above, here or by an
     // ancestor that owns this box's layer.
@@ -285,7 +361,16 @@ fn paint_box(
         .map(|&i| &b.children[i])
         .filter(|c| c.paint_key(Some(b)).z >= 0)
         .collect();
-    paint_list(dl, b, &content, canvas, backgrounds, true, glyphs.as_deref_mut());
+    paint_list(
+        dl,
+        b,
+        &content,
+        canvas,
+        backgrounds,
+        window,
+        true,
+        glyphs.as_deref_mut(),
+    );
     // Words come last: inside whatever clip the parent set, after the boxes they sit between,
     // so a letter paints over its own line and under anything stacked above it.
     paint_text(dl, b, glyphs);
@@ -302,12 +387,16 @@ fn paint_box(
 /// `taken` says the negative layer of what gets painted here belongs to an ancestor.
 /// It only carries for boxes that hide nothing: one that paints or clips owns the
 /// negatives inside it.
+#[allow(clippy::too_many_arguments)] // the run, the box whose clip it runs inside, and the
+                                     // page-wide facts the walk hands every box below: the canvas,
+                                     // the pictures, the window
 fn paint_list(
     dl: &mut DisplayList,
     b: &LayoutBox,
     list: &[&LayoutBox],
     canvas: Option<&LayoutBox>,
     backgrounds: &Backgrounds,
+    window: Rect,
     taken: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
@@ -319,7 +408,15 @@ fn paint_list(
         dl.push(PaintItem::PushClip(clip));
     }
     for c in list {
-        paint_box(dl, c, canvas, backgrounds, taken && c.hides_nothing(), glyphs.as_deref_mut());
+        paint_box(
+            dl,
+            c,
+            canvas,
+            backgrounds,
+            window,
+            taken && c.hides_nothing(),
+            glyphs.as_deref_mut(),
+        );
     }
     if clip.is_some() {
         dl.push(PaintItem::PopClip);
@@ -393,12 +490,16 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
 /// colour cleared the frame before this walk started and [`paint_canvas`] laid whatever picture or
 /// gradient the background held over it, so painting either here again would put the same
 /// wallpaper on the page twice, once to the canvas's size and once to the box's.
+///
+/// `window` is the viewport measured from the frame's own corner, which is what a `fixed`
+/// background is measured against instead of this box (§CSS-BG-3 §3.11).
 fn paint_self(
     dl: &mut DisplayList,
     b: &LayoutBox,
     style: &ComputedStyle,
     bg_is_canvas: bool,
     backgrounds: &Backgrounds,
+    window: Rect,
 ) {
     let radii = style.radii;
     // An outset shadow sits under the background it is cast from; an inset one is
@@ -417,15 +518,38 @@ fn paint_self(
     // box paints the colour behind it as it always has.
     if !bg_is_canvas {
         if let Some(BgImage::LinearGradient { angle, stops }) = style.background_image.as_ref() {
-            dl.push(PaintItem::Gradient {
-                rect: b.rect,
-                radii,
-                angle: *angle,
-                stops: stops.clone(),
-            });
+            // A `fixed` gradient is drawn the size of the window and the box keeps the slice of it
+            // that lands inside — which costs a clip, the one thing a wallpaper of this kind is not
+            // asked for otherwise: the item knows the one rect it fills, so the part of the window
+            // the box may not claim has to be cut away rather than left standing on its neighbours.
+            if matches!(style.background_attachment, BgAttachment::Fixed) {
+                // The clip is the box's and stands on the page; only the gradient is drawn from
+                // the frame's own corner. Nesting the two is what keeps a scrolled frame showing
+                // the box where layout put it and the window's colours where the frame reaches.
+                dl.push(PaintItem::PushClip(Clip {
+                    rect: b.rect,
+                    radii,
+                }));
+                dl.push(PaintItem::PushFixed);
+                dl.push(PaintItem::Gradient {
+                    rect: window,
+                    radii: Corners::default(),
+                    angle: *angle,
+                    stops: stops.clone(),
+                });
+                dl.push(PaintItem::PopFixed);
+                dl.push(PaintItem::PopClip);
+            } else {
+                dl.push(PaintItem::Gradient {
+                    rect: b.rect,
+                    radii,
+                    angle: *angle,
+                    stops: stops.clone(),
+                });
+            }
         }
         if let Some(bits) = background_picture(style, backgrounds) {
-            paint_tiling(dl, b, style, &bits);
+            paint_tiling(dl, b, style, &bits, window);
         }
     }
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
@@ -520,7 +644,21 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 /// says one picture's own pixels is not the size the page wanted, and the position is then
 /// settled against *that* size, since the room a percentage is a share of is what the picture
 /// leaves over rather than what the file happens to be.
-fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits: &Arc<ImageBits>) {
+///
+/// `background-attachment: fixed` changes which area the copies are counted against without
+/// changing which one they are painted over: the window takes the padding box's place, so a `cover`
+/// gets over the window, a percentage is a share of the window's leftover room, and the first copy
+/// stands where the position puts it inside the window — while the copies are still carried across
+/// this box and cut at its edges. The pattern is then drawn in the frame's own ground —
+/// [`PaintItem::PushFixed`] — which is what lets a page scroll under a picture and move the box
+/// across it rather than the picture along with the box.
+fn paint_tiling(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    style: &ComputedStyle,
+    bits: &Arc<ImageBits>,
+    window: Rect,
+) {
     let area = b.rect;
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
@@ -529,14 +667,33 @@ fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits
     // says where the border ends — its `border` field is the rect inside it. The distances a
     // percentage is a share of are the room that area leaves over once the picture is laid
     // down in it, which is what [`PositionAxis::place`] already settles for `object-position`.
-    let pad = b.border;
+    // `fixed` asks the same questions of the window instead, and gets the same answers back —
+    // about a different room (§CSS-BG-3 §3.11).
+    let pad = match style.background_attachment {
+        BgAttachment::Fixed => window,
+        _ => b.border,
+    };
     let tile = tiling(style, area, pad, bits);
-    if style.radii.any() {
-        dl.push(PaintItem::PushClip(Clip { rect: area, radii: style.radii }));
-        dl.push(tile);
+    // Two scopes, and deliberately nested rather than merged: the corner cuts the page's own way,
+    // since the box stands where layout put it, and only the picture inside that cut is drawn from
+    // the frame's corner.
+    let fixed = matches!(style.background_attachment, BgAttachment::Fixed);
+    let rounded = style.radii.any();
+    if rounded {
+        dl.push(PaintItem::PushClip(Clip {
+            rect: area,
+            radii: style.radii,
+        }));
+    }
+    if fixed {
+        dl.push(PaintItem::PushFixed);
+    }
+    dl.push(tile);
+    if fixed {
+        dl.push(PaintItem::PopFixed);
+    }
+    if rounded {
         dl.push(PaintItem::PopClip);
-    } else {
-        dl.push(tile);
     }
 }
 
@@ -877,7 +1034,8 @@ mod tests {
     /// The list as one short line, so a test can read the paint order straight off
     /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `i` a replaced box's
     /// picture, `p` a tiled background, `[` and `]` a clip, `(` and `)` an opacity
-    /// group. `?` is an item type no test here produces.
+    /// group, `{` and `}` the scope a background pinned to the frame is drawn in. `?` is an item
+    /// type no test here produces.
     fn sketch(dl: &DisplayList) -> String {
         dl.items
             .iter()
@@ -892,6 +1050,8 @@ mod tests {
                 PaintItem::PopClip => ']',
                 PaintItem::PushOpacity(_) => '(',
                 PaintItem::PopOpacity => ')',
+                PaintItem::PushFixed => '{',
+                PaintItem::PopFixed => '}',
                 _ => '?',
             })
             .collect()
@@ -962,10 +1122,89 @@ mod tests {
         assert_eq!(dl.backdrop, Color::TRANSPARENT, "what propagated held no colour");
         let (area, origin, size, _, src) = tiled(&dl);
         assert_eq!(src, "bg.png");
-        assert_eq!(area, dl.layer, "the copies go over the canvas, not the body's box");
-        assert_eq!(positioned_over(&dl), dl.layer, "and are counted against the canvas too");
-        assert_eq!(origin, Pt::ZERO, "the first copy at the canvas's own corner");
-        assert_eq!(size, Sz { w: 8.0, h: 8.0 }, "the picture's own pixels, which no box resized");
+        assert_eq!(
+            area, dl.layer,
+            "the copies go over the canvas, not the body's box"
+        );
+        assert_eq!(
+            positioned_over(&dl),
+            dl.layer,
+            "and are counted against the canvas too"
+        );
+        assert_eq!(
+            origin,
+            Pt::ZERO,
+            "the first copy at the canvas's own corner"
+        );
+        assert_eq!(
+            size,
+            Sz { w: 8.0, h: 8.0 },
+            "the picture's own pixels, which no box resized"
+        );
+    }
+
+    /// §3.11's other half: `fixed` on a propagated wallpaper is the page asking for the window
+    /// instead of for the whole page that wallpaper covers. The picture is then sized to the frame
+    /// and carried across no more of the page than the frame holds — so a page twice the frame tall
+    /// shows the wallpaper once, which is exactly what a fixed canvas background looks like in a
+    /// browser's own picture of a whole page.
+    #[test]
+    fn a_fixed_canvas_wallpaper_is_sized_to_the_window() {
+        let papered = |extra: &str, scrolled: f32| {
+            let mut t = tree(
+                "<div id=a></div>",
+                &format!(
+                    "body{{background:url(bg.png) no-repeat center;background-size:cover;\
+                     {extra}}}#a{{height:1600px}}"
+                ),
+                400.0,
+            );
+            t.scroll = Pt {
+                x: 0.0,
+                y: scrolled,
+            };
+            display_list_with_glyphs(&t, None, &wallpapers("bg.png", 8, 8))
+        };
+
+        // A page of 1 600 pixels in a frame of 800, and one `cover` answer for each of the two.
+        let dl = papered("", 0.0);
+        assert_eq!(
+            dl.layer,
+            Rect::new(0.0, 0.0, 400.0, 1600.0),
+            "the canvas is the whole page"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            dl.layer,
+            "and the wallpaper goes over all of it"
+        );
+        assert_eq!(
+            tiled(&dl).2,
+            Sz::new(1600.0, 1600.0),
+            "which is the room a `cover` gets over"
+        );
+
+        let dl = papered("background-attachment:fixed", 0.0);
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 400.0, 800.0),
+            "`fixed` asks the window, and carries the copies across no more than it"
+        );
+        assert_eq!(
+            tiled(&dl).2,
+            Sz::new(800.0, 800.0),
+            "a `cover` the size of the frame, and not of the page"
+        );
+
+        // And the window is written once rather than once per frame: the ground it is measured from
+        // travels with the frame, which is what keeps the picture in the frame instead of left
+        // behind at the top of the page.
+        let dl = papered("background-attachment:fixed", 250.0);
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 400.0, 800.0),
+            "the same window, and still the frame's own"
+        );
     }
 
     /// A `url()` is a background as surely as a colour is, so a root that has nothing else still
@@ -1619,6 +1858,175 @@ mod tests {
         assert_eq!(sized_to("background-size:contain"), Sz::new(12.0, 24.0));
     }
 
+    /// `background-attachment: fixed` asks the viewport the questions a wallpaper otherwise asks
+    /// its own box — what a `cover` has to get over, what a percentage is a share of, and where
+    /// the first copy stands — while the box stays the rect the copies are carried across and cut
+    /// to (§CSS-BG-3 §3.11). What travels with the frame instead is the scope the picture is drawn
+    /// in, which is the only answer a list written once for a whole page can give: the box keeps
+    /// its place on the page and the pattern its place on the screen.
+    #[test]
+    fn a_fixed_wallpaper_is_counted_against_the_window() {
+        let papered = |extra: &str| {
+            listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     background:url(bg.png) no-repeat center;{extra}}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            )
+        };
+
+        // The box is 48 × 28 and its padding box 44 × 24; the viewport is 400 × 800 and the picture
+        // 8 × 8, which is what makes the two origins below a world apart.
+        let dl = papered("background-attachment:scroll");
+        assert_eq!(
+            sketch(&dl),
+            "pb",
+            "the page's own wallpaper needs no scope of its own"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "painted over the border box"
+        );
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(2.0, 2.0, 44.0, 24.0),
+            "`scroll` counts its copies against the padding box it belongs to"
+        );
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 20.0, y: 10.0 },
+            "centered in that box"
+        );
+
+        // `fixed`: the window is the room now, and the box is only the window the pattern is seen
+        // through — the copies still stop at its edges.
+        let dl = papered("background-attachment:fixed");
+        assert_eq!(
+            sketch(&dl),
+            "{p}b",
+            "the picture, drawn in the frame's own ground"
+        );
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(0.0, 0.0, 400.0, 800.0),
+            "the copies are counted against the viewport, not the box"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "and still painted over the box"
+        );
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 196.0, y: 396.0 },
+            "`center` is the middle of the window, and the box keeps the piece that lands inside it"
+        );
+
+        // And the frame's ground is written once rather than once per frame: the walk is not asked
+        // again when a page scrolls, so this same item — scope and all — is what the raster carries
+        // down the page and draws as though the frame had never moved.
+        let scrolled = |at: f32| {
+            let mut t = tree(
+                "<div id=a></div>",
+                "#a{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                 background:url(bg.png) no-repeat center;background-attachment:fixed}",
+                400.0,
+            );
+            t.scroll = Pt { x: 0.0, y: at };
+            display_list_with_glyphs(&t, None, &wallpapers("bg.png", 8, 8))
+        };
+        let dl = scrolled(250.0);
+        assert_eq!(
+            sketch(&dl),
+            "{p}b",
+            "the same scope, wherever the frame has got to"
+        );
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(0.0, 0.0, 400.0, 800.0),
+            "the same window"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "the same box, where layout left it"
+        );
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 196.0, y: 396.0 },
+            "and the same piece of the pattern"
+        );
+
+        // Which room a `cover` has to get over is the same question asked of the same two areas,
+        // and
+        // a 48 × 28 box in a 400 × 800 window has two very different answers to it.
+        let dl = papered("background-attachment:scroll;background-size:cover");
+        assert_eq!(
+            tiled(&dl).2,
+            Sz::new(44.0, 44.0),
+            "over the padding box, 44 × 44 is enough"
+        );
+        let dl = papered("background-attachment:fixed;background-size:cover");
+        assert_eq!(
+            tiled(&dl).2,
+            Sz::new(800.0, 800.0),
+            "over the window it takes a copy that big"
+        );
+    }
+
+    /// A gradient is a background like any other and asks the same questions of the same two areas.
+    /// A `fixed` one costs the walk one thing a wallpaper does not: the item fills the one rect it
+    /// is
+    /// handed, so drawing it the size of the window means cutting the part of that window a box may
+    /// not claim back out of the page again.
+    #[test]
+    fn a_fixed_gradient_is_drawn_to_the_window_and_cut_to_the_box() {
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{width:100px;height:60px;background:linear-gradient(180deg,#010000,#000200);\
+             background-attachment:fixed}",
+            400.0,
+        ));
+        assert_eq!(
+            sketch(&dl),
+            "[{g}]",
+            "one gradient, in the frame's ground, cut to the box: {:?}",
+            dl.items
+        );
+        match &dl.items[0] {
+            PaintItem::PushClip(clip) => {
+                assert_eq!(
+                    clip.rect,
+                    Rect::new(0.0, 0.0, 100.0, 60.0),
+                    "the box keeps its own edges"
+                );
+            }
+            other => panic!("expected the box's clip first, got {other:?}"),
+        }
+        assert!(
+            matches!(dl.items[1], PaintItem::PushFixed),
+            "the gradient, and nothing else, stands on the frame's ground: {:?}",
+            dl.items
+        );
+        match &dl.items[2] {
+            PaintItem::Gradient { rect, radii, .. } => {
+                assert_eq!(
+                    *rect,
+                    Rect::new(0.0, 0.0, 400.0, 800.0),
+                    "the window is its room"
+                );
+                assert!(
+                    !radii.any(),
+                    "and the window's corner, which is none at all"
+                );
+            }
+            other => panic!("expected the gradient, got {other:?}"),
+        }
+    }
+
     /// The corner cuts the wallpaper the same way it cuts the fill, and the clip is the only
     /// mask the walk reaches for: a square box with the same picture painted no `[` at all.
     #[test]
@@ -1653,6 +2061,20 @@ mod tests {
             &Backgrounds::default(),
         );
         assert_eq!(sketch(&dl), "f", "the colour, and nothing that needs a picture");
+    }
+
+    /// The same ask on the canvas, where it is the whole page's: a wallpaper pinned to the frame
+    /// that never arrived leaves the layer the colour it was cleared to, and the frame's ground is
+    /// entered only once something is to be drawn on it — a bracket around nothing is what the
+    /// page writes when the picture is there, and nothing when it is not.
+    #[test]
+    fn a_pinned_canvas_wallpaper_that_never_arrives_enters_no_ground() {
+        let dl = listed(
+            "<div id=a></div>",
+            "body{background:url(bg.png) fixed}#a{width:20px;height:20px}",
+            &Backgrounds::default(),
+        );
+        assert_eq!(sketch(&dl), "", "no picture, and so no scope either: {:?}", dl.items);
     }
 
     #[test]
