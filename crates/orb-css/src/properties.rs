@@ -13,9 +13,9 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, AxisOffset, BgAttachment, BgImage, BgRepeat, BgSize, BorderStyle, BoxShadow, BoxSizing,
-    Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection, Float, FontStyle,
-    Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, RepeatAxis,
+    Align, AxisOffset, BgAttachment, BgBox, BgImage, BgRepeat, BgSize, BorderStyle, BoxShadow,
+    BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection, Float,
+    FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, RepeatAxis,
     ResolveCtx, Sides, SkipInk, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
     DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
@@ -347,6 +347,8 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.background_position = src.background_position;
             style.background_size = src.background_size;
             style.background_attachment = src.background_attachment;
+            style.background_origin = src.background_origin;
+            style.background_clip = src.background_clip;
         }
         "background-color" => style.background_color = src.background_color,
         "background-image" => style.background_image = src.background_image.clone(),
@@ -354,6 +356,8 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "background-position" => style.background_position = src.background_position,
         "background-size" => style.background_size = src.background_size,
         "background-attachment" => style.background_attachment = src.background_attachment,
+        "background-origin" => style.background_origin = src.background_origin,
+        "background-clip" => style.background_clip = src.background_clip,
         "box-shadow" => style.box_shadow = src.box_shadow.clone(),
         "transform" => style.transform = src.transform,
         "cursor" => style.cursor = src.cursor,
@@ -448,6 +452,8 @@ const KNOWN: &[&str] = &[
     "background-color", "background-image", "background-repeat", "background-position",
     "background-size",
     "background-attachment",
+    "background-origin",
+    "background-clip",
     "box-shadow",
     "transform",
     "cursor",
@@ -1097,6 +1103,17 @@ const BG_ATTACHMENT: &[(&str, BgAttachment)] = &[
     ("local", BgAttachment::Local),
 ];
 
+/// The three boxes a background is measured against and painted to — the `<visual-box>` both
+/// `background-origin` and `background-clip` are written with (§CSS-BG-3 §4.2, §4.1).
+/// `background-clip`'s fourth keyword, `text`, is not among them: cutting a background to the shape
+/// of the letters it sits under wants a mask of those letters, which this painter does not have, so
+/// such a declaration is no value here and goes the way of any other.
+const BG_BOX: &[(&str, BgBox)] = &[
+    ("border-box", BgBox::BorderBox),
+    ("padding-box", BgBox::PaddingBox),
+    ("content-box", BgBox::ContentBox),
+];
+
 const CURSOR: &[(&str, Cursor)] = &[
     ("auto", Cursor::Default),
     ("default", Cursor::Default),
@@ -1157,6 +1174,10 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
             }
         }
         "background-attachment" => kw_into(t, BG_ATTACHMENT, |a| style.background_attachment = a),
+        // The two boxes a background works between: the one its copies are counted against, and the
+        // one it is painted to before it is cut. The same three words, asking two questions.
+        "background-origin" => kw_into(t, BG_BOX, |a| style.background_origin = a),
+        "background-clip" => kw_into(t, BG_BOX, |a| style.background_clip = a),
         "background" => return Some(background(style, v, ctx)),
         "box-shadow" => {
             if t == "none" {
@@ -1371,9 +1392,10 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 /// The position and the size are both kept: one puts the first copy, the other says how big a
 /// copy is and how far apart they stand. The repeat is kept as well, and once: a layer carrying
 /// two of them is thrown away whole, which is what CSS does with it — and the attachment the same
-/// way, since a layer pinned to two things at once is no layer either. Origin is read and then
-/// dropped, which keeps the rest of such a value valid instead of throwing the whole
-/// declaration away. Only the first layer survives.
+/// way, since a layer pinned to two things at once is no layer either. A box is kept too, and up to
+/// two of them: the first is the origin the copies are counted against and the clip they are cut
+/// back to both at once, and a second says what to clip to rather than what to count against. A
+/// third is a value CSS does not have, and throws the layer. Only the first layer survives.
 ///
 /// What a shorthand says is the whole of a layer, and everything it does not say is that part's
 /// initial value over again (§CSS-BG-3 §3.10): a `background: red` also says `background-image:
@@ -1402,10 +1424,11 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     // been passed, both of which matter because the same `<length-percentage>` is a place on
     // one side of that slash and a size on the other: `center / 50%` asks for the middle of
     // the box and then a picture half as wide as it, and the `50%` is no second place.
-    // `<repeat-style>` and `<attachment>` are the third and fourth parts of a layer, and each is
-    // read once: a layer that turns up with two of either is not a layer at all.
-    let (mut placed, mut past_slash, mut sizes, mut repeated, mut attached) =
-        (false, false, 2usize, false, false);
+    // `<repeat-style>`, `<attachment>` and `<box>` are the third, fourth and fifth parts of one:
+    // The first two are read once each: a layer that turns up with two of either is not a layer at
+    // all. Boxes go in a pair — origin, then clip — so a third is the one that is not a layer.
+    let (mut placed, mut past_slash, mut sizes, mut repeated, mut attached, mut boxed) =
+        (false, false, 2usize, false, false, 0u8);
     // The size tokens, kept as they arrive because a pair means something neither half does
     // on its own — `50% auto` is a width and the picture's ratio, not two separate answers.
     let mut sized: [&str; 2] = ["", ""];
@@ -1488,23 +1511,27 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
             attached = true;
         } else if let Some(c) = ctx.color(tok) {
             layer.color = c;
+        } else if let Some(b) = values::kw(&low, BG_BOX) {
+            // `<visual-box>`, which is what the grammar of a layer puts first and CSS does not let
+            // appear more than twice: the first box is the origin the copies are counted from, and
+            // the clip they are cut back to both at once; a second, coming after the origin the
+            // shorthand has already filled, is read as the clip alone. A third box is a value CSS
+            // does not have, and a value it does not have drops the layer whole.
+            match boxed {
+                0 => {
+                    layer.origin = b;
+                    layer.clip = b;
+                }
+                1 => layer.clip = b,
+                _ => return false,
+            }
+            boxed += 1;
         } else if matches!(
             low.as_str(),
-            "top"
-                | "bottom"
-                | "left"
-                | "right"
-                | "center"
-                | "border-box"
-                | "padding-box"
-                | "content-box"
-                | "cover"
-                | "contain"
-                | "auto"
-                | "/"
+            "top" | "bottom" | "left" | "right" | "center" | "cover" | "contain" | "auto" | "/"
         ) {
-            // Origin, and any position or size this loop has already spent or talked itself out
-            // of: read off the value, and off the declaration's back.
+            // A position or size this loop has already spent or talked itself out of: read off the
+            // value, and off the declaration's back.
         } else {
             return false;
         }
@@ -1519,7 +1546,7 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
 }
 
 /// The parts of one background layer a `background` value can name, and where each of them stands
-/// when the value does not name it. A shorthand speaks for a whole layer, so these six travel
+/// when the value does not name it. A shorthand speaks for a whole layer, so these eight travel
 /// together and land on the style together — the parts nobody wrote included, each at the initial
 /// value CSS gives it (§CSS-BG-3 §3.10).
 struct BgLayer {
@@ -1529,12 +1556,15 @@ struct BgLayer {
     position: ObjectPosition,
     size: BgSize,
     attachment: BgAttachment,
+    origin: BgBox,
+    clip: BgBox,
 }
 
 impl BgLayer {
     /// A layer before any token has been read: every longhand the shorthand owns at its initial
-    /// value, which is also the whole of what `background: none` says. `background-origin` is read
-    /// off a value and dropped, so it has nothing here to go back to.
+    /// value, which is also the whole of what `background: none` says. The two boxes are the pair a
+    /// background starts apart — counted from inside the border, painted as far as it goes — so
+    /// unlike the rest they are not one default shared between them.
     fn initial() -> BgLayer {
         BgLayer {
             color: Color::TRANSPARENT,
@@ -1543,6 +1573,8 @@ impl BgLayer {
             position: ObjectPosition::CORNER,
             size: BgSize::Auto,
             attachment: BgAttachment::Scroll,
+            origin: BgBox::ORIGIN,
+            clip: BgBox::CLIP,
         }
     }
 
@@ -1555,6 +1587,8 @@ impl BgLayer {
         style.background_position = self.position;
         style.background_size = self.size;
         style.background_attachment = self.attachment;
+        style.background_origin = self.origin;
+        style.background_clip = self.clip;
     }
 }
 
@@ -3087,7 +3121,62 @@ mod tests {
         );
     }
 
-    /// A `background` writes a layer, and a layer has six parts whether the value named them or
+    /// `background-origin` names the box a background is counted against — the area the first copy
+    /// is put inside, the area the tiling covers, and the one a percentage of
+    /// `background-position` is a share of. Three keywords answer it, and a fourth is CSS's own and
+    /// not this engine's: `text` belongs to `background-clip` alone, where it would want a mask of
+    /// the letters to cut the picture to (§CSS-BG-3 §4.2).
+    #[test]
+    fn a_background_is_counted_from_the_box_the_page_asks() {
+        let from = |text: &str| applied(&[&format!("background-origin: {text}")]).background_origin;
+        assert_eq!(from("border-box"), BgBox::BorderBox);
+        assert_eq!(from("padding-box"), BgBox::PaddingBox);
+        assert_eq!(from("content-box"), BgBox::ContentBox);
+        assert_eq!(from("CONTENT-BOX"), BgBox::ContentBox, "the keyword is caseless like the rest");
+        assert!(!verdict("background-origin: text"), "`text` is a clip's answer, not an origin's");
+        assert!(!verdict("background-origin: 3px"), "no length names a box");
+        assert!(!verdict("background-origin: padding-box border-box"), "one box to a declaration");
+        assert!(
+            !verdict("background-origin: padding-box padding-box"),
+            "and the same box twice is the two the shorthand has, not the one it does not"
+        );
+    }
+
+    /// `background-clip` says how far the background is painted before it is cut back. The three
+    /// boxes are `background-origin`'s own, but the pair starts apart: a background
+    /// is measured from inside the border and painted as far as the border goes, which is why a
+    /// colour shows under a translucent one (§CSS-BG-3 §4.1).
+    #[test]
+    fn a_background_is_cut_to_the_box_the_page_asks() {
+        let to = |text: &str| applied(&[&format!("background-clip: {text}")]).background_clip;
+        assert_eq!(to("border-box"), BgBox::BorderBox, "and that is where it starts out too");
+        assert_eq!(to("padding-box"), BgBox::PaddingBox);
+        assert_eq!(to("content-box"), BgBox::ContentBox);
+        assert_eq!(to("PADDING-BOX"), BgBox::PaddingBox, "the keyword is caseless like the rest");
+        assert!(
+            !verdict("background-clip: text"),
+            "cutting to letters wants a mask of the glyphs, which this painter has not got"
+        );
+        assert!(!verdict("background-clip: 3px"), "no length names a box");
+        assert!(!verdict("background-clip: padding-box border-box"), "one box to a declaration");
+
+        // The two boxes are a pair a background starts apart and a page writes together; neither
+        // travels to the boxes inside it.
+        let s = applied(&["background-origin: content-box", "background-clip: content-box"]);
+        assert_eq!(s.background_origin, BgBox::ContentBox);
+        assert_eq!(s.background_clip, BgBox::ContentBox);
+        for name in ["background-origin", "background-clip"] {
+            assert!(!is_inherited(name), "a background is the box's own, and `{name}` says so");
+        }
+        let parent = applied(&["background-clip: content-box"]);
+        assert_eq!(
+            ComputedStyle::generated_from(&parent).background_clip,
+            BgBox::CLIP,
+            "a child papered over its parent's wallpaper and keeps its own"
+        );
+    }
+
+    /// A `background` writes a layer, and a layer has eight parts whether the value named them or
     /// not: each part a value leaves out is that part's initial value over again (§CSS-BG-3 §3.10).
     /// Two things fall out of writing a layer whole rather than patching one. A longhand behind the
     /// shorthand still has its own turn, because a reset is not an override. And a value that turns
@@ -3098,7 +3187,7 @@ mod tests {
         let url = |src: &str| Some(BgImage::Url { src: src.into(), base: None });
         let space = BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Space };
 
-        // The one part the value named, and the five it did not: all six land, and the five that
+        // The one part the value named, and the seven it did not: all eight land, and those seven
         // did not land where CSS starts a layer.
         let s = applied(&[
             "background-color: rgb(1, 2, 3)",
@@ -3107,6 +3196,8 @@ mod tests {
             "background-position: right bottom",
             "background-size: cover",
             "background-attachment: fixed",
+            "background-origin: content-box",
+            "background-clip: padding-box",
             "background: rgb(9, 9, 9)",
         ]);
         assert_eq!(
@@ -3138,6 +3229,37 @@ mod tests {
             BgAttachment::Scroll,
             "back to its own box"
         );
+        assert_eq!(
+            s.background_origin,
+            BgBox::ORIGIN,
+            "back to counting copies from inside the border"
+        );
+        assert_eq!(s.background_clip, BgBox::CLIP, "back to painting as far as the border goes");
+
+        // A box the shorthand names is the pair both ways round: one box answers the two together,
+        // and a second comes after the origin already filled and says what to cut back to.
+        let s = applied(&["background: url(a.png) content-box"]);
+        assert_eq!(s.background_origin, BgBox::ContentBox, "counted from where the content stands");
+        assert_eq!(s.background_clip, BgBox::ContentBox, "and cut back to the same");
+        let s = applied(&["background: url(a.png) content-box border-box"]);
+        assert_eq!(s.background_origin, BgBox::ContentBox, "the first box is the one to count");
+        assert_eq!(
+            s.background_clip,
+            BgBox::BorderBox,
+            "the second is the one to paint to, and it may well be the whole box"
+        );
+        // The two boxes the grammar has, and no more.
+        let s = applied(&["background: url(a.png) padding-box", "background-clip: content-box"]);
+        assert_eq!(
+            s.background_origin,
+            BgBox::PaddingBox,
+            "a shorthand writes a layer and a longhand behind it has its own turn"
+        );
+        assert_eq!(s.background_clip, BgBox::ContentBox);
+        assert!(
+            !verdict("background: content-box padding-box border-box"),
+            "three boxes are more than the two CSS has room for in a layer"
+        );
 
         // Two shorthands in a row, and the second starts a layer rather than patching the first.
         let s = applied(&["background: url(a.png) round", "background: url(b.png)"]);
@@ -3164,16 +3286,26 @@ mod tests {
             "and the picture named before the bad token is no more painted than the rest"
         );
 
-        // The CSS-wide keywords of the shorthand carry all six parts with them, the size among
+        // The CSS-wide keywords of the shorthand carry all eight parts with them, the size among
         // them — it was the one part they left behind.
-        let parent = applied(&["background: url(a.png) right bottom / cover repeat-x"]);
+        let parent = applied(&["background: url(a.png) right bottom / cover repeat-x content-box"]);
         let s = applied_from(&parent, &["background-size: cover", "background: initial"]);
         assert_eq!(s.background_size, BgSize::Auto, "`initial` resets the size with the rest");
+        assert_eq!(
+            s.background_origin,
+            BgBox::ORIGIN,
+            "and the box the copies are counted against with it"
+        );
         let s = applied_from(&parent, &["background: inherit"]);
         assert_eq!(
             s.background_size,
             BgSize::Fit(ObjectFit::Cover),
             "and `inherit` brings it down from the parent"
+        );
+        assert_eq!(
+            s.background_origin,
+            BgBox::ContentBox,
+            "the box the parent's layer was written with among it"
         );
     }
 

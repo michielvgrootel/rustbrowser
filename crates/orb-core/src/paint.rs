@@ -122,11 +122,12 @@ pub enum PaintItem {
     /// them shared out, or as many as fit scaled to fill. Rounding is not this item's business —
     /// a rounded box clips it.
     ///
-    /// `pad` is the positioning area the copies are counted against — the padding box, or the
-    /// viewport wherever `background-attachment` pins the picture to that instead — and `area` the
-    /// wider rect a background may be painted over, the border box. One rect for a box with no
-    /// border; asked apart only by the two axes that fill an area instead of running past it, whose
-    /// room is the positioning area and none of the border's business.
+    /// `pad` is the positioning area the copies are counted against — the box `background-origin`
+    /// names, or the viewport wherever `background-attachment` pins the picture to that instead —
+    /// and `area` the rect a background is painted over and cut back to, the box
+    /// `background-clip` names. One rect for a box with neither border nor padding, and a page
+    /// that wrote neither; asked apart only by the two axes that fill an area instead of running
+    /// past it, whose room is the positioning area and none of the clip's business.
     Tile {
         area: Rect,
         pad: Rect,

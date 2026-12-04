@@ -60,10 +60,19 @@
 //! * **Where a background picture goes, how big a copy of it is, and what each axis does with
 //!   those copies** are the page's business, and all three are answered: the walk settles
 //!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
-//!   `background-size` against the same padding box, and `background-repeat` per axis — the
-//!   copies run on past the area, stop at one, have the room between them shared out, or are
-//!   scaled to fill it. What is not answered is **which picture** to draw: none is picked for the
-//!   device's own pixels, whatever `image-set(…)` may one day offer.
+//!   `background-size` against the area the copies are counted in, and `background-repeat` per
+//!   axis — the copies run on past the area, stop at one, have the room between them shared out,
+//!   or are scaled to fill it. What is not answered is **which picture** to draw: none is picked
+//!   for the device's own pixels, whatever `image-set(…)` may one day offer.
+//! * **Which box a background is worked against** is the page's business as well, and both of the
+//!   boxes are read: `background-origin` moves the area a picture's copies are counted from — where
+//!   its first copy goes, what a percentage of its position is a share of, and how far its tiling
+//!   runs — and `background-clip` moves the area it is painted over and cut back to. Each is the
+//!   border, padding or content box, the three of them nested, and a background starts the pair
+//!   apart: counted from inside the border, painted as far as it goes. What is not answered is
+//!   `background-clip: text`, CSS's fourth box — cutting a background to the shape of the letters
+//!   above it wants a mask of those glyphs, which no item in this list can hold — so that one
+//!   declaration is refused where the sheet is read rather than painted as something else.
 //! * **Table borders.** The layout tree has no table to hang them on yet: `display: table` lays
 //!   itself out as a block. What a background is anchored to is read, on the other hand:
 //!   `background-attachment` reaches [`ComputedStyle`], a `fixed` picture is counted against the
@@ -86,8 +95,8 @@ use orb_core::paint::{
     Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
 };
 use orb_core::style::{
-    BgAttachment, BgImage, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit, ObjectPosition,
-    Visibility,
+    BgAttachment, BgBox, BgImage, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit,
+    ObjectPosition, Visibility,
 };
 use orb_layout::Glyphs;
 use std::sync::Arc;
@@ -502,6 +511,10 @@ fn paint_self(
     window: Rect,
 ) {
     let radii = style.radii;
+    // Which of the box's three areas the background is painted over and cut back to is the page's
+    // doing (`background-clip`); the border, the shadows and the ring round it are asked of the box
+    // itself, whatever the background was cut to.
+    let (paper, paper_radii) = bg_box(b, style, style.background_clip);
     // An outset shadow sits under the background it is cast from; an inset one is
     // clipped to the padding box, so it lands over the background and under the
     // border that covers the same edge (§CSS-BG-3 §4.12).
@@ -509,7 +522,7 @@ fn paint_self(
         dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
     }
     if !bg_is_canvas && style.background_color.a != 0 {
-        dl.push(PaintItem::Fill { rect: b.rect, color: style.background_color, radii });
+        dl.push(PaintItem::Fill { rect: paper, color: style.background_color, radii: paper_radii });
     }
     // Both kinds of background picture take the same rung of the ladder — they *are* the
     // background, so they cover the colour and are covered by the border — and both belong to the
@@ -527,8 +540,8 @@ fn paint_self(
                 // the frame's own corner. Nesting the two is what keeps a scrolled frame showing
                 // the box where layout put it and the window's colours where the frame reaches.
                 dl.push(PaintItem::PushClip(Clip {
-                    rect: b.rect,
-                    radii,
+                    rect: paper,
+                    radii: paper_radii,
                 }));
                 dl.push(PaintItem::PushFixed);
                 dl.push(PaintItem::Gradient {
@@ -541,8 +554,8 @@ fn paint_self(
                 dl.push(PaintItem::PopClip);
             } else {
                 dl.push(PaintItem::Gradient {
-                    rect: b.rect,
-                    radii,
+                    rect: paper,
+                    radii: paper_radii,
                     angle: *angle,
                     stops: stops.clone(),
                 });
@@ -624,12 +637,12 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 /// The picture behind a box, laid out over it the way CSS tiling lays one out (§CSS-BG-3
 /// §3.10, §4.11): copies of the picture at the size `background-size` asks for — its own pixels
 /// until a page says otherwise — side by side and stacked, the first one put where
-/// `background-position` puts it inside the padding box (§`background-origin`: the padding box,
-/// not the border box the colour filled) and the rest of them hung off that at the size's own
-/// stride, which is why a position moves the whole pattern rather than just its leading copy,
-/// and why a size moves it the same way. The copies are carried across the whole border box,
-/// into the border's own band if the picture reaches that far, because the initial
-/// `background-clip` is `border-box` and the colour above which it paints fills the same rect.
+/// `background-position` puts it inside the area it is counted from — the padding box to start
+/// with, not the border box the colour fills — and the rest of them hung off that at the size's
+/// own stride, which is why a position moves the whole pattern rather than just its leading copy,
+/// and why a size moves it the same way. The copies go across the area the clip names, into the
+/// border's own band if the picture reaches that far, because the initial `background-clip` is
+/// `border-box` and the colour above which it paints fills the same rect.
 ///
 /// What each axis then does with those copies is `background-repeat`'s, and it travels to the
 /// raster as the style wrote it: [`PaintItem::Tile`] is handed the painting area, the positioning
@@ -640,10 +653,11 @@ fn background_picture(style: &ComputedStyle, backgrounds: &Backgrounds) -> Optio
 /// tiling cannot cut itself to a curve, and a wallpaper that ran past its box's corner is a
 /// wallpaper on its neighbour.
 ///
-/// How big a copy is, and how far apart the copies stand, is [`bg_size`]: `background-size`
-/// says one picture's own pixels is not the size the page wanted, and the position is then
-/// settled against *that* size, since the room a percentage is a share of is what the picture
-/// leaves over rather than what the file happens to be.
+/// Which area the copies are counted against and which they are painted over are the page's, and
+/// not the same one to start with: `background-origin` moves the first off the padding box and
+/// `background-clip` moves the second off the border box, each of them to the border, padding or
+/// content box. The pattern is clipped to the area it is painted over, and counted from the area it
+/// is measured in, so the two can be asked apart (§CSS-BG-3 §4.1, §4.2).
 ///
 /// `background-attachment: fixed` changes which area the copies are counted against without
 /// changing which one they are painted over: the window takes the padding box's place, so a `cover`
@@ -659,31 +673,31 @@ fn paint_tiling(
     bits: &Arc<ImageBits>,
     window: Rect,
 ) {
-    let area = b.rect;
+    // The painting area is what `background-clip` names and the positioning area what
+    // `background-origin` does; a background starts the pair on the border box and the padding box
+    // respectively, which is why the two are asked separately rather than one serving both.
+    let (area, area_radii) = bg_box(b, style, style.background_clip);
+    let (mut pad, _) = bg_box(b, style, style.background_origin);
     if area.w <= 0.0 || area.h <= 0.0 {
         return;
     }
-    // The positioning area is the padding box, which is the one rect layout left behind that
-    // says where the border ends — its `border` field is the rect inside it. The distances a
-    // percentage is a share of are the room that area leaves over once the picture is laid
-    // down in it, which is what [`PositionAxis::place`] already settles for `object-position`.
-    // `fixed` asks the same questions of the window instead, and gets the same answers back —
-    // about a different room (§CSS-BG-3 §3.11).
-    let pad = match style.background_attachment {
-        BgAttachment::Fixed => window,
-        _ => b.border,
-    };
+    // The distances a percentage is a share of are the room the area leaves over once the
+    // picture is laid down in it, which is what [`PositionAxis::place`] already settles for
+    // `object-position`. `fixed` asks the same questions of the window instead and gets the same
+    // answers back — about a different room, and no box's room at all, which is why it leaves
+    // `background-origin` out of the counting while keeping the box's own area to be painted
+    // over and cut to (§CSS-BG-3 §3.11).
+    if matches!(style.background_attachment, BgAttachment::Fixed) {
+        pad = window;
+    }
     let tile = tiling(style, area, pad, bits);
     // Two scopes, and deliberately nested rather than merged: the corner cuts the page's own way,
     // since the box stands where layout put it, and only the picture inside that cut is drawn from
     // the frame's corner.
     let fixed = matches!(style.background_attachment, BgAttachment::Fixed);
-    let rounded = style.radii.any();
+    let rounded = area_radii.any();
     if rounded {
-        dl.push(PaintItem::PushClip(Clip {
-            rect: area,
-            radii: style.radii,
-        }));
+        dl.push(PaintItem::PushClip(Clip { rect: area, radii: area_radii }));
     }
     if fixed {
         dl.push(PaintItem::PushFixed);
@@ -698,9 +712,9 @@ fn paint_tiling(
 }
 
 /// The one item a background picture becomes, over the painting area `area` and counted against
-/// the positioning area `pad`. Both are the box's own for a wallpaper inside a box — the border
-/// box to carry the copies, the padding box to count them in — and both are the canvas for a
-/// propagated one, which is the only reason the pair is passed rather than derived here.
+/// the positioning area `pad` — the two the page names, `background-clip` the first and
+/// `background-origin` the second, and both the canvas for a propagated background, which is the
+/// only reason the pair is passed rather than derived here.
 ///
 /// The copies hang off the first one, so the size is settled before the origin and the position
 /// is placed against it: [`bg_size`] answers how big a copy is, and what a percentage of
@@ -873,6 +887,26 @@ fn picture_clip(b: &LayoutBox, style: &ComputedStyle, drawn: Rect) -> Option<Cli
     Some(Clip { rect: into, radii })
 }
 
+/// The area of the box one of the two background boxes names, and the corner that area is cut
+/// with (§CSS-BG-3 §4.1, §4.2).
+///
+/// The three are nested, each one eaten by whatever edge stands outside it: the border box is the
+/// rect layout drew, the padding box the rect inside the border — the `border` field layout leaves
+/// behind — and the content box that again inside the padding. A radius is written on the outer
+/// box and shrinks by those same edges on its way in, which is what [`clip_radii`] and
+/// [`picture_radii`] settle for the two areas the box keeps inside itself.
+///
+/// Both properties are asked of the box even of a `fixed` background, whose picture is counted
+/// against the window: what `fixed` gives up is the room the copies are measured in, not the
+/// part of the box it is allowed to paint over.
+fn bg_box(b: &LayoutBox, style: &ComputedStyle, which: BgBox) -> (Rect, Corners) {
+    match which {
+        BgBox::BorderBox => (b.rect, style.radii),
+        BgBox::PaddingBox => (b.border, clip_radii(b)),
+        BgBox::ContentBox => (b.content(), picture_radii(b, style)),
+    }
+}
+
 /// The corner a replaced box's picture is cut to: the box's own radii seen from the
 /// content edge, which is as far in as the picture is allowed to go. Everything between
 /// the two — the border and the padding, whose widths only layout has settled — eats into
@@ -1020,7 +1054,7 @@ mod tests {
     }
 
     /// The positioning area of that tiling — the rect the copies are counted against, which is the
-    /// padding box and not the wider border box the picture is painted over.
+    /// padding box to start with and not the wider border box the picture is painted over.
     fn positioned_over(dl: &DisplayList) -> Rect {
         dl.items
             .iter()
@@ -1141,6 +1175,51 @@ mod tests {
             Sz { w: 8.0, h: 8.0 },
             "the picture's own pixels, which no box resized"
         );
+    }
+
+    /// The two boxes a background asks about are boxes *of a box*, and the canvas is not one: a
+    /// propagated background covers the canvas however the element that named it was bordered or
+    /// padded, so `background-origin` and `background-clip` have no edge to work from there and
+    /// both areas stay the canvas itself (§CSS-BG-3 §3.11, §4.1, §4.2).
+    #[test]
+    fn a_propagated_background_leaves_the_two_boxes_on_the_canvas() {
+        let counted = |extra: &str| {
+            listed(
+                "<div id=a></div>",
+                &format!(
+                    "body{{background:url(bg.png) no-repeat right bottom;{extra}}}\
+                     #a{{width:10px;height:10px;background:#000003}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            )
+        };
+
+        // The canvas as the copies are counted in it: the whole layer, and the far corner of it.
+        let dl = counted("");
+        let canvas = dl.layer;
+        let corner = tiled(&dl).1;
+        assert_eq!(tiled(&dl).0, canvas, "the copies go over all of the canvas");
+        assert_eq!(positioned_over(&dl), canvas, "and are counted in all of it");
+        assert_eq!(
+            corner,
+            Pt { x: canvas.w - 8.0, y: canvas.h - 8.0 },
+            "`right bottom` being the canvas's own far corner, a copy's width in"
+        );
+
+        // Neither box the page can name has an edge here to move from, so the three answers are
+        // the same three — and the shorthand's pair, which does split the two on a box, splits
+        // nothing on a canvas.
+        for extra in [
+            "background-origin:content-box",
+            "background-clip:content-box",
+            "background-origin:content-box;background-clip:content-box",
+            "background:url(bg.png) no-repeat right bottom content-box border-box",
+        ] {
+            let dl = counted(extra);
+            assert_eq!(tiled(&dl).0, canvas, "the painted area stays the canvas: {extra}");
+            assert_eq!(positioned_over(&dl), canvas, "and so does the room: {extra}");
+            assert_eq!(tiled(&dl).1, corner, "and so where the copy stands: {extra}");
+        }
     }
 
     /// §3.11's other half: `fixed` on a propagated wallpaper is the page asking for the window
@@ -2048,6 +2127,151 @@ mod tests {
             }
             other => panic!("expected the clip first, got {other:?}"),
         }
+    }
+
+    /// `background-clip` moves the area the whole of a background is painted over and cut back to.
+    /// The three boxes are nested, so each answer is a smaller rect and a corner eaten by the edges
+    /// standing outside it — the fill, the gradient and the wallpaper all three take the same one,
+    /// and the border, the shadows and the ring are asked of the box whatever the background was
+    /// cut to (§CSS-BG-3 §4.1).
+    #[test]
+    fn a_background_is_cut_to_the_box_the_page_names() {
+        // A box of 48 × 28: a 2px border, 4px of padding, and a 6px corner written on the outside.
+        // The padding box therefore begins at 2,2 and the content box at 6,6, and the same corner
+        // is 6, 4 and 0 as it is seen from each of the three areas.
+        let papered = |extra: &str| {
+            listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     border-radius:6px;background:rgb(1,0,0) url(bg.png) no-repeat;{extra}}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            )
+        };
+        let painted = |dl: &DisplayList| match &dl.items[0] {
+            PaintItem::Fill { rect, radii, .. } => (*rect, radii.tl),
+            other => panic!("expected the colour first, got {other:?}"),
+        };
+        let cut = |dl: &DisplayList| {
+            dl.items
+                .iter()
+                .find_map(|it| match it {
+                    PaintItem::PushClip(clip) => Some((clip.rect, clip.radii.tl)),
+                    _ => None,
+                })
+                .expect("a rounded box clips its wallpaper to the corner")
+        };
+
+        // As it starts out: measured from inside the border, painted as far as it goes.
+        let dl = papered("");
+        assert_eq!(sketch(&dl), "f[p]b", "colour, wallpaper in its corner's clip, border");
+        assert_eq!(painted(&dl), (Rect::new(0.0, 0.0, 48.0, 28.0), 6.0), "all of the box");
+        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the picture paints it too");
+        assert_eq!(cut(&dl), (Rect::new(0.0, 0.0, 48.0, 28.0), 6.0), "and the box's own corner");
+
+        let dl = papered("background-clip:padding-box");
+        assert_eq!(
+            painted(&dl),
+            (Rect::new(2.0, 2.0, 44.0, 24.0), 4.0),
+            "inside the border, whose 2px ate 2 of the 6px corner on the way in"
+        );
+        assert_eq!(tiled(&dl).0, Rect::new(2.0, 2.0, 44.0, 24.0), "the picture is cut to it too");
+        assert_eq!(cut(&dl), (Rect::new(2.0, 2.0, 44.0, 24.0), 4.0), "mask and area agree");
+
+        let dl = papered("background-clip:content-box");
+        assert_eq!(
+            painted(&dl),
+            (Rect::new(6.0, 6.0, 36.0, 16.0), 0.0),
+            "where the content stands, and the corner is gone: 6px of border and padding ate it"
+        );
+        assert_eq!(tiled(&dl).0, Rect::new(6.0, 6.0, 36.0, 16.0));
+        assert_eq!(
+            sketch(&dl),
+            "fpb",
+            "no clip: the corner the box is rounded with is eaten by the way in, and the border \
+             still paints over the background the clip stopped short of"
+        );
+
+        // A gradient is a background like any other and asks the same question of the same box.
+        let shaded = display_list(&tree(
+            "<div id=a></div>",
+            "#a{width:36px;height:16px;padding:4px;background:rgb(1,0,0) \
+             linear-gradient(90deg,#010000,#000003);background-clip:content-box}",
+            400.0,
+        ));
+        match &shaded.items[1] {
+            PaintItem::Gradient { rect, radii, .. } => {
+                assert_eq!(rect, &Rect::new(4.0, 4.0, 36.0, 16.0), "the content box, padding in");
+                assert_eq!(radii.tl, 0.0, "which has no corner to speak of on a square box");
+            }
+            other => panic!("expected the gradient over the colour, got {other:?}"),
+        }
+    }
+
+    /// `background-origin` moves the area a picture's copies are counted from — where the first
+    /// one stands, what a percentage of its position is a share of, and how big a `cover` has to
+    /// get over — while the area it is painted over stays where `background-clip` puts it. A
+    /// background starts the two apart, and a page can write both at once: the first box of a
+    /// `background` value is the one to count from, the second the one to cut back to
+    /// (§CSS-BG-3 §4.2, §4.1).
+    #[test]
+    fn a_wallpaper_is_counted_from_the_box_the_page_names() {
+        let papered = |extra: &str| {
+            listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                     background:rgb(1,0,0) url(bg.png) no-repeat;{extra}}}"
+                ),
+                &wallpapers("bg.png", 8, 8),
+            )
+        };
+
+        // The three areas the copies can be counted in, and the copy's own corner in each of them.
+        let dl = papered("");
+        assert_eq!(positioned_over(&dl), Rect::new(2.0, 2.0, 44.0, 24.0), "inside the border");
+        assert_eq!(tiled(&dl).1, Pt { x: 2.0, y: 2.0 });
+        let dl = papered("background-origin:border-box");
+        assert_eq!(positioned_over(&dl), Rect::new(0.0, 0.0, 48.0, 28.0), "all of the box");
+        assert_eq!(tiled(&dl).1, Pt { x: 0.0, y: 0.0 }, "so the copy starts under the border");
+        let dl = papered("background-origin:content-box");
+        assert_eq!(positioned_over(&dl), Rect::new(6.0, 6.0, 36.0, 16.0), "the content box");
+        assert_eq!(tiled(&dl).1, Pt { x: 6.0, y: 6.0 });
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "and it still paints over the border box, which the origin says nothing about"
+        );
+
+        // Where the room is measured decides where a share of it lands: an 8 × 8 copy leaves a
+        // different amount over in each of the three areas for `right bottom` to spend.
+        let dl = papered("background-origin:border-box;background-position:right bottom");
+        assert_eq!(tiled(&dl).1, Pt { x: 40.0, y: 20.0 }, "the far corner of all of the box");
+        let dl = papered("background-origin:content-box;background-position:right bottom");
+        assert_eq!(tiled(&dl).1, Pt { x: 34.0, y: 14.0 }, "the far corner of the content, 6px in");
+        let dl = papered("background-origin:content-box;background-size:cover");
+        assert_eq!(tiled(&dl).2, Sz::new(36.0, 36.0), "a cover fills the room it stands in");
+
+        // Both boxes in one value, which is what a `background` written with two of them means.
+        // A layer that names neither starts the pair back apart.
+        let dl = papered("background:url(bg.png) no-repeat content-box border-box");
+        assert_eq!(positioned_over(&dl), Rect::new(6.0, 6.0, 36.0, 16.0), "the first box counts");
+        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the second paints");
+        let dl = papered("background:url(bg.png) no-repeat");
+        assert_eq!(positioned_over(&dl), Rect::new(2.0, 2.0, 44.0, 24.0), "counted from inside");
+        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "painted to the far side");
+
+        // A wallpaper pinned to the window gives up the room it is counted in: the window is the
+        // room. The box it may paint over it keeps.
+        let dl = papered("background-origin:content-box;background-attachment:fixed");
+        assert_eq!(sketch(&dl), "f{p}b", "the colour, then the picture in the frame's own ground");
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(0.0, 0.0, 400.0, 800.0),
+            "the window, whatever box the page counted from"
+        );
+        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the box is still the mask");
     }
 
     /// An address the page has not got hold of — on the wire, refused, never asked for — is

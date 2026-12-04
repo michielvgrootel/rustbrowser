@@ -553,6 +553,40 @@ impl ObjectPosition {
     };
 }
 
+/// How far a background reaches, and what it is measured against: the three boxes of a box, each
+/// one inside the last (§CSS-BG-3 §4.2, §4.1).
+///
+/// The same three words answer two questions, which is why one enum serves the two properties.
+/// As `background-origin` the box is the area a picture is positioned within and tiled across; as
+/// `background-clip` it is the area the background is painted within and cut back to. A background
+/// starts out answering the two apart — measured from inside the border, painted as far as the
+/// border goes — which is why they have separate initial values rather than one default.
+///
+/// `background-clip` has a fourth keyword, `text`, cutting the background to the shape of the
+/// letters over it. That wants a mask of the glyphs, which this painter has not got, so it is left
+/// out here rather than accepted and then quietly painted some other way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BgBox {
+    /// The whole box, border included: the area a background is painted to.
+    #[default]
+    BorderBox,
+    /// Inside the border — the area a background is measured from, and the one a scroll container
+    /// clips its own overflow to (§CSS-OVERFLOW-3 §1.2).
+    PaddingBox,
+    /// Inside the border and the padding both, where the box's content stands.
+    ContentBox,
+}
+
+impl BgBox {
+    /// The box a background is counted against when nothing has said otherwise: the padding box, so
+    /// a picture starts its tiling inside the border rather than under it (§CSS-BG-3 §4.2).
+    pub const ORIGIN: BgBox = BgBox::PaddingBox;
+    /// The box a background is painted to when nothing has said otherwise — all of it, border and
+    /// all, which is why a box's background colour shows under a translucent
+    /// border (§CSS-BG-3 §4.1).
+    pub const CLIP: BgBox = BgBox::BorderBox;
+}
+
 /// `background-size`: how big one copy of a background picture is drawn, and therefore how
 /// wide the tiling's stride is (§CSS-BG-3 §3.9). The initial value is the picture's own
 /// pixels, which is every copy this engine has ever drawn.
@@ -858,6 +892,14 @@ pub struct ComputedStyle {
     /// Which areas those two ask about — the box's own, or the viewport's — and so which of them a
     /// picture stands still for while the page moves (§CSS-BG-3 §3.11).
     pub background_attachment: BgAttachment,
+    /// Which box the two above are asked against: the area the copies are counted from, and so the
+    /// one a percentage of `background_position` is a share of (§CSS-BG-3 §4.2).
+    pub background_origin: BgBox,
+    /// How far the background is painted before it is cut back — the same three boxes, asked for
+    /// the paint rather than for the measuring (§CSS-BG-3 §4.1). `text` is the fourth keyword CSS
+    /// has here, and the one this painter cannot do: cutting a background to the shape of the
+    /// letters over it wants a mask of those letters.
+    pub background_clip: BgBox,
     pub box_shadow: Vec<BoxShadow>,
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
@@ -970,6 +1012,10 @@ impl Default for ComputedStyle {
             // The picture and its box move together, which is the arrangement nobody has to write
             // down and the one a box that cannot scroll has to make do with.
             background_attachment: BgAttachment::Scroll,
+            // Measured from inside the border, painted as far as the border goes — the one pair of
+            // answers a background starts out with apart.
+            background_origin: BgBox::ORIGIN,
+            background_clip: BgBox::CLIP,
             box_shadow: Vec::new(),
             transform: None,
             cursor: Cursor::Default,

@@ -1368,6 +1368,131 @@ fn a_fixed_wallpaper_stays_put_while_the_page_moves_under_it() {
     );
 }
 
+/// `background-clip` says how far a background is painted before it is cut back, and
+/// `background-origin` says which of a box's three areas a picture's copies are counted in — the
+/// same nested boxes, asked two questions, and a background starts the pair apart. The clip is
+/// measured here by where a solid colour stops: the box's 2px border is a transparent one, so it
+/// keeps its room in the layout and lets the colour behind it through, which leaves the three areas
+/// three different rectangles of ink. The origin is measured by the one copy the page put in a far
+/// corner, which moves to the far corner of whichever area was counted from while the colour behind
+/// it goes on filling the box the clip named. Pointed at different areas the two disagree in the
+/// plainest way of all: a copy the origin sets outside the painted area is not painted at all
+/// (§CSS-BG-3 §4.1, §4.2).
+#[test]
+fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
+    // 16 × 12 all told: 2px of border, 2px of padding, and the box's own 8 × 4 inside them. The
+    // three areas are therefore 0,0 16×12, 2,2 12×8 and 4,4 8×4, each one inside the last.
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    let sheet = |name: &str, paper: &str, extra: &str| {
+        format!(
+            "<title>{name} fixture</title>\
+             <style>html,body{{margin:0;padding:0;background:rgb(255,255,255)}}\
+             #w{{width:8px;height:4px;padding:2px;border:2px solid rgb(0,0,0,0);\
+             background:{paper};{extra}}}</style>\
+             <div id=w></div>"
+        )
+    };
+    let coloured = |name: &str, extra: &str| sheet(name, "rgb(255,0,255)", extra);
+    let papered = |name: &str, extra: &str| {
+        sheet(name, "rgb(255,0,255) url(cells.png) no-repeat right bottom", extra)
+    };
+    let (cut_out, cut_in, cut_content) = (
+        coloured("Cut out", "background-clip:border-box"),
+        coloured("Cut in", "background-clip:padding-box"),
+        coloured("Cut content", "background-clip:content-box"),
+    );
+    let dir = workspace(&[
+        ("cut-out.html", &cut_out),
+        ("cut-in.html", &cut_in),
+        ("cut-content.html", &cut_content),
+    ]);
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+    let at = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0;
+    let (white, magenta) = ([255, 255, 255, 255], [255, 0, 255, 255]);
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+
+    // Where the colour stops is where the clip told it to: all 192 pixels of the box, then 96 with
+    // the border's 2px off every side, then the 32 the content holds.
+    let cut = shot("cut-out.html", "cut-out.png");
+    assert_eq!(at(&cut, 0, 0), magenta, "as far as the border goes, transparent though it is");
+    assert_eq!(at(&cut, 15, 11), magenta, "to the box's own far corner");
+    assert_eq!(at(&cut, 16, 11), white, "and one pixel past it the page is the page's own");
+    assert_eq!(inked(&cut), 16 * 12, "all of the border box: {:?}", at(&cut, 0, 0));
+
+    let cut = shot("cut-in.html", "cut-in.png");
+    assert_eq!(at(&cut, 1, 1), white, "the border's 2px are left to the page now");
+    assert_eq!(at(&cut, 2, 2), magenta, "and the colour begins inside them");
+    assert_eq!(at(&cut, 13, 9), magenta, "the padding box's far corner");
+    assert_eq!(at(&cut, 14, 9), white);
+    assert_eq!(inked(&cut), 12 * 8);
+
+    let cut = shot("cut-content.html", "cut-content.png");
+    assert_eq!(at(&cut, 3, 3), white, "border and padding both stop it now");
+    assert_eq!(at(&cut, 4, 4), magenta, "where the content stands");
+    assert_eq!(at(&cut, 11, 7), magenta);
+    assert_eq!(at(&cut, 12, 7), white);
+    assert_eq!(inked(&cut), 8 * 4, "and 160 of them gone: {:?}", at(&cut, 0, 0));
+
+    // One copy in a far corner, written into the same directory so the picture it asks for is the
+    // one already lying beside the pages. The corner it lands on is the far corner of the area the
+    // page counted from — inside the border to start with — over a colour that covers all 192
+    // pixels either way, because how far the colour goes is no business of the origin's.
+    for (name, extra) in [
+        ("counted-out", "background-origin:border-box"),
+        ("counted-in", "background-origin:padding-box"),
+        ("counted-content", "background-origin:content-box"),
+        ("apart", "background-origin:border-box;background-clip:content-box"),
+    ] {
+        std::fs::write(dir.join(format!("{name}.html")), papered(name, extra))
+            .expect("a page written");
+    }
+
+    let copy = shot("counted-in.html", "counted-in.png");
+    assert_eq!(at(&copy, 12, 8), red, "the padding box's corner, where a copy starts out");
+    assert_eq!(at(&copy, 13, 8), green);
+    assert_eq!(at(&copy, 12, 9), blue);
+    assert_eq!(at(&copy, 13, 9), yellow);
+    assert_eq!(at(&copy, 14, 10), magenta, "the border's own corner painted and bare of a copy");
+    assert_eq!(inked(&copy), 16 * 12, "the colour goes as far as the clip, not as far as the copy");
+
+    let copy = shot("counted-out.html", "counted-out.png");
+    assert_eq!(at(&copy, 14, 10), red, "counted from all of the box, so under the border");
+    assert_eq!(at(&copy, 15, 11), yellow);
+    assert_eq!(at(&copy, 12, 8), magenta, "and the padding box's corner is colour only");
+
+    let copy = shot("counted-content.html", "counted-content.png");
+    assert_eq!(at(&copy, 10, 6), red, "counted from the content, six pixels further in");
+    assert_eq!(at(&copy, 11, 7), yellow);
+    assert_eq!(at(&copy, 13, 9), magenta, "and the paint ran past it for all that");
+    assert_eq!(inked(&copy), 16 * 12);
+
+    // The two boxes pointed apart at once: the copy the origin set down in the border's corner
+    // stands outside the area the clip paints, so none of it reaches the picture.
+    let apart = shot("apart.html", "apart.png");
+    assert_eq!(at(&apart, 14, 10), white, "no copy out where the origin put it");
+    assert_eq!(at(&apart, 15, 11), white);
+    assert_eq!(at(&apart, 4, 4), magenta, "and the colour cut to the content the page wrote");
+    assert_eq!(at(&apart, 11, 7), magenta);
+    assert_eq!(inked(&apart), 8 * 4, "a copy painted, and cut to nothing");
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

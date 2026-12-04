@@ -13,8 +13,9 @@
 //!
 //! With no arguments it uses a small built-in page that puts each painting rule on
 //! show — a negative `z-index` under a parent that forms no stacking context, a
-//! float, a scroll port, an opacity group, and a background under each of the three
-//! `background-attachment` values — so it doubles as a smoke test. The page holds one
+//! float, a scroll port, an opacity group, a background under each of the three
+//! `background-attachment` values, and one whose background is cut to and counted
+//! from its content box — so it doubles as a smoke test. The page holds one
 //! 4 × 4 checkerboard under `//w.png`: a wallpaper that was never fetched paints
 //! nothing, and then the four rules above would print nothing to tell them apart.
 
@@ -37,6 +38,7 @@ const DEMO_HTML: &str = "\
   <div id=side>float</div>
   <p>Text that has to wrap beside the float and carry on underneath it.</p>
   <div id=cut><div id=wall2></div><div id=far></div></div>
+  <div id=box></div>
   <div id=wall></div>
   <div id=tall></div>
 </div>
@@ -49,6 +51,9 @@ body  { background: #ffffff url(//w.png) fixed 0 0/40px 40px }
 #side { float: left; width: 80px; height: 60px; margin-right: 8px; background: #00aa00; opacity: .6 }
 #cut  { overflow: hidden; width: 60px; height: 20px; background: #0000aa }
 #far  { width: 100px; height: 40px; margin-left: 40px; background: #aaaa00 }
+#box  { width: 60px; height: 20px; padding: 6px; border: 4px solid #44444488; \
+         background: #ff00ff url(//w.png) no-repeat right bottom; \
+         background-origin: content-box; background-clip: content-box }
 #wall { position: absolute; inset: 0; background: #00000000 url(//w.png) fixed 0 0/40px 40px }
 #wall2 { position: absolute; inset: 0; background: #00000000 url(//w.png) local 0 0/40px 40px }
 #tall { clear: both; width: 40px; height: 600px; background: #00000000 url(//w.png) 0 0/40px 40px }";
