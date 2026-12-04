@@ -177,7 +177,10 @@ pub struct DisplayList {
     pub items: Vec<PaintItem>,
     /// Layer size in CSS pixels (may exceed the viewport, hence scrollable).
     pub layer: Rect,
-    /// Backdrop resolved from `html`/`body` background propagation.
+    /// The colour of the canvas background — the root's, or `body`'s when the root has none —
+    /// which the frame is cleared to rather than painted with. Whatever else that background
+    /// holds, a picture or a gradient, arrives at the head of [`DisplayList::items`] instead: it
+    /// is painted over the canvas, not cleared to it.
     pub backdrop: Color,
     pub atlas: Option<Arc<Atlas>>,
     /// Counters surfaced through `EngineStats`.

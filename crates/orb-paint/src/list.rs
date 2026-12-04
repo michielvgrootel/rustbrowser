@@ -15,9 +15,10 @@
 //! background colours, gradients and pictures, borders (per-edge width, style and colour, on
 //! the box's radii), outlines (one ring, drawn outside the border box and taking no room
 //! in the page), box shadows, group opacity, and the `PushClip` / `PopClip`
-//! pair that bounds a scroll container's overflow. The canvas backdrop comes out
-//! separately on [`DisplayList::backdrop`], since it clears the frame rather than
-//! painting into it.
+//! pair that bounds a scroll container's overflow. What a page's propagated background *clears*
+//! comes out separately on [`DisplayList::backdrop`], since the frame is cleared to that colour
+//! rather than painted with it; what the same background *holds* — a picture, a gradient — leads
+//! the list itself, under every box on the page. See `canvas_source`.
 //!
 //! A replaced box's picture rides along with the box's own paint, drawn into the content
 //! box over its background and under its border, sized there by the `object-fit` the box
@@ -57,10 +58,10 @@
 //!   copies run on past the area, stop at one, have the room between them shared out, or are
 //!   scaled to fill it. What is not answered is **which picture** to draw: none is picked for the
 //!   device's own pixels, whatever `image-set(…)` may one day offer.
-//! * **`background-attachment: fixed` and table borders.** Neither the style nor the
-//!   layout tree carries them yet. And a background picture that a browser propagates to the
-//!   *canvas* — the one on a plain `body` — still paints here on the box that declared it, so
-//!   it covers that box rather than the whole frame the way its colour does.
+//! * **`background-attachment: fixed` and table borders.** Neither the style nor the layout tree
+//!   carries them yet. `fixed` is also the value that would settle a propagated wallpaper against
+//!   the window rather than against the whole page it covers, so a `cover` picture on a plain
+//!   `body` grows with the document here and not with the viewport.
 //! * **Where a ring gets drawn.** An outline paints with the box it belongs to, so a box
 //!   stacked above covers it and a clip above takes it in. Browsers draw outlines in a
 //!   pass of their own, over everything and outside every ancestor's clip. And
@@ -116,15 +117,21 @@ pub fn display_list_with_glyphs(
     // The canvas backdrop, which is not an item: the frame is cleared to it before
     // anything paints.
     let canvas = canvas_source(&tree.root);
-    dl.backdrop = canvas
-        .and_then(|b| b.style.as_ref())
-        .map_or(Color::TRANSPARENT, |s| s.background_color);
-    dl.layer = Rect::new(
+    let canvas_style = canvas.and_then(|b| b.style.as_ref());
+    dl.backdrop = canvas_style.map_or(Color::TRANSPARENT, |s| s.background_color);
+    let layer = Rect::new(
         0.0,
         0.0,
         tree.scroll_extent.w.max(tree.viewport.w),
         tree.scroll_extent.h.max(tree.viewport.h),
     );
+    dl.layer = layer;
+    // The rest of what that background holds — a picture, a gradient — is not a colour to clear
+    // the frame to, so it goes down as the list's first items: under every box, every clip and
+    // every group on the page, which is what a canvas is.
+    if let Some(style) = canvas_style {
+        paint_canvas(&mut dl, style, layer, backgrounds);
+    }
     let mut glyphs = glyphs;
     match glyphs.as_deref_mut() {
         Some(sheet) => paint_box(&mut dl, &tree.root, canvas, backgrounds, false, Some(sheet)),
@@ -143,16 +150,61 @@ pub fn display_list_with_glyphs(
 /// child's — `body` in every tree the box builder makes — when the root has no
 /// background of its own (§CSS-BG-3 §3.11). Whichever it is must not paint that
 /// background a second time, which is why the box itself is returned rather than
-/// just its colour.
+/// just its style.
 ///
-/// Only the colour propagates: [`DisplayList::backdrop`] cannot hold a gradient, so
-/// a gradient background stays on the element that declared it.
+/// A background is a box's own whether it is a colour or a picture, and a picture counts
+/// whether or not it has arrived: a `url()` still on the wire is a background the page declared,
+/// and the canvas is what answers for it. Only a fully transparent one — no colour and no
+/// picture — lets the propagation travel on to the next box, which is how `body`'s wins in the
+/// usual page. What travels is all of it: the colour the frame is cleared to, and the picture or
+/// gradient [`paint_canvas`] lays over the canvas.
 fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
-    let has_bg = |b: &LayoutBox| b.style.as_ref().is_some_and(|s| s.background_color.a != 0);
-    if has_bg(root) {
+    let owns_one = |b: &LayoutBox| {
+        b.style.as_ref().is_some_and(|s| s.background_color.a != 0 || s.background_image.is_some())
+    };
+    if owns_one(root) {
         Some(root)
     } else {
-        root.children.first().filter(|c| has_bg(c))
+        root.children.first().filter(|c| owns_one(c))
+    }
+}
+
+/// The part of a propagated background that is not a colour, laid over the canvas `area` as the
+/// list's first items (§CSS-BG-3 §3.11). A gradient covers the canvas as it covers a box; a
+/// picture is tiled across it by the same arithmetic a box's wallpaper gets.
+///
+/// The one difference is the area a copy is counted against. A box hands its wallpaper its padding
+/// box to lay out in; the canvas has no padding, no border and no corner, so the copies are
+/// counted against the canvas itself — which is why a `cover` wallpaper on a plain `body` grows to
+/// the whole page rather than to the window, and why a percentage of `background-position` is a
+/// share of the page's own room. `background-attachment: fixed`, the value that would hand the
+/// viewport that area instead, is not implemented. Counting the copies out across that area is the
+/// raster's business, and it counts every one of them whether the frame reaches that far or not,
+/// which is what a page of forty screens and a two-pixel tile pays for.
+fn paint_canvas(
+    dl: &mut DisplayList,
+    style: &ComputedStyle,
+    area: Rect,
+    backgrounds: &Backgrounds,
+) {
+    if area.w <= 0.0 || area.h <= 0.0 {
+        return;
+    }
+    match style.background_image.as_ref() {
+        Some(BgImage::LinearGradient { angle, stops }) => dl.push(PaintItem::Gradient {
+            rect: area,
+            radii: Corners::default(),
+            angle: *angle,
+            stops: stops.clone(),
+        }),
+        Some(BgImage::Url { .. }) => {
+            // A picture the page has not got hold of is not here, and the canvas is the colour it
+            // was cleared to — the same answer a box with no wallpaper gives.
+            if let Some(bits) = background_picture(style, backgrounds) {
+                dl.push(tiling(style, area, area, &bits));
+            }
+        }
+        None => {}
     }
 }
 
@@ -322,9 +374,10 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
 /// What a box paints with its own paint, back to front: outset shadows, background,
 /// inset shadows, border. Children and text are the caller's business.
 ///
-/// `bg_is_canvas` marks the box whose background became [`DisplayList::backdrop`]:
-/// it keeps its gradient, if it has one, but not the colour that now clears the
-/// frame.
+/// `bg_is_canvas` marks the box whose background became the canvas: it keeps none of it. The
+/// colour cleared the frame before this walk started and [`paint_canvas`] laid whatever picture or
+/// gradient the background held over it, so painting either here again would put the same
+/// wallpaper on the page twice, once to the canvas's size and once to the box's.
 fn paint_self(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -342,20 +395,23 @@ fn paint_self(
     if !bg_is_canvas && style.background_color.a != 0 {
         dl.push(PaintItem::Fill { rect: b.rect, color: style.background_color, radii });
     }
-    if let Some(BgImage::LinearGradient { angle, stops }) = style.background_image.as_ref() {
-        dl.push(PaintItem::Gradient {
-            rect: b.rect,
-            radii,
-            angle: *angle,
-            stops: stops.clone(),
-        });
-    }
-    // A `background-image: url(…)` takes the same rung of the ladder a gradient takes — it
-    // *is* the background, so it covers the colour and is covered by the border. A picture
-    // the page has not got hold of yet (on the wire, refused, never asked for) is not here,
-    // and the box paints the colour behind it as it always has.
-    if let Some(bits) = background_picture(style, backgrounds) {
-        paint_tiling(dl, b, style, &bits);
+    // Both kinds of background picture take the same rung of the ladder — they *are* the
+    // background, so they cover the colour and are covered by the border — and both belong to the
+    // canvas rather than to this box when the box is the one the canvas came from. A picture the
+    // page has not got hold of yet (on the wire, refused, never asked for) is not here, and the
+    // box paints the colour behind it as it always has.
+    if !bg_is_canvas {
+        if let Some(BgImage::LinearGradient { angle, stops }) = style.background_image.as_ref() {
+            dl.push(PaintItem::Gradient {
+                rect: b.rect,
+                radii,
+                angle: *angle,
+                stops: stops.clone(),
+            });
+        }
+        if let Some(bits) = background_picture(style, backgrounds) {
+            paint_tiling(dl, b, style, &bits);
+        }
     }
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
         dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
@@ -459,26 +515,39 @@ fn paint_tiling(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bits
     // percentage is a share of are the room that area leaves over once the picture is laid
     // down in it, which is what [`PositionAxis::place`] already settles for `object-position`.
     let pad = b.border;
-    let size = bg_size(style.background_size, pad, bits);
-    let pos = style.background_position;
-    let origin = Pt {
-        x: pos.x.place(pad.x, pad.w, size.w),
-        y: pos.y.place(pad.y, pad.h, size.h),
-    };
-    let tile = PaintItem::Tile {
-        area,
-        pad,
-        bits: bits.clone(),
-        origin,
-        size,
-        repeat: style.background_repeat,
-    };
+    let tile = tiling(style, area, pad, bits);
     if style.radii.any() {
         dl.push(PaintItem::PushClip(Clip { rect: area, radii: style.radii }));
         dl.push(tile);
         dl.push(PaintItem::PopClip);
     } else {
         dl.push(tile);
+    }
+}
+
+/// The one item a background picture becomes, over the painting area `area` and counted against
+/// the positioning area `pad`. Both are the box's own for a wallpaper inside a box — the border
+/// box to carry the copies, the padding box to count them in — and both are the canvas for a
+/// propagated one, which is the only reason the pair is passed rather than derived here.
+///
+/// The copies hang off the first one, so the size is settled before the origin and the position
+/// is placed against it: [`bg_size`] answers how big a copy is, and what a percentage of
+/// `background-position` is a share of is the room that copy leaves over inside `pad` rather than
+/// `pad`'s whole side — which is what [`PositionAxis::place`] already settles for an `<img>`'s
+/// `object-position`.
+fn tiling(style: &ComputedStyle, area: Rect, pad: Rect, bits: &Arc<ImageBits>) -> PaintItem {
+    let size = bg_size(style.background_size, pad, bits);
+    let pos = style.background_position;
+    PaintItem::Tile {
+        area,
+        pad,
+        bits: bits.clone(),
+        origin: Pt {
+            x: pos.x.place(pad.x, pad.w, size.w),
+            y: pos.y.place(pad.y, pad.h, size.h),
+        },
+        size,
+        repeat: style.background_repeat,
     }
 }
 
@@ -860,6 +929,65 @@ mod tests {
             display_list(&tree("", "html{background:#010000}body{background:#000200}", 400.0));
         assert_eq!(dl.backdrop, RED);
         assert_eq!(fills(&dl), vec![GREEN], "only the canvas source is suppressed");
+    }
+
+    /// §CSS-BG-3 §3.11 again, this time for the part of a background that is not a colour: the
+    /// `body`'s wallpaper belongs to the canvas, so it is laid out over the whole layer and
+    /// counted against it. The `body`'s own box — a 400 × 10 strip, since that is all the block in
+    /// it asks for, in an 800-tall viewport — is not in the answer at all, and neither is a second
+    /// copy of the picture painted on that box.
+    #[test]
+    fn a_body_wallpaper_covers_the_canvas_and_not_the_box_that_named_it() {
+        let dl = listed(
+            "<div id=a></div>",
+            "body{background:url(bg.png) no-repeat}#a{width:10px;height:10px;background:#000003}",
+            &wallpapers("bg.png", 8, 8),
+        );
+        assert_eq!(sketch(&dl), "pf", "the canvas's copy, then the box: {:?}", dl.items);
+        assert_eq!(dl.backdrop, Color::TRANSPARENT, "what propagated held no colour");
+        let (area, origin, size, _, src) = tiled(&dl);
+        assert_eq!(src, "bg.png");
+        assert_eq!(area, dl.layer, "the copies go over the canvas, not the body's box");
+        assert_eq!(positioned_over(&dl), dl.layer, "and are counted against the canvas too");
+        assert_eq!(origin, Pt::ZERO, "the first copy at the canvas's own corner");
+        assert_eq!(size, Sz { w: 8.0, h: 8.0 }, "the picture's own pixels, which no box resized");
+    }
+
+    /// A `url()` is a background as surely as a colour is, so a root that has nothing else still
+    /// wins the canvas — and the `body`'s colour, which is not what the canvas was made from, stays
+    /// on the box that declared it. The block gives the root's box a height, which is what makes
+    /// the one `p` of the sketch say the picture went to the canvas once, and not also to that box.
+    #[test]
+    fn a_wallpaper_on_the_root_wins_the_canvas_and_leaves_the_body_its_colour() {
+        let dl = listed(
+            "<div id=a></div>",
+            "html{background:url(bg.png) no-repeat}body{background:#000200}#a{height:10px}",
+            &wallpapers("bg.png", 4, 4),
+        );
+        assert_eq!(sketch(&dl), "pf", "the canvas's copy, then the body's box: {:?}", dl.items);
+        assert_eq!(dl.backdrop, Color::TRANSPARENT, "the root's colour is still transparent");
+        assert_eq!(tiled(&dl).0, dl.layer, "the root's picture went to the canvas");
+        assert_eq!(fills(&dl), vec![GREEN], "only the canvas source is suppressed");
+    }
+
+    /// A gradient propagates the same way, and is the one thing a box that lost its background to
+    /// the canvas used to keep: until now the frame could only be cleared to a colour, so the
+    /// gradient painted on the box that declared it and stopped at that box's edges.
+    #[test]
+    fn a_body_gradient_covers_the_canvas_it_cleared() {
+        let dl = listed(
+            "",
+            "body{background:linear-gradient(90deg,#010000,#000200)}",
+            &Backgrounds::default(),
+        );
+        assert_eq!(sketch(&dl), "g", "one gradient, and it is the canvas's: {:?}", dl.items);
+        match &dl.items[0] {
+            PaintItem::Gradient { rect, radii, .. } => {
+                assert_eq!(*rect, dl.layer, "the gradient covers the canvas, not the body's strip");
+                assert!(!radii.any(), "the canvas has no corners to be rounded with");
+            }
+            other => panic!("the canvas's background, not {other:?}"),
+        }
     }
 
     #[test]

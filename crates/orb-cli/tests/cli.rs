@@ -980,6 +980,77 @@ fn a_shorthand_takes_back_the_parts_its_value_leaves_out() {
     assert_eq!(inked(&sized), 4, "one copy, at the size the reset left it: {:?}", at(0, 0));
 }
 
+/// §CSS-BG-3 §3.11, at the size of a frame. Two pages, both with the UA's own `body` margin left
+/// in. The first tiles a `body` wallpaper: a browser paints that on the *canvas*, so the copies
+/// start at the frame's own corner rather than at the box's, run on past where the box ends, and
+/// leave no bare pixel anywhere. The second gives the root a picture of its own — a background as
+/// much as a colour is, so it wins the canvas and the `body`'s colour stays on its own box — every
+/// pixel outside that box is one the page never painted.
+#[test]
+fn a_canvas_background_covers_the_frame_and_not_the_box_that_named_it() {
+    let dir = workspace(&[
+        (
+            "canvas.html",
+            "<title>Canvas fixture</title>\
+             <style>body{background:url(cells.png)}</style>",
+        ),
+        (
+            "root.html",
+            "<title>Root fixture</title>\
+             <style>html{background:url(cells.png) no-repeat}body{background:rgb(0,0,255)}\
+             p{margin:0;height:20px}</style>\
+             <p></p>",
+        ),
+    ]);
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&cells, 2, 2, image::ColorType::Rgba8.into())
+            .expect("encoding the cells this test made");
+    }
+    std::fs::write(dir.join("cells.png"), png).expect("a png on the disk");
+
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+    let (red, green, blue, yellow) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+
+    // The frame's own corner is the first cell of the first copy, and the stride keeps the frame's
+    // phase rather than the box's: the grid is anchored where the canvas starts, eight pixels of
+    // margin and all.
+    let wall = shot("canvas.html", "canvas.png");
+    let at = |x: u32, y: u32| wall.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "the canvas's first copy, at the canvas's own corner");
+    assert_eq!(at(1, 0), green);
+    assert_eq!(at(0, 1), blue);
+    assert_eq!(at(1, 1), yellow);
+    assert_eq!(at(2, 2), red, "and the copies run on from there at the picture's own stride");
+    assert_eq!(at(639, 399), yellow, "to the far corner of the frame, past any box on the page");
+    assert_eq!(inked(&wall), 192_000, "the whole frame is wallpaper: {:?}", at(0, 0));
+
+    // The root's picture took the canvas, so the `body`'s blue paints over it on the body's own
+    // box and nothing at all is painted outside it: what the frame shows there is the empty canvas,
+    // the white the CLI flattens its pictures onto left to show through.
+    let root = shot("root.html", "root.png");
+    let at = |x: u32, y: u32| root.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), red, "one copy, at the canvas's corner");
+    assert_eq!(at(1, 1), yellow);
+    assert_eq!(at(300, 9), blue, "the body's colour, on the body's box");
+    assert_eq!(
+        at(300, 300),
+        [255, 255, 255, 255],
+        "and a canvas below the body's box with nothing painted on it"
+    );
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
