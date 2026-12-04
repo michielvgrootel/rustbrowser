@@ -308,6 +308,17 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "border-top-right-radius" => style.radii.tr = src.radii.tr,
         "border-bottom-right-radius" => style.radii.br = src.radii.br,
         "border-bottom-left-radius" => style.radii.bl = src.radii.bl,
+        // ---- outline ----
+        "outline" => {
+            style.outline_width = src.outline_width;
+            style.outline_style = src.outline_style;
+            style.outline_color = src.outline_color;
+            style.outline_offset = src.outline_offset;
+        }
+        "outline-width" => style.outline_width = src.outline_width,
+        "outline-style" => style.outline_style = src.outline_style,
+        "outline-color" => style.outline_color = src.outline_color,
+        "outline-offset" => style.outline_offset = src.outline_offset,
         // ---- paint ----
         "color" => style.color = src.color,
         "background" => {
@@ -390,7 +401,8 @@ const KNOWN: &[&str] = &[
     "border-bottom-width", "border-left-width", "border-top-style", "border-right-style",
     "border-bottom-style", "border-left-style", "border-top-color", "border-right-color",
     "border-bottom-color", "border-left-color", "border-top-left-radius",
-    "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius", "color",
+    "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
+    "outline-width", "outline-style", "outline-color", "outline-offset", "color",
     "background-color", "background-image", "background-repeat", "box-shadow", "transform",
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
@@ -500,11 +512,15 @@ fn mirror(v: &[f32]) -> (f32, f32, f32, f32) {
 fn line_width(t: &str) -> Option<f32> {
     Some(match t {
         "thin" => 1.0,
-        "medium" => 3.0,
+        "medium" => MEDIUM,
         "thick" => 5.0,
         _ => return None,
     })
 }
+
+/// `medium`, and with it the initial `outline-width` — a width that paints nothing on
+/// its own, since a ring needs a style before it needs a width.
+const MEDIUM: f32 = 3.0;
 
 /// Like [`len_into`] but rejects `auto`, which padding and borders forbid.
 fn len_fixed_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Length)) -> bool {
@@ -880,6 +896,15 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         "border-top-right-radius" => px_into(ctx, first_token(t), |p| style.radii.tr = p),
         "border-bottom-right-radius" => px_into(ctx, first_token(t), |p| style.radii.br = p),
         "border-bottom-left-radius" => px_into(ctx, first_token(t), |p| style.radii.bl = p),
+        // ---- outline ----
+        // The border that takes no room, so one value of each rather than four edges, and
+        // `outline-offset` beside them — which `border` has no need of, a border being
+        // where the box already is (§CSS-UI-4 §2).
+        "outline" => return Some(outline_shorthand(style, t, ctx)),
+        "outline-width" => edge_into(ctx, t, |w| style.outline_width = w),
+        "outline-style" => kw_into(t, BORDER_STYLE, |s| style.outline_style = s),
+        "outline-color" => color_into(ctx, t, |c| style.outline_color = Some(c)),
+        "outline-offset" => px_into(ctx, t, |p| style.outline_offset = p),
         _ => return None,
     })
 }
@@ -933,6 +958,49 @@ fn border_shorthand(style: &mut ComputedStyle, name: &str, t: &str, ctx: &ValueC
             None => return false,
         }
     }
+    true
+}
+
+/// `outline: 2px dashed red` — width, style and colour in any order, each optional,
+/// exactly as `border` takes them.
+///
+/// Two things set it apart. It resets the two longhands it does not mention
+/// (§CSS-UI-4 §2.6): a border's width is a thing the layout has already spent by the time
+/// a second declaration arrives, while an outline's is only ever a painting instruction,
+/// so carrying a stale one over costs nothing but a ring of the wrong weight. And it says
+/// nothing about `outline-offset`, which is not part of the shorthand and stays where the
+/// page put it.
+fn outline_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
+    if t == "none" {
+        // No ring whatever the width, and the two longhands the shorthand owns go back to
+        // where CSS starts out — `medium` and `currentColor`, neither of which paints.
+        style.outline_style = BorderStyle::None;
+        style.outline_width = MEDIUM;
+        style.outline_color = None;
+        return true;
+    }
+    let mut width: Option<f32> = None;
+    let mut line: Option<BorderStyle> = None;
+    let mut color: Option<Color> = None;
+    for tok in values::split_ws(t) {
+        if let Some(s) = values::kw(tok, BORDER_STYLE) {
+            line = Some(s);
+        } else if let Some(c) = ctx.color(tok) {
+            color = Some(c);
+        } else if let Some(w) = line_width(tok).or_else(|| ctx.px(tok)) {
+            width = Some(w);
+        } else {
+            // A token that is none of the three invalidates the whole declaration, so
+            // nothing half-applied survives — the same rule `border` shorthands follow.
+            return false;
+        }
+    }
+    if line.is_none() && width.is_none() && color.is_none() {
+        return false;
+    }
+    style.outline_width = width.unwrap_or(MEDIUM);
+    style.outline_style = line.unwrap_or(BorderStyle::None);
+    style.outline_color = color;
     true
 }
 
@@ -1948,6 +2016,48 @@ mod tests {
         assert_eq!(s.font.families[1], "serif");
         assert!(!verdict("font: italic bold"), "no size and no family list");
         assert!(!verdict("font: 12px"));
+    }
+
+    #[test]
+    fn an_outline_takes_width_style_and_colour_in_any_order() {
+        let s = applied(&["outline: 2px dashed #ff0000"]);
+        assert_eq!(s.outline_width, 2.0);
+        assert_eq!(s.outline_style, BorderStyle::Dashed);
+        assert_eq!(s.outline_color, Some(Color::rgb(255, 0, 0)));
+
+        // Each of the three is optional, and the two the shorthand leaves out go back to
+        // where CSS starts out instead of carrying over from the declaration before it.
+        let s = applied(&["outline-width: 8px", "outline: solid"]);
+        assert_eq!(s.outline_width, 3.0, "`outline: solid` resets the width to `medium`");
+        assert_eq!(s.outline_style, BorderStyle::Solid);
+        assert_eq!(s.outline_color, None, "and the colour back to `currentColor`");
+
+        // The four longhands, the stand-off among them.
+        let s = applied(&["outline: 1px dotted", "outline-offset: -4px"]);
+        assert_eq!(s.outline_style, BorderStyle::Dotted);
+        assert_eq!(s.outline_offset, -4.0, "a ring may be pulled inside the box");
+        let s =
+            applied(&["outline-style: double", "outline-color: rgb(0, 2, 0)", "outline-width: thick"]);
+        assert_eq!(s.outline_width, 5.0, "`thick` is a width like any other");
+        assert_eq!(s.outline_color, Some(Color::rgb(0, 2, 0)));
+
+        // `currentColor` answers to the colour the element has by then, and `none` takes
+        // the ring away without disturbing the stand-off, which is not its to own.
+        let s = applied(&["color: #000200", "outline: currentcolor solid"]);
+        assert_eq!(s.outline_color, Some(Color::rgb(0, 2, 0)));
+        let s = applied(&["outline-offset: 6px", "outline: 4px solid #ff0000", "outline: none"]);
+        assert_eq!(s.outline_style, BorderStyle::None);
+        assert_eq!(s.outline_width, 3.0);
+        assert_eq!(s.outline_color, None);
+        assert_eq!(s.outline_offset, 6.0, "the shorthand says nothing about the stand-off");
+
+        // Refused, and the whole declaration with it: a style this engine has not got —
+        // the focus ring a user agent draws is the user agent's — a shape that is nobody's,
+        // and a width that is neither a keyword nor a length.
+        assert!(!verdict("outline-style: auto"));
+        assert!(!verdict("outline: 2px wavy red"));
+        assert!(!verdict("outline-width: huge"));
+        assert!(!verdict("outline-color: notacolor"));
     }
 
     #[test]

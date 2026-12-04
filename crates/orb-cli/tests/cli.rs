@@ -295,6 +295,42 @@ fn every_line_of_a_page_is_drawn_and_a_decoration_follows_each_fragment() {
 }
 
 #[test]
+fn an_outline_draws_outside_the_box_it_belongs_to() {
+    // A ring of four pixels standing six clear of a box forty by twenty-four, and a second
+    // box under it. No fonts involved: the picture is checked at the coordinates the
+    // numbers above put every band of colour, which is what makes it a test of geometry
+    // rather than of typography.
+    const RING: &str = "\
+        <title>Ring fixture</title>\
+        <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+        div{margin:10px;width:40px;height:24px;background:rgb(0,0,255)}\
+        .a{outline:4px solid rgb(255,0,0);outline-offset:6px}\
+        .b{background:rgb(0,255,0)}</style>\
+        <div class=a></div><div class=b></div>";
+    let dir = workspace(&[("ring.html", RING)]);
+    let page = orb(&dir, &["render", &address(&dir, "ring.html"), "-o", "ring.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("ring.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+
+    // The box did not move for the ring: it is where its margins put it, and the ring went
+    // out from there — ten pixels of ring and gap, of which the outer four are ink.
+    assert_eq!(at(30, 20), [0, 0, 255, 255], "the box itself");
+    assert_eq!(at(30, 2), [255, 0, 0, 255], "the ring above it");
+    assert_eq!(at(30, 6), [255, 255, 255, 255], "and the gap the stand-off asked for");
+    assert_eq!(at(58, 20), [255, 0, 0, 255], "the ring beside it");
+    assert_eq!(at(61, 20), [255, 255, 255, 255], "nothing past the ring");
+    assert_eq!(at(2, 42), [255, 0, 0, 255], "the corner of the ring is its own");
+
+    // Below the box: gap, then the ring's lower edge, and the next box exactly where the
+    // twenty-four pixels of this one put it. A ring that took room would have pushed it
+    // ten pixels down, and the page's own height with it.
+    assert_eq!(at(30, 37), [255, 255, 255, 255], "the gap below the box");
+    assert_eq!(at(30, 42), [255, 0, 0, 255], "the ring below it");
+    assert_eq!(at(30, 46), [0, 255, 0, 255], "the next box, unpushed");
+}
+
+#[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
     let dir = workspace(&[("tall.html", tall.as_str())]);

@@ -120,6 +120,13 @@ impl Rect {
         )
     }
 
+    /// Grow every edge by the same amount — where an outline sits, `width + offset`
+    /// outside the border box it belongs to. The reverse of [`Rect::shrink`].
+    #[inline]
+    pub fn outset(&self, by: f32) -> Rect {
+        Rect::from_ltrb(self.x - by, self.y - by, self.right() + by, self.bottom() + by)
+    }
+
     /// Largest rectangle contained in both, or `None` when disjoint.
     pub fn intersect(&self, other: &Rect) -> Option<Rect> {
         let l = self.x.max(other.x);

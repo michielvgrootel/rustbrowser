@@ -389,6 +389,22 @@ impl Corners {
     pub fn any(&self) -> bool {
         self.tl > 0.0 || self.tr > 0.0 || self.br > 0.0 || self.bl > 0.0
     }
+    /// The same four curves seen from `by` pixels outside the box — the arc an outline
+    /// follows when it stands off a rounded corner. Meaningless on a square box, whose
+    /// outline keeps its square corners, so callers ask [`Corners::any`] first.
+    pub fn outset(&self, by: f32) -> Corners {
+        Corners { tl: self.tl + by, tr: self.tr + by, br: self.br + by, bl: self.bl + by }
+    }
+}
+
+/// An outline as it is ready to paint: a ring round the border box, `offset` pixels
+/// outside it, in a colour the element's own `color` has already answered for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    pub width: f32,
+    pub style: BorderStyle,
+    pub color: Color,
+    pub offset: f32,
 }
 
 /// Text styling. `families` is the `font-family` list, most specific first.
@@ -533,6 +549,18 @@ pub struct ComputedStyle {
     pub border_colors: [Color; 4],
     pub radii: Corners,
 
+    // ---- outline ----
+    // A border that takes no room: it goes round the border box and layout never hears
+    // of it, which is why it is one width, one style and one colour rather than four
+    // (§CSS-UI-4 §2.1).
+    pub outline_width: f32,
+    pub outline_style: BorderStyle,
+    /// `None` is `currentColor` — the initial value, which only whoever knows the
+    /// element's own colour can settle, so [`ComputedStyle::outline`] does it.
+    pub outline_color: Option<Color>,
+    /// How far the ring stands off the border box, in each direction (§CSS-UI-4 §2.5).
+    pub outline_offset: f32,
+
     // ---- paint ----
     pub color: Color,
     pub background_color: Color,
@@ -600,6 +628,12 @@ impl Default for ComputedStyle {
             border_styles: [BorderStyle::None; 4],
             border_colors: [Color::BLACK; 4],
             radii: Corners::ZERO,
+            // `outline-width` starts at `medium` and still paints nothing: without a
+            // style there is no ring, whatever width it is written with.
+            outline_width: 3.0,
+            outline_style: BorderStyle::None,
+            outline_color: None,
+            outline_offset: 0.0,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             background_image: None,
@@ -630,9 +664,9 @@ impl Default for ComputedStyle {
 
 impl ComputedStyle {
     /// True when nothing of this box's own paints: no background colour, image or
-    /// shadow, and no border edge that actually draws — `border-style: none | hidden`
-    /// computes the used width to zero (§CSS-BG-3 §4.1.1). `visibility: hidden`
-    /// costs the box its own paint too, whatever it declares.
+    /// shadow, no border edge that actually draws — `border-style: none | hidden`
+    /// computes the used width to zero (§CSS-BG-3 §4.1.1) — and no outline round it.
+    /// `visibility: hidden` costs the box its own paint too, whatever it declares.
     ///
     /// A box like this has no background for something to hide behind, which is what
     /// decides whose negative `z-index` layer it passes through — see
@@ -650,7 +684,13 @@ impl ComputedStyle {
         ]
         .into_iter()
         .any(|(width, edge)| width > 0.0 && !matches!(edge, BorderStyle::None | BorderStyle::Hidden));
-        self.background_color.a == 0 && self.background_image.is_none() && self.box_shadow.is_empty() && !framed
+        self.background_color.a == 0
+            && self.background_image.is_none()
+            && self.box_shadow.is_empty()
+            && !framed
+            // An outline paints even where a border of the same width would not: it
+            // takes no room, so there is no used width for a style to zero out.
+            && self.outline().is_none()
     }
 
     /// The style of a box the cascade never styled: an anonymous box, generated to
@@ -715,6 +755,25 @@ impl ComputedStyle {
     /// Any visible border on any edge.
     pub fn has_border(&self) -> bool {
         self.border_styles.iter().any(|s| s.paints())
+    }
+
+    /// The outline as it will paint, or `None` when there is no ring to draw.
+    ///
+    /// A style decides that, not a width: `outline-style: none` — the initial value —
+    /// means no outline whatever `outline-width` says, and a width of zero leaves a ring
+    /// with nothing to draw with (§CSS-UI-4 §2.1). The colour is the one place the
+    /// initial value cannot be written down ahead of time, so `currentColor` is settled
+    /// here, from the element's own `color`.
+    pub fn outline(&self) -> Option<Outline> {
+        if !self.outline_style.paints() || self.outline_width <= 0.0 {
+            return None;
+        }
+        Some(Outline {
+            width: self.outline_width,
+            style: self.outline_style,
+            color: self.outline_color.unwrap_or(self.color),
+            offset: self.outline_offset,
+        })
     }
 
     /// `display`, overflow, float, position etc. that force a new block
@@ -883,6 +942,30 @@ mod tests {
         s.border_styles[0] = BorderStyle::Solid;
         assert!(s.has_border());
         assert_eq!(s.border_width_arr()[0], 0.0);
+    }
+
+    #[test]
+    fn an_outline_waits_for_a_style_and_counts_as_painting() {
+        let mut s = ComputedStyle::default();
+        // The initial `outline-width` is `medium` and the initial `outline-style` is
+        // `none`: a width the painter has no ring to use.
+        assert_eq!(s.outline_width, 3.0);
+        assert_eq!(s.outline(), None);
+        assert!(s.paints_nothing(), "a page that declares no ring is a page with no ring");
+
+        s.outline_style = BorderStyle::Dotted;
+        let ring = s.outline().expect("a style makes a ring");
+        assert_eq!(ring.width, 3.0);
+        assert_eq!(ring.offset, 0.0);
+        assert_eq!(ring.color, s.color, "`currentColor` is the initial `outline-color`");
+        // A ring is the box's own paint: it has something for a child to sit behind.
+        assert!(!s.paints_nothing());
+
+        s.outline_color = Some(Color::rgb(1, 2, 3));
+        assert_eq!(s.outline().expect("still a ring").color, Color::rgb(1, 2, 3));
+        s.outline_width = 0.0;
+        assert_eq!(s.outline(), None, "a ring with no width has nothing to draw with");
+        assert!(s.paints_nothing(), "and so is a box that paints nothing");
     }
 }
 

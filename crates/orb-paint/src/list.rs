@@ -13,7 +13,8 @@
 //! # What gets emitted
 //!
 //! background colours and gradients, borders (per-edge width, style and colour, on
-//! the box's radii), box shadows, group opacity, and the `PushClip` / `PopClip`
+//! the box's radii), outlines (one ring, drawn outside the border box and taking no room
+//! in the page), box shadows, group opacity, and the `PushClip` / `PopClip`
 //! pair that bounds a scroll container's overflow. The canvas backdrop comes out
 //! separately on [`DisplayList::backdrop`], since it clears the frame rather than
 //! painting into it.
@@ -40,8 +41,13 @@
 //!   thickness, solid. Dashed, wavy and double are the style's to carry first.
 //! * **`background-image: url(…)`.** The style holds the URL and no box holds
 //!   decoded bits, so there is nothing to blit. Gradients need no bits and do paint.
-//! * **`background-attachment: fixed`, `outline`, table borders.** Neither the
-//!   style nor the layout tree carries them yet.
+//! * **`background-attachment: fixed` and table borders.** Neither the style nor the
+//!   layout tree carries them yet.
+//! * **Where a ring gets drawn.** An outline paints with the box it belongs to, so a box
+//!   stacked above covers it and a clip above takes it in. Browsers draw outlines in a
+//!   pass of their own, over everything and outside every ancestor's clip. And
+//!   `outline-style: auto` — the focus ring a user agent draws — is refused as the style
+//!   this engine has not got, which leaves no ring to draw for it.
 
 use orb_core::color::Color;
 use orb_core::geometry::Rect;
@@ -315,6 +321,27 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
             radii,
         });
     }
+    // An outline goes round the border box and takes no room in the page, which is why it
+    // is the border painter handed a rect grown by the ring's own width and stand-off
+    // rather than an item of its own: the ring is drawn inward from what it is given, so
+    // given the box plus itself it lands exactly outside the box. Its corner is the box's
+    // own corner seen from that far out — a rounded box keeps its curve, a square one its
+    // corners, which is what growing the radii along with the rect would not have given.
+    //
+    // The ring rides with the box's own paint. A browser draws outlines last, over
+    // everything on the page and outside the clip of every ancestor it is in; this walk
+    // has no such pass, so a box stacked above can cover a ring, and an ancestor that
+    // clips takes the ring with it.
+    if let Some(ring) = style.outline() {
+        let stand = ring.width + ring.offset;
+        dl.push(PaintItem::Border {
+            rect: b.rect.outset(stand),
+            widths: [ring.width; 4],
+            styles: [ring.style; 4],
+            colors: [ring.color; 4],
+            radii: if radii.any() { radii.outset(stand) } else { radii },
+        });
+    }
 }
 
 /// Border widths as they actually paint, in CSS order (top, right, bottom, left):
@@ -569,6 +596,75 @@ mod tests {
             PaintItem::Border { widths, colors, .. } => {
                 assert_eq!(widths, &[10.0, 10.0, 10.0, 10.0]);
                 assert_eq!(colors, &[RED; 4]);
+            }
+            other => panic!("expected a border, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_outline_rings_the_box_without_taking_room() {
+        let page = |css: &str| display_list(&tree("<div></div>", css, 400.0));
+        // A width with no style behind it is no ring at all — the reverse of a border,
+        // whose width a missing style takes away (§CSS-UI-4 §2.1).
+        assert_eq!(sketch(&page("div{width:20px;height:20px;outline-width:4px}")), "");
+
+        let ringed = page(
+            "div{margin:20px;width:20px;height:20px;background:#000003;outline:4px solid #010000}",
+        );
+        assert_eq!(sketch(&ringed), "fb", "the box's own colour first, the ring over it");
+        let (Some(box_rect), Some(ring)) =
+            (ringed.items[0].bounds(), ringed.items[1].bounds())
+        else {
+            panic!("expected a fill and a border, got {:?}", ringed.items);
+        };
+        assert_eq!(box_rect, Rect::new(20.0, 20.0, 20.0, 20.0), "the box did not move for the ring");
+        // Four pixels of ring, drawn outward: the item covers the box plus the ring.
+        assert_eq!(ring, Rect::new(16.0, 16.0, 28.0, 28.0));
+        match &ringed.items[1] {
+            PaintItem::Border { widths, styles, colors, radii, .. } => {
+                assert_eq!(widths, &[4.0; 4]);
+                assert_eq!(styles, &[BorderStyle::Solid; 4]);
+                assert_eq!(colors, &[RED; 4]);
+                assert_eq!(*radii, Corners::ZERO, "a square box keeps its square corners");
+            }
+            other => panic!("expected a border, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_outline_stands_off_the_box_on_its_own_initial_values() {
+        // Nothing declared but a style: `medium` wide, `currentColor` in colour, and six
+        // pixels clear of the border box — the three initial values and the one property
+        // `outline` has that `border` does not (§CSS-UI-4 §2.5).
+        let dl = display_list(&tree(
+            "<div></div>",
+            "div{margin:20px;width:20px;height:20px;color:#000003;outline-style:dashed;outline-offset:6px}",
+            400.0,
+        ));
+        match &dl.items[0] {
+            PaintItem::Border { rect, widths, styles, colors, .. } => {
+                assert_eq!(*rect, Rect::new(11.0, 11.0, 38.0, 38.0), "3px of ring, 6px of gap");
+                assert_eq!(widths, &[3.0; 4]);
+                assert_eq!(styles, &[BorderStyle::Dashed; 4]);
+                assert_eq!(colors, &[BLUE; 4], "the element's own colour, nobody's else's");
+            }
+            other => panic!("expected a border, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_rounded_boxs_outline_follows_its_corner() {
+        // The ring is the box's corner seen from outside it, so the curve grows by as much
+        // as the rect does — and a box with no corner to follow keeps its corners square.
+        let dl = display_list(&tree(
+            "<div></div>",
+            "div{width:20px;height:20px;border-radius:8px;outline:2px solid #010000}",
+            400.0,
+        ));
+        match &dl.items[0] {
+            PaintItem::Border { rect, radii, .. } => {
+                assert_eq!(*rect, Rect::new(-2.0, -2.0, 24.0, 24.0));
+                assert_eq!(*radii, Corners { tl: 10.0, tr: 10.0, br: 10.0, bl: 10.0 });
             }
             other => panic!("expected a border, got {other:?}"),
         }
