@@ -446,6 +446,26 @@ impl FontSpec {
     }
 }
 
+/// How the picture of a replaced box fills the box it was given (§CSS-IMAGES-3
+/// §o-object-fit). Every value but `Fill` keeps the picture's own ratio and gives up
+/// something for it: the box's leftover room, or the picture's leftover pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ObjectFit {
+    /// Stretch the picture to the box, ratio be damned — the initial value, and what
+    /// a page gets when it says nothing.
+    #[default]
+    Fill,
+    /// The whole picture inside the box: the room the scaled picture does not cover
+    /// stays the box's own.
+    Contain,
+    /// The whole box under the picture: the pixels that fall outside it are cut away.
+    Cover,
+    /// The picture at the size it came, centred, cut back to whatever the box holds.
+    None,
+    /// `None`, unless that would make the picture bigger than it is — then `Contain`.
+    ScaleDown,
+}
+
 /// What `background-image` can hold in this engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
@@ -571,6 +591,11 @@ pub struct ComputedStyle {
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
     pub cursor: Cursor,
+    // ---- replaced content ----
+    /// How the picture of a replaced box fills the box layout gave it. Layout has
+    /// already settled the box's own size — `object-fit` is the picture's business,
+    /// and the picture lives in the paint tree, so nothing here moves.
+    pub object_fit: ObjectFit,
 
     // ---- text ----
     pub font: FontSpec,
@@ -641,6 +666,9 @@ impl Default for ComputedStyle {
             box_shadow: Vec::new(),
             transform: None,
             cursor: Cursor::Default,
+            // The picture takes the box as it comes, which is the only fit that needs
+            // no room of its own to talk about.
+            object_fit: ObjectFit::Fill,
             font: FontSpec::default(),
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,

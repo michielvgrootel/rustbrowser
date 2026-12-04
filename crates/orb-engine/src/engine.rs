@@ -1441,7 +1441,11 @@ impl EngineBackend for Engine {
         EngineCapabilities {
             javascript: false,
             dom_events: false,
-            images: false,
+            // A picture is fetched, decoded, sized from its own pixels and blitted into
+            // its box, `object-fit` and all — what is not here is the *choosing* of a
+            // picture (`srcset`, `<picture>`) and the drawing of a CSS `url()`, both of
+            // which the first note spells out.
+            images: true,
             gpu_raster: false,
             notes: NOTES,
             ..EngineCapabilities::native()
@@ -2062,6 +2066,7 @@ mod tests {
         let caps = engine.capabilities();
         assert!(!caps.javascript && !caps.dom_events, "no script engine in this build");
         assert!(!caps.gpu_raster, "every frame here is a CPU raster");
+        assert!(caps.images, "a picture is fetched, decoded, sized and painted");
         assert!(
             matches!(engine.evaluate("document.title"), Err(EngineError::Unimplemented(_))),
             "asking this engine for a value is refused, not answered with nothing"

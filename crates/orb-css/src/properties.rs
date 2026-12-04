@@ -15,8 +15,8 @@ use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, BorderStyle, BoxShadow, BoxSizing, BgImage, Clear, ComputedStyle, Corners, Cursor,
     DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, Display, Float, FlexDirection, FontStyle, Length,
-    Overflow, Position, ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign, Visibility,
-    WhiteSpace,
+    ObjectFit, Overflow, Position, ResolveCtx, Sides, TextAlign, TextTransform, VerticalAlign,
+    Visibility, WhiteSpace,
 };
 
 use crate::parser::Declaration;
@@ -332,6 +332,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "box-shadow" => style.box_shadow = src.box_shadow.clone(),
         "transform" => style.transform = src.transform,
         "cursor" => style.cursor = src.cursor,
+        "object-fit" => style.object_fit = src.object_fit,
         // ---- text ----
         "font" => style.font = src.font.clone(),
         "font-family" => style.font.families = src.font.families.clone(),
@@ -406,7 +407,7 @@ const KNOWN: &[&str] = &[
     "background-color", "background-image", "background-repeat", "box-shadow", "transform",
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
-    "text-decoration-line", "text-transform", "vertical-align", "list-style-type",
+    "text-decoration-line", "text-transform", "vertical-align", "list-style-type", "object-fit",
     "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
     "align-items", "align-self", "row-gap", "column-gap",
 ];
@@ -618,6 +619,14 @@ const VISIBILITY: &[(&str, Visibility)] = &[
 const BOX_SIZING: &[(&str, BoxSizing)] = &[
     ("content-box", BoxSizing::ContentBox),
     ("border-box", BoxSizing::BorderBox),
+];
+
+const OBJECT_FIT: &[(&str, ObjectFit)] = &[
+    ("fill", ObjectFit::Fill),
+    ("contain", ObjectFit::Contain),
+    ("cover", ObjectFit::Cover),
+    ("none", ObjectFit::None),
+    ("scale-down", ObjectFit::ScaleDown),
 ];
 
 fn set_box(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
@@ -1095,6 +1104,10 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
             }
         }
         "cursor" => kw_into(t, CURSOR, |c| style.cursor = c),
+        // Which of these keywords `object-fit` takes; `object-position` — where the
+        // kept part of the picture sits in the box — is not on the style yet, so every
+        // fit centres.
+        "object-fit" => kw_into(t, OBJECT_FIT, |f| style.object_fit = f),
         _ => return None,
     })
 }
@@ -2016,6 +2029,32 @@ mod tests {
         assert_eq!(s.font.families[1], "serif");
         assert!(!verdict("font: italic bold"), "no size and no family list");
         assert!(!verdict("font: 12px"));
+    }
+
+    #[test]
+    fn a_picture_fit_is_a_keyword_of_its_own() {
+        for (text, want) in [
+            ("fill", ObjectFit::Fill),
+            ("contain", ObjectFit::Contain),
+            ("cover", ObjectFit::Cover),
+            ("none", ObjectFit::None),
+            ("scale-down", ObjectFit::ScaleDown),
+        ] {
+            let line = format!("object-fit: {text}");
+            let s = applied(&[line.as_str()]);
+            assert_eq!(s.object_fit, want, "`{text}` is one of the five the property takes");
+        }
+
+        // `stretch` is a keyword of `resize` and `image-set`, not of this property, and
+        // a length is not a way of saying how a picture should fit.
+        assert!(!verdict("object-fit: stretch"));
+        assert!(!verdict("object-fit: 10px"));
+
+        // It rides with the box whose picture it is, so it does not come down the tree
+        // with the font: a `<p>` that sets a fit leaves the `<img>`s below it alone.
+        let parent = applied(&["object-fit: cover"]);
+        let child = ComputedStyle::generated_from(&parent);
+        assert_eq!(child.object_fit, ObjectFit::Fill, "not an inherited property");
     }
 
     #[test]

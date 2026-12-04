@@ -20,9 +20,10 @@
 //! painting into it.
 //!
 //! A replaced box's picture rides along with the box's own paint, drawn into the content
-//! box over its background and under its border. The bits come from [`LayoutBox::image`],
-//! which layout filled in — the walk has no document to read a `src` out of and no cache
-//! to resolve one against.
+//! box over its background and under its border, placed there by the `object-fit` the box
+//! carries: a letterbox is a smaller rect and a crop a smaller `src`, so neither needs a
+//! clip to be drawn. The bits come from [`LayoutBox::image`], which layout filled in —
+//! the walk has no document to read a `src` out of and no cache to resolve one against.
 //!
 //! Text comes out too, but only through [`display_list_with_glyphs`]: a run needs glyph quads,
 //! and those need a font, which is the business of [`orb_layout::Glyphs`] — the measurer's sheet,
@@ -57,8 +58,8 @@
 use orb_core::color::Color;
 use orb_core::geometry::Rect;
 use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
-use orb_core::paint::{Clip, DisplayList, GlyphQuad, ImageInstance, PaintItem, TextRun};
-use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, Visibility};
+use orb_core::paint::{Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun};
+use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, ObjectFit, Visibility};
 use orb_layout::Glyphs;
 
 /// Flatten a laid-out page into the items of one frame, back to front.
@@ -317,18 +318,15 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
         dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
     }
     // A replaced box draws its picture into the content box — over the background it was
-    // given, under the border that covers the same edge. `src` is the whole of the
-    // picture: the box's aspect ratio may well differ from the picture's, and CSS would
-    // letterbox it under `object-fit`, a property this engine does not have, so the
-    // picture is stretched, which is what `object-fit: fill` (the initial value) asks
-    // for anyway. Rounded corners do not clip it: the walk has no clip to push for a
-    // box that does not `overflow`.
+    // given, under the border that covers the same edge. Where the picture's ratio and the
+    // box's disagree, `object-fit` decides which of them gives way (§CSS-IMAGES-3):
+    // `fill`, the initial value, stretches the picture to the box, and the four fits that
+    // keep the picture's ratio trade either the box's spare room or the picture's spare
+    // pixels. Rounded corners do not clip it: the walk has no clip to push for a box
+    // that does not `overflow`.
     if let Some(bits) = b.image.as_ref() {
-        dl.push(PaintItem::Image(ImageInstance {
-            rect: b.content(),
-            bits: bits.clone(),
-            src: Rect::new(0.0, 0.0, bits.width as f32, bits.height as f32),
-        }));
+        let (rect, src) = fit_picture(style.object_fit, b.content(), bits);
+        dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src }));
     }
     let widths = painted_widths(style);
     if widths.iter().any(|w| *w > 0.0) {
@@ -360,6 +358,59 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
             colors: [ring.color; 4],
             radii: if radii.any() { radii.outset(stand) } else { radii },
         });
+    }
+}
+
+/// Where a picture goes inside the box layout gave it (§CSS-IMAGES-3 §object-fit).
+///
+/// The pair it hands back is the part of the content box the picture covers and the
+/// part of the picture that survives the fit, in texels; the rasteriser samples the
+/// second into the first. That is why neither a letterbox nor a crop needs a clip to
+/// be drawn — the room the picture does not cover is simply not in `rect`, and the
+/// pixels the box cannot show are simply not in `src`. `Fill` hands back the whole of
+/// each, which is the picture pulled to the box's own ratio.
+fn fit_picture(fit: ObjectFit, into: Rect, bits: &ImageBits) -> (Rect, Rect) {
+    let (pw, ph) = (bits.width as f32, bits.height as f32);
+    let whole = Rect::new(0.0, 0.0, pw, ph);
+    // Nothing to fit, either because there is no picture or because the box has no
+    // room: an empty `rect` asks for an empty blit, which is what the raster makes of it.
+    if pw <= 0.0 || ph <= 0.0 || into.w <= 0.0 || into.h <= 0.0 {
+        return (into, whole);
+    }
+    if fit == ObjectFit::Fill {
+        return (into, whole);
+    }
+    // The one number a fit that keeps the picture's ratio is decided by: how much a
+    // texel is worth. `contain` takes the scale that keeps the picture inside the box
+    // and `cover` the one that gets it over all of the box; `none` says a texel is a
+    // pixel and `scale-down` refuses the upscale that would otherwise follow.
+    let (fit_w, fit_h) = (into.w / pw, into.h / ph);
+    let scale = match fit {
+        ObjectFit::Contain => fit_w.min(fit_h),
+        ObjectFit::Cover => fit_w.max(fit_h),
+        ObjectFit::None => 1.0,
+        ObjectFit::ScaleDown => fit_w.min(fit_h).min(1.0),
+        ObjectFit::Fill => 1.0, // answered above, before any of this arithmetic
+    };
+    // Then each axis settles for itself, because a picture wider than its box and
+    // taller than its box are two different trades.
+    let (x, w, sx, sw) = fit_axis(into.x, into.w, pw * scale, pw);
+    let (y, h, sy, sh) = fit_axis(into.y, into.h, ph * scale, ph);
+    (Rect::new(x, y, w, h), Rect::new(sx, sy, sw, sh))
+}
+
+/// One axis of [`fit_picture`]: a box starting at `at` and `span` wide, a picture
+/// `drawn` wide once scaled, out of `full` texels. A picture that fits is centred in
+/// the box and kept whole; one that does not fills the box and loses the texels that
+/// fall outside it, from both ends — centring is what cuts both ends. `object-position`,
+/// which is the property that would move it off the middle, is not on the style yet.
+fn fit_axis(at: f32, span: f32, drawn: f32, full: f32) -> (f32, f32, f32, f32) {
+    if drawn <= span {
+        (at + (span - drawn) / 2.0, drawn, 0.0, full)
+    } else {
+        // A texel is `drawn / full` CSS pixels wide, so the box shows this many of them.
+        let kept = full * span / drawn;
+        (at, span, (full - kept) / 2.0, kept)
     }
 }
 
@@ -758,6 +809,64 @@ mod tests {
             &images,
         ));
         assert_eq!(sketch(&hidden), "");
+    }
+
+    /// Where a `pw` × `ph` picture lands in a box the page fixed at `bw` × `bh`, asked
+    /// to fit one way. The pair is the part of the box it covers and the part of the
+    /// picture it kept, which is the whole of what the walk decided: the item's rect and
+    /// its `src`.
+    fn fitted(fit: &str, pw: u32, ph: u32, bw: f32, bh: f32) -> (Rect, Rect) {
+        let images = pictures("p.png", pw, ph);
+        let dl = display_list(&tree_with(
+            "<img src=p.png>",
+            &format!("img{{display:block;width:{bw}px;height:{bh}px;object-fit:{fit}}}"),
+            400.0,
+            &images,
+        ));
+        match dl.items.as_slice() {
+            [PaintItem::Image(img)] => (img.rect, img.src),
+            other => panic!("one picture and nothing else, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fitted_picture_gives_up_its_shape_or_its_room() {
+        // A 20 × 10 picture — twice as wide as it is tall — in a box three times as
+        // wide as it is tall. No fit gets out of that without giving something up, and
+        // which of them it is — the box's room or the picture's edges — is the whole
+        // difference between the five.
+        let (rect, src) = fitted("contain", 20, 10, 30.0, 10.0);
+        assert_eq!(rect, Rect::new(5.0, 0.0, 20.0, 10.0), "the picture whole, at its own ratio");
+        assert_eq!(src, Rect::new(0.0, 0.0, 20.0, 10.0), "and every texel of it still on show");
+
+        // The same box under `cover`: the picture is worth more per texel, so it is the
+        // box that fits inside it — the width is all there is room for, and the rows
+        // above and below the middle are the ones that go.
+        let (rect, src) = fitted("cover", 20, 10, 30.0, 10.0);
+        assert_eq!(rect, Rect::new(0.0, 0.0, 30.0, 10.0), "the whole box under the picture");
+        assert!(src.x < 1e-4 && (src.w - 20.0).abs() < 1e-4, "the width kept: {src:?}");
+        let (kept, cut) = (20.0 / 3.0, 5.0 / 3.0);
+        assert!(
+            (src.h - kept).abs() < 1e-4 && (src.y - cut).abs() < 1e-4,
+            "two thirds of the rows kept, a sixth of them cut from each end: {src:?}"
+        );
+
+        // `none` scales nothing at all, so a picture bigger than its box is a picture
+        // with its edges cut off — on both of them, because the middle is what stays.
+        let (rect, src) = fitted("none", 20, 10, 10.0, 5.0);
+        assert_eq!(rect, Rect::new(0.0, 0.0, 10.0, 5.0), "no more of the box than the box has");
+        assert_eq!(src, Rect::new(5.0, 2.5, 10.0, 5.0), "and no more of the picture than fits");
+
+        // A picture smaller than its box could be blown up to fill it. `contain` would
+        // be exactly that, and `scale-down` is the fit that refuses it.
+        let (rect, src) = fitted("scale-down", 20, 10, 40.0, 20.0);
+        assert_eq!(rect, Rect::new(10.0, 5.0, 20.0, 10.0), "its own size, in the box's middle");
+        assert_eq!(src, Rect::new(0.0, 0.0, 20.0, 10.0), "unscaled and uncropped");
+        assert_eq!(
+            fitted("contain", 20, 10, 40.0, 20.0).0,
+            Rect::new(0.0, 0.0, 40.0, 20.0),
+            "where `contain` takes the box whole instead"
+        );
     }
 
     #[test]

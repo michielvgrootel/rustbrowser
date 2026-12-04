@@ -395,6 +395,93 @@ const WIDE: &str = "\
     img{display:block;width:24px}</style>\
     <img src=half.png>";
 
+/// The same picture in the same box — three across, four down — fitted one way. The
+/// picture's ratio is three to two and the box's three to four, so a fit has to give
+/// either the box's room or the picture's columns up.
+fn fitted(fit: &str) -> String {
+    format!(
+        "<title>Fit fixture</title>\
+         <style>html,body{{margin:0;padding:0;background:rgb(255,255,255)}}\
+         img{{display:block;width:3px;height:4px{fit}}}</style>\
+         <img src=cols.png>"
+    )
+}
+
+#[test]
+fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
+    // One picture, six columns of six colours, in a box that cannot hold its shape at
+    // all. `fill` — what a page that says nothing gets — pulls the picture into the
+    // box; `contain` hands the room the picture cannot cover back to the page; `cover`
+    // keeps the box filled and gives up the picture's outer column. Every assertion is
+    // a coordinate the fixture's own numbers put where it is, and the columns being six
+    // distinct colours is what tells a crop from a stretch.
+    let (fill, contain, cover) =
+        (fitted(""), fitted(";object-fit:contain"), fitted(";object-fit:cover"));
+    let dir = workspace(&[
+        ("fill.html", fill.as_str()),
+        ("contain.html", contain.as_str()),
+        ("cover.html", cover.as_str()),
+    ]);
+    let (red, green, blue, white) =
+        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]);
+    let mut pixels = Vec::new();
+    for _y in 0..4u32 {
+        for x in 0..6u32 {
+            pixels.extend(match x % 3 {
+                0 => red,
+                1 => green,
+                _ => blue,
+            });
+        }
+    }
+    {
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, 6, 4, image::ColorType::Rgba8.into())
+            .expect("encoding the pixels this test made");
+        std::fs::write(dir.join("cols.png"), png).expect("a png on the disk");
+    }
+    let shot = |name: &str, out: &str| {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", out]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join(out)).expect("a PNG").to_rgba8()
+    };
+
+    // Stretched: the box is the picture's whole width squeezed into three pixels, so the
+    // sample in the first one is the second column. All four rows are picture, because
+    // nothing of the box was left uncovered.
+    let filled = shot("fill.html", "fill.png");
+    let at = |x: u32, y: u32| filled.get_pixel(x, y).0;
+    assert_eq!(
+        at(0, 0),
+        green,
+        "the middle of the first column, which is all three pixels of six can show"
+    );
+    assert_eq!(at(1, 0), red, "the fourth column");
+    assert_eq!(at(2, 0), blue, "the last one");
+    assert_eq!(at(0, 3), green, "the bottom row too: nothing of the box is bare");
+
+    // Contained: the picture keeps its ratio, which in this box costs it the top and
+    // bottom rows — and gives them back to the page rather than to the picture.
+    let kept = shot("contain.html", "contain.png");
+    let at = |x: u32, y: u32| kept.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), white, "the room the picture would not cover is the page's own");
+    assert_eq!(at(0, 3), white, "and the same room below it");
+    assert_eq!(at(0, 1), green, "the picture, in the two rows it was left");
+    assert_eq!(at(1, 1), red, "uncropped: the first column is still where it was");
+    assert_eq!(at(2, 1), blue, "and the last one is too");
+
+    // Covered: every pixel of the box is picture, and the price is the picture's own
+    // edge — the sample in the first pixel is now the third column, not the first.
+    let over = shot("cover.html", "cover.png");
+    let at = |x: u32, y: u32| over.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), blue, "the box full, and the first column cut away from it");
+    assert_eq!(at(1, 0), red, "the middle of what is left");
+    assert_eq!(at(2, 0), green, "cut from this end as well");
+    assert_eq!(at(0, 3), blue, "and no bare row anywhere in it");
+}
+
 #[test]
 fn a_broken_image_costs_the_picture_and_not_the_page() {
     // The `src` names a file that is not there. The page still arrives, still paints what

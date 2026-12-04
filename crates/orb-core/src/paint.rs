@@ -61,7 +61,8 @@ pub struct TextRun {
 pub struct ImageInstance {
     pub rect: Rect,
     pub bits: Arc<ImageBits>,
-    /// `object-fit: contain` letterboxing already computed by layout.
+    /// The part of the picture this instance shows, in texels: whatever `object-fit`
+    /// gave up — the box's spare room or the picture's spare pixels — is out of it.
     pub src: Rect,
 }
 

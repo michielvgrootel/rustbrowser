@@ -713,8 +713,10 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// A decoded image stretched into its box, with `src` the part of it `object-fit`
-    /// letterboxed away. Sampled nearest-texel: filtering an upscaled image is a choice
+    /// A decoded image into its box: `rect` is how much of the box it was given and
+    /// `src` the part of the sheet that survives the `object-fit` the box asked for.
+    /// The two are unrelated rectangles — one part of the sheet spread over whatever
+    /// room it keeps. Sampled nearest-texel: filtering an upscaled image is a choice
     /// this rasteriser has not made yet.
     fn paint_image(&mut self, img: &ImageInstance) {
         let bits = &img.bits;

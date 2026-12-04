@@ -43,9 +43,10 @@
 //! `vertical-align` beyond `baseline`/`top`/`bottom`. Each is marked where it would go.
 //! Of the replaced boxes a page writes, the formatter reads the picture's own size and
 //! nothing else: `width` and `height` attributes are HTML's presentational hints rather
-//! than style, and `srcset`, `<picture>` and `object-fit` all decide *which* picture,
-//! which is a question an attribute-reading pass answers. Painting is a separate stage
-//! (`orb-paint`) but follows this crate:
+//! than style, and `srcset` and `<picture>` decide *which* picture a box holds, which is
+//! a question an attribute-reading pass answers. *How* the picture a box holds fills the
+//! box it was measured into is `object-fit`, and that is the painter's to answer.
+//! Painting is a separate stage (`orb-paint`) but follows this crate:
 //! hit testing and the display list order children by `PaintKey` — `order`, the
 //! painting step, then `z-index` — and settle the stacking-context cases a box can
 //! answer for on its own. What neither does yet is lift a `z-index` past the parent
@@ -2008,7 +2009,21 @@ impl Flow<'_> {
             // The picture is the intrinsic size, once it has arrived. Before that there
             // is nothing to know, and a box that guessed a size would move the page when
             // the image lands — so an image that has not come in is an empty box.
+            //
+            // The box's own bounds then clamp that size, because this is the width the
+            // line breaker, a float and an out-of-flow box all shrink-to-fit with: a
+            // picture's own width is what `max-width: 100%` — the rule that keeps an
+            // image inside the column it was written in — has to overrule, and a box
+            // measured past its bound would be placed past it and clamped only after.
             let w = self.picture(id).map_or(0.0, |p| p.width as f32);
+            let extra = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
+            let ctx = self.ctx(st, cb);
+            let border_box = st.box_sizing == orb_core::style::BoxSizing::BorderBox;
+            let w = clamp(
+                w,
+                st.min_width.resolve(&ctx).map(|v| bound(v, extra, border_box)),
+                st.max_width.resolve(&ctx).map(|v| bound(v, extra, border_box)),
+            );
             return (w, w);
         }
         let deco = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
@@ -4121,5 +4136,43 @@ mod tests {
         let i = by_id(&root, &doc, "i");
         assert_eq!((i.rect.w, i.rect.h), (20.0, 10.0), "the picture's size, not the paragraph's");
         assert_eq!(stats.scroll.w, 20.0, "the page grew to what it holds, so it can scroll");
+    }
+
+    #[test]
+    fn a_bound_brackets_a_picture_as_it_brackets_any_box() {
+        // A picture's own size is a suggestion the bounds still overrule, which is what
+        // `img { max-width: 100% }` has always meant: the picture lends the box its
+        // ratio, the block lends it its width, and the height is what the two make
+        // together.
+        let (doc, root) = laid_out(
+            "<p><img id=i src=p.png style=\"max-width:100%\"></p>",
+            "",
+            6.0,
+            &picture(20, 10),
+        );
+        let i = by_id(&root, &doc, "i");
+        assert_eq!((i.rect.w, i.rect.h), (6.0, 3.0), "the block's width, the picture's 2:1");
+
+        // The other end of the same clamp, so a picture smaller than the room it was
+        // written in can be pulled up to it without losing the ratio.
+        let (doc, root) = laid_out(
+            "<p><img id=i src=p.png style=\"min-width:30px\"></p>",
+            "",
+            400.0,
+            &picture(20, 10),
+        );
+        let i = by_id(&root, &doc, "i");
+        assert_eq!((i.rect.w, i.rect.h), (30.0, 15.0), "the floor the page set, the ratio kept");
+
+        // Both of them on an *inline* picture, which is the usual case and the one the
+        // line breaker measures: it asks for the picture's intrinsic width, so the
+        // bounds have to be inside that answer or the box is placed past them and
+        // clamped only afterwards.
+        for (css, want) in [("max-width:100%", (6.0, 3.0)), ("min-width:30px", (30.0, 15.0))] {
+            let html = format!("<p><img id=i src=p.png style=\"{css}\"></p>");
+            let (doc, root) = laid_out(&html, "", 6.0, &picture(20, 10));
+            let i = by_id(&root, &doc, "i");
+            assert_eq!((i.rect.w, i.rect.h), want, "the same clamp, on the line: {css}");
+        }
     }
 }
