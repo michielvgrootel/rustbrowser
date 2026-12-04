@@ -740,6 +740,26 @@ pub enum DecoStyle {
     Wavy,
 }
 
+/// `text-decoration-skip-ink`: whether a rule gives way to the ink of the letters it runs under,
+/// or runs on through them (§CSS-TEXT-DECOR-4 §2.10.5).
+///
+/// `Auto` is the initial value and what a browser draws: an underline stops short of the descender
+/// it would otherwise be drawn through, and starts again on the other side of it. `None` writes the
+/// rule the whole width of the text it belongs to whatever the letters do. `All` asks for the
+/// giving-way even in a font whose ink is drawn across its own rule — a distinction that lives in
+/// certain CJK fonts, and one this engine has nothing to distinguish, since its `Auto` already
+/// breaks wherever a letter's ink reaches the rule.
+///
+/// An underline and an overline are what get skipped. A strikeout is drawn through the body of the
+/// word, which is what a strikeout is for, and no value of this property asks it to step aside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SkipInk {
+    #[default]
+    Auto,
+    None,
+    All,
+}
+
 /// Everything layout and paint need to know about one element.
 ///
 /// Produced by `orb-css`' cascade (UA sheet -> author sheets -> `style=""`),
@@ -844,6 +864,14 @@ pub struct ComputedStyle {
     /// An underline is all this moves. An overline and a strikeout keep the position their metrics
     /// give them, which is what browsers do with this property and what the spec leaves it to.
     pub text_underline_offset: Option<f32>,
+    /// `text-decoration-skip-ink`: whether a rule steps around the ink of the letters it runs
+    /// under, or is drawn straight through them (§CSS-TEXT-DECOR-4 §2.10.5). The initial value is
+    /// [`SkipInk::Auto`] — the rule steps around them.
+    ///
+    /// This is the rule's own doing rather than an inherited property, and like the colour, the
+    /// weight and the shape it travels with the rule. An underline and an overline are what it
+    /// reaches; a strikeout goes through the middle of the word whatever it says.
+    pub text_decoration_skip_ink: SkipInk,
     pub text_transform: TextTransform,
     pub vertical_align: VerticalAlign,
     /// `list-style-type: none` turns this off.
@@ -926,6 +954,7 @@ impl Default for ComputedStyle {
             text_decoration_color: None,
             text_decoration_thickness: None,
             text_underline_offset: None,
+            text_decoration_skip_ink: SkipInk::Auto,
             text_transform: TextTransform::None,
             vertical_align: VerticalAlign::Baseline,
             list_marker: true,
@@ -1018,15 +1047,16 @@ impl ComputedStyle {
         // text-decoration does not inherit per spec but *propagates* visually
         // through inline descendants; inheriting matches what users see.
         self.text_decoration = parent.text_decoration;
-        // The look of the rule travels with the rule for the same reason. None of these four is an
+        // The look of the rule travels with the rule for the same reason. None of these five is an
         // inherited property either, but the line a block asks for runs on over its descendants'
-        // words, and the colour, weight, shape and stand-off it runs on in are the block's — which
-        // is why `<p style="text-decoration: underline red">` underlines a coloured `<span>` in red
-        // rather than in the span's own.
+        // words, and the colour, weight, shape, stand-off and ink-skipping it runs on in are the
+        // block's — which is why `<p style="text-decoration: underline red">` underlines a coloured
+        // `<span>` in red rather than in the span's own.
         self.text_decoration_style = parent.text_decoration_style;
         self.text_decoration_color = parent.text_decoration_color;
         self.text_decoration_thickness = parent.text_decoration_thickness;
         self.text_underline_offset = parent.text_underline_offset;
+        self.text_decoration_skip_ink = parent.text_decoration_skip_ink;
         self.font.families = parent.font.families.clone();
         self.font.size = parent.font.size;
         self.font.weight = parent.font.weight;

@@ -47,14 +47,16 @@
 //!
 //! # What does not, and why
 //!
-//! * **Which part of a decoration is skipped.** Its colour, its weight, its shape and the distance
-//!   it keeps from its letters are the page's business, and all four are read:
-//!   `text-decoration-color`, `-thickness`, `-style` and `text-underline-offset` all reach
-//!   [`ComputedStyle`], a rule the page set no weight for is drawn at the one its own font carries,
-//!   and a rule the page set no distance for sits where its own font's metric puts it. What cannot
-//!   be said is where a rule breaks: `text-decoration-skip-ink` never reaches the style, so a rule
-//!   runs the whole width of the word it belongs to whether the letters above it leave the ink room
-//!   or not, and `from-font` is the only weight that asks the font at all.
+//! * **Which part of a decoration is skipped.** Its colour, its weight, its shape, the distance it
+//!   keeps from its letters and whether it gives way to the ink of those letters are the page's
+//!   business, and all five are read: `text-decoration-color`, `-thickness`, `-style`,
+//!   `text-underline-offset` and `text-decoration-skip-ink` all reach [`ComputedStyle`]; a rule the
+//!   page set no weight for is drawn at the one its own font carries; a rule the page set no distance
+//!   for sits where its own font's metric puts it; and a rule the page set no skipping for stops
+//!   short of the descenders it would otherwise be drawn through. What the engine settles for the page
+//!   is *where* the gaps go — a rule breaks wherever a letter's ink reaches the stripe it is drawn in,
+//!   which is a rule of thumb browsers follow rather than a metric any font carries — and `from-font`
+//!   remains the only weight that asks the font at all.
 //! * **Where a background picture goes, how big a copy of it is, and what each axis does with
 //!   those copies** are the page's business, and all three are answered: the walk settles
 //!   `background-position` with the same `<position>` arithmetic that pins an `<img>`'s picture,
@@ -353,6 +355,7 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
         style.text_decoration,
         // `auto` is no distance at all: the rule stays where the font's own metric put it.
         style.text_underline_offset.unwrap_or(0.0),
+        style.text_decoration_skip_ink,
         line.rect.x,
         line.rect.y + line.baseline,
         &mut quads,
@@ -369,7 +372,8 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     // and how thick its font would have it came out of the shaping above; what it looks like came
     // from the page, except in the two places the page may ask for what the font has:
     // `currentColor`, which is the text's own colour, and `auto`, which is the weight this same
-    // shaping just measured.
+    // shaping just measured. There can be more `Line`s here than there are rules: a rule the
+    // letters interrupted arrives as the pieces that are left, and each is drawn like any other.
     let color = style.text_decoration_color.unwrap_or(style.color);
     for rule in rules {
         dl.push(PaintItem::Line {
@@ -2040,6 +2044,11 @@ mod glyph_tests {
         assert!(y < line.bottom(), "and inside the line box it decorates: {y} vs {line:?}");
     }
 
+    /// One rule per decorated word, painted in reading order, and one run to go with each. Six of
+    /// these eight words carry a descender, and a page that writes nothing asks for
+    /// `text-decoration-skip-ink: auto` with it, so what arrives for a word is often the pieces of
+    /// a rule rather than one rule — which is why the counting below is done against the word a
+    /// piece is a piece of.
     #[test]
     fn every_word_keeps_its_own_rule_as_the_line_wraps() {
         let (dl, tree) = listed_with_tree(
@@ -2050,24 +2059,47 @@ mod glyph_tests {
         let mut words = Vec::new();
         fragments(&tree.root, &mut words);
         let r = rules(&dl);
-        assert_eq!(r.len(), words.len(), "one rule per decorated word: {r:?}");
-        assert_eq!(runs(&dl).len(), words.len(), "and one run to go with each");
+        assert_eq!(runs(&dl).len(), words.len(), "one run per decorated word");
         let mut lowest = 0.0f32;
-        for (i, &(x, y, w, thickness, _, _)) in r.iter().enumerate() {
-            let (word, baseline, line) = words[i];
+        for (word, baseline, line) in &words {
+            // The rules of one word are those below its baseline, within a line's distance of it,
+            // and inside its extent: two fragments of one line never overlap across, and the same
+            // word reappearing on the next line is a different fragment with a baseline of its own.
+            let pieces: Vec<_> = r
+                .iter()
+                .filter(|(x, y, w, _, _, _)| {
+                    *y > *baseline
+                        && y - baseline < 9.0
+                        && *x >= line.x - 0.5
+                        && x + w <= line.right() + 0.5
+                })
+                .collect();
+            assert!(!pieces.is_empty(), "{word}: no rule under it at all: {r:?}");
+            for (_, y, _, thickness, _, _) in &pieces {
+                assert!(*y < line.bottom(), "{word}: rule at {y} left its line {line:?}");
+                assert!(*thickness >= 1.0, "{word}: {thickness}");
+                // Pieces of one word's rule are one rule: the same height and the same weight, or
+                // the shaping put a second rule under a word that asked for one.
+                assert_eq!(*y, pieces[0].1, "{word}: pieces of one rule: {pieces:?}");
+                assert_eq!(*thickness, pieces[0].3, "{word}: of one weight: {pieces:?}");
+            }
+            let covered: f32 = pieces.iter().map(|p| p.2).sum();
+            let width = line.right() - line.x;
             assert!(
-                y > baseline && y - baseline < 9.0 && y < line.bottom(),
-                "{word}: rule at {y}, baseline {baseline}, line {line:?}"
+                width - covered < width / 3.0,
+                "{word}: the letters took more of the rule than the rule kept: {pieces:?}"
             );
-            assert!(
-                x >= line.x - 0.5 && x + w <= line.right() + 0.5,
-                "{word}: rule {x}+{w} inside {line:?}"
-            );
-            assert!(thickness >= 1.0, "{word}: {thickness}");
+            // A gap is one letter's ink and the room the rule keeps on either side of it, never a
+            // whole syllable: the rule broke where the ink is and not somewhere it fancied.
+            for pair in pieces.windows(2) {
+                let gap = pair[1].0 - (pair[0].0 + pair[0].2);
+                assert!((0.5..20.0).contains(&gap), "{word}: not a gap a letter left: {pieces:?}");
+            }
+            let last = pieces[pieces.len() - 1];
             // Painted in reading order: a rule never lands above one that came before it, so a
             // wrapped line decorates line by line rather than in a heap at the top of the page.
-            assert!(y >= lowest - 0.001, "{word}: out of order at {y} after {lowest}");
-            lowest = y;
+            assert!(last.1 >= lowest - 0.001, "{word}: out of order at {} after {lowest}", last.1);
+            lowest = last.1;
         }
         // The words are longer than this viewport is wide in total, so at least one rule had to
         // come down to a second line — the point of the walk being per fragment, not per box.
@@ -2226,5 +2258,59 @@ mod glyph_tests {
                 "both words stand off the paragraph's distance: {off:?} against {still:?}"
             );
         }
+    }
+
+    /// `text-decoration-skip-ink`: an underline stops where a descender hangs through it and starts
+    /// again past it, which is what a page gets for asking nothing and what `none` asks it not to
+    /// do. A strikeout is not this property's to break, and `all` — the word for giving way even in
+    /// a font whose own ink runs across its rule — comes to the same pieces here, because this
+    /// engine gives way wherever ink reaches the stripe a rule is drawn in.
+    #[test]
+    fn a_rule_steps_around_the_letters_it_would_cross() {
+        let ruled = |skip: &str| {
+            let (dl, tree) = listed_with_tree(
+                "<p><u>type</u> and <s>struck</s></p>",
+                &format!("p{{margin:0;font-size:24px;text-decoration:underline{skip}}}"),
+            );
+            let mut words = Vec::new();
+            fragments(&tree.root, &mut words);
+            let words: Vec<(String, f32, Rect)> =
+                words.into_iter().map(|(w, b, l)| (w.to_string(), b, l)).collect();
+            (rules(&dl), words)
+        };
+        let (auto, words) = ruled("");
+        let (whole, _) = ruled(";text-decoration-skip-ink:none");
+        let (everywhere, _) = ruled(";text-decoration-skip-ink:all");
+        assert_eq!(words[0].0, "type", "the underlined word comes first: {words:?}");
+        let (baseline, line) = (words[0].1, words[0].2);
+        // Two fragments of one line never overlap across, so the underline of the first word is the
+        // rules below its baseline and inside its extent.
+        type Ruled = (f32, f32, f32, f32, Color, DecoStyle);
+        let under = |r: &[Ruled]| -> Vec<Ruled> {
+            r.iter()
+                .filter(|(x, y, w, _, _, _)| {
+                    *y > baseline && *x >= line.x - 0.5 && x + w <= line.right() + 0.5
+                })
+                .copied()
+                .collect()
+        };
+        let (pieces, unbroken) = (under(&auto), under(&whole));
+        assert_eq!(unbroken.len(), 1, "`none` runs the rule through the letters: {unbroken:?}");
+        assert!(pieces.len() > 1, "a `y` hangs through the rule and leaves it in pieces: {pieces:?}");
+        // The same rule at the same height and weight, with room taken out of it where the ink is.
+        assert_eq!(pieces[0].1, unbroken[0].1, "the broken rule sits where the whole one sat");
+        assert_eq!(pieces[0].3, unbroken[0].3, "and at the weight it was drawn at");
+        let drawn: f32 = pieces.iter().map(|p| p.2).sum();
+        assert!(
+            drawn < unbroken[0].2 - 4.0,
+            "the pieces together are narrower than the rule they came from: {drawn} of {}",
+            unbroken[0].2
+        );
+        assert_eq!(under(&everywhere), pieces, "`all` gives way wherever `auto` does");
+        // A strikeout goes through the body of the word whatever the underline does about ink.
+        let struck: Vec<_> = auto.iter().filter(|(_, y, ..)| *y < baseline).copied().collect();
+        let struck_whole: Vec<_> = whole.iter().filter(|(_, y, ..)| *y < baseline).copied().collect();
+        assert_eq!(struck.len(), 1, "one strikeout, and a whole one: {struck:?}");
+        assert_eq!(struck, struck_whole, "the same whether the underline stepped aside or not");
     }
 }

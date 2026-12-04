@@ -16,7 +16,7 @@ use orb_core::style::{
     Align, AxisOffset, BorderStyle, BoxShadow, BoxSizing, BgImage, BgRepeat, BgSize, Clear,
     ComputedStyle, Corners, Cursor, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE, DecoStyle,
     Display, Float, FlexDirection, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin,
-    Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, TextAlign, TextTransform,
+    Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TextAlign, TextTransform,
     VerticalAlign, Visibility, WhiteSpace,
 };
 use std::sync::Arc;
@@ -219,9 +219,9 @@ fn set(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> bo
 
 /// Is `name` an inherited property? (`unset` and `all:` both ask.)
 ///
-/// The `text-decoration*` names and `text-underline-offset` are the ones CSS does *not* inherit;
-/// they answer yes here because [`ComputedStyle::inherit_from`] carries the line and its look down
-/// together, and `unset` has to agree with what inheritance already did.
+/// The `text-decoration*` names, `text-underline-offset` and `text-decoration-skip-ink` are the
+/// ones CSS does *not* inherit; they answer yes here because [`ComputedStyle::inherit_from`] carries
+/// the line and its look down together, and `unset` has to agree with what inheritance already did.
 pub fn is_inherited(name: &str) -> bool {
     matches!(
         name,
@@ -238,6 +238,7 @@ pub fn is_inherited(name: &str) -> bool {
             | "text-decoration-style"
             | "text-decoration-color"
             | "text-decoration-thickness"
+            | "text-decoration-skip-ink"
             | "text-underline-offset"
             | "list-style"
             | "list-style-type"
@@ -381,6 +382,9 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.text_decoration_thickness = src.text_decoration_thickness;
         }
         "text-underline-offset" => style.text_underline_offset = src.text_underline_offset,
+        "text-decoration-skip-ink" => {
+            style.text_decoration_skip_ink = src.text_decoration_skip_ink;
+        }
         "text-transform" => style.text_transform = src.text_transform,
         "vertical-align" => style.vertical_align = src.vertical_align,
         "list-style" | "list-style-type" => style.list_marker = src.list_marker,
@@ -445,7 +449,8 @@ const KNOWN: &[&str] = &[
     "cursor", "font-family", "font-size", "font-weight", "font-style", "line-height",
     "letter-spacing", "word-spacing", "text-align", "white-space", "text-indent",
     "text-decoration-line", "text-decoration-style", "text-decoration-color",
-    "text-decoration-thickness", "text-underline-offset", "text-transform", "vertical-align",
+    "text-decoration-thickness", "text-decoration-skip-ink", "text-underline-offset",
+    "text-transform", "vertical-align",
     "list-style-type", "object-fit", "object-position",
     "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "justify-content",
     "align-items", "align-self", "row-gap", "column-gap",
@@ -1851,6 +1856,17 @@ const DECO_STYLE: &[(&str, DecoStyle)] = &[
     ("wavy", DecoStyle::Wavy),
 ];
 
+/// `text-decoration-skip-ink`: whether an underline or an overline gives way to the ink of the
+/// letters it runs under (§CSS-TEXT-DECOR-4 §2.10.5). `auto` is the initial value, `none` runs the
+/// rule through the letters, and `all` asks for the giving-way even in a font whose own ink is
+/// drawn across its rule — which is what this engine already does for `auto`, so the two arrive at
+/// the same rule here while the page's word for it is kept.
+const SKIP_INK: &[(&str, SkipInk)] = &[
+    ("auto", SkipInk::Auto),
+    ("none", SkipInk::None),
+    ("all", SkipInk::All),
+];
+
 const VERTICAL_ALIGN: &[(&str, VerticalAlign)] = &[
     ("baseline", VerticalAlign::Baseline),
     ("top", VerticalAlign::Top),
@@ -1963,6 +1979,9 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        // Its own property rather than part of the shorthand below, which is what the spec says of
+        // it: `text-decoration: underline` sets a rule and says nothing about where it breaks.
+        "text-decoration-skip-ink" => kw_into(t, SKIP_INK, |s| style.text_decoration_skip_ink = s),
         "list-style" | "list-style-type" => {
             // Only the marker on/off distinction is modelled.
             style.list_marker = !values::split_ws(t).iter().any(|p| *p == "none");
@@ -3155,6 +3174,68 @@ mod tests {
         assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
         assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
         assert_eq!(s.text_underline_offset, Some(5.0), "a refused value writes nothing");
+    }
+
+    /// `text-decoration-skip-ink`: three keywords, none of them a length, and — like the stand-off
+    /// above — deliberately not one of the shorthand's parts (§CSS-TEXT-DECOR-4 §2.6, §2.10.5). It
+    /// belongs to the rule rather than to the box, so it travels with the rule the way the colour,
+    /// the weight, the shape and the distance do.
+    #[test]
+    fn a_rule_says_whether_it_gives_way_to_ink() {
+        assert_eq!(
+            ComputedStyle::default().text_decoration_skip_ink,
+            SkipInk::Auto,
+            "`auto` is the value a page gets for writing nothing"
+        );
+        let asked = [("auto", SkipInk::Auto), ("none", SkipInk::None), ("all", SkipInk::All)];
+        for (value, wanted) in asked {
+            let decl = format!("text-decoration-skip-ink: {value}");
+            let s = applied(&[decl.as_str()]);
+            assert_eq!(s.text_decoration_skip_ink, wanted, "`{value}` is the word for it");
+        }
+        let s = applied(&["text-decoration-skip-ink: NONE"]);
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "a keyword is a keyword uppercased");
+
+        // Not one of the shorthand's: a rule written after this says nothing about where it breaks.
+        let s = applied(&["text-decoration-skip-ink: none", "text-decoration: underline red 2px"]);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE, "the shorthand wrote what it covers");
+        assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "and left the giving-way alone");
+        // The other way round reads the same: this property names no line, so it leaves the line
+        // the shorthand drew standing as it was.
+        let s = applied(&["text-decoration: underline", "text-decoration-skip-ink: none"]);
+        assert_eq!(s.text_decoration, DECO_UNDERLINE, "the rule the shorthand drew stands");
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::None);
+
+        // Where the rule goes, its giving-way goes with it.
+        let parent = applied(&["text-decoration: underline", "text-decoration-skip-ink: none"]);
+        let s = applied_from(&parent, &[]);
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "the rule runs on over its descendants");
+        let s = applied_from(&parent, &["text-decoration-skip-ink: all"]);
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::All, "until one of them says otherwise");
+        let s = applied_from(&parent, &["text-decoration-skip-ink: unset"]);
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "and `unset` agrees with the rule");
+        let s = applied_from(
+            &ComputedStyle::default(),
+            &["text-decoration-skip-ink: none", "text-decoration-skip-ink: unset"],
+        );
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::Auto, "with nothing inherited, it is `auto`");
+
+        // Refused, with the declaration after them: this is no distance, no number, and no keyword
+        // the spec has not since taken back out.
+        assert!(!verdict("text-decoration-skip-ink: 2px"));
+        assert!(!verdict("text-decoration-skip-ink: 1"));
+        assert!(!verdict("text-decoration-skip-ink: from-style"));
+        assert!(!verdict("text-decoration-skip-ink: sometimes"));
+        // A refused value writes nothing, and `all:` knows the name the way it knows every
+        // longhand.
+        let mut s = applied(&["text-decoration-skip-ink: none"]);
+        let bad = parse_declarations("text-decoration-skip-ink: everywhere");
+        assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
+        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "a refused value writes nothing");
+        let s = applied(&["text-decoration-skip-ink: none", "all: initial"]);
+        assert_eq!(s.text_decoration_skip_ink, SkipInk::Auto, "reset with every other longhand");
     }
 
     #[test]

@@ -416,6 +416,104 @@ fn an_underline_stands_the_distance_off_its_letters_the_page_asked_for() {
     assert_eq!(text_bands(&solid), text_bands(&raised), "and the words did not move for it");
 }
 
+/// The same sentence, twice over and full of the letters that hang below the line: once ruled with
+/// a rule that gives way to their ink, which is what a page gets for asking nothing, and once ruled
+/// with a rule that runs on through them. The words are identical in the two pictures, and so is
+/// where every one of them lands — the only difference in them is where the rule is not.
+fn skipped(cls: &str) -> String {
+    "<title>Skipped fixture</title>\
+     <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+     p{margin:0;color:rgb(0,0,0);font-family:sans-serif;font-size:24px;line-height:40px}\
+     .plain{text-decoration:none}\
+     .giving{text-decoration:underline 5px solid}\
+     .through{text-decoration:underline 5px solid;text-decoration-skip-ink:none}</style>\
+     <p class=%s>typography today</p>"
+        .replace("%s", cls)
+}
+
+/// Where a rule gives way to the ink above it is visible in a picture: the same five-pixel rule over
+/// the same words, drawn end to end at `text-decoration-skip-ink: none` and interrupted at every
+/// letter that hangs down into it at the `auto` it gets for asking nothing. The gaps are where the
+/// letters are, which is checked against a third picture with no rule on it at all; nothing else in
+/// the page moved, because a rule has never taken room in it.
+#[test]
+fn a_rule_gives_way_to_the_letters_hanging_down_into_it() {
+    let (bare, giving, through) = (skipped("plain"), skipped("giving"), skipped("through"));
+    let dir = workspace(&[
+        ("plain.html", bare.as_str()),
+        ("giving.html", giving.as_str()),
+        ("through.html", through.as_str()),
+    ]);
+    let picture = |name: &str| -> image::RgbaImage {
+        let page = orb(&dir, &["render", &address(&dir, name), "-o", "skip.png"]);
+        assert!(page.status.success(), "{}", err(&page));
+        image::open(dir.join("skip.png")).expect("a PNG").to_rgba8()
+    };
+    let (bare, giving, through) =
+        (picture("plain.html"), picture("giving.html"), picture("through.html"));
+    let lit = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0[0] < 128;
+
+    // One rule's worth of rows in each picture, on the same row: the rule did not move, it only
+    // lost the pieces of it the letters were standing in.
+    let (broken, whole) = (rules(&giving, 20), rules(&through, 20));
+    assert_eq!(broken.len(), 1, "one broken rule, and no more: {broken:?}");
+    assert_eq!(whole.len(), 1, "one unbroken rule: {whole:?}");
+    assert_eq!(broken[0].0, whole[0].0, "the same rule on the same row: {broken:?} vs {whole:?}");
+    assert!(
+        whole[0].1 > broken[0].1 + 8,
+        "no piece of a broken rule is as wide as the whole of one: {whole:?} vs {broken:?}"
+    );
+    assert_eq!(text_bands(&giving), text_bands(&through), "and the words did not move for it");
+
+    // Every stretch the giving-way rule left empty is a stretch where the unruled page has ink
+    // coming down towards the row the rule sits on: a descender, and nothing else, is why the rule
+    // is not there. And the other way round — nowhere a letter hangs, the two rules agree.
+    let row = whole[0].0 + 2;
+    let mut gaps = Vec::new();
+    let mut x = 0;
+    while x < giving.width() {
+        if lit(&through, x, row) && !lit(&giving, x, row) {
+            let from = x;
+            while x < giving.width() && lit(&through, x, row) && !lit(&giving, x, row) {
+                x += 1;
+            }
+            gaps.push((from, x));
+        } else {
+            x += 1;
+        }
+    }
+    assert!(gaps.len() > 4, "a sentence of descenders, and hardly a gap in the rule: {gaps:?}");
+    // A column counts as standing under a letter when the unruled page inks it — or inks the room
+    // beside it, which is how far a cut reaches out from the ink that caused it — anywhere on the
+    // way down to the row the rule sits on.
+    let under_a_letter = |c: u32| {
+        (c.saturating_sub(6)..=c + 6).any(|x| (row.saturating_sub(10)..=row).any(|r| lit(&bare, x, r)))
+    };
+    let (mut gave_way, mut unexplained) = (0, 0);
+    for x in 0..giving.width() {
+        if lit(&giving, x, row) == lit(&through, x, row) {
+            continue; // both pages drew a rule here, or neither did: not this property's doing
+        }
+        if !lit(&giving, x, row) && under_a_letter(x) {
+            gave_way += 1;
+        } else {
+            unexplained += 1;
+        }
+    }
+    assert!(gave_way > 20, "the rule barely gave way at all: {gave_way} columns: {gaps:?}");
+    assert_eq!(unexplained, 0, "a rule missing with no letter above it, or drawn over one: {gaps:?}");
+
+    // The ink the two rules put down differs by about the room the gaps take: the letters are the
+    // same ink in both pictures, so that difference is all rule.
+    let added = |p: &image::RgbaImage| inked(p).saturating_sub(inked(&bare));
+    let (some, all) = (added(&giving), added(&through));
+    assert!(some > 200, "a rule was drawn all the same: {some} pixels");
+    assert!(
+        all > some + 20,
+        "the rule that ran through the letters inked more than the one that gave way: {all} vs {some}"
+    );
+}
+
 #[test]
 fn an_outline_draws_outside_the_box_it_belongs_to() {
     // A ring of four pixels standing six clear of a box forty by twenty-four, and a second
