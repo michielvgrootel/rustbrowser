@@ -331,6 +331,93 @@ fn an_outline_draws_outside_the_box_it_belongs_to() {
 }
 
 #[test]
+fn an_image_is_fetched_sized_from_itself_and_painted() {
+    // A picture six wide and four tall, half red and half green, and a page that puts it
+    // on a white canvas at the origin. Asked for twice: once at the size the PNG carries,
+    // once at a width the page fixes so the height has to come from the picture's ratio.
+    // No fonts anywhere in it — every assertion below is a coordinate the fixture's own
+    // numbers put there, and `display: block` keeps a line box's ascent out of the y.
+    let dir = workspace(&[("half.html", PIC), ("wide.html", WIDE)]);
+    let mut pixels = Vec::new();
+    for _y in 0..4u32 {
+        for x in 0..6u32 {
+            pixels.extend(if x < 3 { [255u8, 0, 0, 255] } else { [0, 255, 0, 255] });
+        }
+    }
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, 6, 4, image::ColorType::Rgba8.into())
+            .expect("encoding the pixels this test made");
+    }
+    std::fs::write(dir.join("half.png"), png).expect("a png on the disk");
+
+    let page = orb(&dir, &["render", &address(&dir, "half.html"), "-o", "shot-half.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("shot-half.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+
+    // The box is the picture's own 6×4: fetched, decoded, and sized out of what the
+    // decoder found. An `<img>` that was never measured would be a hole in the page.
+    assert_eq!(at(0, 0), [255, 0, 0, 255], "the first texel of the left half");
+    assert_eq!(at(2, 3), [255, 0, 0, 255], "still red at the bottom of the third column");
+    assert_eq!(at(3, 0), [0, 255, 0, 255], "green from the fourth column on");
+    assert_eq!(at(5, 3), [0, 255, 0, 255], "the last texel of the last row");
+    assert_eq!(at(6, 0), [255, 255, 255, 255], "nothing past the picture's own width");
+    assert_eq!(at(0, 4), [255, 255, 255, 255], "or past its height");
+
+    // The same picture four times as wide: the height follows from the 3:2 ratio the PNG
+    // carries, so a box twenty-four wide is sixteen tall — the page's own height, since
+    // nothing else is on it.
+    let page = orb(&dir, &["render", &address(&dir, "wide.html"), "-o", "shot-wide.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let wide = image::open(dir.join("shot-wide.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| wide.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), [255, 0, 0, 255], "the left half, upscaled");
+    assert_eq!(at(12, 0), [0, 255, 0, 255], "and the right half, upscaled with it");
+    assert_eq!(at(23, 15), [0, 255, 0, 255], "sixteen rows down, the height the ratio asked for");
+    assert_eq!(at(24, 0), [255, 255, 255, 255], "nothing past the twenty-four the page fixed");
+    assert_eq!(at(0, 16), [255, 255, 255, 255], "or past the height it did not fix");
+}
+
+/// The two pages of [`an_image_is_fetched_sized_from_itself_and_painted`]: the picture at
+/// the size it came, and the same picture at a width the page fixed.
+const PIC: &str = "\
+    <title>Half fixture</title>\
+    <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+    img{display:block}</style>\
+    <img src=half.png>";
+
+const WIDE: &str = "\
+    <title>Wide fixture</title>\
+    <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+    img{display:block;width:24px}</style>\
+    <img src=half.png>";
+
+#[test]
+fn a_broken_image_costs_the_picture_and_not_the_page() {
+    // The `src` names a file that is not there. The page still arrives, still paints what
+    // surrounds the hole, and the run still exits 0: a missing picture is a hole in the
+    // page, not a failed navigation. The block under it sits at the origin because the
+    // empty image box took no room it could not have had.
+    const BROKEN: &str = "\
+        <title>Broken fixture</title>\
+        <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+        img{display:block}p{margin:0;width:40px;height:20px;background:rgb(0,0,255)}</style>\
+        <img src=gone.png><p></p>";
+    let dir = workspace(&[("broken.html", BROKEN)]);
+    let page = orb(&dir, &["render", &address(&dir, "broken.html"), "-o", "broken.png"]);
+    assert!(page.status.success(), "a page with a broken image still loads: {}", err(&page));
+    let picture = image::open(dir.join("broken.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+    assert_eq!(at(0, 0), [0, 0, 255, 255], "the box below the hole, at the top of the page");
+    assert_eq!(at(39, 19), [0, 0, 255, 255], "the whole of it");
+    assert_eq!(at(0, 20), [255, 255, 255, 255], "and nothing under it");
+    assert_eq!(inked(&picture), 800, "the blue block is the only ink: no placeholder, no icon");
+}
+
+#[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
     let dir = workspace(&[("tall.html", tall.as_str())]);

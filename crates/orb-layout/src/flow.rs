@@ -40,8 +40,12 @@
 //! ## Not here yet
 //!
 //! Table layout, breaking inside a word (`word-break`, hyphenation) and
-//! `vertical-align` beyond `baseline`/`top`/`bottom`. Each is marked where it
-//! would go. Painting is a separate stage (`orb-paint`) but follows this crate:
+//! `vertical-align` beyond `baseline`/`top`/`bottom`. Each is marked where it would go.
+//! Of the replaced boxes a page writes, the formatter reads the picture's own size and
+//! nothing else: `width` and `height` attributes are HTML's presentational hints rather
+//! than style, and `srcset`, `<picture>` and `object-fit` all decide *which* picture,
+//! which is a question an attribute-reading pass answers. Painting is a separate stage
+//! (`orb-paint`) but follows this crate:
 //! hit testing and the display list order children by `PaintKey` — `order`, the
 //! painting step, then `z-index` — and settle the stacking-context cases a box can
 //! answer for on its own. What neither does yet is lift a `z-index` past the parent
@@ -52,13 +56,25 @@ use std::sync::Arc;
 use orb_core::dom::{Document, NodeId};
 use orb_core::geometry::{Edges, Pt, Rect, Sz};
 use orb_core::layout::{BoxKind, LayoutBox, LineBox};
+use orb_core::paint::ImageBits;
 use orb_core::style::{
     Clear, ComputedStyle, Display, Float as CssFloat, Length, Position, ResolveCtx, TextAlign,
     WhiteSpace,
 };
+use rustc_hash::FxHashMap;
 
 use crate::text::TextMeasurer;
 use crate::tree::{BoxTree, FlowNode};
+
+/// The pictures the page's replaced boxes asked for, keyed by the `src` exactly as
+/// the page wrote it.
+///
+/// Raw rather than resolved because a URL is a networking fact and this crate has no
+/// business knowing one: the engine resolves each `src` against the document's base,
+/// looks the answer up in its decoded cache, and hands the pair over. A `src` that is
+/// missing from the map is an image that has not arrived — the same thing as one that
+/// never existed, as far as a box's size is concerned.
+pub type Images = FxHashMap<String, Arc<ImageBits>>;
 
 /// What one flow pass produced, beyond the tree itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -261,13 +277,36 @@ struct Flow<'a> {
     icb: CB,
     /// Root font-size, for `rem`.
     root_font: f32,
+    /// The pictures that have arrived, for the replaced boxes that size themselves
+    /// from one.
+    images: &'a Images,
+    /// The interned `src`, looked up once per pass: a document with no `src` anywhere
+    /// in it has no image to find, and asking the interner is cheaper than interning.
+    attr_src: Option<orb_core::Atom>,
 }
 
 /// Lay out the styled document, in layer coordinates.
 ///
 /// The viewport doubles as the initial containing block, so the returned box is
 /// positioned exactly where the canvas draws it.
+///
+/// No picture is in hand: every replaced box on the page sizes itself as though its
+/// image had not arrived, which is what [`layout_flow_with_images`] is for once it has.
 pub fn layout_flow(doc: &Document, viewport: Sz, text: &mut TextMeasurer) -> (LayoutBox, FlowStats) {
+    layout_flow_with_images(doc, viewport, text, &Images::default())
+}
+
+/// Lay out the styled document with the page's decoded pictures in hand.
+///
+/// `images` is keyed by the `src` as the page wrote it — see [`Images`]. A replaced box
+/// whose picture is there takes its intrinsic size from it and carries it down to the
+/// display list; one whose picture is not stays as empty as it was.
+pub fn layout_flow_with_images(
+    doc: &Document,
+    viewport: Sz,
+    text: &mut TextMeasurer,
+    images: &Images,
+) -> (LayoutBox, FlowStats) {
     // Walking from the document node makes `<html>` a top-level box; a fragment
     // with no `<html>` (a detached subtree, a test fixture) lays out too.
     let tree = BoxTree::build(doc, NodeId::ROOT);
@@ -282,7 +321,15 @@ pub fn layout_flow(doc: &Document, viewport: Sz, text: &mut TextMeasurer) -> (La
         w: viewport.w.max(0.0),
         h: Some(viewport.h.max(0.0)),
     };
-    let mut flow = Flow { doc, tree: &tree, viewport, icb, root_font };
+    let mut flow = Flow {
+        doc,
+        tree: &tree,
+        viewport,
+        icb,
+        root_font,
+        images,
+        attr_src: doc.lookup("src"),
+    };
     let mut floats = Floats::default();
     let mut pending: Vec<Pending> = Vec::new();
     let mut roots: Vec<Placed> = Vec::new();
@@ -739,12 +786,36 @@ impl Flow<'_> {
 
         // --- width -----------------------------------------------------------
         let spec_w = st.width.resolve(&ctx);
+        // The height belongs to the section below, but the width has to have heard of
+        // it first: §CSS21 §10.3.2 gives a replaced box whichever dimension the page
+        // left `auto` from the other one, through the picture's ratio — so `{height:
+        // 4px}` on a 2:1 picture is an 8px-wide box, not a natural-size one.
+        let fixed_h = len_v(&st.height, &ctx)
+            .map(|h| if border_box { (h - v_extra).max(0.0) } else { h.max(0.0) });
+        // The width the picture implies: its own, or that width scaled to a height the
+        // page did fix. `None` says there is no picture to ask, which is the state a
+        // box is in until its image arrives — or for the whole life of a box that is
+        // not replaced at all.
+        let picture_w = match (spec_w, self.picture(id)) {
+            (None, Some(p)) if p.width > 0 => Some(match fixed_h {
+                Some(h) if p.height > 0 => h * p.width as f32 / p.height as f32,
+                _ => p.width as f32,
+            }),
+            _ => None,
+        };
         let content_w = match spec_w {
             Some(w) if border_box => (w - h_extra).max(0.0),
             Some(w) => w.max(0.0),
             // Both edges resolved: the width the caller solved out of them, and
             // its decorations are already inside that figure.
             None if fill_w => (solved.0.unwrap_or(0.0) - h_extra).max(0.0),
+            // A box with a picture in hand takes its width from the picture rather than
+            // from the line it fills or the content it wraps (§10.3.2) — the figure
+            // shrink-to-fit reaches through `content_widths`, arrived at directly
+            // because a settled height has to come into it here. Nothing clamps it: an
+            // image wider than the block it was written in overflows that block, which
+            // is what CSS does with one and what `max-width: 100%` is for.
+            None if picture_w.is_some() => picture_w.unwrap_or(0.0),
             // Shrink-to-fit (§10.3.5): floats, atomic inlines and absolutely
             // positioned boxes wrap their content instead of filling the line.
             None if atomic => (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail),
@@ -769,12 +840,15 @@ impl Flow<'_> {
 
         // --- height ----------------------------------------------------------
         // `NAN` marks an auto height, settled by the children once they are in.
-        let mut content_h = match len_v(&st.height, &ctx) {
-            Some(h) if border_box => (h - v_extra).max(0.0),
-            Some(h) => h.max(0.0),
+        let mut content_h = match fixed_h {
+            Some(h) => h,
             // `top` and `bottom` both resolved with `height: auto`: the caller
             // solved the height out of them, decorations included (§10.6.5).
             None if fill_h => (solved.1.unwrap_or(0.0) - v_extra).max(0.0),
+            // Neither dimension the page fixed, or only the width: `aspect_ratio`
+            // answers with the declared ratio and, for a replaced box, with the
+            // picture's own (§10.3.2) — which is how an `<img>` gets the height its
+            // width implies.
             None => match self.aspect_ratio(id) {
                 Some(ratio) if ratio > 0.0 => content_w / ratio,
                 _ => f32::NAN,
@@ -851,6 +925,9 @@ impl Flow<'_> {
         let mut b = LayoutBox::new(box_kind(node), rect);
         b.node = node.node;
         b.style = Some(st.clone());
+        // The picture travels with the box: the display-list walk has no document to
+        // read a `src` out of, and by now the size it had to answer for is settled.
+        b.image = self.picture(id).cloned();
         b.margin = Rect::new(
             rect.x - ml,
             rect.y - margin.top,
@@ -938,9 +1015,40 @@ impl Flow<'_> {
         }
     }
 
-    /// The resolved `aspect-ratio` as width over height, when it applies.
+    /// The picture a replaced box asked for by `src`, when it has arrived.
+    ///
+    /// The lookup is the raw attribute, so it answers for exactly the boxes the page
+    /// wrote: a `src` that is empty, or absent, or not in the store is no picture.
+    /// Nothing here reads `width`/`height` attributes — HTML treats those as
+    /// presentational hints, and this engine has no attribute-driven style.
+    fn picture(&self, id: usize) -> Option<&Arc<ImageBits>> {
+        let node = self.tree.node(id);
+        if !node.replaced {
+            return None;
+        }
+        let (src, atom) = (node.node?, self.attr_src?);
+        let raw = self.doc.attr(src, atom)?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        self.images.get(raw)
+    }
+
+    /// The box's own `aspect-ratio`, or the ratio of the picture a replaced box is
+    /// drawing when the property says nothing.
+    ///
+    /// CSS derives a replaced box's auto dimension from its image's intrinsic ratio
+    /// (§CSS21 §10.3.2); handing that through the same question is what lets the height
+    /// below settle from either the declared ratio or the picture without the caller
+    /// knowing which.
     fn aspect_ratio(&self, id: usize) -> Option<f32> {
-        self.tree.node(id).style.aspect_ratio.filter(|r| *r > 0.0)
+        let node = self.tree.node(id);
+        if let Some(r) = node.style.aspect_ratio.filter(|r| *r > 0.0) {
+            return Some(r);
+        }
+        self.picture(id)
+            .filter(|p| p.height > 0)
+            .map(|p| p.width as f32 / p.height as f32)
     }
 
     /// The `(dx, dy)` a `relative` box is shifted by — and, for now, a `sticky`
@@ -1880,8 +1988,9 @@ impl Flow<'_> {
     /// For a block that is the widest of its children (a block's width does not
     /// depend on its siblings), and for an inline run the sum for max-content
     /// against the widest single atom for min-content — a line break can only
-    /// happen between atoms, never inside one. A replaced element with no size
-    /// gives up: there is no intrinsic size to know without the image itself.
+    /// happen between atoms, never inside one. A replaced element answers with its
+    /// picture's own width, or with nothing at all while the picture is still on the
+    /// wire — there is no intrinsic size to know without the image itself.
     fn content_widths(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> (f32, f32) {
         let node = self.tree.node(id);
         let st = &node.style;
@@ -1896,7 +2005,11 @@ impl Flow<'_> {
             return (w, w);
         }
         if node.replaced {
-            return (0.0, 0.0);
+            // The picture is the intrinsic size, once it has arrived. Before that there
+            // is nothing to know, and a box that guessed a size would move the page when
+            // the image lands — so an image that has not come in is an empty box.
+            let w = self.picture(id).map_or(0.0, |p| p.width as f32);
+            return (w, w);
         }
         let deco = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
         let (mut block_min, mut block_max) = (0.0f32, 0.0f32);
@@ -3910,4 +4023,103 @@ mod tests {
         assert_eq!((a.rect.x, a.rect.y), (100.0, 105.0));
     }
 
+    // ---- replaced boxes and their pictures -----------------------------------
+
+    /// A decoded picture `w` × `h` of nothing in particular, in the store an
+    /// `<img src="p.png">` would look it up in.
+    fn picture(w: u32, h: u32) -> Images {
+        let mut images = Images::default();
+        images.insert(
+            "p.png".to_string(),
+            Arc::new(ImageBits {
+                width: w,
+                height: h,
+                rgba: Arc::new(vec![0; (w as usize) * (h as usize) * 4]),
+                src: "p.png".to_string(),
+            }),
+        );
+        images
+    }
+
+    /// As [`layout`], with the page's decoded pictures in hand.
+    fn laid_out(html: &str, css: &str, w: f32, images: &Images) -> (Document, LayoutBox) {
+        let (doc, root, _) = laid_out_tall(html, css, w, images);
+        (doc, root)
+    }
+
+    fn laid_out_tall(
+        html: &str,
+        css: &str,
+        w: f32,
+        images: &Images,
+    ) -> (Document, LayoutBox, FlowStats) {
+        let mut doc = orb_html::parse(html).doc;
+        let mut eng = StyleEngine::new();
+        eng.add_sheet(Stylesheet::parse(&format!("{RESET}{css}")));
+        eng.restyle(&mut doc);
+        let mut text = TextMeasurer::new();
+        let (root, stats) = layout_flow_with_images(&doc, Sz { w, h: 800.0 }, &mut text, images);
+        (doc, root, stats)
+    }
+
+    #[test]
+    fn an_image_takes_the_size_of_the_picture_it_wears() {
+        let with = laid_out("<p><img id=i src=p.png></p>", "", 400.0, &picture(20, 10));
+        let i = by_id(&with.1, &with.0, "i");
+        assert_eq!((i.rect.w, i.rect.h), (20.0, 10.0), "the picture's own size");
+        assert_eq!(i.kind, BoxKind::Replaced);
+        assert!(i.image.is_some(), "and the bits travel with the box that painted them");
+
+        // The same page before the picture arrives: no size to take, and nothing
+        // invented for the sake of filling the space.
+        let waiting = laid_out("<p><img id=i src=p.png></p>", "", 400.0, &Images::default());
+        let i = by_id(&waiting.1, &waiting.0, "i");
+        assert_eq!((i.rect.w, i.rect.h), (0.0, 0.0), "a picture on the wire is no size");
+        assert!(i.image.is_none());
+
+        // A `src` the store has nothing for — a 404, a typo — is the same empty box.
+        let missing = laid_out("<p><img id=i src=gone.png></p>", "", 400.0, &picture(20, 10));
+        assert_eq!(by_id(&missing.1, &missing.0, "i").rect.w, 0.0);
+    }
+
+    #[test]
+    fn a_fixed_height_scales_the_picture_through_its_own_ratio() {
+        // §CSS21 §10.3.2: one dimension settled, the other follows the picture. A
+        // 20×10 picture four pixels tall is eight wide, and the box wraps nothing to
+        // find out.
+        let (doc, root) = laid_out(
+            "<p><img id=i src=p.png style=\"height:4px\"></p>",
+            "",
+            400.0,
+            &picture(20, 10),
+        );
+        let i = by_id(&root, &doc, "i");
+        assert_eq!((i.rect.w, i.rect.h), (8.0, 4.0));
+
+        // Padding sits outside the picture, which is what makes the picture's size the
+        // *content* box's rather than the border box's.
+        let (doc, root) = laid_out(
+            "<p><img id=i src=p.png style=\"padding:2px\"></p>",
+            "",
+            400.0,
+            &picture(20, 10),
+        );
+        let i = by_id(&root, &doc, "i");
+        assert_eq!((i.rect.w, i.rect.h), (24.0, 14.0), "the picture plus its padding");
+        assert_eq!((i.content().w, i.content().h), (20.0, 10.0), "the picture");
+    }
+
+    #[test]
+    fn a_picture_wider_than_its_block_overflows_it() {
+        // Nothing squeezes a picture into the block it was written in: a 20×10 picture
+        // on a page six wide is a 20×10 box, and the page is as wide as the picture.
+        // CSS answers the same way and hands the reader `max-width: 100%` for the case
+        // where a picture was meant to fit — a property, so a page asks for it rather
+        // than the formatter guessing.
+        let (doc, root, stats) =
+            laid_out_tall("<p><img id=i src=p.png></p>", "", 6.0, &picture(20, 10));
+        let i = by_id(&root, &doc, "i");
+        assert_eq!((i.rect.w, i.rect.h), (20.0, 10.0), "the picture's size, not the paragraph's");
+        assert_eq!(stats.scroll.w, 20.0, "the page grew to what it holds, so it can scroll");
+    }
 }

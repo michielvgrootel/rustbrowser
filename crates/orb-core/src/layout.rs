@@ -3,6 +3,7 @@
 
 use crate::dom::NodeId;
 use crate::geometry::{Pt, Rect, Sz};
+use crate::paint::ImageBits;
 use crate::style::{ComputedStyle, Display, Float, Position};
 use std::sync::Arc;
 
@@ -50,6 +51,12 @@ pub struct LayoutBox {
     pub lines: Vec<LineBox>,
     /// Text this box directly renders (leaf inline boxes only).
     pub text: Option<Arc<String>>,
+    /// The picture a replaced box draws, when the one its `src` named has arrived.
+    /// `None` for every other box, and for a replaced box whose image is missing,
+    /// still on the wire, or would not decode — which is also why layout hands it
+    /// over rather than the display list: the picture decides the box's size, and
+    /// the walk that paints has no document to read the `src` out of.
+    pub image: Option<Arc<ImageBits>>,
     /// How far the content of a clipping box reaches, measured from the top edge
     /// of its scroll port and never less than the port itself. Zero when the box
     /// lets its overflow through, so `scroll_height - border.h` is the offset a
@@ -114,6 +121,7 @@ impl LayoutBox {
             children: Vec::new(),
             lines: Vec::new(),
             text: None,
+            image: None,
             scroll_height: 0.0,
             scroll_width: 0.0,
             painted: rect,
@@ -299,6 +307,11 @@ impl LayoutBox {
         }
         if !self.is_element() {
             return true;
+        }
+        // A replaced box with its picture in hand paints that picture whatever its
+        // own style says, so it is not one that shows only what is inside it.
+        if self.image.is_some() {
+            return false;
         }
         self.style.as_ref().is_none_or(|s| s.paints_nothing())
     }

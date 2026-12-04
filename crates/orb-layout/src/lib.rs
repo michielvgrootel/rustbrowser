@@ -24,7 +24,7 @@ mod glyphs;
 mod text;
 mod tree;
 
-pub use flow::{layout_flow, FlowStats};
+pub use flow::{layout_flow, layout_flow_with_images, FlowStats, Images};
 pub use glyphs::{Glyphs, Rule};
 pub use text::{FragMetrics, TextMeasurer};
 pub use tree::{BoxTree, FlowNode};

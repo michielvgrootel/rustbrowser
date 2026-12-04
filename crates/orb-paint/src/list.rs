@@ -19,6 +19,11 @@
 //! separately on [`DisplayList::backdrop`], since it clears the frame rather than
 //! painting into it.
 //!
+//! A replaced box's picture rides along with the box's own paint, drawn into the content
+//! box over its background and under its border. The bits come from [`LayoutBox::image`],
+//! which layout filled in — the walk has no document to read a `src` out of and no cache
+//! to resolve one against.
+//!
 //! Text comes out too, but only through [`display_list_with_glyphs`]: a run needs glyph quads,
 //! and those need a font, which is the business of [`orb_layout::Glyphs`] — the measurer's sheet,
 //! filled as the walk reaches each word and handed back as [`DisplayList::atlas`]. The plain
@@ -52,7 +57,7 @@
 use orb_core::color::Color;
 use orb_core::geometry::Rect;
 use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
-use orb_core::paint::{Clip, DisplayList, GlyphQuad, PaintItem, TextRun};
+use orb_core::paint::{Clip, DisplayList, GlyphQuad, ImageInstance, PaintItem, TextRun};
 use orb_core::style::{BgImage, BorderStyle, ComputedStyle, Corners, Visibility};
 use orb_layout::Glyphs;
 
@@ -311,6 +316,20 @@ fn paint_self(dl: &mut DisplayList, b: &LayoutBox, style: &ComputedStyle, bg_is_
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
         dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
     }
+    // A replaced box draws its picture into the content box — over the background it was
+    // given, under the border that covers the same edge. `src` is the whole of the
+    // picture: the box's aspect ratio may well differ from the picture's, and CSS would
+    // letterbox it under `object-fit`, a property this engine does not have, so the
+    // picture is stretched, which is what `object-fit: fill` (the initial value) asks
+    // for anyway. Rounded corners do not clip it: the walk has no clip to push for a
+    // box that does not `overflow`.
+    if let Some(bits) = b.image.as_ref() {
+        dl.push(PaintItem::Image(ImageInstance {
+            rect: b.content(),
+            bits: bits.clone(),
+            src: Rect::new(0.0, 0.0, bits.width as f32, bits.height as f32),
+        }));
+    }
     let widths = painted_widths(style);
     if widths.iter().any(|w| *w > 0.0) {
         dl.push(PaintItem::Border {
@@ -399,23 +418,29 @@ fn paint_order(b: &LayoutBox) -> Vec<usize> {
 mod tests {
     use super::*;
     use orb_core::geometry::{Pt, Sz};
+    use orb_core::paint::ImageBits;
     use orb_css::{StyleEngine, Stylesheet};
-    use orb_layout::{layout_flow, TextMeasurer};
+    use orb_layout::TextMeasurer;
 
     /// The reset every test wants: none of the UA sheet's margins or padding in the
     /// way, so the rects below are the formatting model's doing alone.
     const RESET: &str = "html,body,div,p{margin:0;padding:0;border:0}";
 
     /// Parse, style and lay out `html` in a viewport `w` wide, wrapped in the
-    /// `LayoutTree` a painter is handed.
+    /// `LayoutTree` a painter is handed, with no picture in the store.
     fn tree(html: &str, css: &str, w: f32) -> LayoutTree {
+        tree_with(html, css, w, &orb_layout::Images::default())
+    }
+
+    /// As [`tree`], with the page's decoded pictures in hand.
+    fn tree_with(html: &str, css: &str, w: f32, images: &orb_layout::Images) -> LayoutTree {
         let mut doc = orb_html::parse(html).doc;
         let mut eng = StyleEngine::new();
         eng.add_sheet(Stylesheet::parse(&format!("{RESET}{css}")));
         eng.restyle(&mut doc);
         let mut text = TextMeasurer::new();
         let viewport = Sz { w, h: 800.0 };
-        let (root, stats) = layout_flow(&doc, viewport, &mut text);
+        let (root, stats) = orb_layout::layout_flow_with_images(&doc, viewport, &mut text, images);
         LayoutTree {
             root,
             viewport,
@@ -427,9 +452,25 @@ mod tests {
         }
     }
 
+    /// A decoded `w` × `h` picture in the store, under the `src` a test's `<img>` names.
+    fn pictures(src: &str, w: u32, h: u32) -> orb_layout::Images {
+        let mut images = orb_layout::Images::default();
+        images.insert(
+            src.to_string(),
+            std::sync::Arc::new(ImageBits {
+                width: w,
+                height: h,
+                rgba: std::sync::Arc::new(vec![0; (w as usize) * (h as usize) * 4]),
+                src: src.to_string(),
+            }),
+        );
+        images
+    }
+
     /// The list as one short line, so a test can read the paint order straight off
-    /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `[` and `]` a clip, `(`
-    /// and `)` an opacity group. `?` is an item type no test here produces.
+    /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `i` a replaced box's
+    /// picture, `[` and `]` a clip, `(` and `)` an opacity group. `?` is an item
+    /// type no test here produces.
     fn sketch(dl: &DisplayList) -> String {
         dl.items
             .iter()
@@ -438,6 +479,7 @@ mod tests {
                 PaintItem::Gradient { .. } => 'g',
                 PaintItem::Border { .. } => 'b',
                 PaintItem::Shadow { .. } => 's',
+                PaintItem::Image(_) => 'i',
                 PaintItem::PushClip(_) => '[',
                 PaintItem::PopClip => ']',
                 PaintItem::PushOpacity(_) => '(',
@@ -668,6 +710,54 @@ mod tests {
             }
             other => panic!("expected a border, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_replaced_box_paints_the_picture_it_was_given() {
+        let images = pictures("p.png", 20, 10);
+        // A background, a border and a picture, so the list says in what order they
+        // land: the box's own colour, the picture inside the border, the border over the
+        // seam between them.
+        let dl = display_list(&tree_with(
+            "<img src=p.png>",
+            "img{display:block;background:#000003;border:2px solid #010000}",
+            400.0,
+            &images,
+        ));
+        assert_eq!(sketch(&dl), "fib", "colour, then picture, then the border over its edge");
+        match &dl.items[1] {
+            PaintItem::Image(img) => {
+                // Two pixels of border on each side of a 20×10 picture: the picture
+                // fills the content box, not the border box.
+                assert_eq!(img.rect, Rect::new(2.0, 2.0, 20.0, 10.0));
+                assert_eq!(
+                    img.src,
+                    Rect::new(0.0, 0.0, 20.0, 10.0),
+                    "all of the picture, stretched to fit: `object-fit: fill`"
+                );
+                assert_eq!((img.bits.width, img.bits.height), (20, 10));
+            }
+            other => panic!("expected a picture, got {other:?}"),
+        }
+
+        // No bits, nothing to blit — the box is still there and still paints its own
+        // colour and border, which is what a page with a broken image looks like.
+        let empty = display_list(&tree(
+            "<p><img src=p.png></p>",
+            "img{background:#000003;border:2px solid #010000}",
+            400.0,
+        ));
+        assert_eq!(sketch(&empty), "fb");
+
+        // `visibility: hidden` hides the picture with the rest of the box's own paint,
+        // and a box that is not replaced never produces the item at all.
+        let hidden = display_list(&tree_with(
+            "<p><img src=p.png></p>",
+            "img{visibility:hidden}",
+            400.0,
+            &images,
+        ));
+        assert_eq!(sketch(&hidden), "");
     }
 
     #[test]

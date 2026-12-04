@@ -41,9 +41,10 @@
 //!   subresource that changed nothing stops at [`Resources`], and a scroll only moves
 //!   the raster origin. A restyle does relayout: styles decide sizes, and the layout
 //!   pass is cheap precisely because [`TextMeasurer`] caches every shaping.
-//! * **Nothing pretends.** Images are fetched, decoded, counted and budgeted, but
-//!   [`orb_paint`] does not yet place them in a display list, so they do not appear in
-//!   the frame; `evaluate` says so rather than returning an empty string.
+//! * **Nothing pretends.** An `<img>` is fetched, decoded, sized from its own pixels and
+//!   painted, but a `background-image: url(…)` is parsed and never drawn, so a page that
+//!   leans on one shows the colour behind it; `evaluate` says so rather than returning an
+//!   empty string.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -63,7 +64,7 @@ use orb_core::paint::{DisplayList, ImageBits};
 use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
-use orb_layout::{layout_flow, TextMeasurer};
+use orb_layout::{layout_flow_with_images, Images, TextMeasurer};
 use orb_net::{Client, Destination, Request, Url};
 use orb_paint::{display_list_with_glyphs, render_scaled};
 
@@ -736,6 +737,28 @@ impl Engine {
         });
     }
 
+    /// The pictures layout may size a box from, keyed by the `src` as the page wrote
+    /// it.
+    ///
+    /// Raw rather than resolved because that is the only key the formatter can read: a
+    /// `<img>`'s attribute is a string, and resolving it needs the document's base,
+    /// which is a networking fact this half of the engine owns. What never arrives —
+    /// refused, unresolved, still on the wire — is simply not in the map, which is the
+    /// same answer as "no image" and the one a box can be sized from.
+    fn page_images(&self) -> Images {
+        let mut out = Images::default();
+        for raw in self.page.extracted.images.iter() {
+            if out.contains_key(raw) {
+                continue;
+            }
+            let Some(url) = self.resolve(raw) else { continue };
+            if let Some(bits) = self.resources.image(&url.serialize()) {
+                out.insert(raw.clone(), bits);
+            }
+        }
+        out
+    }
+
     /// Boxes.
     ///
     /// Only ever runs with a styled document: the constructor styles `about:blank` before
@@ -744,7 +767,9 @@ impl Engine {
     fn relayout(&mut self) {
         let started = Instant::now();
         let viewport = self.viewport;
-        let (root, stats) = layout_flow(&self.page.doc, viewport, &mut self.text);
+        let images = self.page_images();
+        let (root, stats) =
+            layout_flow_with_images(&self.page.doc, viewport, &mut self.text, &images);
         self.page.tree = Some(LayoutTree {
             root,
             viewport,
@@ -1003,9 +1028,9 @@ impl Engine {
                 }
             }
         }
-        // Images are fetched and decoded even though nothing in this pipeline draws one yet:
-        // the decoded cache is what a later paint pass reads without another round trip, and
-        // their count is what the URL-bar meter is made of.
+        // Images are fetched and decoded here, on the reply's thread, so that the picture
+        // is in the cache by the time a box needs its size and the display list can blit it
+        // without another round trip. Their count is also what the URL-bar meter is made of.
         for raw in self.page.extracted.images.clone() {
             let Some(url) = self.resolve(&raw) else { continue };
             let key = url.serialize();
@@ -1053,12 +1078,17 @@ impl Engine {
                 // Keyed by the `src` the page wrote, which is the key `mark_image_pending`
                 // used and the one `want_image` will answer for later.
                 self.resources.put_image(bits);
+                // A box whose picture has just landed is a box whose size has just become
+                // knowable, so every box below it is now wrong: an `<img>` that was an
+                // empty slot is the picture's own width wide, and the lines around it
+                // have to be broken again.
+                self.need_layout = true;
             }
-            // A broken image is a hole in the page, not a failed navigation.
+            // A broken image is a hole in the page, not a failed navigation — and the
+            // hole is the same size as the one that was there before it, so nothing
+            // below it moves.
             _ => self.resources.fail_image(&done.url),
         }
-        // No relayout: nothing in this pipeline sizes a box from an image's intrinsic size, so
-        // an arriving image cannot move a single rect.
         self.emit(NavEvent::Progress(self.progress()));
         self.finish_if_done();
     }
@@ -1395,7 +1425,7 @@ impl Engine {
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
     "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
-    "Images are fetched, decoded, counted and budgeted, and nothing draws them yet.",
+    "An `<img>` is fetched, decoded, sized from its own pixels and painted; a `background-image: url(…)` is parsed and never drawn.",
     "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
 ];
 
