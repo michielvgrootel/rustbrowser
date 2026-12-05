@@ -14,7 +14,8 @@
 //!
 //! background colours, gradients and pictures, borders (per-edge width, style and colour, on
 //! the box's radii), outlines (one ring, drawn outside the border box and taking no room
-//! in the page), box shadows, group opacity, and the `PushClip` / `PopClip`
+//! in the page), box shadows, the copies a word's `text-shadow` lays under it, group opacity, and
+//! the `PushClip` / `PopClip`
 //! pair that bounds a scroll container's overflow. What a page's propagated background *clears*
 //! comes out separately on [`DisplayList::backdrop`], since the frame is cleared to that colour
 //! rather than painted with it; what the same background *holds* — a picture, a gradient — leads
@@ -38,7 +39,11 @@
 //! rectangles ought to cost. Underlines, strikeouts and overlines ride along with the run for the
 //! same reason: where a rule sits and how heavy it is come out of the font alongside the glyphs —
 //! the page's `text-underline-offset` being folded into that position by the same call — so a walk
-//! without a font emits boxes and nothing else.
+//! without a font emits boxes and nothing else. A word's shadows are shaped by that same call and
+//! go down just before the run they were cast from, in the order the page listed them reversed —
+//! CSS stacks the first-written on top — and a word with no colour of its own is shaped for them as
+//! readily as for a cut above it, since `color: transparent` over a written shadow is a word the
+//! page shows (§CSS-TEXT-DECOR-3 §5.4).
 //!
 //! The list is not the end of the line: [`crate::raster`] walks it in order and blends
 //! it into a frame, and that is what makes the ordering above checkable — the `render`
@@ -584,10 +589,12 @@ fn paint_text(
     }
     // Invisible either way: `visibility: hidden` hides the words and lets descendants bring
     // theirs back (a box below paints again), and it hides them from a cut above as surely as from
-    // the frame. A transparent colour keeps its shape where one is wanted and costs nothing where
-    // it is not.
+    // the frame. A transparent colour keeps its shape where one is wanted — and a shadow of its own
+    // is one thing that wants it, since `color: transparent` over `text-shadow: 2px 2px black` is a
+    // word the page shows, in its shadow if nowhere else (§CSS-TEXT-DECOR-3 §5.4).
     let Some(style) = b.style.as_ref() else { return };
-    if style.visibility != Visibility::Visible || (style.color.a == 0 && !wanted) {
+    let shaped = wanted || !style.text_shadow.is_empty();
+    if style.visibility != Visibility::Visible || (style.color.a == 0 && !shaped) {
         return;
     }
     // The line box carries the baseline the fragment was placed on. A box without one was laid
@@ -611,6 +618,22 @@ fn paint_text(
         // letters and not the page: the list keeps its order either way, and a rule alone over
         // no letters at all is not a decoration but a scratch on the page.
         return;
+    }
+    // A shadow lies under the words that cast it, so it goes down first; and a list of them goes down
+    // last-written-first, because CSS stacks the first of them on top of the rest (§CSS-TEXT-DECOR-3
+    // §5.4). The quads are the run's own moved to where the shadow sits — the same letters, elsewhere
+    // — so a shadow cannot drift away from the word it was cast from, and they are not words: a shadow
+    // counts no characters. What takes none is the rule under a word: the property reaches text *and*
+    // text decorations, and the engine stops at the text.
+    for shadow in style.text_shadow.iter().rev() {
+        let quads = quads
+            .iter()
+            .map(|q| GlyphQuad {
+                dst: Rect::new(q.dst.x + shadow.x, q.dst.y + shadow.y, q.dst.w, q.dst.h),
+                src: q.src,
+            })
+            .collect();
+        dl.push(PaintItem::TextShadow { color: shadow.color, blur: shadow.blur, quads });
     }
     dl.push(PaintItem::Text(TextRun { color: style.color, quads, chars: words.chars().count() }));
     // A decoration paints with, and over, the text it belongs to (§CSS-TEXT-DECOR-4 §3.1). Where
@@ -1407,6 +1430,7 @@ mod tests {
                 PaintItem::Shadow { .. } => 's',
                 PaintItem::Line { .. } => 'l',
                 PaintItem::Text(_) => 't',
+                PaintItem::TextShadow { .. } => 'S',
                 PaintItem::Image(_) => 'i',
                 PaintItem::Tile { .. } => 'p',
                 PaintItem::PushClip(_) => '[',
@@ -3462,6 +3486,86 @@ mod glyph_tests {
         assert!(
             cut.iter().all(|q| q.clip.is_none()),
             "nothing on this page clips a word, so the cut asks for no clip either: {cut:?}"
+        );
+    }
+
+    /// A word's shadow goes down under the word it was cast from, and a page that wrote several wrote
+    /// them topmost first — so they arrive on the list bottom-up, the last the page named laid down
+    /// before the first. Each copy is the run's own letters moved to where its shadow sits and given
+    /// that shadow's own softness, never a box the size of the word, so a shadow cannot drift away
+    /// from the ink it was cast from (§CSS-TEXT-DECOR-3 §5.4).
+    #[test]
+    fn a_word_lays_its_shadows_under_itself_last_written_first() {
+        let dl = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;color:rgb(0,0,0);text-shadow:1px 2px rgb(1,0,0),4px 8px 3px rgb(0,0,1)}",
+        );
+        assert_eq!(sketch(&dl), "SSt", "two shadows, then the word that casts them: {:?}", dl.items);
+        let cast: Vec<(Color, f32, Vec<GlyphQuad>)> = dl
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::TextShadow { color, blur, quads } => Some((*color, *blur, quads.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cast.len(), 2, "one item for each shadow the page wrote");
+        let letters = &runs(&dl)[0].quads;
+        assert!(!letters.is_empty(), "and the word itself is on the list to be cast from");
+        let moved = |x: f32, y: f32| -> Vec<Rect> {
+            letters
+                .iter()
+                .map(|q| Rect::new(q.dst.x + x, q.dst.y + y, q.dst.w, q.dst.h))
+                .collect()
+        };
+        // Painted bottom-up, so the blue the page wrote last is the one laid first.
+        assert_eq!(cast[0].0, Color::rgb(0, 0, 1), "the last written goes down under the rest");
+        assert_eq!(cast[1].0, Color::rgb(1, 0, 0), "and the first written lies on top of it");
+        assert_eq!((cast[0].1, cast[1].1), (3.0, 0.0), "each keeping its own softness");
+        assert_eq!(
+            cast[0].2.iter().map(|q| q.dst).collect::<Vec<Rect>>(),
+            moved(4.0, 8.0),
+            "the word's own letters, stood where this shadow sits"
+        );
+        assert_eq!(
+            cast[1].2.iter().map(|q| q.dst).collect::<Vec<Rect>>(),
+            moved(1.0, 2.0),
+            "and the same again for the one on top"
+        );
+        assert!(
+            cast.iter().all(|(_, _, qs)| qs.len() == letters.len()
+                && qs.iter().zip(letters.iter()).all(|(s, l)| s.src == l.src)),
+            "the very texels the word is blitted from, so the two cannot drift apart"
+        );
+    }
+
+    /// `color: transparent` over a written shadow is a word the page shows — in its shadow if nowhere
+    /// else — so the walk shapes it even though nothing will be blitted of it. This is the same
+    /// leave-taking `background-clip: text` needed, taken for the same reason: what is wanted is the
+    /// shape, and the shape is worth having whether the ink that came with it is any colour or
+    /// none (§CSS-TEXT-DECOR-3 §5.4).
+    #[test]
+    fn a_word_with_no_ink_of_its_own_still_casts_the_shadow_it_was_writ() {
+        let dl = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;color:transparent;text-shadow:2px 2px rgb(0,0,1)}",
+        );
+        assert_eq!(sketch(&dl), "St", "the shadow, and the shape it was cast from: {:?}", dl.items);
+        assert_eq!(runs(&dl)[0].color.a, 0, "the words themselves draw nothing at all");
+        let cast = match &dl.items[0] {
+            PaintItem::TextShadow { color, blur, quads } => (*color, *blur, quads.clone()),
+            other => panic!("a shadow is laid under the words, not instead of them: {other:?}"),
+        };
+        assert_eq!((cast.0, cast.1), (Color::rgb(0, 0, 1), 0.0), "the colour is the shadow's own");
+        let letters = &runs(&dl)[0].quads;
+        assert_eq!(cast.2.len(), letters.len(), "as many copies as there are letters");
+        assert!(
+            cast.2
+                .iter()
+                .zip(letters.iter())
+                .all(|(s, l)| (s.dst.x - (l.dst.x + 2.0)).abs() < 0.01
+                    && (s.dst.y - (l.dst.y + 2.0)).abs() < 0.01),
+            "each stood two pixels down and two along, which is what the page asked for"
         );
     }
 

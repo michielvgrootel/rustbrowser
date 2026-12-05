@@ -125,6 +125,16 @@ pub enum PaintItem {
     Line { from: (f32, f32), to: (f32, f32), width: f32, color: Color, style: DecoStyle },
     /// Already-shaped glyphs.
     Text(TextRun),
+    /// A `text-shadow`: the letters of a [`PaintItem::Text`] again, moved to where the shadow sits,
+    /// drawn in the shadow's own colour and softened over `blur` (§CSS-TEXT-DECOR-3 §5.4).
+    ///
+    /// Its own item rather than another run, because a shadow is not words: it counts no characters,
+    /// and what a soft edge costs is its own business — the same blit at the same texels would leave a
+    /// crisp ghost where the page asked for a blur. The quads are the run's own with `dst` moved, so a
+    /// shadow cannot drift away from the letters it was cast from, and the whole item goes down *under*
+    /// the run it belongs to — a list of them arriving bottom-up, since CSS stacks the first written
+    /// on top.
+    TextShadow { color: Color, blur: f32, quads: Vec<GlyphQuad> },
     /// Already-decoded image.
     Image(ImageInstance),
     /// A decoded picture repeated over `area` — a `background-image` that tiles (§CSS-BG-3
@@ -210,6 +220,17 @@ impl PaintItem {
                 acc
             }
             PaintItem::Image(img) => Some(img.rect),
+            // The letters' own box, as far as the shadow's softness reaches.
+            PaintItem::TextShadow { blur, quads, .. } => {
+                let mut acc: Option<Rect> = None;
+                for q in quads {
+                    acc = Some(match acc {
+                        Some(r) => r.union(&q.dst),
+                        None => q.dst,
+                    });
+                }
+                acc.map(|r| r.outset(*blur))
+            }
             PaintItem::Tile { area, .. } => Some(*area),
             PaintItem::PushClip(c) => Some(c.rect),
             // The letters' own extent, which is all of the area a background cut to them can reach —

@@ -188,6 +188,11 @@ fn describe(it: &PaintItem) -> String {
             plural(run.quads.len()),
             run.chars
         ),
+        PaintItem::TextShadow { color, blur, quads } => format!(
+            "t-shadow {} glyph{}  {color} blur {blur}",
+            quads.len(),
+            plural(quads.len())
+        ),
         PaintItem::Image(img) => format!("image   {}  {}", at(img.rect), img.bits.src),
         PaintItem::Tile { area, bits, origin, size, repeat, .. } => format!(
             "tile    {}  {} copy {}x{} from [{}, {}]{}",
@@ -213,8 +218,8 @@ fn describe(it: &PaintItem) -> String {
 }
 
 /// The one-letter reading of a list, so a long page still fits on a line: `f` fill,
-/// `g` gradient, `b` border, `s` shadow, `l` line, `t` text, `i` image, `p` a tiled
-/// background, `[` and `]` a clip, `<` and `>` the shape a background cut to letters is drawn
+/// `g` gradient, `b` border, `s` shadow, `S` the shadow of a word, `l` line, `t` text, `i` image, `p`
+/// a tiled background, `[` and `]` a clip, `<` and `>` the shape a background cut to letters is drawn
 /// through, `(` and `)` an opacity group, `{` and `}` the scope a
 /// background pinned to the frame is drawn in.
 fn sketch(dl: &DisplayList) -> String {
@@ -227,6 +232,7 @@ fn sketch(dl: &DisplayList) -> String {
             PaintItem::Shadow { .. } => 's',
             PaintItem::Line { .. } => 'l',
             PaintItem::Text(_) => 't',
+            PaintItem::TextShadow { .. } => 'S',
             PaintItem::Image(_) => 'i',
             PaintItem::Tile { .. } => 'p',
             PaintItem::PushClip(_) => '[',

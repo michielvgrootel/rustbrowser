@@ -41,7 +41,9 @@
 //!
 //! # What is approximate
 //!
-//! Shadow blur is a linear falloff over `blur` rather than a Gaussian; the four
+//! Shadow blur is a linear falloff over `blur` rather than a Gaussian; a shadow of letters is
+//! softened by the mean of the sheet's own texels within half its radius — a box rather than a
+//! Gaussian, and reaching eight texels at most, so a very soft one is as soft as eight; the four
 //! bevelled border styles are two-tone shading of the specified colour instead of the
 //! lightening and darkening of the used one; dashed and dotted dash lengths are 3×
 //! and 1× the edge width, for a rule as for an edge; and a wavy rule is a sine one
@@ -226,6 +228,9 @@ impl<'a> Painter<'a> {
                 self.paint_line(*from, *to, *width, *color, *style)
             }
             PaintItem::Text(run) => self.paint_text(run),
+            PaintItem::TextShadow { color, blur, quads } => {
+                self.paint_text_shadow(*color, *blur, quads)
+            }
             PaintItem::Image(img) => self.paint_image(img),
             PaintItem::Tile { area, pad, bits, origin, size, repeat } => {
                 self.paint_tiled(*area, *pad, bits, *origin, *size, *repeat)
@@ -1031,6 +1036,83 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// A `text-shadow`: the letters again, in the shadow's own colour, softened over `blur`
+    /// (§CSS-TEXT-DECOR-3 §5.4).
+    ///
+    /// A box shadow has only an outline to fall off from; a shadow of words has an image — the glyph
+    /// sheet's own coverage — and this reads it the way [`Painter::blit`] reads it, with one
+    /// difference. A pixel of a word takes the one texel it is sampled at; a pixel of a shadow takes
+    /// the mean of every texel within half the blur of it. That is a box blur of the coverage, and it
+    /// costs a page that wrote no blur exactly what the word itself costs, the kernel being one texel
+    /// wide.
+    ///
+    /// Two things keep the result a shadow rather than a smear. The box a letter is visited over is
+    /// grown by the blur, since a soft edge has ink where the letter has none; and a sample that runs
+    /// off the part of the sheet the quad carries counts as *nothing* rather than as the nearest texel
+    /// repeated, with the mean still taken over the whole kernel — which is what makes the ink fade
+    /// out past the letters instead of the letters' edge running off with them.
+    ///
+    /// The kernel is measured in texels and capped, which is the one place this approximates a blur
+    /// rather than is one: a shadow softer than the cap is as soft as the cap and no softer.
+    fn paint_text_shadow(&mut self, color: Color, blur: f32, quads: &[GlyphQuad]) {
+        const MAX_KERNEL: f32 = 8.0;
+        let Some(atlas) = self.atlas else { return };
+        if color.a == 0
+            || atlas.width == 0
+            || atlas.height == 0
+            || atlas.rgba.len() < (atlas.width as usize) * (atlas.height as usize) * 4
+        {
+            return;
+        }
+        let tint = color.to_premul_f32();
+        let reach = (blur * 0.5 * self.scale).max(0.0);
+        for q in quads {
+            // `d` is where the letter was drawn and `s` the texels of it, the pair [`Painter::blit`]
+            // walks; `grown` is that box with the shadow's own softness added to every side.
+            let (d, s) = (self.dev(q.dst), q.src.norm());
+            if d.w <= 0.0 || d.h <= 0.0 || s.w <= 0.0 || s.h <= 0.0 {
+                continue;
+            }
+            let grown = self.dev(q.dst.outset(blur.max(0.0)));
+            let Some((x0, y0, x1, y1)) = self.span(grown) else { continue };
+            // The kernel's reach in texels, which is its reach in device pixels seen through the
+            // scale this letter's own quad is drawn at.
+            let k = (reach * (s.w / d.w)).min(MAX_KERNEL) as i32;
+            let (n, per) = (((2 * k + 1) * (2 * k + 1)) as f32, 1.0 / 255.0);
+            // The part of the sheet this letter is drawn from: everything the mapping can ask for and
+            // nothing beyond it.
+            let (u0, u1) = (s.x.floor() as i32, s.right().ceil() as i32 - 1);
+            let (v0, v1) = (s.y.floor() as i32, s.bottom().ceil() as i32 - 1);
+            for y in y0..y1 {
+                let fy = (y as f32 + 0.5 - d.y) / d.h;
+                let tv = (s.y + fy * s.h).floor() as i32;
+                for x in x0..x1 {
+                    if !self.inside(x as f32 + 0.5, y as f32 + 0.5) {
+                        continue;
+                    }
+                    let fx = (x as f32 + 0.5 - d.x) / d.w;
+                    let tu = (s.x + fx * s.w).floor() as i32;
+                    let mut acc = 0u32;
+                    for row in (tv - k).max(v0)..=(tv + k).min(v1) {
+                        let line = (row as u32 * atlas.width) as usize;
+                        for col in (tu - k).max(u0)..=(tu + k).min(u1) {
+                            acc += atlas.rgba[(line + col as u32 as usize) * 4 + 3] as u32;
+                        }
+                    }
+                    let coverage = acc as f32 / n * per;
+                    if coverage == 0.0 {
+                        continue;
+                    }
+                    let ink = coverage * self.mask_cov(x as f32 + 0.5, y as f32 + 0.5);
+                    let px = [tint[0] * ink, tint[1] * ink, tint[2] * ink, tint[3] * ink];
+                    if px[3] > 0.0 {
+                        self.buf.blend(x, y, px);
+                    }
+                }
+            }
+        }
+    }
+
     /// A decoded image into its box: `rect` is how much of the box it was given and
     /// `src` the part of the sheet that survives the `object-fit` the box asked for.
     /// The two are unrelated rectangles — one part of the sheet spread over whatever
@@ -1636,6 +1718,81 @@ mod tests {
         let f = render(&dl, 2, 1);
         assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the inked cell takes the run's colour");
         assert_eq!(f.pixel(1, 0), WHITE, "an empty cell holds nothing but the canvas");
+    }
+
+    /// A shadow of letters is the letters, elsewhere and in another colour: the same quads blitted at
+    /// the place the page wrote, under the word that casts them. A word with a shadow costs two inks,
+    /// not one word with a fringe (§CSS-TEXT-DECOR-3 §5.4).
+    #[test]
+    fn a_shadow_of_letters_lands_where_the_page_put_it() {
+        let glyph = |x: f32| GlyphQuad {
+            dst: Rect::new(x, 0.0, 1.0, 1.0),
+            src: Rect::new(0.0, 0.0, 1.0, 1.0),
+        };
+        let mut dl = list(vec![
+            PaintItem::TextShadow { color: BLUE, blur: 0.0, quads: vec![glyph(2.0)] },
+            PaintItem::Text(TextRun { color: RED, quads: vec![glyph(0.0)], chars: 1 }),
+        ]);
+        dl.atlas = Some(Arc::new(Atlas::new(1, 1, vec![255, 255, 255, 255])));
+        let f = render(&dl, 4, 1);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the word stands where it was placed");
+        assert_eq!(
+            f.pixel(2, 0),
+            [0, 0, 255, 255],
+            "and its copy stands two pixels along, in the colour the shadow was writ in"
+        );
+        assert_eq!(f.pixel(1, 0), WHITE, "nothing fills the room the letters are not in");
+    }
+
+    /// `blur` is the one thing a shadow of letters can ask that a word never does. The coverage is
+    /// then the mean of the texels within half the blur of the pixel rather than the one texel the
+    /// pixel is sampled at, so ink reaches past the letters while the letters themselves give some of
+    /// theirs back — and the mean is taken over the part of the sheet *this* letter was shaped into,
+    /// not over the sheet: the cell next door belongs to another letter, and its ink leaking into this
+    /// word's shadow is the difference between a soft edge and a smudged one (§CSS-TEXT-DECOR-3 §5.4).
+    #[test]
+    fn a_soft_shadow_spreads_past_the_letters_that_cast_it() {
+        const INK: Color = Color::rgb(0, 0, 0);
+        // A sheet of four cells, three of them inked — the fourth belongs to whatever letter comes
+        // after — and a quad that carries only the first two. The frame is one row of five cells, so
+        // cell two sits past the letters and cell four past the neighbour's ink as well.
+        let row = |blur: f32| {
+            let mut dl = list(vec![PaintItem::TextShadow {
+                color: INK,
+                blur,
+                quads: vec![GlyphQuad {
+                    dst: Rect::new(0.0, 0.0, 2.0, 1.0),
+                    src: Rect::new(0.0, 0.0, 2.0, 1.0),
+                }],
+            }]);
+            dl.atlas = Some(Arc::new(Atlas::new(
+                4,
+                1,
+                vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0],
+            )));
+            render(&dl, 5, 1)
+        };
+        let (hard, soft) = (row(0.0), row(2.0));
+        assert_eq!(hard.pixel(0, 0), [0, 0, 0, 255], "unsoftened, the copy is the word over again");
+        assert_eq!(hard.pixel(2, 0), WHITE, "and it stops where the letters stop");
+        let edge = soft.pixel(2, 0);
+        assert!(
+            edge[0] > 210 && edge[0] < 250 && edge[3] == 255,
+            "softened, a little of the ink reaches the cell beside the letters — and only what the \
+             letters themselves carry, not the inked cell of the neighbour beyond them: {edge:?}"
+        );
+        assert!(
+            soft.pixel(0, 0)[0] > hard.pixel(0, 0)[0],
+            "and the letter gives back some of its own ink, the same ink spread thinner: {:?} \
+             against {:?}",
+            soft.pixel(0, 0),
+            hard.pixel(0, 0)
+        );
+        assert_eq!(
+            soft.pixel(4, 0),
+            WHITE,
+            "while a cell no letter of this word reaches stays as bare as the page behind it"
+        );
     }
 
     /// A background cut to letters keeps as much of itself as the ink keeps: the coverage is read out

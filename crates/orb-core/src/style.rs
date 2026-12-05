@@ -807,6 +807,21 @@ pub struct BoxShadow {
     pub color: Color,
 }
 
+/// One `text-shadow` entry: the same letters again, where the shadow sits (§CSS-TEXT-DECOR-3 §5.4).
+///
+/// A shadow of letters has no `spread` to grow an edge and no `inset` to turn one inward — it is a
+/// copy rather than the shadow of a box — so what is left beside where it sits is how far its own
+/// edge is softened. The colour is the one the page wrote, `currentColor` having been settled by the
+/// cascade like any other, and it is *not* the colour of the words: a shadow is drawn where the words
+/// are not, and is drawn whether they were inked at all or not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextShadow {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub color: Color,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Clear {
     #[default]
@@ -1023,6 +1038,11 @@ pub struct ComputedStyle {
     /// weight and the shape it travels with the rule. An underline and an overline are what it
     /// reaches; a strikeout goes through the middle of the word whatever it says.
     pub text_decoration_skip_ink: SkipInk,
+    /// `text-shadow`, first-written first: the copies laid under a run of words, in the order the
+    /// page listed them meaning the first of them lies on top of the rest (§CSS-TEXT-DECOR-3 §5.4).
+    /// Empty is `none`, the initial value, and the property is inherited — a paragraph's shadow
+    /// belongs to the words inside it as much as their colour does.
+    pub text_shadow: Vec<TextShadow>,
     pub text_transform: TextTransform,
     pub vertical_align: VerticalAlign,
     /// `list-style-type: none` turns this off.
@@ -1116,6 +1136,7 @@ impl Default for ComputedStyle {
             text_decoration_thickness: None,
             text_underline_offset: None,
             text_decoration_skip_ink: SkipInk::Auto,
+            text_shadow: Vec::new(),
             text_transform: TextTransform::None,
             vertical_align: VerticalAlign::Baseline,
             list_marker: true,
@@ -1238,6 +1259,10 @@ impl ComputedStyle {
         self.text_decoration_thickness = parent.text_decoration_thickness;
         self.text_underline_offset = parent.text_underline_offset;
         self.text_decoration_skip_ink = parent.text_decoration_skip_ink;
+        // A shadow of words belongs to the words as much as their colour does: `<p style="text-shadow:
+        // …">` shadows the words of the `<em>` inside it, which is why this is an inherited property
+        // and the copies travel down the tree rather than being read of the box that painted them.
+        self.text_shadow = parent.text_shadow.clone();
         self.font.families = parent.font.families.clone();
         self.font.size = parent.font.size;
         self.font.weight = parent.font.weight;

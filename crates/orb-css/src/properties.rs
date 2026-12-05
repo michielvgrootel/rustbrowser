@@ -14,11 +14,10 @@ use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderStyle,
-    BoxShadow,
-    BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection, Float,
-    FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis, RepeatAxis,
-    ResolveCtx, Sides, SkipInk, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection,
+    Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis,
+    RepeatAxis, ResolveCtx, Sides, SkipInk, TextAlign, TextShadow, TextTransform, VerticalAlign,
+    Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -248,6 +247,7 @@ pub fn is_inherited(name: &str) -> bool {
             | "text-decoration-thickness"
             | "text-decoration-skip-ink"
             | "text-underline-offset"
+            | "text-shadow"
             | "list-style"
             | "list-style-type"
             | "font"
@@ -403,6 +403,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "text-decoration-skip-ink" => {
             style.text_decoration_skip_ink = src.text_decoration_skip_ink;
         }
+        "text-shadow" => style.text_shadow = src.text_shadow.clone(),
         "text-transform" => style.text_transform = src.text_transform,
         "vertical-align" => style.vertical_align = src.vertical_align,
         "list-style" | "list-style-type" => style.list_marker = src.list_marker,
@@ -488,6 +489,7 @@ const KNOWN: &[&str] = &[
     "text-decoration-thickness",
     "text-decoration-skip-ink",
     "text-underline-offset",
+    "text-shadow",
     "text-transform",
     "vertical-align",
     "list-style-type",
@@ -1220,6 +1222,23 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
                 }
             }
         }
+        // The same shape a box shadow is, minus the two things a box shadow can do to an edge: a copy
+        // of letters has no edge to spread and none to turn inward, and `inset` is refused with the
+        // fourth length beside it (§CSS-TEXT-DECOR-3 §5.4).
+        "text-shadow" => {
+            if t == "none" {
+                style.text_shadow.clear();
+                true
+            } else {
+                match text_shadows(v, ctx) {
+                    Some(s) => {
+                        style.text_shadow = s;
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
         "transform" => {
             if t == "none" {
                 style.transform = None;
@@ -1828,6 +1847,46 @@ fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
         }
         if nums.len() > 3 {
             shadow.spread = nums[3];
+        }
+        out.push(shadow);
+    }
+    Some(out)
+}
+
+/// `text-shadow: 1px 2px 3px #f00, 0 0 5px` — the copies a run of words lays under itself, in the
+/// order the page listed them, which is the order CSS stacks them: first written, topmost (§CSS-TEXT-
+/// DECOR-3 §5.4). Two offsets, an optional softening, an optional colour that is `currentColor` when
+/// the page writes none. What the grammar has neither of is a box shadow's `inset` or its fourth
+/// length, and a negative softening is refused with them: a copy of letters has no edge to work on.
+fn text_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<TextShadow>> {
+    let mut out = Vec::new();
+    for part in values::split_top(raw, ',') {
+        let mut shadow = TextShadow { x: 0.0, y: 0.0, blur: 0.0, color: ctx.current_color };
+        let mut nums: Vec<f32> = Vec::new();
+        for tok in values::split_ws(part) {
+            // The one word a box shadow would have taken and this one may not: `inset` makes no more
+            // sense on a copy than a spread does, and a page writing it gets the whole declaration
+            // refused rather than a shadow that quietly ignores it.
+            if tok.eq_ignore_ascii_case("inset") {
+                return None;
+            }
+            // Colour names and lengths never look alike, so one pass is enough.
+            if let Some(c) = ctx.color(tok) {
+                shadow.color = c;
+                continue;
+            }
+            nums.push(ctx.px(tok)?);
+        }
+        if nums.len() < 2 || nums.len() > 3 {
+            return None;
+        }
+        shadow.x = nums[0];
+        shadow.y = nums[1];
+        if nums.len() > 2 {
+            shadow.blur = nums[2];
+            if shadow.blur < 0.0 {
+                return None;
+            }
         }
         out.push(shadow);
     }
@@ -3811,6 +3870,43 @@ mod tests {
         let s = applied(&["transform: translate(10px, 5px) scale(2)"]);
         let m = s.transform.expect("a matrix");
         assert_eq!(m, [2.0, 0.0, 0.0, 2.0, 10.0, 5.0], "scale does not scale the offset");
+    }
+
+    /// `text-shadow` takes a box shadow's shape and none of its edges: two offsets, an optional
+    /// softening, an optional colour, and a list of them when the page writes commas — the first
+    /// written lying on top of the rest (§CSS-TEXT-DECOR-3 §5.4). `currentColor` is what a page gets
+    /// for the colour it does not write, `none` is the whole list emptied, and the two things a box
+    /// shadow can do to an edge are refused here rather than read and ignored.
+    #[test]
+    fn a_word_casts_the_shadows_the_page_wrote() {
+        let s = applied(&["text-shadow: 1px 2px 3px rgb(255,0,0), 0 0 red"]);
+        assert_eq!(s.text_shadow.len(), 2, "the list is read whole, not just its first shadow");
+        assert_eq!((s.text_shadow[0].x, s.text_shadow[0].y, s.text_shadow[0].blur), (1.0, 2.0, 3.0));
+        assert_eq!(s.text_shadow[0].color, Color::rgb(255, 0, 0));
+        assert_eq!(s.text_shadow[1].blur, 0.0, "no third length, no softening");
+
+        // No colour written is `currentColor`, which is the colour the words themselves are inked in.
+        let parent = ComputedStyle { color: Color::rgb(0, 0, 255), ..ComputedStyle::default() };
+        let s = applied_from(&parent, &["text-shadow: 2px 2px"]);
+        assert_eq!(s.text_shadow[0].color, Color::rgb(0, 0, 255), "the shadow takes the words' colour");
+
+        // Inherited, because a paragraph's shadow belongs to the words of the `<em>` inside it.
+        let parent = ComputedStyle {
+            text_shadow: vec![TextShadow { x: 1.0, y: 2.0, blur: 0.0, color: Color::rgb(1, 2, 3) }],
+            ..ComputedStyle::default()
+        };
+        assert!(is_inherited("text-shadow"), "the property is inherited, and the copy table knows it");
+        let s = applied_from(&parent, &["color: rgb(0,0,0)"]);
+        assert_eq!(s.text_shadow, parent.text_shadow, "and it travels down the tree with the words");
+
+        assert!(verdict("text-shadow: none"), "the initial value is a list with nothing in it");
+        let s = applied(&["text-shadow: 1px 1px red", "text-shadow: none"]);
+        assert!(s.text_shadow.is_empty(), "`none` empties what was written before it");
+
+        assert!(!verdict("text-shadow: 4px"), "one length is not a shadow");
+        assert!(!verdict("text-shadow: inset 0 0"), "a copy of letters has no inside to cast to");
+        assert!(!verdict("text-shadow: 0 0 1px 2px"), "nor an edge to spread");
+        assert!(!verdict("text-shadow: 0 0 -1px"), "and no softness can be un-softened");
     }
 
     #[test]

@@ -261,6 +261,60 @@ fn a_background_cut_to_letters_is_cut_to_the_letters_a_page_shows() {
     );
 }
 
+/// A word's shadow is the word, moved: the same letters blitted at the offset the page wrote, in the
+/// shadow's own colour, under ink that need not be there at all. The fixture writes one word twice —
+/// the first with `color: transparent` and a red shadow six pixels along, the second inked black with
+/// nothing cast — and asks whether the red is the black, six pixels on, column for column
+/// (§CSS-TEXT-DECOR-3 §5.4).
+#[test]
+fn a_word_casts_its_shadow_across_the_page() {
+    const CAST: &str = "\
+        <title>Shadow fixture</title>\
+        <style>html,body{margin:0;padding:0;background:#fff}\
+        p{margin:0;width:200px;height:28px;font-family:sans-serif;font-size:24px;line-height:28px}\
+        .cast{color:transparent;text-shadow:6px 0 0 rgb(255,0,0)}\
+        .ink{color:rgb(0,0,0)}</style>\
+        <p class=cast>illness</p><p class=ink>illness</p>";
+    let dir = workspace(&[("shadow.html", CAST)]);
+    let page = orb(&dir, &["render", &address(&dir, "shadow.html"), "-o", "shadow.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("shadow.png")).expect("a PNG").to_rgba8();
+    // A column counts as inked when some row of the band leaves the page's own white.
+    let columns = |top: u32| -> Vec<u32> {
+        (0..200)
+            .filter(|&x| {
+                (0..28).any(|y| {
+                    let p = picture.get_pixel(x, top + y).0;
+                    !(p[0] > 240 && p[1] > 240 && p[2] > 240)
+                })
+            })
+            .collect()
+    };
+    let (cast, ink) = (columns(0), columns(28));
+    assert!(!ink.is_empty(), "the inked word leaves its mark: {ink:?}");
+    assert!(!cast.is_empty(), "and a word with no ink of its own still casts the shadow it was writ in: {cast:?}");
+    assert_eq!(
+        cast,
+        ink.iter().map(|x| x + 6).collect::<Vec<u32>>(),
+        "the shadow is the very word, six pixels along, column for column"
+    );
+    // What colour each paragraph leaves: the shadow's own throughout the first, the words' throughout
+    // the second. Antialiased edges are counted with the ink they belong to.
+    let foreign = |top: u32, warm: bool| -> usize {
+        (0..200)
+            .filter(|&x| {
+                (0..28).any(|y| {
+                    let p = picture.get_pixel(x, top + y).0;
+                    let inked = !(p[0] > 240 && p[1] > 240 && p[2] > 240);
+                    inked && (warm != (p[0] > p[1] && p[0] > p[2]))
+                })
+            })
+            .count()
+    };
+    assert_eq!(foreign(0, true), 0, "the first paragraph is all of it the shadow's red");
+    assert_eq!(foreign(28, false), 0, "and the second is the black the page inked it in");
+}
+
 /// A page of seven lines, none of them wrapped by accident: a paragraph forty pixels
 /// wide, which gives each of its three words a line and an underline of its own; a
 /// `pre` whose three lines come from newlines in the markup; and a `<br>` that makes the
