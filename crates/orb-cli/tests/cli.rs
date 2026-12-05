@@ -1587,6 +1587,83 @@ fn a_background_paints_one_layer_over_another() {
     assert_eq!(inked(&gapped), 16 * 12);
 }
 
+/// A layer pinned to the window is measured from the frame and cut back to the box it came from,
+/// which are two different places the moment the page has moved: the copy keeps the corner of the
+/// frame it was counted from, while the box it may show it through travels on without it. The layer
+/// under the pinned one goes the other way, with its box, since that is what leaving it alone means
+/// (§CSS-BG-3 §3.11).
+#[test]
+fn a_pinned_layer_of_a_stack_is_cut_to_the_box_it_came_from() {
+    let cells: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, //
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let solid: [u8; 16] = [
+        0, 128, 128, 255, 0, 128, 128, 255, //
+        0, 128, 128, 255, 0, 128, 128, 255,
+    ];
+    let encode = |pixels: &[u8]| {
+        let mut png = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(pixels, 2, 2, image::ColorType::Rgba8.into())
+                .expect("encoding the cells this test made");
+        }
+        png
+    };
+    // A 16 × 12 box set 20px down a page that goes on for another 900, with one pinned copy of the
+    // cells at the frame's own 0,25 — a corner the box holds at the top of the page and walks out
+    // of as it scrolls — over the page's own colour filling all of the box.
+    let page = "\
+        <title>Pinned fixture</title>\
+        <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+        .pad{height:20px}.tall{height:900px}\
+        #w{width:16px;height:12px;background:url(top.png) no-repeat 0px 25px fixed,url(bottom.png)}\
+        </style>\
+        <div class=pad></div><div id=w></div><div class=tall></div>";
+    let dir = workspace(&[("pinned.html", page)]);
+    std::fs::write(dir.join("top.png"), encode(&cells)).expect("the pinned layer's picture");
+    std::fs::write(dir.join("bottom.png"), encode(&solid)).expect("the layer under it");
+    let shot = |scroll: &str| {
+        let frame = orb(
+            &dir,
+            &["render", &address(&dir, "pinned.html"), "-o", "shot.png", "--scroll", scroll],
+        );
+        assert!(frame.status.success(), "{}", err(&frame));
+        image::open(dir.join("shot.png")).expect("a PNG").to_rgba8()
+    };
+    let at = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0;
+    let (white, teal) = ([255, 255, 255, 255], [0, 128, 128, 255]);
+
+    // At the top of the page the two grounds are one ground, and there is nothing to tell them
+    // apart with: the box stands at 0,20, the copy the window was counted for lands inside it, and
+    // the layer under it fills the rest of the box.
+    let top = shot("0");
+    assert_eq!(at(&top, 0, 20), teal, "the box's own layer, at the corner of its box");
+    assert_eq!(
+        at(&top, 0, 25),
+        [255, 0, 0, 255],
+        "the pinned copy, still inside the box it came from"
+    );
+    assert_eq!(at(&top, 1, 26), [255, 255, 0, 255]);
+    assert_eq!(inked(&top), 16 * 12, "192 pixels of box, whichever layer put them there");
+
+    // Twelve pixels up, and the box has walked out of its own pinned layer: the copy holds the
+    // frame's 0,25 as it always did, and now stands on the bare page, because the box that was
+    // allowed to show it is twelve higher and none the worse for it.
+    let moved = shot("12");
+    assert_eq!(at(&moved, 0, 10), teal, "the box came up the frame and its own layer came with it");
+    assert_eq!(
+        at(&moved, 0, 19),
+        teal,
+        "every row of the box's own layer, wherever the box got to"
+    );
+    assert_eq!(at(&moved, 0, 21), white, "past the box, the page");
+    assert_eq!(at(&moved, 0, 25), white, "the copy kept the frame's corner, and its box did not");
+    assert_eq!(inked(&moved), 16 * 12, "the same 192 pixels of box, twelve higher up");
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

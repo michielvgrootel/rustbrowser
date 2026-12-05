@@ -722,7 +722,9 @@ fn background_picture(layer: &BgLayer, backgrounds: &Backgrounds) -> Option<Arc<
 /// stands where the position puts it inside the window — while the copies are still carried across
 /// this box and cut at its edges. The pattern is then drawn in the frame's own ground —
 /// [`PaintItem::PushFixed`] — which is what lets a page scroll under a picture and move the box
-/// across it rather than the picture along with the box.
+/// across it rather than the picture along with the box. The cutting stays with the page: the clip
+/// that holds the picture to its box stands outside that ground, so the box moves and the part of
+/// the pattern it is shown through moves with it.
 fn paint_tiling(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -751,10 +753,13 @@ fn paint_tiling(
     let tile = tiling(layer, area, pad, bits);
     // Two scopes, and deliberately nested rather than merged: the corner cuts the page's own way,
     // since the box stands where layout put it, and only the picture inside that cut is drawn from
-    // the frame's corner.
-    let fixed = matches!(style.background_attachment, BgAttachment::Fixed);
+    // the frame's corner. A pinned layer therefore costs the clip every time, rounded box or not:
+    // the item's own rect is the box as the list wrote it, so a pinned layer drawn without one has
+    // the frame's ground handed to that rect as well, and a page that has scrolled leaves its
+    // background standing where its box used to be.
+    let fixed = matches!(layer.attachment, BgAttachment::Fixed);
     let rounded = area_radii.any();
-    if rounded {
+    if fixed || rounded {
         dl.push(PaintItem::PushClip(Clip { rect: area, radii: area_radii }));
     }
     if fixed {
@@ -764,7 +769,7 @@ fn paint_tiling(
     if fixed {
         dl.push(PaintItem::PopFixed);
     }
-    if rounded {
+    if fixed || rounded {
         dl.push(PaintItem::PopClip);
     }
 }
@@ -2070,8 +2075,8 @@ mod tests {
         let dl = papered("background-attachment:fixed");
         assert_eq!(
             sketch(&dl),
-            "{p}b",
-            "the picture, drawn in the frame's own ground"
+            "[{p}]b",
+            "the picture, drawn in the frame's own ground and cut to its box in the page's"
         );
         assert_eq!(
             positioned_over(&dl),
@@ -2105,8 +2110,8 @@ mod tests {
         let dl = scrolled(250.0);
         assert_eq!(
             sketch(&dl),
-            "{p}b",
-            "the same scope, wherever the frame has got to"
+            "[{p}]b",
+            "the same scope and the same cut, wherever the frame has got to"
         );
         assert_eq!(
             positioned_over(&dl),
@@ -2350,7 +2355,11 @@ mod tests {
         // A wallpaper pinned to the window gives up the room it is counted in: the window is the
         // room. The box it may paint over it keeps.
         let dl = papered("background-origin:content-box;background-attachment:fixed");
-        assert_eq!(sketch(&dl), "f{p}b", "the colour, then the picture in the frame's own ground");
+        assert_eq!(
+            sketch(&dl),
+            "f[{p}]b",
+            "the colour, then the picture in the frame's own ground, cut to the box"
+        );
         assert_eq!(
             positioned_over(&dl),
             Rect::new(0.0, 0.0, 400.0, 800.0),
@@ -2439,6 +2448,63 @@ mod tests {
             Pt { x: dl.layer.w - 8.0, y: dl.layer.h - 8.0 },
             "so `right bottom` is the far corner of the page and not of the body's box"
         );
+    }
+
+    /// One layer of a stack can be pinned to the window while the layer under it goes on standing
+    /// with the page: `background-attachment` belongs to a layer and not to a background, so it is
+    /// asked of each layer the way its two boxes are. Both directions are written down because a
+    /// walk that asked the question of the box gets one of the two wrong whichever way the page
+    /// listed them, and the one it gets wrong would be the layer the page bothered to name
+    /// (§CSS-BG-3 §3.11).
+    #[test]
+    fn one_layer_of_a_stack_can_stand_while_the_rest_of_it_moves() {
+        let papered = |extra: &str| {
+            listed(
+                "<div id=a></div>",
+                &format!(
+                    "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);{extra}}}"
+                ),
+                &stacked(8, 8),
+            )
+        };
+        let padding = Rect::new(2.0, 2.0, 44.0, 24.0);
+        let window = Rect::new(0.0, 0.0, 400.0, 800.0);
+        let (middle, centre_of_the_page) = (Pt { x: 20.0, y: 10.0 }, Pt { x: 196.0, y: 396.0 });
+
+        // The top layer pinned and the one under it left with the page: two grounds in one
+        // background, and the box the only thing the two of them still have in common.
+        let dl = papered(
+            "background:url(top.png) no-repeat center fixed, \
+             url(bottom.png) no-repeat center scroll",
+        );
+        assert_eq!(
+            sketch(&dl),
+            "p[{p}]b",
+            "one layer in the frame's ground, the other in the page's"
+        );
+        let painted = tiles(&dl);
+        assert_eq!(painted[0].0, "bottom.png", "the layer under it goes down first");
+        assert_eq!(painted[0].2, padding, "counted in its own padding box");
+        assert_eq!(painted[0].3, middle, "and centered in that, which is the box's middle");
+        assert_eq!(painted[1].0, "top.png", "the pinned layer rides over it");
+        assert_eq!(painted[1].2, window, "counted in the window instead");
+        assert_eq!(painted[1].3, centre_of_the_page, "and centered in the page, not in the box");
+        assert_eq!(painted[1].1, Rect::new(0.0, 0.0, 48.0, 28.0), "and painted over its own box");
+
+        // The same two layers the other way round, which is the direction that catches a walk
+        // reading the attachment off the box: the layer standing still is the one painted first.
+        let dl = papered(
+            "background:url(top.png) no-repeat center scroll, \
+             url(bottom.png) no-repeat center fixed",
+        );
+        assert_eq!(sketch(&dl), "[{p}]pb", "the pinned layer is the bottom one this time");
+        let painted = tiles(&dl);
+        assert_eq!(painted[0].0, "bottom.png");
+        assert_eq!(painted[0].2, window, "pinned, so the window is its room");
+        assert_eq!(painted[0].3, centre_of_the_page);
+        assert_eq!(painted[1].0, "top.png");
+        assert_eq!(painted[1].2, padding, "and the layer over it still belongs to the page");
+        assert_eq!(painted[1].3, middle);
     }
 
     /// An address the page has not got hold of — on the wire, refused, never asked for — is
