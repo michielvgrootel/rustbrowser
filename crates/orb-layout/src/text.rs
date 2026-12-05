@@ -125,13 +125,41 @@ impl TextMeasurer {
 
     /// Width of the longest unbreakable run in `text`: the min-content width of
     /// a text run, which shrink-to-fit sizing needs.
-    pub fn min_content_width(&mut self, text: &str, font: &FontSpec) -> f32 {
+    ///
+    /// `break_anywhere` is `overflow-wrap: anywhere`, the one value of the
+    /// property that has a say in sizing: a run that may be cut between any two
+    /// characters is only as wide as its widest one, so a box that wraps its
+    /// text can be that narrow. `break-word` is deliberately not — it is a last
+    /// resort for a line that has run out, and a box sized to its content still
+    /// has to be wide enough for the whole word.
+    ///
+    /// The cut is taken between characters, which is where the line breaker
+    /// takes it too; with no cluster table, a mark and the letter it belongs to
+    /// are measured apart here, the same approximation the breaker works under.
+    pub fn min_content_width(
+        &mut self,
+        text: &str,
+        font: &FontSpec,
+        break_anywhere: bool,
+    ) -> f32 {
         let mut max = 0.0f32;
+        let mut buf = [0u8; 4];
         for piece in text.split(char::is_whitespace) {
             if piece.is_empty() {
                 continue;
             }
-            let w = self.width(piece, font);
+            let w = if break_anywhere {
+                let mut widest = 0.0f32;
+                for c in piece.chars() {
+                    let cw = self.width(c.encode_utf8(&mut buf), font);
+                    if cw > widest {
+                        widest = cw;
+                    }
+                }
+                widest
+            } else {
+                self.width(piece, font)
+            };
             if w > max {
                 max = w;
             }

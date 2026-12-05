@@ -137,7 +137,9 @@ pub enum OverflowWrap {
     /// that merely does not fit what is left of *this* line still moves whole to the next one.
     BreakWord,
     /// As `BreakWord`, and the break opportunity is there whether or not the word would fill a
-    /// line of its own — so the word breaks where the line runs out.
+    /// line of its own — so the word breaks where the line runs out. It is also the only one of
+    /// the three that reaches intrinsic sizing: a box that shrink-wraps this text may be as
+    /// narrow as its widest character, where `BreakWord` keeps the whole word as the measure.
     Anywhere,
 }
 

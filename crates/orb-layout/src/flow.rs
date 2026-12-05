@@ -2098,7 +2098,9 @@ impl Flow<'_> {
     /// For a block that is the widest of its children (a block's width does not
     /// depend on its siblings), and for an inline run the sum for max-content
     /// against the widest single atom for min-content — a line break can only
-    /// happen between atoms, never inside one. A replaced element answers with its
+    /// happen between atoms, never inside one, unless `overflow-wrap: anywhere`
+    /// says the word itself may be cut, which is the one thing that value does
+    /// here that `break-word` does not. A replaced element answers with its
     /// picture's own width, or with nothing at all while the picture is still on the
     /// wire — there is no intrinsic size to know without the image itself.
     fn content_widths(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> (f32, f32) {
@@ -2107,7 +2109,12 @@ impl Flow<'_> {
         if node.is_text() {
             let raw = node.text.as_ref().map(|s| s.as_str()).unwrap_or("");
             let full = text.measure(raw, &st.font).w;
-            let min = text.min_content_width(raw, &st.font);
+            // `anywhere` is the value that reaches in here: a run it lets be cut
+            // anywhere is only as wide as its widest character, so a box sized to its
+            // content may be that narrow. `break-word` keeps the word whole for
+            // sizing, and text that is not allowed to wrap offers no cut at all.
+            let anywhere = st.overflow_wrap == OverflowWrap::Anywhere && st.white_space.wraps();
+            let min = text.min_content_width(raw, &st.font, anywhere);
             return (min.min(full), full);
         }
         let cb = CB { x: 0.0, y: 0.0, w: avail, h: None };
@@ -3196,6 +3203,62 @@ mod tests {
         for p in &cut {
             assert!(p.right() <= wide + 0.5, "no piece escapes the box: {p:?}");
         }
+    }
+
+    /// A box that shrink-wraps its text — an `inline-block` riding a line — is only as narrow as
+    /// the widest word its content holds, because a word was the smallest thing a line break could
+    /// fall inside of. `overflow-wrap: anywhere` puts a break opportunity between every two
+    /// characters of the word, so the box may then be as narrow as its widest letter; `break-word`
+    /// leaves the word standing as the measure, since it cuts only where a line has run out, and a
+    /// box sized to its content has not run out of anything (§CSS-TEXT-3 §5.2).
+    #[test]
+    fn anywhere_lets_a_box_that_wraps_its_text_shrink_to_one_letter() {
+        let word = "supercalifragilistic";
+        let wrapped = |v: &str| {
+            let (doc, root, _) = layout(
+                &format!("<div id=d><span id=i>{word}</span></div>"),
+                &format!(
+                    "#d{{width:60px;line-height:20px;overflow-wrap:{}}}#i{{display:inline-block}}",
+                    v
+                ),
+                400.0,
+            );
+            let i = by_id(&root, &doc, "i");
+            (i.rect.w, i.lines.len())
+        };
+
+        let word_w = width_of(word);
+        assert!(word_w > 60.0, "the word must not fit the box it is written in");
+
+        let (whole_word, whole_word_lines) = wrapped("break-word");
+        let (left_alone, left_alone_lines) = wrapped("normal");
+        let (one_letter, one_letter_lines) = wrapped("anywhere");
+
+        // Kept whole for sizing, the word is wider than the 60px the block offers, and
+        // nothing inside has to be cut. `normal` sizes the same way; the property only
+        // changes how narrow the box may get once `anywhere` is on it.
+        assert!(
+            (whole_word - word_w).abs() < 0.01,
+            "break-word sizes to the word: {whole_word} vs {word_w}"
+        );
+        assert_eq!(whole_word_lines, 1, "nothing cut in a box as wide as its word");
+        assert!(
+            (left_alone - whole_word).abs() < 0.01,
+            "`normal` sizes to the word too: {left_alone} vs {whole_word}"
+        );
+        assert_eq!(left_alone_lines, 1, "and cuts nothing either");
+
+        // Told anywhere, the box takes what the line offers instead, and the word is
+        // cut to live inside it.
+        assert!(
+            (one_letter - 60.0).abs() < 0.01,
+            "anywhere shrinks the box to the line: {one_letter}"
+        );
+        assert!(
+            one_letter + 0.01 < whole_word,
+            "the box shrank: {one_letter} vs {whole_word}"
+        );
+        assert!(one_letter_lines > 1, "the word is cut inside it: {one_letter_lines} lines");
     }
 
     /// A word longer than one line keeps being cut until it runs out: `break-word` is not one
