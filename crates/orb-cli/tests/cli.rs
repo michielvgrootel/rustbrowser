@@ -224,6 +224,43 @@ fn a_background_cut_to_letters_paints_the_letters_and_not_the_box() {
     );
 }
 
+/// A background is cut to the words a page shows, and not to the words it hides. The same cut box
+/// twice, each twenty-eight rows tall: the first holds its word inside a scroll port fourteen rows
+/// deep, which rolls the lower half of every letter out of sight, and the second lets the word run
+/// the box's whole height. The port's clip opens and closes *inside* the stretch of list the cut is
+/// read from while the background goes down over all of it, so unless the letters carry that clip with
+/// them the first box shows red where the page has cut its own ink away (§CSS-BG-3 §3.2, §4.1).
+#[test]
+fn a_background_cut_to_letters_is_cut_to_the_letters_a_page_shows() {
+    const CUT: &str = "\
+        <title>Clipped cut fixture</title>\
+        <style>html,body{margin:0;padding:0;background:#fff}\
+        div{margin:0;width:200px;font-family:sans-serif;font-size:24px;line-height:28px}\
+        .cut,.plain{height:28px;color:transparent;background:rgb(255,0,0);background-clip:text}\
+        .port{overflow:hidden;height:14px}</style>\
+        <div class=cut><div class=port>illness</div></div><div class=plain>illness</div>";
+    let dir = workspace(&[("clipped.html", CUT)]);
+    let page = orb(&dir, &["render", &address(&dir, "clipped.html"), "-o", "clipped.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("clipped.png")).expect("a PNG").to_rgba8();
+    let red = |x: u32, y: u32| {
+        let p = picture.get_pixel(x, y).0;
+        p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255
+    };
+    // How much of a band of rows the cut's red covers.
+    let band = |top: u32, rows: u32| -> usize {
+        (0..rows).map(|y| (0..200).filter(|&x| red(x, top + y)).count()).sum()
+    };
+    let (above, behind, shown) = (band(0, 14), band(14, 14), band(42, 14));
+    assert!(above > 20, "the part of the word inside the port keeps its background: {above}");
+    assert_eq!(behind, 0, "and the half the port rolled away lends its shape to nothing: {behind}");
+    assert!(
+        shown > 20 && shown > behind * 4,
+        "the same word with nothing rolled out of sight keeps its own lower half: {shown}, against \
+         the {behind} the port left"
+    );
+}
+
 /// A page of seven lines, none of them wrapped by accident: a paragraph forty pixels
 /// wide, which gives each of its three words a line and an underline of its own; a
 /// `pre` whose three lines come from newlines in the markup; and a `<br>` that makes the

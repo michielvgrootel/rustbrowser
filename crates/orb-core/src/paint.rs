@@ -56,6 +56,23 @@ pub struct GlyphQuad {
     pub src: Rect,
 }
 
+/// One letter of a [`PaintItem::PushTextClip`]: the quad a word is blitted from, and the clip that
+/// word was seen through when the walk reached it (§CSS-BG-3 §4.1, §3.2).
+///
+/// The clip travels with the quad because a background cut to letters is laid down *before* the boxes
+/// that clip its words: the lines of a paragraph inside a scroll port are on the list, and so is the
+/// clip that hides the lines beyond it, but the background spliced over the paragraph stands outside
+/// both. Left to itself a cut would take the shape of letters no page can show — the very lines the
+/// port rolled out of sight — and the background would show through where the words do not reach.
+/// `None` where nothing clipped the word, which is every word of a page that clips nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct MaskQuad {
+    pub quad: GlyphQuad,
+    /// The clips that were open around the word, intersected: what the word is seen through, in the
+    /// same layer coordinates as [`GlyphQuad::dst`].
+    pub clip: Option<Rect>,
+}
+
 /// A run of glyphs sharing one colour (one instanced draw).
 #[derive(Debug)]
 pub struct TextRun {
@@ -154,15 +171,16 @@ pub enum PaintItem {
     /// Cut what follows to the shape of some already-shaped glyphs: `quads` are the letters of every
     /// word under the box whose `background-clip: text` is doing the cutting, in the same page
     /// coordinates a [`PaintItem::Text`] carries them in, and each carries the part of the glyph
-    /// sheet it was shaped into (§CSS-BG-3 §4.1). A background is laid out first as though its area
-    /// were the box the layer names and only then cut to these, which is why a gradient or a tiling
-    /// keeps the geometry the box gave it and loses everything that falls between the letters.
+    /// sheet it was shaped into *and* the clip that word was standing behind when the walk reached it
+    /// (§CSS-BG-3 §4.1, §3.2). A background is laid out first as though its area were the box the
+    /// layer names and only then cut to these, which is why a gradient or a tiling keeps the geometry
+    /// the box gave it and loses everything that falls between the letters.
     ///
     /// The one clip of this list that is not a rectangle: a fill, a gradient or a tiling inside this
     /// scope keeps its own edges and loses the coverage of the glyphs it does not stand on. The
     /// scope is only ever opened round a background — the border, shadows and ring of the box the
     /// words belong to are outside it, because a background is what `background-clip` is about.
-    PushTextClip(Vec<GlyphQuad>),
+    PushTextClip(Vec<MaskQuad>),
     /// Leave [`PaintItem::PushTextClip`].
     PopTextClip,
 }
@@ -194,13 +212,19 @@ impl PaintItem {
             PaintItem::Image(img) => Some(img.rect),
             PaintItem::Tile { area, .. } => Some(*area),
             PaintItem::PushClip(c) => Some(c.rect),
-            // The letters' own extent, which is all of the area a background cut to them can reach.
+            // The letters' own extent, which is all of the area a background cut to them can reach —
+            // and only the part of each letter its clip lets be seen (§CSS-BG-3 §3.2).
             PaintItem::PushTextClip(quads) => {
                 let mut acc: Option<Rect> = None;
                 for q in quads {
+                    let seen = match q.clip {
+                        Some(clip) => q.quad.dst.intersect(&clip),
+                        None => Some(q.quad.dst),
+                    };
+                    let Some(dst) = seen else { continue };
                     acc = Some(match acc {
-                        Some(r) => r.union(&q.dst),
-                        None => q.dst,
+                        Some(r) => r.union(&dst),
+                        None => dst,
                     });
                 }
                 acc
@@ -322,6 +346,40 @@ mod tests {
         assert_eq!(vis.len(), 4);
         assert_eq!(dl.stats()[0].1, 3);
         assert_eq!(dl.stats()[0].0, "fills");
+    }
+
+    /// A background cut to letters reaches only the letters a page can show: the cut's own extent —
+    /// what a click is tested against — is each word's box cut by the clip that word was reached
+    /// inside, and a word a scroll port rolled away adds nothing to it (§CSS-BG-3 §3.2, §4.1).
+    #[test]
+    fn a_cut_to_letters_reaches_only_the_letters_a_page_shows() {
+        let letter = |x: f32, clip: Option<Rect>| MaskQuad {
+            quad: GlyphQuad {
+                dst: Rect::new(x, 0.0, 4.0, 8.0),
+                src: Rect::new(0.0, 0.0, 4.0, 8.0),
+            },
+            clip,
+        };
+        let cut = |quads: Vec<MaskQuad>| PaintItem::PushTextClip(quads).bounds();
+        let port = Rect::new(0.0, 0.0, 8.0, 8.0);
+        // A word behind the port and a word nothing clips: the cut reaches both of them whole.
+        assert_eq!(
+            cut(vec![letter(0.0, Some(port)), letter(12.0, None)]),
+            Some(Rect::new(0.0, 0.0, 16.0, 8.0))
+        );
+        // A word the port's edge runs through: the cut stops at that edge and not at the letter's.
+        assert_eq!(
+            cut(vec![letter(0.0, Some(port)), letter(6.0, Some(port))]),
+            Some(Rect::new(0.0, 0.0, 8.0, 8.0))
+        );
+        // A word clean past the edge: it was never drawn, so it adds nothing to what the cut covers.
+        assert_eq!(
+            cut(vec![letter(0.0, Some(port)), letter(12.0, Some(port))]),
+            Some(Rect::new(0.0, 0.0, 4.0, 8.0))
+        );
+        // And a cut made of nothing but rolled-away letters has no extent at all: there is nothing on
+        // the page that the background is, for a click or anything else.
+        assert_eq!(cut(vec![letter(12.0, Some(port))]), None);
     }
 
     #[test]

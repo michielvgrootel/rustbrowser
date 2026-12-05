@@ -74,9 +74,11 @@
 //!   and then cuts it to the shape of the letters lying on the box, which the walk can do now that
 //!   a list can carry a mask of glyphs and not only a rect — the words below are shaped first, the
 //!   background set down inside their shape, at the rung a background owns (§CSS-BG-3 §4.1). What
-//!   that cut does not know is which of those words something below has hidden: letters an inner
-//!   scroll port has clipped away still lend their shape, because the walk reads the letters and
-//!   not the clips stacked between them.
+//!   the cut is made of is the words a page shows rather than every word on the list: a letter comes
+//!   back wearing the clip it was reached inside, because the clip an inner scroll port pushes opens
+//!   and closes inside the very stretch the cut is read from while the background goes over the whole
+//!   of it — left untold, the lines that port rolled out of sight would lend a background their shape
+//!   and the page would show ink where it shows nothing (§CSS-BG-3 §3.2).
 //! * **How many backgrounds a box has** is the page's doing too, up to the layers a `background`
 //!   value lists between its commas. They go down bottom-up — the layer the longhands reach under
 //!   the ones written over it — and each is cut to the area *its own* `background-clip` names and
@@ -103,7 +105,8 @@ use orb_core::color::Color;
 use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::{BoxKind, LayoutBox, LayoutTree};
 use orb_core::paint::{
-    Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
+    Backgrounds, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, MaskQuad, PaintItem,
+    TextRun,
 };
 use orb_core::style::{
     BgAttachment, BgBox, BgImage, BgLayer, BgSize, BorderStyle, ComputedStyle, Corners, ObjectFit,
@@ -280,7 +283,7 @@ fn paint_canvas(
     area: Rect,
     window: Rect,
     backgrounds: &Backgrounds,
-    quads: &[GlyphQuad],
+    quads: &[MaskQuad],
 ) {
     // A background cut to letters cannot be the colour the frame is cleared to, because a frame is
     // cleared to a colour and to nothing else: the colour comes down as a fill that has letters to
@@ -641,11 +644,39 @@ fn cuts_to_text(style: &ComputedStyle) -> bool {
 /// cut to `text` is cut to. A decoration rule is not a letter, and neither is a word the walk turned
 /// into no item at all — hidden, colourless, or shaped by a page with no font to shape with — so this
 /// is the list of words the page actually shows, which is the only one a cut can be made from.
-fn letters(items: &[PaintItem]) -> Vec<GlyphQuad> {
+///
+/// Each letter comes back with the clip it was reached inside, which is what the cut has to be told
+/// and the one thing the stretch cannot show on its own: a background is spliced *over* the stretch it
+/// is cut to, so the clip a paragraph's own scroll port pushes between the two is gone by the time the
+/// background goes down, and the lines the port rolled away would lend their shape for nothing. A clip
+/// the walk had already opened before the stretch began needs no telling — it is still open when the
+/// background is drawn and the raster honours it — so only the clips opened inside are carried, and
+/// those nested in one another are intersected the way the raster intersects them (§CSS-BG-3 §3.2).
+fn letters(items: &[PaintItem]) -> Vec<MaskQuad> {
     let mut out = Vec::new();
+    let mut clips: Vec<Rect> = Vec::new();
     for item in items {
-        if let PaintItem::Text(run) = item {
-            out.extend(run.quads.iter().copied());
+        match item {
+            PaintItem::PushClip(c) => {
+                // What a word is seen through is the clips nested around it intersected, because that
+                // is what the raster cuts it by. One that leaves nothing behind leaves the words inside
+                // it nothing to lend, and an empty rect says so for good: nothing intersects an empty
+                // rect, so a clip opened inside a fully clipped one hides its words just as hard.
+                let rect = match clips.last() {
+                    Some(seen) if !seen.is_empty() => seen.intersect(&c.rect).unwrap_or(Rect::ZERO),
+                    Some(_) => Rect::ZERO,
+                    None => c.rect,
+                };
+                clips.push(rect);
+            }
+            PaintItem::PopClip => {
+                clips.pop();
+            }
+            PaintItem::Text(run) => {
+                let clip = clips.last().copied();
+                out.extend(run.quads.iter().map(|q| MaskQuad { quad: *q, clip }));
+            }
+            _ => {}
         }
     }
     out
@@ -677,7 +708,7 @@ fn paint_backdrop(
     bg_is_canvas: bool,
     backgrounds: &Backgrounds,
     window: Rect,
-    quads: &[GlyphQuad],
+    quads: &[MaskQuad],
 ) {
     let radii = style.radii;
     // Which of the box's three areas the background is painted over and cut back to is the page's
@@ -828,7 +859,7 @@ fn paint_layer(
     layer: &BgLayer,
     backgrounds: &Backgrounds,
     window: Rect,
-    quads: &[GlyphQuad],
+    quads: &[MaskQuad],
 ) {
     let (paper, paper_radii) = bg_box(b, style, layer.clip);
     // A layer cut to letters is bracketed by the letters, outside whatever else this layer asks the
@@ -3423,9 +3454,14 @@ mod glyph_tests {
         let shown = &runs(&dl)[0].quads;
         assert_eq!(cut.len(), shown.len(), "one word, and the cut holds exactly its letters");
         assert!(
-            cut.iter().zip(shown).all(|(cut, run)| cut.dst == run.dst && cut.src == run.src),
+            cut.iter().zip(shown).all(|(cut, run)| cut.quad.dst == run.dst
+                && cut.quad.src == run.src),
             "the cut is made of the very quads the words are drawn from, not a copy of their box: \
              {cut:?} against {shown:?}"
+        );
+        assert!(
+            cut.iter().all(|q| q.clip.is_none()),
+            "nothing on this page clips a word, so the cut asks for no clip either: {cut:?}"
         );
     }
 
@@ -3471,6 +3507,54 @@ mod glyph_tests {
         // for and no more.
         let plain = listed("<p id=a>set</p>", "#a{margin:0;width:120px;color:transparent}");
         assert_eq!(sketch(&plain), "", "a colourless word with no cut above it stays off: {:?}", plain.items);
+    }
+
+    /// A background is cut to the words a page *shows*. The words of a scroll port that has rolled a
+    /// line out of sight are on the list all the same, and the clip that hid them opens and closes
+    /// inside the very stretch the cut is read from — so with the background spliced over the whole of
+    /// it, the port would be nothing to the cut, and the background would stand where no letter is.
+    /// Each letter therefore comes back wearing the clips it was reached inside, intersected the way
+    /// the raster intersects them (§CSS-BG-3 §3.2, §4.1).
+    #[test]
+    fn letters_rolled_out_of_sight_come_back_wearing_the_port_that_rolled_them() {
+        let dl = listed(
+            "<div id=a>seen<div class=port>gone</div></div>",
+            "#a{margin:0;width:120px;font-size:24px;background:rgb(1,0,0);background-clip:text}\
+             .port{overflow:hidden;width:60px;height:6px}",
+        );
+        assert_eq!(
+            sketch(&dl),
+            "<f>t[t]",
+            "the plain word, the word inside its port, and the background cut to both over them: {:?}",
+            dl.items
+        );
+        let cut = match &dl.items[0] {
+            PaintItem::PushTextClip(quads) => quads.clone(),
+            other => panic!("the background goes down inside the letters, not outside: {other:?}"),
+        };
+        let words = runs(&dl);
+        assert_eq!(words.len(), 2, "one word outside the port, one inside it: {words:?}");
+        let (seen, gone) = cut.split_at(words[0].quads.len());
+        assert!(
+            seen.iter().all(|q| q.clip.is_none()),
+            "a word nothing clips is cut as plainly as it is inked: {seen:?}"
+        );
+        assert!(!gone.is_empty(), "the word inside the port was shaped all the same: {cut:?}");
+        let port = gone[0].clip.expect("a letter behind a port carries the port it stands behind");
+        assert!(
+            gone.iter().all(|q| q.clip == Some(port)),
+            "one port, and the same rect for every letter of its line: {gone:?}"
+        );
+        // The rect is the port the page wrote rather than the line the port hides, and the line does
+        // run past it — which is the whole reason the clip had to travel with the letters.
+        assert!(
+            (port.w - 60.0).abs() < 0.01 && (port.h - 6.0).abs() < 0.01,
+            "the scroll port's own box, not the letters' extent: {port:?}"
+        );
+        assert!(
+            gone.iter().all(|q| q.quad.dst.bottom() > port.bottom() + 0.5),
+            "and the line it hides runs below it: {gone:?} against {port:?}"
+        );
     }
 
     /// A stack may cut one layer to letters and leave the one under it to its box's edges, the way
