@@ -688,6 +688,71 @@ fn an_outline_draws_outside_the_box_it_belongs_to() {
 }
 
 #[test]
+fn a_ring_is_drawn_over_the_content_written_after_it() {
+    // A box with a ring and a child that leaves the box and stands on the ring's right band. The
+    // child is painted after its parent's own paint, so it is the ring — drawn at the end of the
+    // layer, as §CSS21 Appendix E.2 step 10 has it — that the pixel ends up wearing. Coordinates
+    // are the fixture's own: no font is asked for, and every box is `display: block`-sized.
+    const OVER: &str = "\
+        <title>Ring over content</title>\
+        <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+        #p{position:relative;margin:10px;width:20px;height:20px;background:rgb(255,255,0);\
+        outline:4px solid rgb(255,0,0)}\
+        #c{position:absolute;left:16px;top:0;width:20px;height:20px;background:rgb(0,255,0)}</style>\
+        <div id=p><div id=c></div></div>";
+    let dir = workspace(&[("over.html", OVER)]);
+    let page = orb(&dir, &["render", &address(&dir, "over.html"), "-o", "over.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("over.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+
+    // The box stands ten pixels in, twenty wide, and the ring four wide drawn out from there:
+    // bands at six to ten and thirty to thirty-four. The child starts sixteen in and runs to
+    // forty-six, so it lies over the ring's right band and past the box it sits in besides.
+    assert_eq!(at(20, 20), [255, 255, 0, 255], "the parent's own ground, where the child left it");
+    assert_eq!(at(36, 20), [0, 255, 0, 255], "the child, past the box it was written inside");
+    // Where the two meet the ring is what the pixel wears; a ring drawn with its own box would be
+    // under the child here, and this green would run over it.
+    assert_eq!(at(31, 20), [255, 0, 0, 255], "the ring over the child that overflowed into it");
+    assert_eq!(at(7, 20), [255, 0, 0, 255], "the band on the side nobody crossed");
+    assert_eq!(at(2, 20), [255, 255, 255, 255], "and nothing outside the ring");
+}
+
+#[test]
+fn a_ring_is_cut_by_the_port_it_sticks_out_of() {
+    // The same box twice: once in a port that hides nothing, once in one that does. The outline
+    // pass runs at the end of the page's layer, long after a port's clip has closed, so the ring
+    // has to bring the clips it was seen through with it — or the half a port hides would come
+    // back on the far side of the page.
+    const PORTS: &str = "\
+        <title>Ring and port</title>\
+        <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+        .port{position:relative;width:60px;height:40px}\
+        .clip{overflow:hidden}\
+        .kid{position:absolute;left:40px;top:10px;width:30px;height:20px;\
+        background:rgb(0,0,255);outline:4px solid rgb(255,0,0)}</style>\
+        <div class=port><div class=\"kid clip\"></div></div>\
+        <div class=\"port clip\"><div class=kid></div></div>";
+    let dir = workspace(&[("ports.html", PORTS)]);
+    let page = orb(&dir, &["render", &address(&dir, "ports.html"), "-o", "ports.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("ports.png")).expect("a PNG").to_rgba8();
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+
+    // First port, unclipped: the box's own `overflow: hidden` is nobody's business but its
+    // contents', so the ring that stands outside the box is drawn whole.
+    assert_eq!(at(50, 20), [0, 0, 255, 255], "the box");
+    assert_eq!(at(71, 20), [255, 0, 0, 255], "its ring, past the port's own edge");
+
+    // Second port, forty pixels of the page further down and clipped: the ring is cut where the
+    // port is, and what lies past the cut stays the page's own colour.
+    assert_eq!(at(37, 60), [255, 0, 0, 255], "the band the port leaves room for");
+    assert_eq!(at(50, 60), [0, 0, 255, 255], "the box, twelve pixels inside the cut");
+    assert_eq!(at(61, 60), [255, 255, 255, 255], "the cut itself");
+    assert_eq!(at(71, 60), [255, 255, 255, 255], "and no ring come back past it");
+}
+
+#[test]
 fn an_image_is_fetched_sized_from_itself_and_painted() {
     // A picture six wide and four tall, half red and half green, and a page that puts it
     // on a white canvas at the origin. Asked for twice: once at the size the PNG carries,

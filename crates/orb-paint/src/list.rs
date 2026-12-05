@@ -10,13 +10,18 @@
 //! the box forms a stacking context ([`LayoutBox::is_stacking_context`]), in which
 //! case its own background leads and only its own negatives follow it.
 //!
+//! The ring an `outline` draws is the one item outside that agreement. It belongs to the pass a
+//! stacking context closes with — step 10 of §CSS21 Appendix E.2 — and so comes after every box of
+//! that layer, including boxes a click would put over it. That is not a contradiction: a ring
+//! stands outside the border box a click is answered for, and is no part of what the click hits.
+//!
 //! # What gets emitted
 //!
 //! background colours, gradients and pictures, borders (per-edge width, style and colour, on
-//! the box's radii), outlines (one ring, drawn outside the border box and taking no room
-//! in the page), box shadows, the copies a word's `text-shadow` lays under it, group opacity, and
-//! the `PushClip` / `PopClip`
-//! pair that bounds a scroll container's overflow. What a page's propagated background *clears*
+//! the box's radii), outlines (one ring outside the border box, taking no room in the page and
+//! drawn at the end of the layer it belongs to), box shadows, the copies a word's `text-shadow`
+//! lays under it, group opacity, and the `PushClip` / `PopClip` pair that bounds a scroll
+//! container's overflow. What a page's propagated background *clears*
 //! comes out separately on [`DisplayList::backdrop`], since the frame is cleared to that colour
 //! rather than painted with it; what the same background *holds* — a picture, a gradient — leads
 //! the list itself, under every box on the page. See `canvas_source`.
@@ -100,11 +105,14 @@
 //!   frame and not with the document. What the walk cannot do is hold a picture still while the
 //!   contents of *one box* scroll, the only scroll offset a page carries being the document's:
 //!   `local` is read for the value it is and answers as `scroll` does.
-//! * **Where a ring gets drawn.** An outline paints with the box it belongs to, so a box
-//!   stacked above covers it and a clip above takes it in. Browsers draw outlines in a
-//!   pass of their own, over everything and outside every ancestor's clip. And
-//!   `outline-style: auto` — the focus ring a user agent draws — is refused as the style
-//!   this engine has not got, which leaves no ring to draw for it.
+//! * **Which ring there is no drawing for.** Every ring a page asks for in a style this engine
+//!   knows is drawn where CSS draws it: last in the layer the box belongs to, over that box's own
+//!   words and over the children that overflow into its band, and cut by the scroll ports it was
+//!   reached inside — a ring carries the clips it is seen through down to that pass, which runs
+//!   once they have all closed (§CSS21 Appendix E.2, step 10). What is not drawn is the ring
+//!   `outline-style: auto` asks for: the focus ring a user agent keeps for itself, whose shape,
+//!   width and colour are nobody's business but the user agent's. The value is refused where the
+//!   sheet is read, so a box styled with it wears no ring at all.
 
 use orb_core::color::Color;
 use orb_core::geometry::{Pt, Rect, Sz};
@@ -193,6 +201,7 @@ pub fn display_list_with_glyphs(
     }
     let head = dl.items.len();
     let mut glyphs = glyphs;
+    let mut rings = Rings::default();
     match glyphs.as_deref_mut() {
         Some(sheet) => {
             paint_box(
@@ -204,6 +213,7 @@ pub fn display_list_with_glyphs(
                 false,
                 cut,
                 Some(sheet),
+                &mut rings,
             );
         }
         None => {
@@ -216,9 +226,14 @@ pub fn display_list_with_glyphs(
                 false,
                 cut,
                 None,
+                &mut rings,
             );
         }
     }
+    // The page's own layer closes here, rings and all: the root of the tree is not necessarily the
+    // box that forms the page's first stacking context, so whatever the walk left uncollected
+    // belongs to this one (§CSS21 Appendix E.2, step 10).
+    flush_rings(&mut dl, &mut rings);
     if cut {
         if let Some(style) = canvas_style {
             let quads = letters(&dl.items[head..]);
@@ -362,9 +377,37 @@ fn paint_canvas(
     }
 }
 
+/// One ring waiting for the outline pass of the stacking context it belongs to.
+///
+/// That pass runs at the end of the context, once every box inside it has been painted, which is
+/// later than the box owning the ring was painted (§CSS21 Appendix E.2, step 10). A ring held back
+/// that long has to carry what it was drawn under along with it — hence [`Ring::clips`].
+struct Ring {
+    /// The ring itself, as the item the painter already knows how to draw: a border of the box's
+    /// rect grown by the ring's own width and stand-off, which is drawn inward and lands outside
+    /// the box. See [`ring_item`].
+    item: PaintItem,
+    /// Every scroll port open around the box, outermost first. Those clips closed long before the
+    /// pass runs, and a ring that arrives here without them would be drawn whole where the port it
+    /// was reached inside had already cut it.
+    clips: Vec<Clip>,
+}
+
+/// What the walk collects on the way down for the outline pass, and spends on the way up.
+#[derive(Default)]
+struct Rings {
+    /// The rings of the context being walked, in the order the walk reached them.
+    pending: Vec<Ring>,
+    /// The scroll ports open around the box being walked, outermost first — the stack [`paint_list`]
+    /// pushes on entering a port and pops on leaving one. A box that hides nothing adds nothing
+    /// here, which is why its ring is cut by the same ports its parent's is.
+    open: Vec<Clip>,
+}
+
 /// Paint one box and everything inside it: the children that sank behind its own
 /// background, then its own background, shadows and border, then its children in
-/// paint order, bracketed by the clip its `overflow` sets up, then the words it holds.
+/// paint order, bracketed by the clip its `overflow` sets up, then the words it holds,
+/// and — the box being a stacking context — the rings its layer collected.
 ///
 /// `negatives_taken` says an ancestor already painted this box's negative layer —
 /// true for a box that neither paints nor clips, since it has no background of its
@@ -380,9 +423,13 @@ fn paint_canvas(
 /// (§CSS-BG-3 §3.11). Every other wallpaper never looks at it.
 ///
 /// `glyphs` is the sheet to shape text into; `None` keeps the walk to rectangles.
+///
+/// `rings` carries the outline pass down: the rings of the context this box belongs to, and the
+/// scroll ports the box is seen through. A box that forms a context closes the pass with its own
+/// flush; one that does not leaves its ring to the context above (§CSS21 Appendix E.2, step 10).
 #[allow(clippy::too_many_arguments)] // the box, the ground its backgrounds are measured on, and the
                                      // facts the walk hands every box below: the canvas, the
-                                     // pictures, whose letters are wanted
+                                     // pictures, whose letters are wanted, the outline pass
 fn paint_box(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -392,6 +439,7 @@ fn paint_box(
     negatives_taken: bool,
     cut_above: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
+    rings: &mut Rings,
 ) {
     // Group opacity has to be settled before anything inside is emitted: the
     // element and its descendants composite as one layer, so overlapping children
@@ -446,6 +494,7 @@ fn paint_box(
             false,
             wanted,
             glyphs.as_deref_mut(),
+            rings,
         );
     }
     // Where the held background goes: after whatever sank behind the box, or at the head of the
@@ -461,6 +510,13 @@ fn paint_box(
         // again, so the walk carries on below it either way.
         if element && style.visibility == Visibility::Visible {
             paint_self(dl, b, style, bg_is_canvas, backgrounds, window, held);
+            // The ring is not drawn here, only written down: an outline belongs to the pass a
+            // stacking context closes with, which sits over every box of that layer — including
+            // the ones this box's own words and its later siblings put down. The clips it is seen
+            // through are copied along, that pass having no clip of its own to borrow.
+            if let Some(item) = ring_item(b, style) {
+                rings.pending.push(Ring { item, clips: rings.open.clone() });
+            }
         }
     }
 
@@ -475,6 +531,7 @@ fn paint_box(
             false,
             wanted,
             glyphs.as_deref_mut(),
+            rings,
         );
     }
     // The content pass holds no negatives: they were settled above, here or by an
@@ -494,6 +551,7 @@ fn paint_box(
         true,
         wanted,
         glyphs.as_deref_mut(),
+        rings,
     );
     // Words come last: inside whatever clip the parent set, after the boxes they sit between,
     // so a letter paints over its own line and under anything stacked above it.
@@ -511,6 +569,13 @@ fn paint_box(
             dl.items.splice(at..at, back.items);
         }
     }
+    // Step 10 of §CSS21 Appendix E: the rings this layer collected are drawn over everything the
+    // layer holds, which is what puts a parent's ring over the child that overflows into it and a
+    // box's ring over the sibling that came after it. A box that forms no layer of its own has
+    // nothing to close here — its ring waits for the context above, as the step says it should.
+    if context {
+        flush_rings(dl, rings);
+    }
     if alpha < 1.0 {
         dl.push(PaintItem::PopOpacity);
     }
@@ -526,6 +591,10 @@ fn paint_box(
 /// negatives inside it.
 ///
 /// `wanted` says the words below are needed for a cut — see [`paint_box`] and [`paint_text`].
+///
+/// The clip this box sets up is also pushed onto [`Rings::open`], because every ring the run below
+/// writes down is seen through it — and is drawn, the outline pass being at the end of the layer,
+/// when nothing is open any more.
 #[allow(clippy::too_many_arguments)] // the run, the box whose clip it runs inside, and the
                                      // page-wide facts the walk hands every box below: the canvas,
                                      // the pictures, the window, whose letters are wanted
@@ -539,6 +608,7 @@ fn paint_list(
     taken: bool,
     wanted: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
+    rings: &mut Rings,
 ) {
     if list.is_empty() {
         return;
@@ -546,6 +616,7 @@ fn paint_list(
     let clip = b.scroll_port().map(|rect| Clip { rect, radii: clip_radii(b) });
     if let Some(clip) = clip {
         dl.push(PaintItem::PushClip(clip));
+        rings.open.push(clip);
     }
     for c in list {
         paint_box(
@@ -557,10 +628,48 @@ fn paint_list(
             taken && c.hides_nothing(),
             wanted,
             glyphs.as_deref_mut(),
+            rings,
         );
     }
     if clip.is_some() {
         dl.push(PaintItem::PopClip);
+        rings.open.pop();
+    }
+}
+
+/// The ring round a box, or `None` when its style asks for none.
+///
+/// An outline goes round the border box and takes no room in the page, which is why it is the
+/// border painter handed a rect grown by the ring's own width and stand-off rather than an item of
+/// its own: the ring is drawn inward from what it is given, so given the box plus itself it lands
+/// exactly outside the box. Its corner is the box's own corner seen from that far out — a rounded
+/// box keeps its curve, a square one its corners, which is what growing the radii along with the
+/// rect would not have given.
+fn ring_item(b: &LayoutBox, style: &ComputedStyle) -> Option<PaintItem> {
+    let ring = style.outline()?;
+    let stand = ring.width + ring.offset;
+    let radii = style.radii;
+    Some(PaintItem::Border {
+        rect: b.rect.outset(stand),
+        widths: [ring.width; 4],
+        styles: [ring.style; 4],
+        colors: [ring.color; 4],
+        radii: if radii.any() { radii.outset(stand) } else { radii },
+    })
+}
+
+/// Draw every ring the layer collected, each inside the clips it was seen through, and leave the
+/// collection empty for the layer above. The open clips stay where they are: they belong to
+/// ancestors, who still have their own rings to draw.
+fn flush_rings(dl: &mut DisplayList, rings: &mut Rings) {
+    for ring in rings.pending.drain(..) {
+        for clip in ring.clips.iter().copied() {
+            dl.push(PaintItem::PushClip(clip));
+        }
+        dl.push(ring.item);
+        for _ in 0..ring.clips.len() {
+            dl.push(PaintItem::PopClip);
+        }
     }
 }
 
@@ -774,8 +883,8 @@ fn paint_backdrop(
 }
 
 /// What a box paints with its own paint, back to front: the background half (see
-/// [`paint_backdrop`]), inset shadows, the picture of a replaced box, the border, the ring. Children
-/// and text are the caller's business.
+/// [`paint_backdrop`]), inset shadows, the picture of a replaced box and the border. Children, text
+/// and the ring are the caller's business.
 ///
 /// `bg_is_canvas` marks the box whose background became the canvas: it keeps none of it. The
 /// colour cleared the frame before this walk started and [`paint_canvas`] laid whatever picture or
@@ -840,27 +949,8 @@ fn paint_self(
             radii,
         });
     }
-    // An outline goes round the border box and takes no room in the page, which is why it
-    // is the border painter handed a rect grown by the ring's own width and stand-off
-    // rather than an item of its own: the ring is drawn inward from what it is given, so
-    // given the box plus itself it lands exactly outside the box. Its corner is the box's
-    // own corner seen from that far out — a rounded box keeps its curve, a square one its
-    // corners, which is what growing the radii along with the rect would not have given.
-    //
-    // The ring rides with the box's own paint. A browser draws outlines last, over
-    // everything on the page and outside the clip of every ancestor it is in; this walk
-    // has no such pass, so a box stacked above can cover a ring, and an ancestor that
-    // clips takes the ring with it.
-    if let Some(ring) = style.outline() {
-        let stand = ring.width + ring.offset;
-        dl.push(PaintItem::Border {
-            rect: b.rect.outset(stand),
-            widths: [ring.width; 4],
-            styles: [ring.style; 4],
-            colors: [ring.color; 4],
-            radii: if radii.any() { radii.outset(stand) } else { radii },
-        });
-    }
+    // An outline is not drawn here. It waits for the pass a stacking context closes with, which
+    // the caller collects — see [`ring_item`] and [`paint_box`].
 }
 
 /// One layer of a box's background — its gradient or its wallpaper — laid over the box and cut back
@@ -1848,6 +1938,67 @@ mod tests {
                 assert_eq!(*radii, Corners { tl: 10.0, tr: 10.0, br: 10.0, bl: 10.0 });
             }
             other => panic!("expected a border, got {other:?}"),
+        }
+    }
+
+    /// A ring is drawn at the end of the layer it belongs to, which is later than the box owning it
+    /// was painted (§CSS21 Appendix E.2, step 10).
+    #[test]
+    fn a_ring_is_drawn_over_the_box_written_after_it() {
+        // Two boxes on the same layer, the second standing where the first one's ring is. Paint
+        // order still puts the second over the first, but the ring is the last thing the layer
+        // draws — so over the strip they share it is the ring and not the green that shows
+        // (§CSS21 Appendix E.2, step 10).
+        let dl = display_list(&tree(
+            "<div id=a></div><div id=b></div>",
+            "#a,#b{position:absolute;top:0;width:20px;height:20px}\
+             #a{left:0;outline:4px solid #010000}#b{left:16px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "fb", "the ring does not ride with its own box: {:?}", dl.items);
+        assert_eq!(fills(&dl), vec![GREEN]);
+        let last = dl.items.last().expect("a ring");
+        assert_eq!(last.bounds(), Some(Rect::new(-4.0, -4.0, 28.0, 28.0)));
+        match last {
+            PaintItem::Border { colors, .. } => assert_eq!(colors, &[RED; 4]),
+            other => panic!("expected the ring, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ring_rides_over_the_child_that_overflowed_into_it() {
+        // A child that leaves the box it sits in and lands on that box's ring. The child comes
+        // after its parent's own paint, which is the rule that would bury the ring; the outline
+        // pass comes after both, and the ring is what the pixel ends up wearing.
+        let dl = display_list(&tree(
+            "<div id=p><div id=c></div></div>",
+            "#p{position:relative;width:20px;height:20px;outline:4px solid #010000}\
+             #c{position:absolute;left:16px;top:0;width:20px;height:20px;background:#000200}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "fb", "the child's own colour, then the ring over it: {:?}", dl.items);
+        assert_eq!(dl.items.last().unwrap().bounds(), Some(Rect::new(-4.0, -4.0, 28.0, 28.0)));
+    }
+
+    #[test]
+    fn a_ring_carries_the_port_that_cut_it() {
+        // A ring with half of it out of a scroll port. The pass that draws it runs at the end of
+        // the page's layer, long after the port's clip closed, so the ring brings that clip along
+        // — otherwise the half the port hides would come back on the far side of the page.
+        let dl = display_list(&tree(
+            "<div id=o><div id=c></div></div>",
+            "#o{position:relative;overflow:hidden;width:60px;height:40px}\
+             #c{position:absolute;left:40px;top:10px;width:30px;height:20px;outline:4px solid #010000}",
+            400.0,
+        ));
+        assert_eq!(sketch(&dl), "[][b]", "the port's own clip, then the ring inside its copy of it");
+        // The ring's own bracket is the last three items; the port's closed two items before it.
+        match (&dl.items[dl.items.len() - 3], &dl.items[dl.items.len() - 2]) {
+            (PaintItem::PushClip(clip), PaintItem::Border { colors, .. }) => {
+                assert_eq!(clip.rect, Rect::new(0.0, 0.0, 60.0, 40.0), "the port, exactly");
+                assert_eq!(colors, &[RED; 4], "and it is the ring standing there");
+            }
+            other => panic!("the ring should stand inside the port's clip, got {other:?}"),
         }
     }
 
