@@ -74,12 +74,47 @@ clap = { version = "4", features = ["derive"] }
 png = "0.17"
 
 # --- macOS / Objective-C interop ---
+# The class-level features below are only what `orb-chrome`'s window asks for: a window with an
+# address bar, a layer-backed view to paint into, and the events that drive both. `objc2-app-kit`
+# gates every class behind its own feature, so a workspace that asks for none of them compiles
+# against a Framework with no classes in it — which is what `orb-cli` (no window) wants.
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSDate",
+    "NSRunLoop",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+] }
 objc2-core-foundation = "0.3"
-objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "CGBase",
+    "CGColorSpace",
+    "CGDataProvider",
+    "CGImage",
+] }
 objc2-web-kit = { version = "0.3.2", default-features = false }
 
 [profile.dev]
