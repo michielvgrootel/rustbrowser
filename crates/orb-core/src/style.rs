@@ -123,6 +123,24 @@ impl WhiteSpace {
     }
 }
 
+/// `overflow-wrap`: what becomes of a word too wide for the line it is written on.
+///
+/// A break here is not a soft wrap opportunity in the ordinary sense — it is the last resort taken
+/// once the word has nowhere else to go, which is why `BreakWord` and `Anywhere` differ by exactly
+/// one question: does the word fill a line on its own (§CSS-TEXT-3 §5.2)?
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OverflowWrap {
+    /// The word rides over the edge of the line, whole.
+    #[default]
+    Normal,
+    /// A word that no line of this width would hold may break between any two characters. A word
+    /// that merely does not fit what is left of *this* line still moves whole to the next one.
+    BreakWord,
+    /// As `BreakWord`, and the break opportunity is there whether or not the word would fill a
+    /// line of its own — so the word breaks where the line runs out.
+    Anywhere,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BorderStyle {
     #[default]
@@ -1011,6 +1029,8 @@ pub struct ComputedStyle {
     pub font: FontSpec,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.2).
+    pub overflow_wrap: OverflowWrap,
     pub text_indent: f32,
     pub text_decoration: u8,
     /// `text-decoration-style`: the shape those rules are drawn in (§CSS-TEXT-DECOR-4 §2.2).
@@ -1129,6 +1149,7 @@ impl Default for ComputedStyle {
             font: FontSpec::default(),
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
+            overflow_wrap: OverflowWrap::Normal,
             text_indent: 0.0,
             text_decoration: 0,
             text_decoration_style: DecoStyle::Solid,
@@ -1242,6 +1263,7 @@ impl ComputedStyle {
         self.visibility = parent.visibility;
         self.text_align = parent.text_align;
         self.white_space = parent.white_space;
+        self.overflow_wrap = parent.overflow_wrap;
         self.text_indent = parent.text_indent;
         self.text_transform = parent.text_transform;
         self.vertical_align = parent.vertical_align;

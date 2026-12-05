@@ -39,8 +39,10 @@
 //!
 //! ## Not here yet
 //!
-//! Table layout, breaking inside a word (`word-break`, hyphenation) and
-//! `vertical-align` beyond `baseline`/`top`/`bottom`. Each is marked where it would go.
+//! Table layout, `word-break: break-all`, hyphenation and `vertical-align` beyond
+//! `baseline`/`top`/`bottom`. Each is marked where it would go. A word too wide for its line does
+//! break where `overflow-wrap` says it may, and the cut falls between characters: no cluster table
+//! backs it, so a combining mark can be left off the letter it belongs to.
 //! Of the replaced boxes a page writes, the formatter reads the picture's own size and
 //! nothing else: `width` and `height` attributes are HTML's presentational hints rather
 //! than style, and `srcset` and `<picture>` decide *which* picture a box holds, which is
@@ -59,12 +61,12 @@ use orb_core::geometry::{Edges, Pt, Rect, Sz};
 use orb_core::layout::{BoxKind, LayoutBox, LineBox};
 use orb_core::paint::ImageBits;
 use orb_core::style::{
-    Clear, ComputedStyle, Display, Float as CssFloat, Length, Position, ResolveCtx, TextAlign,
-    WhiteSpace,
+    Clear, ComputedStyle, Display, Float as CssFloat, FontSpec, Length, OverflowWrap, Position,
+    ResolveCtx, TextAlign, WhiteSpace,
 };
 use rustc_hash::FxHashMap;
 
-use crate::text::TextMeasurer;
+use crate::text::{FragMetrics, TextMeasurer};
 use crate::tree::{BoxTree, FlowNode};
 
 /// The pictures the page's replaced boxes asked for, keyed by the `src` exactly as
@@ -1383,6 +1385,67 @@ fn chain_of(a: &Atom) -> &[usize] {
     }
 }
 
+/// Cut the word standing at `at` in `atoms` into the head that ends this line and the tail that
+/// opens the next, and leave both where the one word stood. The word, the inline box that owns it
+/// and the chain of them it sits in are read back out of the atom, so the breaker only has to say
+/// which one to cut and how much room it has.
+///
+/// The head takes as much of the word as fits and never nothing — a line with one character on it
+/// is what a browser gives a word in a box too narrow for any of it, and it is what keeps the
+/// breaker moving when a line has no room left at all. `None` means there was nothing to cut and
+/// nothing was touched: a single character has no break inside it and CSS offers none
+/// (§CSS-TEXT-3 §5.2), and an atom that is not a word has less. The head's metrics come back with
+/// it, so the breaker can place it without opening the atom again.
+///
+/// The cut falls between characters. Grapheme clusters are not respected — the breaker has no
+/// cluster table to fall back on — so a combining mark can end up on the line after the letter it
+/// belongs to.
+fn break_word(
+    text: &mut TextMeasurer,
+    atoms: &mut Vec<Atom>,
+    at: usize,
+    font: &FontSpec,
+    avail: f32,
+) -> Option<(f32, f32, f32)> {
+    // The word, taken out of the list so the list can be written back to.
+    let (owner, chain, s) = match &atoms[at] {
+        Atom::Word {
+            owner, chain, s, ..
+        } => (*owner, chain.clone(), s.clone()),
+        _ => return None,
+    };
+    // Every place the word could be cut, in order: the offset of each character but the first.
+    let cuts: Vec<usize> = s.char_indices().skip(1).map(|(cut, _)| cut).collect();
+    if cuts.is_empty() {
+        return None;
+    }
+    // A word only grows wider as it goes, so `fits` is true up to some point and false past it,
+    // and `partition_point` finds that point in as many measurements as the word has bits — the
+    // width cache has seen each of those prefixes by the time a later line asks about one again.
+    let fits = cuts.partition_point(|&cut| text.width(&s[..cut], font) <= avail);
+    let cut = cuts[fits.saturating_sub(1)];
+    let head_s: Arc<String> = Arc::new(s[..cut].to_string());
+    let tail_s: Arc<String> = Arc::new(s[cut..].to_string());
+    let head_m = text.measure(&head_s, font);
+    let tail_m = text.measure(&tail_s, font);
+    let piece = |s: Arc<String>, m: FragMetrics, chain: Vec<usize>| Atom::Word {
+        owner,
+        chain,
+        s,
+        w: m.w,
+        asc: m.ascent,
+        desc: m.descent,
+    };
+    atoms.splice(
+        at..at + 1,
+        [
+            piece(head_s, head_m, chain.clone()),
+            piece(tail_s, tail_m, chain),
+        ],
+    );
+    Some((head_m.w, head_m.ascent, head_m.descent))
+}
+
 impl Flow<'_> {
     /// Lay out a run of inline-level children as line boxes.
     ///
@@ -1392,6 +1455,10 @@ impl Flow<'_> {
     /// per *fragment*: an inline element crossing two lines becomes two boxes with
     /// the same DOM node, which is what a background or underline needs to look
     /// right — and what `getClientRects()` reports.
+    ///
+    /// A word too wide for the line it stands on is cut by `overflow-wrap` — see [`break_word`] —
+    /// and the two halves become two atoms, so the head closes this line and the tail opens the
+    /// next with whatever of the word is left.
     #[allow(clippy::too_many_arguments)] // the line breaker needs the whole line context
     fn inline_container(
         &mut self,
@@ -1422,6 +1489,8 @@ impl Flow<'_> {
         // `text-indent` is already computed to an absolute length.
         let indent = st.text_indent;
         let wraps = st.white_space.wraps();
+        // `overflow-wrap`: whether a word too wide for its line may be cut, and at what point.
+        let breaks = st.overflow_wrap;
 
         let mut boxes: Vec<LayoutBox> = Vec::new();
         let mut lines: Vec<LineBox> = Vec::new();
@@ -1483,13 +1552,53 @@ impl Flow<'_> {
                         }
                         i += 1;
                     }
-                    Atom::Word { w, asc: a, desc: d, .. } => {
-                        let (w, a, d) = (*w, *a, *d);
-                        if x + w > line_x + line_w + 0.5 && wraps && !frags.is_empty() {
+                    Atom::Word { owner, w, asc: a, desc: d, .. } => {
+                        let (w, a, d, owner) = (*w, *a, *d, *owner);
+                        let too_wide = x + w > line_x + line_w + 0.5;
+                        // Which word `overflow-wrap` lets be cut here. `break-word` cuts only a
+                        // word no line of this width would hold, so one that merely does not fit
+                        // what is left of *this* line still moves whole to the next; `anywhere`
+                        // sees a break opportunity between every two characters and so cuts where
+                        // the line runs out (§CSS-TEXT-3 §5.2).
+                        let may_cut = too_wide
+                            && wraps
+                            && match breaks {
+                                OverflowWrap::Normal => false,
+                                OverflowWrap::BreakWord => w > line_w + 0.5,
+                                OverflowWrap::Anywhere => true,
+                            };
+                        if too_wide && wraps && !frags.is_empty() && !may_cut {
                             break; // the word starts the next line
                         }
-                        // A word wider than the whole line overflows it instead of
-                        // being broken mid-word: that is `overflow-wrap: normal`.
+                        if may_cut {
+                            let room = (line_x + line_w - x).max(0.0);
+                            let cut = break_word(
+                                text,
+                                &mut atoms,
+                                i,
+                                &self.tree.node(owner).style.font,
+                                room,
+                            );
+                            if let Some((hw, ha, hd)) = cut {
+                                // Where one atom stood there are now two: the head this line ends
+                                // with, and the tail the next line starts from.
+                                frags.push(Frag {
+                                    atom: i,
+                                    x,
+                                    w: hw,
+                                    asc: ha,
+                                    desc: hd,
+                                    atomic: None,
+                                });
+                                asc = asc.max(ha);
+                                desc = desc.max(hd);
+                                x += hw;
+                                i += 1;
+                                break;
+                            }
+                        }
+                        // Nothing here will cut it: the word rides over the edge of the line,
+                        // which is what `overflow-wrap: normal` asks for.
                         frags.push(Frag { atom: i, x, w, asc: a, desc: d, atomic: None });
                         asc = asc.max(a);
                         desc = desc.max(d);
@@ -2974,6 +3083,164 @@ mod tests {
         let mut plain = Vec::new();
         texts(by_id(&root2, &doc2, "d"), &mut plain);
         assert!(plain[0].x < run[0].x);
+    }
+
+    /// How wide `s` is at the font size a page gets when nothing is said about its font — measured
+    /// by the same measurer layout measures with, so a test can put a box between two widths
+    /// instead of guessing what the font on this machine will make of the word.
+    fn width_of(s: &str) -> f32 {
+        let mut text = TextMeasurer::new();
+        text.width(s, &FontSpec::default())
+    }
+
+    /// A word too wide for the line it stands on is the case `overflow-wrap` was written for. Left
+    /// at `normal` it rides over the edge of the box; told `break-word` it is cut at the point the
+    /// line runs out, and the pieces go down the page instead of across it (§CSS-TEXT-3 §5.2).
+    #[test]
+    fn a_word_too_wide_for_its_line_is_cut_when_the_page_asks() {
+        let html = "<div id=d>supercalifragilistic</div>";
+
+        let (doc, root, _) = layout(html, "#d{width:40px;line-height:20px}", 400.0);
+        let d = by_id(&root, &doc, "d");
+        let mut whole = Vec::new();
+        texts(d, &mut whole);
+        assert_eq!(whole.len(), 1, "one word, one fragment: {whole:?}");
+        assert!(
+            whole[0].right() > 40.0,
+            "and it overflows its box: {:?}",
+            whole[0]
+        );
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            1,
+            "one line, however wide"
+        );
+
+        let (doc, root, _) = layout(
+            html,
+            "#d{width:40px;line-height:20px;overflow-wrap:break-word}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let mut pieces = Vec::new();
+        texts(d, &mut pieces);
+        assert!(pieces.len() > 1, "the word was cut into pieces: {pieces:?}");
+        for p in &pieces {
+            assert!(p.right() <= 40.5, "no piece escapes the 40px box: {p:?}");
+        }
+        // The pieces follow one another down the page. At this width a piece is a few letters, so
+        // each takes the line to itself — which is what the line boxes have to agree with.
+        let mut rows: Vec<f32> = pieces.iter().map(|p| p.y).collect();
+        rows.dedup();
+        assert_eq!(rows.len(), pieces.len(), "one piece to a line: {pieces:?}");
+        let lines = &line_owner(d).expect("line boxes").lines;
+        assert_eq!(
+            lines.len(),
+            pieces.len(),
+            "and one line box apiece: {lines:?}"
+        );
+        assert_eq!(
+            d.rect.h,
+            20.0 * pieces.len() as f32,
+            "the box grew to hold its own letters"
+        );
+    }
+
+    /// What `break-word` will not do: cut a word a line of its own would have held just because
+    /// this line has no room left for it. That word goes whole to the next line, and only
+    /// `anywhere` — which sees a break opportunity between every two letters, room or no room —
+    /// leaves a piece of it behind (§CSS-TEXT-3 §5.2).
+    #[test]
+    fn a_word_a_line_would_hold_is_only_cut_by_anywhere() {
+        let word = "extraordinarily";
+        let slack = 8.0;
+        // The box is `slack` wider than the word, and the word arrives behind another one, so the
+        // room left on the first line is smaller than the word by more than `slack`.
+        assert!(
+            width_of("one ") > slack,
+            "the fixture needs `one ` to crowd `{word}` out"
+        );
+        let wide = (width_of(word) + slack).ceil();
+        let css = format!("#d{{width:{wide}px;line-height:20px;overflow-wrap:");
+
+        let (doc, root, _) = layout(
+            "<div id=d>one extraordinarily</div>",
+            &format!("{css}break-word}}"),
+            400.0,
+        );
+        let mut whole = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut whole);
+        assert_eq!(whole.len(), 2, "the long word stayed whole: {whole:?}");
+        assert!(
+            (whole[1].y - 20.0).abs() < 0.01,
+            "and went to the line below: {whole:?}"
+        );
+        assert_eq!(whole[1].x, 0.0, "from the start of it: {whole:?}");
+
+        let (doc, root, _) = layout(
+            "<div id=d>one extraordinarily</div>",
+            &format!("{css}anywhere}}"),
+            400.0,
+        );
+        let mut cut = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut cut);
+        assert!(
+            cut.len() > 2,
+            "`anywhere` cut the word rather than move it: {cut:?}"
+        );
+        assert_eq!(
+            cut[1].y, 0.0,
+            "its head finished the line it was reached on: {cut:?}"
+        );
+        assert!(cut[1].x > 0.0, "behind the word already there: {cut:?}");
+        for p in &cut {
+            assert!(p.right() <= wide + 0.5, "no piece escapes the box: {p:?}");
+        }
+    }
+
+    /// A word longer than one line keeps being cut until it runs out: `break-word` is not one
+    /// break per word. And a single character has nothing inside it to break, so even the narrowest
+    /// box in the world gets that character rather than nothing at all.
+    #[test]
+    fn a_word_is_cut_as_many_times_as_the_line_needs() {
+        let (doc, root, _) = layout(
+            "<div id=d>abcdefghijklmnopqrstuvwxyz</div>",
+            "#d{width:24px;line-height:20px;overflow-wrap:break-word}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let mut pieces = Vec::new();
+        texts(d, &mut pieces);
+        assert!(
+            pieces.len() >= 6,
+            "a 24px line holds a couple of letters: {pieces:?}"
+        );
+        for p in &pieces {
+            assert!(
+                p.w > 0.0,
+                "every line the word was cut across carries something: {p:?}"
+            );
+            assert!(p.right() <= 24.5, "and none of it out of the box: {p:?}");
+        }
+        // Narrower than one letter and there is nothing left to cut: each line takes the letter it
+        // must have, rides over the edge with it, and moves on. Twenty-six letters, twenty-six
+        // lines — none dropped, and no breaker stuck on a line it can never fill.
+        let (doc, root, _) = layout(
+            "<div id=d>abcdefghijklmnopqrstuvwxyz</div>",
+            "#d{width:2px;line-height:20px;overflow-wrap:break-word}",
+            400.0,
+        );
+        let mut lone = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut lone);
+        assert_eq!(
+            lone.len(),
+            26,
+            "one letter to a line, every letter kept: {lone:?}"
+        );
+        assert!(
+            lone.iter().all(|p| p.w > 0.0),
+            "and each line carries its letter: {lone:?}"
+        );
     }
 
     #[test]

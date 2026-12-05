@@ -15,9 +15,9 @@ use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderStyle,
     BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection,
-    Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, Pin, Position, PositionAxis,
-    RepeatAxis, ResolveCtx, Sides, SkipInk, TextAlign, TextShadow, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, OverflowWrap, Pin, Position,
+    PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TextAlign, TextShadow, TextTransform,
+    VerticalAlign, Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -237,6 +237,8 @@ pub fn is_inherited(name: &str) -> bool {
             | "visibility"
             | "text-align"
             | "white-space"
+            | "overflow-wrap"
+            | "word-wrap"
             | "text-indent"
             | "text-transform"
             | "vertical-align"
@@ -386,6 +388,8 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "word-spacing" => style.font.word_spacing = src.font.word_spacing,
         "text-align" => style.text_align = src.text_align,
         "white-space" => style.white_space = src.white_space,
+        // `word-wrap` is the name the draft gave the property, and pages still write it.
+        "overflow-wrap" | "word-wrap" => style.overflow_wrap = src.overflow_wrap,
         "text-indent" => style.text_indent = src.text_indent,
         "text-decoration" => {
             style.text_decoration = src.text_decoration;
@@ -482,6 +486,7 @@ const KNOWN: &[&str] = &[
     "word-spacing",
     "text-align",
     "white-space",
+    "overflow-wrap",
     "text-indent",
     "text-decoration-line",
     "text-decoration-style",
@@ -2039,6 +2044,14 @@ const WHITE_SPACE: &[(&str, WhiteSpace)] = &[
     ("break-spaces", WhiteSpace::BreakSpaces),
 ];
 
+/// `overflow-wrap`'s keywords. `break-all` is the value CSS Text gained later and this breaker has
+/// no drawing for it: a word is still only broken where the words around it could have broken.
+const OVERFLOW_WRAP: &[(&str, OverflowWrap)] = &[
+    ("normal", OverflowWrap::Normal),
+    ("break-word", OverflowWrap::BreakWord),
+    ("anywhere", OverflowWrap::Anywhere),
+];
+
 const FONT_STYLE: &[(&str, FontStyle)] = &[
     ("normal", FontStyle::Normal),
     ("italic", FontStyle::Italic),
@@ -2146,6 +2159,7 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "font" => return Some(font_shorthand(style, v, ctx)),
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
+        "overflow-wrap" | "word-wrap" => kw_into(t, OVERFLOW_WRAP, |w| style.overflow_wrap = w),
         "text-indent" => px_into(ctx, t, |p| style.text_indent = p),
         "text-transform" => kw_into(t, TEXT_TRANSFORM, |x| style.text_transform = x),
         "vertical-align" => {
@@ -2710,6 +2724,39 @@ mod tests {
         assert_eq!(decls.len(), 1, "`{line}` must parse as exactly one declaration");
         let mut style = ComputedStyle::default();
         apply(&mut style, &ComputedStyle::default(), &decls[0], &mut ValueCtx::default())
+    }
+
+    /// `overflow-wrap` has one question to answer — which words may be cut — and the name the
+    /// draft left behind answers it too. `break-all` is the value CSS Text gained later and this
+    /// breaker has no drawing for, so it is refused rather than taken for its neighbours
+    /// (§CSS-TEXT-3 §5.2).
+    #[test]
+    fn overflow_wrap_says_which_words_may_be_cut() {
+        assert_eq!(
+            applied(&["overflow-wrap: break-word"]).overflow_wrap,
+            OverflowWrap::BreakWord
+        );
+        assert_eq!(
+            applied(&["overflow-wrap: anywhere"]).overflow_wrap,
+            OverflowWrap::Anywhere
+        );
+        assert_eq!(
+            applied(&["word-wrap: break-word"]).overflow_wrap,
+            OverflowWrap::BreakWord,
+            "the draft's name means the same thing"
+        );
+        assert_eq!(
+            applied_from(&applied(&["overflow-wrap: anywhere"]), &["color: red"]).overflow_wrap,
+            OverflowWrap::Anywhere,
+            "and it is inherited: a paragraph's cut words are the words inside it"
+        );
+        for bad in [
+            "overflow-wrap: break-all",
+            "overflow-wrap: break-words",
+            "word-wrap: maybe",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
     }
 
     #[test]
