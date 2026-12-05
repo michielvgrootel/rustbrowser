@@ -151,6 +151,20 @@ pub enum PaintItem {
     PushFixed,
     /// Leave [`PaintItem::PushFixed`].
     PopFixed,
+    /// Cut what follows to the shape of some already-shaped glyphs: `quads` are the letters of every
+    /// word under the box whose `background-clip: text` is doing the cutting, in the same page
+    /// coordinates a [`PaintItem::Text`] carries them in, and each carries the part of the glyph
+    /// sheet it was shaped into (§CSS-BG-3 §4.1). A background is laid out first as though its area
+    /// were the box the layer names and only then cut to these, which is why a gradient or a tiling
+    /// keeps the geometry the box gave it and loses everything that falls between the letters.
+    ///
+    /// The one clip of this list that is not a rectangle: a fill, a gradient or a tiling inside this
+    /// scope keeps its own edges and loses the coverage of the glyphs it does not stand on. The
+    /// scope is only ever opened round a background — the border, shadows and ring of the box the
+    /// words belong to are outside it, because a background is what `background-clip` is about.
+    PushTextClip(Vec<GlyphQuad>),
+    /// Leave [`PaintItem::PushTextClip`].
+    PopTextClip,
 }
 
 impl PaintItem {
@@ -180,6 +194,18 @@ impl PaintItem {
             PaintItem::Image(img) => Some(img.rect),
             PaintItem::Tile { area, .. } => Some(*area),
             PaintItem::PushClip(c) => Some(c.rect),
+            // The letters' own extent, which is all of the area a background cut to them can reach.
+            PaintItem::PushTextClip(quads) => {
+                let mut acc: Option<Rect> = None;
+                for q in quads {
+                    acc = Some(match acc {
+                        Some(r) => r.union(&q.dst),
+                        None => q.dst,
+                    });
+                }
+                acc
+            }
+            PaintItem::PopTextClip => None,
             PaintItem::PopClip
             | PaintItem::PushOpacity(_)
             | PaintItem::PopOpacity

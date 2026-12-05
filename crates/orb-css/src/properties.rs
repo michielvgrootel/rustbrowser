@@ -147,6 +147,13 @@ pub fn apply(
         return false;
     }
     let name = decl.name.as_str();
+    // The one prefixed spelling this engine answers to. `-webkit-background-clip: text` is how the
+    // background-cut-to-letters trick is written in the pages that use it, and a browser that reads
+    // only the unprefixed name paints those pages one flat block; folding the name onto the property
+    // it names is all a prefix of this kind asks for, since the value's grammar is the property's
+    // own. Everything below — the CSS-wide keywords, `@supports` — then means the same thing
+    // spelled either way.
+    let name = if name == "-webkit-background-clip" { "background-clip" } else { name };
     let value = decl.value.trim();
     // `all` is tested before the CSS-wide keywords: its only values share their
     // spelling with them and mean "every property", not "this one".
@@ -1112,14 +1119,24 @@ const BG_ATTACHMENT: &[(&str, BgAttachment)] = &[
 ];
 
 /// The three boxes a background is measured against and painted to — the `<visual-box>` both
-/// `background-origin` and `background-clip` are written with (§CSS-BG-3 §4.2, §4.1).
-/// `background-clip`'s fourth keyword, `text`, is not among them: cutting a background to the shape
-/// of the letters it sits under wants a mask of those letters, which this painter does not have, so
-/// such a declaration is no value here and goes the way of any other.
+/// `background-origin` and `background-clip` are written with (§CSS-BG-3 §4.2, §4.1). These three
+/// are `background-origin`'s whole vocabulary: it asks which rect to measure a picture from, and a
+/// rect is what all three are.
 const BG_BOX: &[(&str, BgBox)] = &[
     ("border-box", BgBox::BorderBox),
     ("padding-box", BgBox::PaddingBox),
     ("content-box", BgBox::ContentBox),
+];
+
+/// The same three, and `background-clip`'s own fourth word (§CSS-BG-3 §4.1): `text`, which cuts the
+/// background to the shape of the letters lying over the box rather than to any edge of it. It is
+/// the one clip here that names no rect, which is why `background-origin` above has no use for it
+/// and why `background-origin: text` is as much no value as `background-origin: 3px`.
+const BG_CLIP: &[(&str, BgBox)] = &[
+    ("border-box", BgBox::BorderBox),
+    ("padding-box", BgBox::PaddingBox),
+    ("content-box", BgBox::ContentBox),
+    ("text", BgBox::Text),
 ];
 
 const CURSOR: &[(&str, Cursor)] = &[
@@ -1185,7 +1202,9 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
         // The two boxes a background works between: the one its copies are counted against, and the
         // one it is painted to before it is cut. The same three words, asking two questions.
         "background-origin" => kw_into(t, BG_BOX, |a| style.background_origin = a),
-        "background-clip" => kw_into(t, BG_BOX, |a| style.background_clip = a),
+        // `text` is this property's own fourth word and not the other one's, which is the whole
+        // difference between the two lists beside it.
+        "background-clip" => kw_into(t, BG_CLIP, |a| style.background_clip = a),
         "background" => return Some(background(style, v, ctx)),
         "box-shadow" => {
             if t == "none" {
@@ -1492,9 +1511,10 @@ fn bg_layer(text: &str, ctx: &ValueCtx) -> Option<(BgLayer, Option<Color>)> {
     // the box and then a picture half as wide as it, and the `50%` is no second place.
     // `<repeat-style>`, `<attachment>` and `<box>` are the third, fourth and fifth parts of one:
     // The first two are read once each: a layer that turns up with two of either is not a layer at
-    // all. Boxes go in a pair — origin, then clip — so a third is the one that is not a layer.
-    let (mut placed, mut past_slash, mut sizes, mut repeated, mut attached, mut boxed) =
-        (false, false, 2usize, false, false, 0u8);
+    // all. Two box tokens go in a pair — origin, then clip — so a third is the one that is not a
+    // layer, `text` counting toward the two even though it fills the clip's slot alone.
+    let (mut placed, mut past_slash, mut sizes, mut repeated, mut attached, mut boxed, mut cut) =
+        (false, false, 2usize, false, false, 0u8, false);
     // The size tokens, kept as they arrive because a pair means something neither half does
     // on its own — `50% auto` is a width and the picture's ratio, not two separate answers.
     let mut sized: [&str; 2] = ["", ""];
@@ -1574,21 +1594,38 @@ fn bg_layer(text: &str, ctx: &ValueCtx) -> Option<(BgLayer, Option<Color>)> {
             attached = true;
         } else if let Some(c) = ctx.color(tok) {
             colour = Some(c);
-        } else if let Some(b) = values::kw(&low, BG_BOX) {
-            // `<visual-box>`, which is what the grammar of a layer puts first and CSS does not let
-            // appear more than twice: the first box is the origin the copies are counted from, and
-            // the clip they are cut back to both at once; a second, coming after the origin the
-            // shorthand has already filled, is read as the clip alone. A third box is a value CSS
-            // does not have, and a value it does not have drops the layer whole.
-            match boxed {
-                0 => {
-                    layer.origin = b;
+        } else if let Some(b) = values::kw(&low, BG_CLIP) {
+            // `<visual-box>`, and the fourth word only a clip may take. A layer has room for two box
+            // tokens, `text` counting as one of them; the first `<visual-box>` is the origin the
+            // copies are counted from and the clip they are cut back to both at once, and a second,
+            // coming after the origin that filled, is read as the clip alone.
+            //
+            // `text` fills the clip slot and nothing else: it names no rect, so it cannot fill the
+            // origin's, and a `<visual-box>` arriving beside it still says where the copies are
+            // counted from — `content-box text` and `text content-box` are one background written
+            // twice. A second `text`, or a box word left with nothing but a clip already spoken for,
+            // is a value CSS does not have, and a value it does not have drops the layer whole.
+            if boxed + cut as u8 >= 2 {
+                return None;
+            }
+            if b.is_text() {
+                if cut {
+                    return None;
+                }
+                layer.clip = BgBox::Text;
+                cut = true;
+            } else if boxed == 0 {
+                layer.origin = b;
+                if !cut {
                     layer.clip = b;
                 }
-                1 => layer.clip = b,
-                _ => return None,
+                boxed += 1;
+            } else if cut {
+                return None;
+            } else {
+                layer.clip = b;
+                boxed += 1;
             }
-            boxed += 1;
         } else if matches!(
             low.as_str(),
             "top" | "bottom" | "left" | "right" | "center" | "cover" | "contain" | "auto" | "/"
@@ -3140,9 +3177,9 @@ mod tests {
 
     /// `background-origin` names the box a background is counted against — the area the first copy
     /// is put inside, the area the tiling covers, and the one a percentage of
-    /// `background-position` is a share of. Three keywords answer it, and a fourth is CSS's own and
-    /// not this engine's: `text` belongs to `background-clip` alone, where it would want a mask of
-    /// the letters to cut the picture to (§CSS-BG-3 §4.2).
+    /// `background-position` is a share of. Three keywords answer it. CSS's fourth, `text`, belongs
+    /// to `background-clip` alone: it names no rect for anything to be counted from, which is the
+    /// whole question this property asks (§CSS-BG-3 §4.2, §4.1).
     #[test]
     fn a_background_is_counted_from_the_box_the_page_asks() {
         let from = |text: &str| applied(&[&format!("background-origin: {text}")]).background_origin;
@@ -3162,7 +3199,9 @@ mod tests {
     /// `background-clip` says how far the background is painted before it is cut back. The three
     /// boxes are `background-origin`'s own, but the pair starts apart: a background
     /// is measured from inside the border and painted as far as the border goes, which is why a
-    /// colour shows under a translucent one (§CSS-BG-3 §4.1).
+    /// colour shows under a translucent one. The fourth keyword, `text`, is this property's alone:
+    /// it cuts the background to the shape of the letters lying over the box, and is as little an
+    /// answer `background-origin` could take as a length is (§CSS-BG-3 §4.1).
     #[test]
     fn a_background_is_cut_to_the_box_the_page_asks() {
         let to = |text: &str| applied(&[&format!("background-clip: {text}")]).background_clip;
@@ -3170,9 +3209,16 @@ mod tests {
         assert_eq!(to("padding-box"), BgBox::PaddingBox);
         assert_eq!(to("content-box"), BgBox::ContentBox);
         assert_eq!(to("PADDING-BOX"), BgBox::PaddingBox, "the keyword is caseless like the rest");
+        assert_eq!(to("text"), BgBox::Text, "the fourth box is no box, and no origin's answer");
+        assert_eq!(to("TEXT"), BgBox::Text, "caseless like the three beside it");
         assert!(
-            !verdict("background-clip: text"),
-            "cutting to letters wants a mask of the glyphs, which this painter has not got"
+            to("text").is_text() && !to("border-box").is_text(),
+            "and the walk asks which of the two it is told"
+        );
+        assert_eq!(
+            applied(&["-webkit-background-clip: text"]).background_clip,
+            BgBox::Text,
+            "the pages that write this property at all write it under the name they shipped it with"
         );
         assert!(!verdict("background-clip: 3px"), "no length names a box");
         assert!(!verdict("background-clip: padding-box border-box"), "one box to a declaration");
@@ -3191,6 +3237,45 @@ mod tests {
             BgBox::CLIP,
             "a child papered over its parent's wallpaper and keeps its own"
         );
+    }
+
+    /// `text` inside a `background` value fills the clip's slot and never the origin's, since it
+    /// names no rect for a picture to be counted from. That makes it order-free beside the boxes that
+    /// do — `content-box text` and `text content-box` are one background written twice — and it makes
+    /// a second `text` one clip too many. Like the two boxes and the anchor, it belongs to the layer
+    /// it was written on and to none of the others (§CSS-BG-3 §4.1, §3.10).
+    #[test]
+    fn a_shorthand_cuts_one_layer_of_its_stack_to_letters() {
+        let s = applied(&["background: url(a.png) text"]);
+        assert_eq!(s.background_clip, BgBox::Text, "the clip took the word");
+        assert_eq!(s.background_origin, BgBox::ORIGIN, "and the origin did not");
+
+        for written in
+            ["background: url(a.png) content-box text", "background: url(a.png) text content-box"]
+        {
+            let s = applied(&[written]);
+            assert_eq!(
+                s.background_origin,
+                BgBox::ContentBox,
+                "`content-box` still says where the copies are counted from: {written}"
+            );
+            assert_eq!(
+                s.background_clip,
+                BgBox::Text,
+                "and `text` still says what the picture is cut to: {written}"
+            );
+        }
+
+        assert!(!verdict("background: url(a.png) text text"), "one layer has one clip to give it");
+        assert!(
+            !verdict("background: url(a.png) content-box padding-box text"),
+            "and three boxes are still more than a layer has room for"
+        );
+
+        let s = applied(&["background: linear-gradient(red, blue) text, url(b.png)"]);
+        assert_eq!(s.background_over.len(), 1, "the cut rides with the layer that was written with it");
+        assert_eq!(s.background_over[0].clip, BgBox::Text, "the top layer was the one asked");
+        assert_eq!(s.background_clip, BgBox::CLIP, "and the one under it keeps the box's own edges");
     }
 
     /// A `background` writes a layer, and a layer has eight parts whether the value named them or

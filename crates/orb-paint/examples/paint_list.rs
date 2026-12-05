@@ -201,6 +201,10 @@ fn describe(it: &PaintItem) -> String {
         ),
         PaintItem::PushClip(c) => format!("clip in {}{}", at(c.rect), round(c.radii.tl)),
         PaintItem::PopClip => "clip out".to_string(),
+        PaintItem::PushTextClip(quads) => {
+            format!("cut in {} glyph{}", quads.len(), plural(quads.len()))
+        }
+        PaintItem::PopTextClip => "cut out".to_string(),
         PaintItem::PushOpacity(a) => format!("fade in {a}"),
         PaintItem::PopOpacity => "fade out".to_string(),
         PaintItem::PushFixed => "pin in".to_string(),
@@ -210,7 +214,8 @@ fn describe(it: &PaintItem) -> String {
 
 /// The one-letter reading of a list, so a long page still fits on a line: `f` fill,
 /// `g` gradient, `b` border, `s` shadow, `l` line, `t` text, `i` image, `p` a tiled
-/// background, `[` and `]` a clip, `(` and `)` an opacity group, `{` and `}` the scope a
+/// background, `[` and `]` a clip, `<` and `>` the shape a background cut to letters is drawn
+/// through, `(` and `)` an opacity group, `{` and `}` the scope a
 /// background pinned to the frame is drawn in.
 fn sketch(dl: &DisplayList) -> String {
     dl.items
@@ -226,6 +231,8 @@ fn sketch(dl: &DisplayList) -> String {
             PaintItem::Tile { .. } => 'p',
             PaintItem::PushClip(_) => '[',
             PaintItem::PopClip => ']',
+            PaintItem::PushTextClip(_) => '<',
+            PaintItem::PopTextClip => '>',
             PaintItem::PushOpacity(_) => '(',
             PaintItem::PopOpacity => ')',
             PaintItem::PushFixed => '{',

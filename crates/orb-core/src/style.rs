@@ -562,9 +562,10 @@ impl ObjectPosition {
 /// starts out answering the two apart — measured from inside the border, painted as far as the
 /// border goes — which is why they have separate initial values rather than one default.
 ///
-/// `background-clip` has a fourth keyword, `text`, cutting the background to the shape of the
-/// letters over it. That wants a mask of the glyphs, which this painter has not got, so it is left
-/// out here rather than accepted and then quietly painted some other way.
+/// `background-clip`'s fourth keyword, `text`, is not one of the three: it cuts a background to the
+/// shape of the letters over the box rather than to one of the box's own edges, so it names no
+/// rectangle, and `background-origin` — whose entire business is which rectangle to measure from —
+/// has no use for it. It is a clip's answer alone (§CSS-BG-3 §4.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BgBox {
     /// The whole box, border included: the area a background is painted to.
@@ -575,6 +576,11 @@ pub enum BgBox {
     PaddingBox,
     /// Inside the border and the padding both, where the box's content stands.
     ContentBox,
+    /// `background-clip: text`: the background is laid out as though its area were the border box,
+    /// then cut to the glyphs of the words the box holds. Nothing of it lands on the frame where the
+    /// box has no letter for it to land on — the border, the shadows and the ring round the box
+    /// aside, none of which is a background and none of which the page asked to cut.
+    Text,
 }
 
 impl BgBox {
@@ -585,6 +591,13 @@ impl BgBox {
     /// all, which is why a box's background colour shows under a translucent
     /// border (§CSS-BG-3 §4.1).
     pub const CLIP: BgBox = BgBox::BorderBox;
+
+    /// Whether this is the clip that cuts a background to letters rather than to a box edge. The
+    /// other three name a rect the walk has in front of it; this one names the words over the box,
+    /// which the walk only has once it has been through them.
+    pub fn is_text(&self) -> bool {
+        *self == BgBox::Text
+    }
 }
 
 /// `background-size`: how big one copy of a background picture is drawn, and therefore how

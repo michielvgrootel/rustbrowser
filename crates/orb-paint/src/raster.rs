@@ -21,6 +21,10 @@
 //!   coverage function times the item's colour, composited source-over.
 //! * [`PaintItem::PushClip`] bounds what follows it: the clip stack is tested per
 //!   sample, so a rounded clip cuts a rounded hole rather than its bounding box.
+//! * [`PaintItem::PushTextClip`] bounds what follows it by a shape that is not a rectangle: the
+//!   glyph sheet's own coverage is read back out as a mask of one byte per device pixel, and every
+//!   item inside the scope is multiplied by it. That is all a `background-clip: text` background
+//!   turns out to need — the fill, gradient or tiling is the one it already knows how to draw.
 //! * [`PaintItem::PushOpacity`] redirects what follows into a scratch buffer of the
 //!   same size and composites that buffer back at the group's alpha, which is the
 //!   only way a group fades as one unit — children inside it must not darken each
@@ -29,7 +33,9 @@
 //!   this frame sits at is not subtracted from it, which is all a background pinned to the window
 //!   has ever asked of a rasteriser.
 //! * Glyph and image items are sampled blits: they carry their own coverage or their
-//!   own pixels, so they are not masked.
+//!   own pixels, so no shape of this file's making is laid over them. They are still cut by the
+//!   clips around them and by the letters of a [`PaintItem::PushTextClip`], since nothing inside
+//!   that scope reaches the frame further than the letters it was cut from reach.
 //!
 //! # What is approximate
 //!
@@ -37,7 +43,10 @@
 //! bevelled border styles are two-tone shading of the specified colour instead of the
 //! lightening and darkening of the used one; dashed and dotted dash lengths are 3×
 //! and 1× the edge width, for a rule as for an edge; and a wavy rule is a sine one
-//! thickness high, the shape CSS leaves to the implementation. None of that moves an
+//! thickness high, the shape CSS leaves to the implementation. A background cut to
+//! letters is cut by one byte per device pixel — the glyph sheet's own coverage for that
+//! pixel — rather than by a glyph's outline at the sample's own position, which is the same
+//! reading the word itself is drawn with. None of that moves an
 //! item in the paint order, and each is noted again where it is drawn.
 
 use orb_core::color::Color;
@@ -88,6 +97,7 @@ pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scal
     let mut p = Painter {
         buf: Buf::new(dw, dh),
         clips: Vec::new(),
+        masks: Vec::new(),
         atlas: dl.atlas.as_deref(),
         origin,
         pinned: false,
@@ -106,6 +116,10 @@ struct Painter<'a> {
     buf: Buf,
     /// Device-space clips, innermost last.
     clips: Vec<Clip>,
+    /// The letters a `background-clip: text` is cutting through, innermost last, in device space.
+    /// Empty on every page that never asks for the property, which the per-pixel loops below find
+    /// out for the price of one `is_empty` — see [`Painter::mask_cov`].
+    masks: Vec<Mask>,
     atlas: Option<&'a Atlas>,
     /// The CSS-space point this frame's top left sits on.
     origin: Pt,
@@ -152,7 +166,25 @@ impl<'a> Painter<'a> {
                     i = end + 1;
                     continue;
                 }
-                PaintItem::PopClip | PaintItem::PopOpacity | PaintItem::PopFixed => {
+                PaintItem::PushTextClip(quads) => {
+                    let end = scope_end(items, i);
+                    // The one clip here that is not a rectangle: the letters are read out of the
+                    // glyph sheet once, as a coverage per device pixel, and everything inside pays
+                    // that coverage instead of a rect test. The mask is in the frame's pixels, not
+                    // in the ground an item inside is measured from, so a `PushFixed` opening in
+                    // here costs it nothing — the letters stand where the page put them, and the
+                    // frame's pixels are the same pixels wherever the picture inside them is from.
+                    let mask = self.text_mask(quads);
+                    self.masks.push(mask);
+                    self.run(&items[i + 1..end]);
+                    self.masks.pop();
+                    i = end + 1;
+                    continue;
+                }
+                PaintItem::PopClip
+                | PaintItem::PopOpacity
+                | PaintItem::PopFixed
+                | PaintItem::PopTextClip => {
                     // Unreachable from a well-formed list: `scope_end` only hands
                     // back what sits inside an opener, so a stray close here is a
                     // producer bug rather than a pixel to decide about.
@@ -168,7 +200,13 @@ impl<'a> Painter<'a> {
         match it {
             PaintItem::Fill { rect, color, radii } => {
                 let r = self.dev(*rect);
-                if *radii == Corners::ZERO && self.clips.iter().all(|c| c.radii == Corners::ZERO) {
+                // `paint_rect` works its coverage out analytically, which is exact for a rectangle
+                // and for nothing else; letters cut per sample, so a fill that has letters to stand
+                // on goes the way of everything else and is sampled instead.
+                if *radii == Corners::ZERO
+                    && self.masks.is_empty()
+                    && self.clips.iter().all(|c| c.radii == Corners::ZERO)
+                {
                     self.paint_rect(r, *color);
                 } else {
                     let radii = self.dev_radii(*radii);
@@ -195,7 +233,9 @@ impl<'a> Painter<'a> {
             | PaintItem::PushOpacity(_)
             | PaintItem::PopOpacity
             | PaintItem::PushFixed
-            | PaintItem::PopFixed => {}
+            | PaintItem::PopFixed
+            | PaintItem::PushTextClip(_)
+            | PaintItem::PopTextClip => {}
         }
     }
 
@@ -263,6 +303,12 @@ impl<'a> Painter<'a> {
         for c in &self.clips {
             r = r.intersect(&c.rect)?;
         }
+        // Letters bound what is drawn under them as surely as a clip does, and usually far more
+        // tightly: the box around a line of words is a small part of the box a background was cut
+        // from, so everything inside the scope gets to skip the rest of it.
+        for m in &self.masks {
+            r = r.intersect(&m.rect)?;
+        }
         let x0 = r.x.floor().max(0.0) as u32;
         let y0 = r.y.floor().max(0.0) as u32;
         let x1 = r.right().ceil().min(self.buf.w as f32) as u32;
@@ -280,10 +326,108 @@ impl<'a> Painter<'a> {
         self.clips.iter().all(|c| inside(x, y, c.rect, c.radii))
     }
 
+    /// How much of a device point the letters around it let through: every mask in force multiplied
+    /// together, or all of the point when nothing is cutting — which is the answer the whole of a
+    /// page that never asked for `background-clip: text` gives, for the price of one test that a
+    /// `Vec` is empty rather than a lookup per sample.
+    #[inline]
+    fn mask_cov(&self, x: f32, y: f32) -> f32 {
+        if self.masks.is_empty() {
+            return 1.0;
+        }
+        self.masks.iter().fold(1.0f32, |acc, m| acc * m.cov(x, y))
+    }
+
+    /// The cover a [`PaintItem::PushTextClip`] asks for: the glyph sheet's own alpha, read back out
+    /// at every device pixel the `quads` reach and kept as one byte each.
+    ///
+    /// Nothing is drawn to make it and nothing is approximated. A glyph's edge in the sheet is
+    /// already antialiased and already measured in device pixels — it is what the words themselves
+    /// are blitted from — so reading it back cuts a background to the very edge the letters have
+    /// rather than to a harder one this file would have to invent. What it does not carry is the
+    /// shape of a glyph inside one pixel: a pixel of the mask is one texel of the sheet, exactly as
+    /// the blit of the word itself reads it.
+    ///
+    /// Only the frame's own pixels are kept. A box of words running far past the frame is a
+    /// paragraph, and a buffer the size of the paragraph to answer what the frame can show would be
+    /// the wrong trade: the words outside cannot be seen, and the ones straddling the edge keep the
+    /// part of themselves that can.
+    fn text_mask(&self, quads: &[GlyphQuad]) -> Mask {
+        let frame = Rect::new(0.0, 0.0, self.buf.w as f32, self.buf.h as f32);
+        let mut bounds: Option<Rect> = None;
+        for q in quads {
+            let d = self.dev(q.dst);
+            bounds = Some(match bounds {
+                Some(b) => b.union(&d),
+                None => d,
+            });
+        }
+        let Some(area) = bounds.and_then(|b| b.intersect(&frame)) else {
+            return Mask::EMPTY;
+        };
+        let (x0, y0) = (area.x.floor().max(0.0) as u32, area.y.floor().max(0.0) as u32);
+        let (x1, y1) = (
+            area.right().ceil().min(self.buf.w as f32) as u32,
+            area.bottom().ceil().min(self.buf.h as f32) as u32,
+        );
+        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        let mut mask = Mask {
+            rect: Rect::new(x0 as f32, y0 as f32, w as f32, h as f32),
+            x0,
+            y0,
+            w,
+            h,
+            alpha: vec![0u8; (w as usize) * (h as usize)],
+        };
+        // No sheet, no letters, and no background cut to them: the words themselves go unpainted for
+        // the same reason, so the two agree on what a page with no font has.
+        let Some(atlas) = self.atlas else { return mask };
+        if w == 0
+            || h == 0
+            || atlas.width == 0
+            || atlas.height == 0
+            || atlas.rgba.len() < (atlas.width as usize) * (atlas.height as usize) * 4
+        {
+            return mask;
+        }
+        for q in quads {
+            // `dst` is the letter's box in layer geometry and `src` the texels of it, which is the
+            // same pair [`Painter::blit`] walks for a whole word and mapped the same way: nearest
+            // texel, half a pixel in from the device pixel's own middle.
+            let (d, s) = (self.dev(q.dst), q.src.norm());
+            if d.w <= 0.0 || d.h <= 0.0 || s.w <= 0.0 || s.h <= 0.0 {
+                continue;
+            }
+            let Some(part) = d.intersect(&mask.rect) else { continue };
+            let (gx0, gy0) = (part.x.floor().max(x0 as f32) as u32, part.y.floor().max(y0 as f32) as u32);
+            let (gx1, gy1) = (
+                part.right().ceil().min(x1 as f32) as u32,
+                part.bottom().ceil().min(y1 as f32) as u32,
+            );
+            for y in gy0..gy1 {
+                let fy = (y as f32 + 0.5 - d.y) / d.h;
+                let tv = ((s.y + fy * s.h).clamp(0.0, s.bottom() - 1e-3).max(0.0) as u32)
+                    .min(atlas.height - 1);
+                for x in gx0..gx1 {
+                    let fx = (x as f32 + 0.5 - d.x) / d.w;
+                    let tu = ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32)
+                        .min(atlas.width - 1);
+                    let a = atlas.rgba[((tv * atlas.width + tu) * 4 + 3) as usize];
+                    if a != 0 {
+                        let at = ((y - y0) * w + (x - x0)) as usize;
+                        mask.alpha[at] = mask.alpha[at].saturating_add(a);
+                    }
+                }
+            }
+        }
+        mask
+    }
+
     // -------------------------------------------------------------- blending
 
     /// One masked blend: `mask` says how much of the device point `(x, y)` the item
-    /// covers, the clip stack says how much of that may be seen, and the product is
+    /// covers, the clip stack says how much of that may be seen, the letters of a
+    /// [`PaintItem::PushTextClip`] say how much of what is left is ink, and the product is
     /// the alpha laid down. Coverage comes off the four-by-four sample grid. `bounds`
     /// is the device-space box the mask can be non-zero inside.
     fn paint(&mut self, bounds: Rect, color: Color, mask: impl Fn(f32, f32) -> f32) {
@@ -303,7 +447,7 @@ impl<'a> Painter<'a> {
                     let py = y as f32 + (sy as f32 + 0.5) * step;
                     for sx in 0..SUB {
                         let px = x as f32 + (sx as f32 + 0.5) * step;
-                        let c = mask(px, py);
+                        let c = mask(px, py) * self.mask_cov(px, py);
                         if c > 0.0 && self.inside(px, py) {
                             cov += c;
                         }
@@ -365,13 +509,17 @@ impl<'a> Painter<'a> {
                     let py = y as f32 + (sy as f32 + 0.5) * step;
                     for sx in 0..SUB {
                         let px = x as f32 + (sx as f32 + 0.5) * step;
-                        if mask(px, py) && self.inside(px, py) {
+                        // A background cut to letters keeps the colour the gradient has at the point
+                        // and loses the part of itself the letters do not stand on, so the letter's
+                        // own coverage weighs the sample rather than deciding it yes or no.
+                        let ink = self.mask_cov(px, py);
+                        if ink > 0.0 && mask(px, py) && self.inside(px, py) {
                             let s = shade(px, py);
-                            acc[0] += s[0];
-                            acc[1] += s[1];
-                            acc[2] += s[2];
-                            acc[3] += s[3];
-                            cov += 1.0;
+                            acc[0] += s[0] * ink;
+                            acc[1] += s[1] * ink;
+                            acc[2] += s[2] * ink;
+                            acc[3] += s[3] * ink;
+                            cov += ink;
                         }
                     }
                 }
@@ -388,7 +536,45 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// The first index past the scope opened at `at`. Clips and opacity groups share one
+/// The letters a background is being cut to, as one byte of coverage per device pixel
+/// (§CSS-BG-3 §4.1). Made once when a [`PaintItem::PushTextClip`] opens — see
+/// [`Painter::text_mask`] — because what lies inside the scope can be any of the things this file
+/// knows how to draw and each of them wants the same coverage per pixel: one lookup per sample beats
+/// walking the glyphs and decoding the sheet again for every item, let alone every sample.
+struct Mask {
+    /// The device-space box the bytes cover. [`Painter::span`] cuts everything inside the scope to
+    /// it, which is what stops a page of words from visiting the pixels none of them stands on.
+    rect: Rect,
+    /// The frame's own first pixel of the buffer, and the buffer's own width and height.
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    /// One byte per pixel of `rect`, `w` to a row: the glyph sheet's alpha where the letters land,
+    /// added together where two letters overlap.
+    alpha: Vec<u8>,
+}
+
+impl Mask {
+    /// Nothing to cut to. A scope with no letters in it lets nothing through, which is the answer a
+    /// `background-clip: text` box with no words in it has always had to have: a background cut to
+    /// nothing is a background that is not seen.
+    const EMPTY: Mask =
+        Mask { rect: Rect::ZERO, x0: 0, y0: 0, w: 0, h: 0, alpha: Vec::new() };
+
+    /// The letters' coverage of one device point: the byte of the pixel the point falls on, and
+    /// nothing at all outside the box the letters reach.
+    #[inline]
+    fn cov(&self, x: f32, y: f32) -> f32 {
+        let (ix, iy) = (x.floor() as i64 - self.x0 as i64, y.floor() as i64 - self.y0 as i64);
+        if ix < 0 || iy < 0 || ix >= self.w as i64 || iy >= self.h as i64 {
+            return 0.0;
+        }
+        self.alpha[(iy as u32 * self.w + ix as u32) as usize] as f32 / 255.0
+    }
+}
+
+/// The first index past the scope opened at `at`. Clips, letter masks and opacity groups share one
 /// depth counter because the producer brackets them so: no scope is left open across
 /// a close of the other kind.
 fn scope_end(items: &[PaintItem], at: usize) -> usize {
@@ -396,8 +582,14 @@ fn scope_end(items: &[PaintItem], at: usize) -> usize {
     let mut i = at;
     while i < items.len() {
         match items[i] {
-            PaintItem::PushClip(_) | PaintItem::PushOpacity(_) | PaintItem::PushFixed => depth += 1,
-            PaintItem::PopClip | PaintItem::PopOpacity | PaintItem::PopFixed => {
+            PaintItem::PushClip(_)
+            | PaintItem::PushOpacity(_)
+            | PaintItem::PushFixed
+            | PaintItem::PushTextClip(_) => depth += 1,
+            PaintItem::PopClip
+            | PaintItem::PopOpacity
+            | PaintItem::PopFixed
+            | PaintItem::PopTextClip => {
                 depth -= 1;
                 if depth == 0 {
                     return i;
@@ -933,7 +1125,18 @@ impl<'a> Painter<'a> {
                 let tu = ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32)
                     .min(width - 1);
                 let i = ((tv * width + tu) * 4) as usize;
-                let px = ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                let mut px = ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                // A sampled blit has no sample grid for a coverage to sit on, so the letters' byte
+                // for the pixel stands in for the whole of it — the same reading the word itself is
+                // drawn with, which is why a background cut to letters and the letters antialias into
+                // one another rather than against one another. The colour rides with the alpha: the
+                // four are premultiplied, and scaling one without the others leaves a fringe.
+                let ink = self.mask_cov(x as f32 + 0.5, y as f32 + 0.5);
+                if ink < 1.0 {
+                    for channel in px.iter_mut() {
+                        *channel *= ink;
+                    }
+                }
                 if px[3] > 0.0 {
                     self.buf.blend(x, y, px);
                 }
@@ -1402,6 +1605,101 @@ mod tests {
         let f = render(&dl, 2, 1);
         assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the inked cell takes the run's colour");
         assert_eq!(f.pixel(1, 0), WHITE, "an empty cell holds nothing but the canvas");
+    }
+
+    /// A background cut to letters keeps as much of itself as the ink keeps: the coverage is read out
+    /// of the very texels the word is blitted from, so the background has the letter's own edge —
+    /// half-inked edge and all — rather than a harder one this file invented (§CSS-BG-3 §4.1).
+    #[test]
+    fn a_background_cut_to_letters_lands_where_the_ink_lands() {
+        // Three cells of one row: whole ink, half ink, none.
+        let sheet = vec![255, 255, 255, 255, 255, 255, 255, 128, 0, 0, 0, 0];
+        let mut dl = list(vec![
+            PaintItem::PushTextClip(vec![GlyphQuad {
+                dst: Rect::new(0.0, 0.0, 3.0, 1.0),
+                src: Rect::new(0.0, 0.0, 3.0, 1.0),
+            }]),
+            fill(0.0, 0.0, 3.0, 1.0, BLUE),
+            PaintItem::PopTextClip,
+        ]);
+        dl.atlas = Some(Arc::new(Atlas::new(3, 1, sheet)));
+        let f = render(&dl, 3, 1);
+        assert_eq!(f.pixel(0, 0), [0, 0, 255, 255], "a wholly inked letter keeps the whole background");
+        let half = f.pixel(1, 0);
+        assert!(
+            (half[0] as i32 - 127).abs() <= 3 && (half[2] as i32 - 255).abs() <= 3 && half[3] == 255,
+            "half an inked letter holds half the background: {half:?}"
+        );
+        assert_eq!(f.pixel(2, 0), WHITE, "and where the letter is not, none of it is left");
+    }
+
+    /// The box of the letters is only half of what a background is cut by: inside that box it is the
+    /// coverage that decides, so a fill asked for the whole frame keeps the ink, loses the room
+    /// between the letters, and — past the bracket — finds the frame open again.
+    #[test]
+    fn a_letter_cuts_only_the_background_between_its_brackets() {
+        // One row of four cells: ink, nothing, ink, nothing. The middle of the letters' own box is a
+        // hole the background has to fall into, and so is the last cell, which is the one the item
+        // after the bracket takes back.
+        let sheet = vec![255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+        let mut dl = list(vec![
+            PaintItem::PushTextClip(vec![GlyphQuad {
+                dst: Rect::new(0.0, 0.0, 4.0, 1.0),
+                src: Rect::new(0.0, 0.0, 4.0, 1.0),
+            }]),
+            fill(0.0, 0.0, 4.0, 2.0, BLUE),
+            PaintItem::PopTextClip,
+            fill(3.0, 0.0, 1.0, 1.0, GREEN),
+        ]);
+        dl.atlas = Some(Arc::new(Atlas::new(4, 1, sheet)));
+        let f = render(&dl, 4, 2);
+        assert_eq!(f.pixel(0, 0), [0, 0, 255, 255], "an inked cell keeps the fill");
+        assert_eq!(f.pixel(2, 0), [0, 0, 255, 255], "and so does the next letter");
+        assert_eq!(f.pixel(1, 0), WHITE, "between the letters, inside their own box, none of it landed");
+        assert_eq!(f.pixel(3, 0), [0, 255, 0, 255], "and past the bracket the frame is open again");
+        assert_eq!(f.pixel(0, 1), WHITE, "below the letters, where no letter reaches, nothing is cut");
+    }
+
+    /// A box with no words in it has no letters to cut to, and the empty bracket lets nothing through
+    /// rather than everything: a background cut to nothing is a background that is not seen.
+    #[test]
+    fn a_background_cut_to_no_letters_is_a_background_not_seen() {
+        let dl = list(vec![
+            PaintItem::PushTextClip(Vec::new()),
+            fill(0.0, 0.0, 4.0, 4.0, RED),
+            PaintItem::PopTextClip,
+        ]);
+        let f = render(&dl, 4, 4);
+        assert_eq!(f.pixel(1, 1), WHITE, "no letters, no ink, no background");
+    }
+
+    /// A picture cut to letters travels by the sampled blit, which has no sample grid for a coverage
+    /// to sit on, and so takes the letters' byte for the whole pixel. The colour rides with the alpha
+    /// because the blit's source is premultiplied: the two scaled apart would leave a fringe.
+    #[test]
+    fn a_picture_cut_to_letters_takes_its_alpha_and_colour_together() {
+        let bits = Arc::new(ImageBits {
+            width: 1,
+            height: 1,
+            rgba: Arc::new(vec![255, 0, 0, 255]),
+            src: "test.png".to_string(),
+        });
+        let mut dl = list(vec![
+            PaintItem::PushTextClip(vec![GlyphQuad {
+                dst: Rect::new(0.0, 0.0, 2.0, 1.0),
+                src: Rect::new(0.0, 0.0, 2.0, 1.0),
+            }]),
+            PaintItem::Image(ImageInstance {
+                rect: Rect::new(0.0, 0.0, 2.0, 1.0),
+                bits,
+                src: Rect::new(0.0, 0.0, 1.0, 1.0),
+            }),
+            PaintItem::PopTextClip,
+        ]);
+        dl.atlas = Some(Arc::new(Atlas::new(2, 1, vec![255, 255, 255, 255, 0, 0, 0, 0])));
+        let f = render(&dl, 2, 1);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the inked letter keeps the picture whole");
+        assert_eq!(f.pixel(1, 0), WHITE, "and the empty one keeps none of it, fringe or no fringe");
     }
 
     /// An image takes the part of itself `object-fit` kept, stretched over its box.

@@ -178,6 +178,52 @@ fn render_writes_a_picture_with_the_words_in_it() {
     assert_eq!(picture.get_pixel(0, 0).0, [240, 240, 240, 255], "the page's own background");
 }
 
+/// The one background that is not a box: `background-clip: text` puts the colour on the ink and
+/// leaves nothing in the room between the letters — which is the trick pages write the property for,
+/// and the reason it cannot be answered by painting the box and hoping. Three paragraphs of the same
+/// word: the first with its red background cut to letters and its own colour transparent, the second
+/// with the same background left to its box's edges, the third with no background at all and its
+/// letters inked in black. What the cut leaves of its red is the black of the third paragraph's
+/// letters, and what it leaves is not the second paragraph's bar (§CSS-BG-3 §4.1).
+#[test]
+fn a_background_cut_to_letters_paints_the_letters_and_not_the_box() {
+    const CUT: &str = "\
+        <title>Cut fixture</title>\
+        <style>html,body{margin:0;padding:0;background:#fff}\
+        p{margin:0;width:200px;height:28px;color:transparent;background:rgb(255,0,0);\
+        font-family:sans-serif;font-size:24px;line-height:28px}\
+        .cut{background-clip:text}.ink{color:rgb(0,0,0);background:none}</style>\
+        <p class=cut>illness</p><p>illness</p><p class=ink>illness</p>";
+    let dir = workspace(&[("cut.html", CUT)]);
+    let page = orb(&dir, &["render", &address(&dir, "cut.html"), "-o", "cut.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("cut.png")).expect("a PNG").to_rgba8();
+    // Both counts ask the same question of a pixel — three quarters covered or more — so that the
+    // two are the same measurement made twice, once of a background and once of an ink.
+    let red = |x: u32, y: u32| {
+        let p = picture.get_pixel(x, y).0;
+        p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255
+    };
+    let black = |x: u32, y: u32| {
+        let p = picture.get_pixel(x, y).0;
+        p[0] < 60 && p[1] < 60 && p[2] < 60 && p[3] == 255
+    };
+    // How much of a paragraph's own band of rows each of the two inks covers.
+    let band = |top: u32, hit: &dyn Fn(u32, u32) -> bool| -> usize {
+        (0..28).map(|y| (0..200).filter(|&x| hit(x, top + y)).count()).sum()
+    };
+    let (cut, box_red, ink) = (band(0, &red), band(28, &red), band(56, &black));
+    assert!(box_red > 5000, "uncut, the background fills the box it was given: {box_red}");
+    assert!(cut > 0, "cut, it still reaches the letters: {cut}");
+    assert!(cut * 4 < box_red, "and keeps a letter's worth of it, not a box's: {cut} of {box_red}");
+    let difference = cut.abs_diff(ink);
+    assert!(
+        difference * 4 < ink,
+        "what the cut leaves is the ink of the same word, pixel for pixel: {cut} against the \
+         letters' own {ink}"
+    );
+}
+
 /// A page of seven lines, none of them wrapped by accident: a paragraph forty pixels
 /// wide, which gives each of its three words a line and an underline of its own; a
 /// `pre` whose three lines come from newlines in the markup; and a `<br>` that makes the

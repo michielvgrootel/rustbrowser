@@ -69,10 +69,14 @@
 //!   its first copy goes, what a percentage of its position is a share of, and how far its tiling
 //!   runs — and `background-clip` moves the area it is painted over and cut back to. Each is the
 //!   border, padding or content box, the three of them nested, and a background starts the pair
-//!   apart: counted from inside the border, painted as far as it goes. What is not answered is
-//!   `background-clip: text`, CSS's fourth box — cutting a background to the shape of the letters
-//!   above it wants a mask of those glyphs, which no item in this list can hold — so that one
-//!   declaration is refused where the sheet is read rather than painted as something else.
+//!   apart: counted from inside the border, painted as far as it goes. The fourth value
+//!   `background-clip` has is read too: `text` lays a background out over the box as any other is
+//!   and then cuts it to the shape of the letters lying on the box, which the walk can do now that
+//!   a list can carry a mask of glyphs and not only a rect — the words below are shaped first, the
+//!   background set down inside their shape, at the rung a background owns (§CSS-BG-3 §4.1). What
+//!   that cut does not know is which of those words something below has hidden: letters an inner
+//!   scroll port has clipped away still lend their shape, because the walk reads the letters and
+//!   not the clips stacked between them.
 //! * **How many backgrounds a box has** is the page's doing too, up to the layers a `background`
 //!   value lists between its commas. They go down bottom-up — the layer the longhands reach under
 //!   the ones written over it — and each is cut to the area *its own* `background-clip` names and
@@ -143,10 +147,16 @@ pub fn display_list_with_glyphs(
 ) -> DisplayList {
     let mut dl = DisplayList::new();
     // The canvas backdrop, which is not an item: the frame is cleared to it before
-    // anything paints.
+    // anything paints. A background cut to letters is the one thing that cannot be a frame's
+    // clearing, since a frame is cleared to a colour and to nothing else — that colour comes down as
+    // an item with letters to stand on and the frame stays clear (§CSS-BG-3 §4.1).
     let canvas = canvas_source(&tree.root);
     let canvas_style = canvas.and_then(|b| b.style.as_ref());
-    dl.backdrop = canvas_style.map_or(Color::TRANSPARENT, |s| s.background_color);
+    dl.backdrop = match canvas_style {
+        Some(style) if style.background_clip.is_text() => Color::TRANSPARENT,
+        Some(style) => style.background_color,
+        None => Color::TRANSPARENT,
+    };
     let layer = Rect::new(
         0.0,
         0.0,
@@ -162,9 +172,18 @@ pub fn display_list_with_glyphs(
     // The rest of what that background holds — a picture, a gradient — is not a colour to clear
     // the frame to, so it goes down as the list's first items: under every box, every clip and
     // every group on the page, which is what a canvas is.
-    if let Some(style) = canvas_style {
-        paint_canvas(&mut dl, style, layer, window, backgrounds);
+    //
+    // Cut to letters it cannot: what a propagated background is cut to is the root's words, which
+    // are the page's, and the walk has not been through any of them yet. So it waits, and what it
+    // comes down as is spliced back to the head of the list afterwards — the head being where a
+    // canvas was always going to be.
+    let cut = canvas_style.is_some_and(|s| cuts_to_text(s));
+    if !cut {
+        if let Some(style) = canvas_style {
+            paint_canvas(&mut dl, style, layer, window, backgrounds, &[]);
+        }
     }
+    let head = dl.items.len();
     let mut glyphs = glyphs;
     match glyphs.as_deref_mut() {
         Some(sheet) => {
@@ -175,6 +194,7 @@ pub fn display_list_with_glyphs(
                 backgrounds,
                 window,
                 false,
+                cut,
                 Some(sheet),
             );
         }
@@ -186,8 +206,17 @@ pub fn display_list_with_glyphs(
                 backgrounds,
                 window,
                 false,
+                cut,
                 None,
             );
+        }
+    }
+    if cut {
+        if let Some(style) = canvas_style {
+            let quads = letters(&dl.items[head..]);
+            let mut front = DisplayList::new();
+            paint_canvas(&mut front, style, layer, window, backgrounds, &quads);
+            dl.items.splice(head..head, front.items);
         }
     }
     // The walk has asked for every glyph the page holds, so the sheet it filled and the count of
@@ -251,7 +280,22 @@ fn paint_canvas(
     area: Rect,
     window: Rect,
     backgrounds: &Backgrounds,
+    quads: &[GlyphQuad],
 ) {
+    // A background cut to letters cannot be the colour the frame is cleared to, because a frame is
+    // cleared to a colour and to nothing else: the colour comes down as a fill that has letters to
+    // stand on, and whoever set the frame clear leaves it alone (§CSS-BG-3 §4.1). The canvas is the
+    // root's background with no box left to keep it to, so the words it is cut to are the page's own
+    // — every one of them, which is all the root's text amounts to.
+    if style.background_clip.is_text() && style.background_color.a != 0 {
+        dl.push(PaintItem::PushTextClip(quads.to_vec()));
+        dl.push(PaintItem::Fill {
+            rect: area,
+            color: style.background_color,
+            radii: Corners::default(),
+        });
+        dl.push(PaintItem::PopTextClip);
+    }
     // The stack goes down bottom-up — the layer every longhand reaches under whatever a
     // `background` value's commas put over it — which is the order a box's own background goes
     // down as well, the canvas being that background with no box left to keep it to
@@ -289,12 +333,23 @@ fn paint_canvas(
         // The ground is entered once there is something to stand on it: a page that asked for a
         // picture it never got writes no bracket around nothing, which is the answer the same page
         // gives with no `fixed` on it at all.
+        //
+        // The letters are bracketed outside that ground, pinned picture or not: the words were placed
+        // on the page and the mask of them is read in the page's own coordinates, wherever the
+        // picture between the brackets is measured from.
+        let cut = layer.clip.is_text();
+        if cut {
+            dl.push(PaintItem::PushTextClip(quads.to_vec()));
+        }
         if fixed {
             dl.push(PaintItem::PushFixed);
         }
         dl.push(picture);
         if fixed {
             dl.push(PaintItem::PopFixed);
+        }
+        if cut {
+            dl.push(PaintItem::PopTextClip);
         }
     }
 }
@@ -307,6 +362,9 @@ fn paint_canvas(
 /// true for a box that neither paints nor clips, since it has no background of its
 /// own to hide one behind (see [`LayoutBox::negative_layer`]).
 ///
+/// `cut_above` says a box somewhere over this one is cutting its background to letters, and so wants
+/// the shape of every word below it whether that word is inked or not — see [`paint_text`].
+///
 /// `backgrounds` holds the page's fetched background pictures, by [`BgImage::key`].
 ///
 /// `window` is the viewport measured from the frame's own corner — the area a `fixed` background is
@@ -314,6 +372,9 @@ fn paint_canvas(
 /// (§CSS-BG-3 §3.11). Every other wallpaper never looks at it.
 ///
 /// `glyphs` is the sheet to shape text into; `None` keeps the walk to rectangles.
+#[allow(clippy::too_many_arguments)] // the box, the ground its backgrounds are measured on, and the
+                                     // facts the walk hands every box below: the canvas, the
+                                     // pictures, whose letters are wanted
 fn paint_box(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -321,6 +382,7 @@ fn paint_box(
     backgrounds: &Backgrounds,
     window: Rect,
     negatives_taken: bool,
+    cut_above: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
     // Group opacity has to be settled before anything inside is emitted: the
@@ -350,6 +412,21 @@ fn paint_box(
     let context = b.is_stacking_context() || bg_is_canvas;
     let below: Vec<&LayoutBox> =
         if negatives_taken { Vec::new() } else { b.negative_layer() };
+    // A background cut to letters cannot go down where the box's own paint would put it: the words
+    // it is cut to belong to the boxes below this one, and the walk only has them once it has been
+    // through them. So the box is walked with its background half held back, the letters are read off
+    // what that walk put down, and the background is set between the two — under the box's own border
+    // and over anything that sank behind it, which is the rung a background belongs to
+    // (§CSS21 Appendix E, §CSS-BG-3 §4.1).
+    let held = !bg_is_canvas
+        && element
+        && b.style
+            .as_ref()
+            .is_some_and(|s| s.visibility == Visibility::Visible && cuts_to_text(s));
+    // Whose letters the walk below has to shape whether they are inked or not: this box's, if it is
+    // holding a background cut to them, and any box above it that is holding one already.
+    let wanted = cut_above || held;
+    let mark = dl.items.len();
     if !context {
         paint_list(
             dl,
@@ -359,9 +436,14 @@ fn paint_box(
             backgrounds,
             window,
             false,
+            wanted,
             glyphs.as_deref_mut(),
         );
     }
+    // Where the held background goes: after whatever sank behind the box, or at the head of the
+    // box's own paint inside a stacking context, whose background leads its layer instead of
+    // following one.
+    let at = if context { mark } else { dl.items.len() };
 
     if let Some(style) = b.style.as_ref() {
         // A text fragment or anonymous wrapper borrows the parent's style for font
@@ -370,7 +452,7 @@ fn paint_box(
         // `visibility: hidden`: a descendant that sets `visibility: visible` paints
         // again, so the walk carries on below it either way.
         if element && style.visibility == Visibility::Visible {
-            paint_self(dl, b, style, bg_is_canvas, backgrounds, window);
+            paint_self(dl, b, style, bg_is_canvas, backgrounds, window, held);
         }
     }
 
@@ -383,6 +465,7 @@ fn paint_box(
             backgrounds,
             window,
             false,
+            wanted,
             glyphs.as_deref_mut(),
         );
     }
@@ -401,11 +484,25 @@ fn paint_box(
         backgrounds,
         window,
         true,
+        wanted,
         glyphs.as_deref_mut(),
     );
     // Words come last: inside whatever clip the parent set, after the boxes they sit between,
     // so a letter paints over its own line and under anything stacked above it.
-    paint_text(dl, b, glyphs);
+    paint_text(dl, b, glyphs, wanted);
+    // The held background goes down now that the letters have been shaped, into the list at the rung
+    // the box's own background owns. What is spliced in sits inside whatever group this box opened
+    // and whatever clip its parent set, both of which were pushed before `mark` — which is why this
+    // reaches back into a finished stretch of the list instead of walking the box a second time, and
+    // why a held background cannot leak out of the box that held it.
+    if held {
+        if let Some(style) = b.style.as_ref() {
+            let quads = letters(&dl.items[mark..]);
+            let mut back = DisplayList::new();
+            paint_backdrop(&mut back, b, style, bg_is_canvas, backgrounds, window, &quads);
+            dl.items.splice(at..at, back.items);
+        }
+    }
     if alpha < 1.0 {
         dl.push(PaintItem::PopOpacity);
     }
@@ -419,9 +516,11 @@ fn paint_box(
 /// `taken` says the negative layer of what gets painted here belongs to an ancestor.
 /// It only carries for boxes that hide nothing: one that paints or clips owns the
 /// negatives inside it.
+///
+/// `wanted` says the words below are needed for a cut — see [`paint_box`] and [`paint_text`].
 #[allow(clippy::too_many_arguments)] // the run, the box whose clip it runs inside, and the
                                      // page-wide facts the walk hands every box below: the canvas,
-                                     // the pictures, the window
+                                     // the pictures, the window, whose letters are wanted
 fn paint_list(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -430,6 +529,7 @@ fn paint_list(
     backgrounds: &Backgrounds,
     window: Rect,
     taken: bool,
+    wanted: bool,
     mut glyphs: Option<&mut Glyphs<'_>>,
 ) {
     if list.is_empty() {
@@ -447,6 +547,7 @@ fn paint_list(
             backgrounds,
             window,
             taken && c.hides_nothing(),
+            wanted,
             glyphs.as_deref_mut(),
         );
     }
@@ -462,15 +563,28 @@ fn paint_list(
 /// walk reaches each of those on its own — so this is called once per word and never twice for
 /// the same letters. The run borrows the box's own colour: an `<em>` inside a paragraph paints in
 /// the colour its cascade settled on, not the paragraph's.
-fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_>>) {
+///
+/// `wanted` says a background above is being cut to letters, which changes what an uninked word is
+/// worth: `color: transparent` over a cut background is not a word left out of the page but the whole
+/// of the trick the property is written for — the background seen through the shape of the letters.
+/// Such a word is still shaped and still goes on the list, since it is the shape that is wanted and
+/// not the ink, and a rasteriser that is handed a run with nothing in its colour draws nothing.
+fn paint_text(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    glyphs: Option<&mut Glyphs<'_>>,
+    wanted: bool,
+) {
     let Some(glyphs) = glyphs else { return };
     if !matches!(b.kind, BoxKind::Text) || b.text.is_none() {
         return;
     }
     // Invisible either way: `visibility: hidden` hides the words and lets descendants bring
-    // theirs back (a box below paints again), and a transparent colour has nothing to paint with.
+    // theirs back (a box below paints again), and it hides them from a cut above as surely as from
+    // the frame. A transparent colour keeps its shape where one is wanted and costs nothing where
+    // it is not.
     let Some(style) = b.style.as_ref() else { return };
-    if style.visibility != Visibility::Visible || style.color.a == 0 {
+    if style.visibility != Visibility::Visible || (style.color.a == 0 && !wanted) {
         return;
     }
     // The line box carries the baseline the fragment was placed on. A box without one was laid
@@ -515,8 +629,99 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     }
 }
 
-/// What a box paints with its own paint, back to front: outset shadows, background,
-/// inset shadows, border. Children and text are the caller's business.
+/// Whether any part of a background has to be cut to letters, and so whether the walk has to collect
+/// the words under a box before it can lay that background down (§CSS-BG-3 §4.1). The colour rides
+/// on the layer every longhand reaches, which is why that layer's clip is the first one asked.
+fn cuts_to_text(style: &ComputedStyle) -> bool {
+    style.background_clip.is_text()
+        || style.background_over.iter().any(|layer| layer.clip.is_text())
+}
+
+/// The letters a stretch of the list paints, in the order the walk reached them: what a background
+/// cut to `text` is cut to. A decoration rule is not a letter, and neither is a word the walk turned
+/// into no item at all — hidden, colourless, or shaped by a page with no font to shape with — so this
+/// is the list of words the page actually shows, which is the only one a cut can be made from.
+fn letters(items: &[PaintItem]) -> Vec<GlyphQuad> {
+    let mut out = Vec::new();
+    for item in items {
+        if let PaintItem::Text(run) = item {
+            out.extend(run.quads.iter().copied());
+        }
+    }
+    out
+}
+
+/// The background half of a box's own paint, back to front: the shadows the background is cast from,
+/// the colour, and then the stack of pictures bottom-up. The border, the inset shadows and the ring
+/// are the half beside it, in [`paint_self`].
+///
+/// `quads` are the letters lying over the box, and only a layer whose `background-clip` is `text`
+/// asks for them: such a layer is laid out over the box as any other is — a gradient runs the box's
+/// width, a tiling counts its copies in the box — and is cut to the words afterwards, which is the
+/// whole of what the property turns out to want of a painter that can already cut to a rect
+/// (§CSS-BG-3 §4.1). The colour is part of the background and so takes the same cut when it is the
+/// bottom layer that was given it; the border, the shadows and the ring are not a background and take
+/// none, whichever way the page cut one.
+///
+/// `bg_is_canvas` marks the box whose background became the canvas: it keeps none of it. The colour
+/// cleared the frame before this walk started and [`paint_canvas`] laid whatever picture or gradient
+/// the background held over it, so painting either here again would put the same wallpaper on the
+/// page twice, once to the canvas's size and once to the box's.
+///
+/// `window` is the viewport measured from the frame's own corner, which is what a `fixed` background
+/// is measured against instead of this box (§CSS-BG-3 §3.11).
+fn paint_backdrop(
+    dl: &mut DisplayList,
+    b: &LayoutBox,
+    style: &ComputedStyle,
+    bg_is_canvas: bool,
+    backgrounds: &Backgrounds,
+    window: Rect,
+    quads: &[GlyphQuad],
+) {
+    let radii = style.radii;
+    // Which of the box's three areas the background is painted over and cut back to is the page's
+    // doing (`background-clip`); the border, the shadows and the ring round it are asked of the box
+    // itself, whatever the background was cut to.
+    let (paper, paper_radii) = bg_box(b, style, style.background_clip);
+    // An outset shadow sits under the background it is cast from, and is not part of it: a page that
+    // cuts its background to letters keeps the shadow the same box cast (§CSS-BG-3 §4.12).
+    for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
+        dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
+    }
+    if !bg_is_canvas && style.background_color.a != 0 {
+        let cut = style.background_clip.is_text();
+        if cut {
+            dl.push(PaintItem::PushTextClip(quads.to_vec()));
+        }
+        dl.push(PaintItem::Fill { rect: paper, color: style.background_color, radii: paper_radii });
+        if cut {
+            dl.push(PaintItem::PopTextClip);
+        }
+    }
+    // Both kinds of background picture take the same rung of the ladder — they *are* the
+    // background, so they cover the colour and are covered by the border — and both belong to the
+    // canvas rather than to this box when the box is the one the canvas came from. A picture the
+    // page has not got hold of yet (on the wire, refused, never asked for) is not here, and the
+    // box paints the colour behind it as it always has.
+    if !bg_is_canvas {
+        // A background is a stack and it goes down bottom-up: the layer every longhand reaches,
+        // then whatever a `background` value's commas stacked over it — which the style carries
+        // topmost first, so the walk takes it backwards and the picture underneath gets laid
+        // first (§CSS-BG-3 §3.10). Each layer brings its own boxes with it, which is how one page
+        // can count a wallpaper from the content box and paint it to the border box while the
+        // picture under it is neither, and can cut one layer to letters while the one under it
+        // keeps its edges.
+        let bottom = style.background_layer();
+        for layer in std::iter::once(&bottom).chain(style.background_over.iter().rev()) {
+            paint_layer(dl, b, style, layer, backgrounds, window, quads);
+        }
+    }
+}
+
+/// What a box paints with its own paint, back to front: the background half (see
+/// [`paint_backdrop`]), inset shadows, the picture of a replaced box, the border, the ring. Children
+/// and text are the caller's business.
 ///
 /// `bg_is_canvas` marks the box whose background became the canvas: it keeps none of it. The
 /// colour cleared the frame before this walk started and [`paint_canvas`] laid whatever picture or
@@ -532,39 +737,20 @@ fn paint_self(
     bg_is_canvas: bool,
     backgrounds: &Backgrounds,
     window: Rect,
+    held: bool,
 ) {
     let radii = style.radii;
-    // Which of the box's three areas the background is painted over and cut back to is the page's
-    // doing (`background-clip`); the border, the shadows and the ring round it are asked of the box
-    // itself, whatever the background was cut to.
-    let (paper, paper_radii) = bg_box(b, style, style.background_clip);
-    // An outset shadow sits under the background it is cast from; an inset one is
-    // clipped to the padding box, so it lands over the background and under the
-    // border that covers the same edge (§CSS-BG-3 §4.12).
-    for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
-        dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
+    // The background half of the box's own paint. A box that cuts one of its layers to letters
+    // cannot have it laid down here: the words the cut is made from belong to the boxes below this
+    // one, and the walk has not been through them yet. `held` says the caller has that half, read
+    // the words out of what the walk produced, and set the background down clipped to them where
+    // this would have put it — see [`paint_box`].
+    if !held {
+        paint_backdrop(dl, b, style, bg_is_canvas, backgrounds, window, &[]);
     }
-    if !bg_is_canvas && style.background_color.a != 0 {
-        dl.push(PaintItem::Fill { rect: paper, color: style.background_color, radii: paper_radii });
-    }
-    // Both kinds of background picture take the same rung of the ladder — they *are* the
-    // background, so they cover the colour and are covered by the border — and both belong to the
-    // canvas rather than to this box when the box is the one the canvas came from. A picture the
-    // page has not got hold of yet (on the wire, refused, never asked for) is not here, and the
-    // box paints the colour behind it as it always has.
-    if !bg_is_canvas {
-        // A background is a stack and it goes down bottom-up: the layer every longhand reaches,
-        // then whatever a `background` value's commas stacked over it — which the style carries
-        // topmost first, so the walk takes it backwards and the picture underneath gets laid
-        // first (§CSS-BG-3 §3.10). Each layer brings its own two boxes with it, which is how one
-        // page can count a wallpaper from the content box and paint it to the border box while
-        // the picture
-        // under it is neither.
-        let bottom = style.background_layer();
-        for layer in std::iter::once(&bottom).chain(style.background_over.iter().rev()) {
-            paint_layer(dl, b, style, layer, backgrounds, window);
-        }
-    }
+    // An inset shadow is clipped to the padding box, so it lands over the background and under the
+    // border that covers the same edge (§CSS-BG-3 §4.12). The outset ones belong to the background
+    // half above, being under it, and so travel with it when it is held.
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
         dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
     }
@@ -642,8 +828,18 @@ fn paint_layer(
     layer: &BgLayer,
     backgrounds: &Backgrounds,
     window: Rect,
+    quads: &[GlyphQuad],
 ) {
     let (paper, paper_radii) = bg_box(b, style, layer.clip);
+    // A layer cut to letters is bracketed by the letters, outside whatever else this layer asks the
+    // raster to cut by: the two are both in force and one costs the other nothing. A box with no
+    // words under it still gets the bracket, and nothing gets through it — which is what cutting a
+    // background to no letters means. A layer with no picture writes no bracket at all, since there
+    // is nothing between it and the next layer to cut.
+    let cut = layer.clip.is_text() && layer.image.is_some();
+    if cut {
+        dl.push(PaintItem::PushTextClip(quads.to_vec()));
+    }
     match layer.image.as_ref() {
         Some(BgImage::LinearGradient { angle, stops }) => {
             if matches!(layer.attachment, BgAttachment::Fixed) {
@@ -677,6 +873,9 @@ fn paint_layer(
         // A layer with no picture paints nothing and lets the layers below it through, so
         // `background: none, url(a.png)` is a wallpaper one layer down and not no wallpaper.
         None => {}
+    }
+    if cut {
+        dl.push(PaintItem::PopTextClip);
     }
 }
 
@@ -964,7 +1163,12 @@ fn picture_clip(b: &LayoutBox, style: &ComputedStyle, drawn: Rect) -> Option<Cli
 /// part of the box it is allowed to paint over.
 fn bg_box(b: &LayoutBox, style: &ComputedStyle, which: BgBox) -> (Rect, Corners) {
     match which {
-        BgBox::BorderBox => (b.rect, style.radii),
+        // `text` keeps the border box, which is the rect a background is painted to when nothing has
+        // said otherwise: cut to letters a background still has to be *laid out* somewhere, since a
+        // gradient wants a box to run across and a tiling a box to count its copies over. The
+        // cutting itself names no rect and is not this function's to answer — that is the work of
+        // [`paint_layer`], which is where the glyphs go in.
+        BgBox::BorderBox | BgBox::Text => (b.rect, style.radii),
         BgBox::PaddingBox => (b.border, clip_radii(b)),
         BgBox::ContentBox => (b.content(), picture_radii(b, style)),
     }
@@ -1156,11 +1360,13 @@ mod tests {
     }
 
     /// The list as one short line, so a test can read the paint order straight off
-    /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `i` a replaced box's
-    /// picture, `p` a tiled background, `[` and `]` a clip, `(` and `)` an opacity
-    /// group, `{` and `}` the scope a background pinned to the frame is drawn in. `?` is an item
-    /// type no test here produces.
-    fn sketch(dl: &DisplayList) -> String {
+    /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `l` a rule, `t` a run of words, `i` a
+    /// replaced box's picture, `p` a tiled background, `[` and `]` a clip, `<` and `>` the shape a
+    /// background cut to letters is drawn through, `(` and `)` an opacity group, `{` and `}` the
+    /// scope a background pinned to the frame is drawn in. Every item a list can hold has its letter,
+    /// so a test that expects a short line has said everything the page draws. Reachable from
+    /// [`glyph_tests`], which asks the same question of a list with words in it.
+    pub(super) fn sketch(dl: &DisplayList) -> String {
         dl.items
             .iter()
             .map(|it| match it {
@@ -1168,15 +1374,18 @@ mod tests {
                 PaintItem::Gradient { .. } => 'g',
                 PaintItem::Border { .. } => 'b',
                 PaintItem::Shadow { .. } => 's',
+                PaintItem::Line { .. } => 'l',
+                PaintItem::Text(_) => 't',
                 PaintItem::Image(_) => 'i',
                 PaintItem::Tile { .. } => 'p',
                 PaintItem::PushClip(_) => '[',
                 PaintItem::PopClip => ']',
+                PaintItem::PushTextClip(_) => '<',
+                PaintItem::PopTextClip => '>',
                 PaintItem::PushOpacity(_) => '(',
                 PaintItem::PopOpacity => ')',
                 PaintItem::PushFixed => '{',
                 PaintItem::PopFixed => '}',
-                _ => '?',
             })
             .collect()
     }
@@ -2755,11 +2964,13 @@ mod tests {
 #[cfg(test)]
 mod glyph_tests {
     //! The other tests in this file walk a list of rectangles, which is what a list was before
-    //! anything could rasterise a glyph. These two ask the question with words in it: does a page
-    //! of text come out of the walk as runs over a sheet, and does a walk with no font to ask
-    //! still come out as the rectangles it always was.
+    //! anything could rasterise a glyph. These ask the questions that need words in the page: does a
+    //! page of text come out of the walk as runs over a sheet, does a walk with no font to ask
+    //! still come out as the rectangles it always was, and what does a property that cuts a
+    //! background to the shape of the letters — `background-clip: text` — ask of a list of items.
 
     use super::*;
+    use super::tests::sketch;
     use orb_core::geometry::{Pt, Sz};
     use orb_core::style::DecoStyle;
     use orb_css::{StyleEngine, Stylesheet};
@@ -3191,5 +3402,132 @@ mod glyph_tests {
         let struck_whole: Vec<_> = whole.iter().filter(|(_, y, ..)| *y < baseline).copied().collect();
         assert_eq!(struck.len(), 1, "one strikeout, and a whole one: {struck:?}");
         assert_eq!(struck, struck_whole, "the same whether the underline stepped aside or not");
+    }
+
+    /// A background cut to letters is bracketed by the words it was cut to, and the bracket closes
+    /// before the box's own border: the walk could not lay the background down where a background
+    /// goes until it had been through the boxes below this one for the letters, so it walks the box
+    /// with the background held back and puts it into the list at the rung the background owns —
+    /// under the border and over whatever sank behind the box (§CSS-BG-3 §4.1, §CSS21 Appendix E).
+    #[test]
+    fn a_background_cut_to_letters_is_bracketed_by_the_words_it_came_from() {
+        let dl = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;width:120px;background:rgb(1,0,0);background-clip:text}",
+        );
+        assert_eq!(sketch(&dl), "<f>t", "the colour inside its letters, the letters themselves whole: {:?}", dl.items);
+        let cut = match &dl.items[0] {
+            PaintItem::PushTextClip(quads) => quads.clone(),
+            other => panic!("the background goes down inside the letters, not outside: {other:?}"),
+        };
+        let shown = &runs(&dl)[0].quads;
+        assert_eq!(cut.len(), shown.len(), "one word, and the cut holds exactly its letters");
+        assert!(
+            cut.iter().zip(shown).all(|(cut, run)| cut.dst == run.dst && cut.src == run.src),
+            "the cut is made of the very quads the words are drawn from, not a copy of their box: \
+             {cut:?} against {shown:?}"
+        );
+    }
+
+    /// The border, the shadows and the ring of a box are not a background, so a page that cuts its
+    /// background to letters still gets a whole ring. What the cut brackets is the colour and the
+    /// layers, and nothing the box itself is drawn with.
+    #[test]
+    fn the_ring_of_a_box_whose_background_is_cut_to_letters_keeps_its_edges() {
+        let dl = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;width:120px;border:2px solid rgb(0,2,0);background:rgb(1,0,0);background-clip:text}",
+        );
+        assert_eq!(
+            sketch(&dl),
+            "<f>bt",
+            "the bracket closes before the box's own edge is drawn: {:?}",
+            dl.items
+        );
+    }
+
+    /// The word a page set no colour for is the word this property is written for: `color:
+    /// transparent` over `background-clip: text` holds the ink back so that the background shows
+    /// through the letters. A colourless word is left off the list as a rule, since it has nothing to
+    /// draw with — but where a cut above it wants its shape it is shaped and put down like any other,
+    /// inked with a colour that draws nothing.
+    #[test]
+    fn a_word_with_no_colour_still_lends_its_shape_to_the_cut_above_it() {
+        let dl = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;width:120px;color:transparent;background:rgb(1,0,0);background-clip:text}",
+        );
+        assert_eq!(
+            sketch(&dl),
+            "<f>t",
+            "the word stands on the list beside the background it lends its shape to: {:?}",
+            dl.items
+        );
+        let words = runs(&dl);
+        assert_eq!(words.len(), 1, "one word, and it is on the list: {words:?}");
+        assert!(!words[0].quads.is_empty(), "shaped like any other word: {:?}", words[0]);
+        assert_eq!(words[0].color, Color::TRANSPARENT, "and inked with nothing, so the cut is what shows");
+        // The same word, with nothing above it wanting a shape: the colourless word the page asked
+        // for and no more.
+        let plain = listed("<p id=a>set</p>", "#a{margin:0;width:120px;color:transparent}");
+        assert_eq!(sketch(&plain), "", "a colourless word with no cut above it stays off: {:?}", plain.items);
+    }
+
+    /// A stack may cut one layer to letters and leave the one under it to its box's edges, the way
+    /// it gives them different boxes to count from and paint to and different anchors to stand on
+    /// (§CSS-BG-3 §3.10, §4.1).
+    #[test]
+    fn one_layer_of_a_stack_can_be_cut_while_the_one_under_it_is_not() {
+        let dl = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;width:120px;background:linear-gradient(rgb(1,0,0), rgb(0,0,3)) text, rgb(0,2,0)}",
+        );
+        assert_eq!(
+            sketch(&dl),
+            "f<g>t",
+            "the colour fills the box and the gradient above it keeps only its letters: {:?}",
+            dl.items
+        );
+    }
+
+    /// A box with no words in it has nothing to be cut to, and a background cut to nothing is a
+    /// background that is not seen. The bracket is still there for the raster to honour, empty.
+    #[test]
+    fn a_box_with_no_words_cuts_its_background_to_nothing() {
+        let dl = listed(
+            "<div id=a></div>",
+            "#a{width:40px;height:20px;background:rgb(1,0,0);background-clip:text}",
+        );
+        assert_eq!(sketch(&dl), "<f>", "the background goes down, and nothing gets through it");
+        match &dl.items[0] {
+            PaintItem::PushTextClip(quads) => {
+                assert!(quads.is_empty(), "no letters under the box, no letters to cut to: {quads:?}")
+            }
+            other => panic!("expected the cut to lead the box's own paint, got {other:?}"),
+        }
+    }
+
+    /// The other end of the same property: a propagated background belongs to the canvas, so the
+    /// words it is cut to are the whole page's, and the canvas cannot be cut until the walk has been
+    /// through all of them. It goes down at the head of the list all the same, because the head is
+    /// where a canvas is; and a colour that has letters to stand on cannot be the colour a frame is
+    /// cleared to, since a frame is cleared to a colour and to nothing else (§CSS-BG-3 §2.11.2,
+    /// §4.1).
+    #[test]
+    fn a_canvas_cut_to_letters_waits_for_the_words_of_the_whole_page() {
+        let dl = listed("<p>one</p><p>two</p>", "body{background:rgb(1,0,0);background-clip:text}");
+        assert_eq!(dl.backdrop, Color::TRANSPARENT, "a colour with letters to stand on clears no frame");
+        assert_eq!(sketch(&dl), "<f>tt", "the canvas, then the words that lend it their shape: {:?}", dl.items);
+        let cut = match &dl.items[0] {
+            PaintItem::PushTextClip(quads) => quads.clone(),
+            other => panic!("the canvas goes down inside the page's letters: {other:?}"),
+        };
+        let letters: usize = runs(&dl).iter().map(|run| run.quads.len()).sum();
+        assert_eq!(
+            cut.len(),
+            letters,
+            "every word the page shows lends the canvas part of its shape, both paragraphs included"
+        );
+        assert!(letters > 0, "and the page has words to lend: {:?}", dl.items);
     }
 }
