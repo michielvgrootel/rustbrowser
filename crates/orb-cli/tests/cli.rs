@@ -2018,11 +2018,13 @@ fn caps_says_what_this_build_cannot_do() {
     assert!(report.status.success(), "{}", err(&report));
     let text = out(&report);
     assert!(text.contains("HTML5 parser") && text.contains("yes"), "{text}");
-    // Scripts genuinely run now, and so does the document inside the realm, so saying `no` about
-    // either would be a lie. The row is only honest next to a note that says which half is missing:
-    // a page can read its elements and cannot write one.
+    // Scripts genuinely run now, and so does everything a page leans on a script for short of writing
+    // the document: a click reaches the element it landed on, and `preventDefault()` is obeyed. Saying
+    // `no` about either would be a lie; the rows are only honest next to a note that says which half is
+    // missing, which is the document itself — and the mouse and key states a real browser reports around
+    // the two it reports here.
     assert!(text.contains("yes  JavaScript"), "scripts run, so the report has to say so: {text}");
-    assert!(text.contains("no  DOM events"), "and must not claim what the DOM is built on: {text}");
+    assert!(text.contains("yes  DOM events"), "and a page is told when something happens to it: {text}");
     assert!(
         text.contains("note:") && text.contains("cannot do is write"),
         "and has to say which part of the DOM a script is missing: {text}"

@@ -64,8 +64,8 @@ use rustc_hash::FxHashMap;
 use orb_core::dom::{Document, NodeId, NodeKind};
 use orb_core::engine::{
     ConsoleLevel, EngineBackend, EngineCapabilities, EngineError, EngineStats, FrameInfo,
-    FrameTarget, InputEvent, InputOutcome, LoadReason, LoadRequest, NavEvent, PageInfo, PixelVec,
-    Result as EngineResult,
+    FrameTarget, InputEvent, InputOutcome, LoadReason, LoadRequest, Modifiers, NavEvent, PageInfo,
+    PixelVec, Result as EngineResult,
 };
 use orb_core::geometry::{Pt, Sz};
 use orb_core::layout::{LayoutBox, LayoutTree};
@@ -74,7 +74,8 @@ use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
 use orb_js::{
-    Effect, Element as JsElement, Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime,
+    Effect, Element as JsElement, Event as JsEvent, Outcome as JsOutcome, Page as JsPage,
+    Runtime as JsRuntime, NO_NODE,
 };
 use orb_layout::{layout_flow_with_images, Images, TextMeasurer};
 use orb_net::{Client, Destination, Request, Url};
@@ -138,9 +139,9 @@ pub struct Page {
     // ---- what getting here cost, for the inspector ----
     pub network_ms: f64,
     pub parse_ms: f64,
-    /// Everything spent inside the realm: the document's scripts, its timer callbacks, and
-    /// whatever the shell asked `evaluate` to run. Counted as one because a page that hangs
-    /// does it in all three.
+    /// Everything spent inside the realm: the document's scripts, its timer callbacks, the events
+    /// it was told about, and whatever the shell asked `evaluate` to run. Counted as one because
+    /// a page that hangs does it in all three.
     pub script_ms: f64,
     pub style_ms: f64,
     pub layout_ms: f64,
@@ -427,8 +428,9 @@ pub struct Engine {
     /// a Boa realm is not `Send` and an engine is allowed to be.
     js: JsRuntime,
     /// True once a document has had a script to run. A page of text and pictures never
-    /// builds a realm at all, and `ready` and `load` are worth nothing until one exists:
-    /// a listener can only have been written by a script.
+    /// builds a realm at all, and `ready`, `load` and every event are worth nothing until one
+    /// exists: a listener can only have been written by a script, and a page that never ran one
+    /// has nobody waiting to be told that its link was clicked.
     js_open: bool,
     /// The page's timer ids to the clock's. The realm counts its own and [`Timers`] counts
     /// its own, and `clearTimeout` arrives speaking the realm's.
@@ -450,6 +452,10 @@ pub struct Engine {
     /// rather than what a realm has been told. Said once, from the moment the two queues the page
     /// waits for have both run dry, which may be several pumps after the document arrived.
     js_ready: bool,
+    /// Whether the page has refused what the event it was just handed was heading for — an
+    /// `event.preventDefault()`, read off the dispatch's effects the moment it comes back and cleared
+    /// before the next one. Set and read inside one call; nothing here waits on an event.
+    js_prevented: bool,
     /// A script that moved the address bar, with the reason it gave. Taken as a navigation at
     /// the end of the pump rather than where it was written: `location.href` in the middle of
     /// installing a document would otherwise be answered by a page not on screen yet.
@@ -525,6 +531,7 @@ impl Engine {
             js_async: VecDeque::new(),
             js_defer: VecDeque::new(),
             js_ready: false,
+            js_prevented: false,
             js_nav: None,
             resources: Resources::default(),
             style: StyleCache::new(StyleCache::media_of(viewport, 2.0, false, false)),
@@ -670,6 +677,7 @@ impl Engine {
         self.js_defer.clear();
         self.js_ready = false;
         self.js_open = false;
+        self.js_prevented = false;
         self.js_nav = None;
         self.emit(NavEvent::Started);
         self.emit(NavEvent::UrlChanged(url.serialize()));
@@ -1616,6 +1624,14 @@ impl Engine {
         self.ask_realm(source, false);
     }
 
+    /// Run `source` and keep what it came to, for the shell's console and for a test that wants the
+    /// value rather than only the effects.
+    fn ask_realm(&mut self, source: &str, keep_value: bool) -> JsOutcome {
+        self.with_realm(move |js, page| {
+            if keep_value { js.evaluate(source, page) } else { js.run(source, page) }
+        })
+    }
+
     /// The one place the engine waits on another thread.
     ///
     /// What it waits for is the page's own code rather than a server, which is the difference
@@ -1623,7 +1639,14 @@ impl Engine {
     /// returns holds its tab, which is the same failure a real tab has, and `stop()` and closing
     /// the tab are the same answer. Everything that comes back is data — a value, one error and
     /// the effects — because a Boa value cannot leave the thread that made it.
-    fn ask_realm(&mut self, source: &str, keep_value: bool) -> JsOutcome {
+    ///
+    /// Every question the realm is asked comes through here, a `<script>` and a dispatched event
+    /// alike, so that a page's click handler cannot quietly cost less or more than the script that
+    /// wrote it: same realm, same accounting, same effects applied in the order the page asked.
+    fn with_realm(
+        &mut self,
+        what: impl FnOnce(&mut JsRuntime, &JsPage) -> JsOutcome,
+    ) -> JsOutcome {
         let page = self.js_page();
         if !self.js_open {
             // The document's first script. Built here rather than when the document arrived, so
@@ -1635,11 +1658,30 @@ impl Engine {
             self.apply_effects(&opened);
         }
         let started = Instant::now();
-        let outcome =
-            if keep_value { self.js.evaluate(source, &page) } else { self.js.run(source, &page) };
+        let outcome = what(&mut self.js, &page);
         self.page.script_ms += elapsed_ms(started);
         self.apply_effects(&outcome);
         outcome
+    }
+
+    /// Hand what just happened to the page, and answer whether the page refuses to let the engine do
+    /// what the event was heading for.
+    ///
+    /// A page that never ran a script is not asked. Nothing in it can have hung a listener on anything
+    /// — an `onclick` attribute is not read here — so a click on a page of text and pictures costs
+    /// nothing at all, which is the same economy that leaves such a page with no realm to ask.
+    ///
+    /// What follows the answer is the engine's own doing and happens after the wait: a link the page
+    /// refused is not navigated, a `Tab` it refused leaves the focus ring where it was. The wait itself
+    /// is on the thread that answers the window, and a handler that never returns holds its tab — which
+    /// is what a page's own click handler does to a browser too.
+    fn dispatch_event(&mut self, event: JsEvent) -> bool {
+        if !self.js_open {
+            return false;
+        }
+        self.js_prevented = false;
+        self.with_realm(move |js, page| js.dispatch(&event, page));
+        self.js_prevented
     }
 
     /// The page as the realm is told about it: where it is, what it is called, what it calls
@@ -1785,6 +1827,12 @@ impl Engine {
                     if let Some(timer) = self.js_timers.remove(id) {
                         self.timers.cancel(timer);
                     }
+                }
+                Effect::PreventDefault => {
+                    // The page will do what this event was heading for instead of the engine doing it.
+                    // Only a dispatch can produce one — there is no default action to refuse at any
+                    // other moment — and only the dispatch that is still in progress reads it.
+                    self.js_prevented = true;
                 }
             }
         }
@@ -2011,6 +2059,21 @@ impl Engine {
             // Released somewhere else: the press is withdrawn and nothing follows it.
             return InputOutcome::Consumed;
         }
+        // The page hears the click before the engine acts on it, and what it says back can be that the
+        // navigating is its own business. Everything the handler asks for — a cookie, a title, another
+        // page — has already been applied by the time this returns, so a page that navigates from a
+        // click handler is answered in the order it wrote things, exactly as a script is.
+        let refused = self.dispatch_event(JsEvent::Click {
+            target: node.0,
+            x: hit.x as f64,
+            y: hit.y as f64,
+            button: 0,
+        });
+        if refused {
+            // The reader asked for the page's own answer and the page gave one: the link stays where it
+            // is, and a `target="_blank"` goes unopened. The click is still the engine's to have taken.
+            return InputOutcome::Consumed;
+        }
         let Some(href) = hit.href(&self.page.doc) else { return InputOutcome::Consumed };
         let Some(url) = self.resolve(href) else { return InputOutcome::Consumed };
         if self.targets_this_tab(&hit) {
@@ -2044,16 +2107,36 @@ impl Engine {
     }
 
     /// A key press.
-    fn key(&mut self, key: &str, ctrl: bool, shift: bool) -> InputOutcome {
-        if ctrl {
+    ///
+    /// The page hears it before the engine gives its own answer — which is the focus ring and nothing
+    /// else, since nothing is typed here — and a page that refuses the key gets the ring left where it
+    /// was. A `keydown` with no `keyup` behind it is the honest shape of what a shell reports: a key
+    /// pressed, and no news of it being let go.
+    fn key(&mut self, key: &str, code: &str, mods: &Modifiers) -> InputOutcome {
+        if mods.ctrl || mods.meta {
             // The shell owns accelerators — reload, back, every address-bar gesture arrives as
-            // a command rather than a key — so passing them through is what keeps them.
+            // a command rather than a key — so passing them through is what keeps them. The page is
+            // not told either: a shortcut the shell is about to act on is not the page's key to keep.
             return InputOutcome::Ignored;
         }
+        // The keyboard belongs to the focused element, or to the document when nothing has it — which
+        // is what [`NO_NODE`] says to the realm.
+        let target = self.focus.map_or(NO_NODE, |node| node.0);
+        let refused = self.dispatch_event(JsEvent::KeyDown {
+            target,
+            key: key.to_string(),
+            code: code.to_string(),
+            mods: *mods,
+        });
         match key {
             "Tab" => {
+                if refused {
+                    // The page took the key for its own focus management. Moving the ring anyway would
+                    // be the engine disagreeing with the page in front of the reader.
+                    return InputOutcome::Consumed;
+                }
                 let order = self.page.extracted.focusable.clone();
-                let dir = if shift { FocusDirection::Backward } else { FocusDirection::Forward };
+                let dir = if mods.shift { FocusDirection::Backward } else { FocusDirection::Forward };
                 self.focus_node(move_focus(&order, self.focus, dir));
                 // Nothing is reported: the ring is drawn from the focused element's own
                 // `:focus` style, which is why the focus change cost a restyle just now.
@@ -2061,15 +2144,23 @@ impl Engine {
             }
             "Escape" => {
                 // There is no dialog to dismiss and no page to un-load, but a control can be
-                // handed back the keyboard, which is what Escape means here.
-                self.focus_node(None);
+                // handed back the keyboard, which is what Escape means here — unless the page has
+                // taken the key, which is what a page that closes its own menu with Escape does.
+                if !refused {
+                    self.focus_node(None);
+                }
                 InputOutcome::Consumed
             }
             _ => {
-                // Nothing is typed and nothing submits: there is no form layer and no script to
-                // run. `Ignored` is the truth — the key reached the engine and the engine had
-                // no use for it — where `Consumed` would tell the shell a field had taken it.
-                InputOutcome::Ignored
+                // Nothing is typed and nothing submits: there is no form layer here. `Ignored` is
+                // the truth — the key reached the engine and the engine had no use for it — where
+                // `Consumed` would tell the shell a field had taken it. A page that refused the key
+                // has taken it, whatever it took it for.
+                if refused {
+                    InputOutcome::Consumed
+                } else {
+                    InputOutcome::Ignored
+                }
             }
         }
     }
@@ -2083,10 +2174,12 @@ impl Engine {
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
     "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all \
-     reach the engine — and a script can read its own document: `getElementById`, `querySelector` \
-     and the elements under them answer. What it cannot do is write: no `createElement`, no \
-     `innerHTML`, no listener on an element, so a script-driven page is worth reading for what it \
-     changes and for what it says, not for what it builds.",
+     reach the engine — a script can read its own document, and a page is told when something \
+     happens to it: a click reaches the element it landed on and travels out to the document, a key \
+     press reaches whatever has the keyboard, and `preventDefault()` holds off the navigation or the \
+     focus move that would have followed. What a script cannot do is write: no `createElement`, no \
+     `innerHTML`, no `focus` or `blur` to mark the focus moving, no `mousedown` or `keyup`, no \
+     handler written into a tag as an `onclick`.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
@@ -2099,15 +2192,16 @@ impl EngineBackend for Engine {
     }
 
     /// The pipeline minus the parts that are not here. What a reader notices is named in
-    /// [`NOTES`], and the first of them is deliberately not this list's business: scripts run, so
-    /// `javascript` is true, and they can read the document they were written into; what they cannot
-    /// do is change it or hear about a click, which is a different complaint and a page's problem
-    /// rather than a checkbox's. A shell that greys out a menu item because `dom_events` is false is
-    /// doing exactly what that field is for.
+    /// [`NOTES`], and what is worth saying about the first of them is that the two boxes it leans on are
+    /// both true: scripts run, so `javascript` is set, and a click reaches a page's listeners while
+    /// `preventDefault()` is obeyed, so `dom_events` is. What is missing from that pair — `mousedown`,
+    /// `keyup`, focus, a handler written into a tag — is a page's problem rather than a checkbox's, and
+    /// the note says which of them. A shell that greys out a menu item because one of these is false is
+    /// doing exactly what the field is for.
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             javascript: true,
-            dom_events: false,
+            dom_events: true,
             // A picture is fetched, decoded, sized from its own pixels and blitted into
             // its box, `object-fit` and `object-position` and all — what is not here is
             // the *choosing* of a picture (`srcset`, `<picture>`) and the drawing of a
@@ -2227,8 +2321,10 @@ impl EngineBackend for Engine {
                     InputOutcome::Ignored
                 }
             }
-            // The shell owns its accelerators, so `Meta` travels with `Ctrl`.
-            InputEvent::Key { key, mods, .. } => self.key(key, mods.ctrl || mods.meta, mods.shift),
+            // The shell owns its accelerators, so `Meta` travels with `Ctrl`. The key's `chars` are
+            // what a text field would have been given, and there is no text field to give them to;
+            // `code` is the physical key, which a page listening for `W` on any layout asked for.
+            InputEvent::Key { key, code, mods, .. } => self.key(key, code, mods),
             // Focus and visibility change what is worth painting, not what is true: a hidden
             // page keeps its timers for the same reason it keeps its styles, and nothing here
             // holds a caret that has to be handed back.
@@ -2918,7 +3014,7 @@ mod tests {
         assert_eq!(engine.kind(), EngineKind::Native);
         let caps = engine.capabilities();
         assert!(caps.javascript, "a `<script>` reaches the realm");
-        assert!(!caps.dom_events, "and nothing reaches it from a click");
+        assert!(caps.dom_events, "and what happens to the page reaches the page");
         assert!(!caps.gpu_raster, "every frame here is a CPU raster");
         assert!(caps.images, "a picture is fetched, decoded, sized and painted");
         // An empty tab has no realm until it is asked a question, and then answers it like any
@@ -3156,6 +3252,236 @@ mod tests {
             engine.evaluate("document.getElementById('headline').textContent").ok().as_deref(),
             Some("Hello world"),
             "and the refusal means it afterwards as well"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Press and release on the middle of the box `node` ended up with, and hand back what the engine
+    /// made of the release. A test that aims at an element rather than at a number does not have to
+    /// know how the user-agent sheet spaced the page in order to find it.
+    fn click_at(engine: &mut Engine, node: NodeId) -> InputOutcome {
+        let rect = engine.box_for(node).expect("the element was given a box").rect;
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        engine.handle_input(&InputEvent::PointerDown { x, y, button: 0, click_count: 1 });
+        engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 })
+    }
+
+    /// One key, pressed — and, as far as a shell can say, nothing more.
+    fn key_press(engine: &mut Engine, key: &str) -> InputOutcome {
+        engine.handle_input(&InputEvent::Key {
+            key: key.to_string(),
+            chars: None,
+            code: String::new(),
+            mods: Modifiers::default(),
+        })
+    }
+
+    /// A page's script can refuse what a click was heading for, and that refusal is worth something: the
+    /// link the page took over stays exactly where it was, and the reader is not moved.
+    #[test]
+    fn a_page_that_refuses_a_click_keeps_the_link_where_it_was() {
+        let page = "\
+            <title>Refused</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <script>\n\
+              document.querySelector('a').addEventListener('click', function (e) {\n\
+                console.log('the page will do this itself');\n\
+                e.preventDefault();\n\
+              });\n\
+            </script>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        assert_eq!(click_at(&mut engine, link), InputOutcome::Consumed, "the page took the click");
+        events.append(&mut engine.pump());
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Console { text, .. } if text == "the page will do this itself")),
+            "the handler ran: {:?}",
+            console_of(&events)
+        );
+        assert_eq!(engine.page_info().title, "Refused", "and the tab did not move");
+        assert!(!engine.page_info().can_back, "nor asked for a place to come back to");
+        assert!(
+            !saw(&events, |e| matches!(e, NavEvent::Started)),
+            "the engine did not begin what the page refused: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The click reaches the elements *around* the one the pointer landed on, which is how a page written
+    /// against a document rather than against a list of elements is written at all.
+    #[test]
+    fn a_listener_on_one_element_hears_what_happened_inside_it() {
+        let page = "\
+            <title>Delegated</title>\n\
+            <style>li { height: 40px; margin: 0 }</style>\n\
+            <ul id=\"menu\"><li id=\"one\">one</li><li id=\"two\">two</li></ul>\n\
+            <script>\n\
+              document.getElementById('menu').addEventListener('click', function (e) {\n\
+                console.log('clicked ' + e.target.textContent + ' inside ' + e.currentTarget.id);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        events.clear();
+        let two = engine.element_by_id("two").expect("the second item is in the document");
+        assert_eq!(click_at(&mut engine, two), InputOutcome::Consumed);
+        events.append(&mut engine.pump());
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Console { text, .. } if text == "clicked two inside menu")),
+            "the list heard what happened to its item: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A page with nothing to run is not asked whether it minded. There is nobody to tell, and a realm
+    /// built to ask the question would be a realm built for a page that cannot answer it.
+    #[test]
+    fn a_page_with_no_script_is_asked_nothing_when_it_is_clicked() {
+        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let motion = InputEvent::PointerMove { x: 40.0, y: 20.0 };
+        engine.handle_input(&motion);
+        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
+        let release = InputEvent::PointerUp { x: 40.0, y: 20.0, button: 0 };
+        engine.handle_input(&press);
+        assert_eq!(
+            engine.handle_input(&release),
+            InputOutcome::Navigate(address(&dir, "two.html")),
+            "with nobody listening, the link is the engine's to follow"
+        );
+        assert_eq!(
+            engine.stats().script_ms,
+            0.0,
+            "no script ran, so no realm was asked whether the page minded"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `keydown` comes before the engine's own answer to the key, which is what a page that manages its
+    /// own keyboard needs: a focus ring yanked out from under its own handler is the engine disagreeing
+    /// with the page in front of the reader.
+    #[test]
+    fn a_key_the_page_refused_leaves_the_ring_where_it_was() {
+        let page = "\
+            <title>Keyboard</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <a href=\"two.html\">one</a><a href=\"two.html\">two</a>\n\
+            <script>\n\
+              document.addEventListener('keydown', function (e) {\n\
+                if (e.key === 'Tab' || e.key === 'Escape') {\n\
+                  e.preventDefault();\n\
+                  console.log('kept: ' + e.key);\n\
+                }\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        // A key the page let go of is still the engine's to hand back, unanswered.
+        assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "nothing here takes text");
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "this one the page took");
+        events.append(&mut engine.pump());
+        assert_eq!(engine.focus, None, "and the ring stayed away, as the page asked");
+        assert!(console_of(&events).contains(&"Log: kept: Tab".to_string()), "and said so: {:?}", console_of(&events));
+
+        // A press gives a link the keyboard, and Escape — also refused — does not take it back.
+        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
+        engine.handle_input(&press);
+        assert!(engine.focus.is_some(), "the control a press lands on takes the keyboard");
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+        events.append(&mut engine.pump());
+        assert!(engine.focus.is_some(), "the page kept the keyboard it asked to keep");
+        assert!(
+            console_of(&events).contains(&"Log: kept: Escape".to_string()),
+            "and said that too: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The element with the keyboard is the one a key belongs to, and the page hears it there rather
+    /// than as a key that arrived at the document in general.
+    #[test]
+    fn a_key_reaches_the_element_that_had_the_keyboard() {
+        let page = "\
+            <title>Focused</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <a id=\"onward\" href=\"two.html\">one</a>\n\
+            <script>\n\
+              document.getElementById('onward').addEventListener('keydown', function (e) {\n\
+                console.log(e.type + ' ' + e.key + ' on ' + e.target.id + ' phase ' + e.eventPhase);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        // Pressed and not released: the focus a press earns is the point of it, and the navigation a
+        // release would finish is somebody else's business.
+        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
+        engine.handle_input(&press);
+        events.append(&mut engine.pump());
+        assert_eq!(key_press(&mut engine, "Enter"), InputOutcome::Ignored, "the engine still has no use for it");
+        events.append(&mut engine.pump());
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Console { text, .. } if text == "keydown Enter on onward phase 2")),
+            "the key went to the element that had the keyboard: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A realm is made for one document and goes with it, which is what keeps a page's listeners from
+    /// outliving the page that wrote them: the next document's elements are not these elements, and the
+    /// ids its rows carry are the parser's, not a promise about which numbers came free.
+    #[test]
+    fn a_pages_listeners_go_with_the_document_that_wrote_them() {
+        let first = "\
+            <title>First</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <a id=\"hook\" href=\"two.html\">to the second</a>\n\
+            <script>\n\
+              document.addEventListener('click', function () {\n\
+                console.log('the first page was clicked');\n\
+              });\n\
+            </script>";
+        let second = "\
+            <title>Second</title>\n\
+            <style>p { width: 240px; height: 40px }</style>\n\
+            <p id=\"hook\">the one behind the first</p>\n\
+            <script>\n\
+              document.addEventListener('click', function () {\n\
+                console.log('the second page was clicked');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", first), ("two.html", second)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        // The click that gets the reader to the second page belongs to the first, and its listener is
+        // entitled to hear it — that page is still the one on screen while its link is being followed.
+        let link = engine.element_by_id("hook").expect("the first page's link is in its document");
+        assert!(
+            matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)),
+            "with nothing refusing it, the link is the engine's to follow"
+        );
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page_info().title, "Second", "the reader is on the second page now");
+        events.clear();
+        // The second document carries an element of the same id and a listener of its own. Clicking it
+        // reaches that listener and only that one: the realm the first page's listener lived in was
+        // rebuilt when the second document arrived, and took the first page's listeners with it.
+        let para = engine.element_by_id("hook").expect("the second page's paragraph carries the same id");
+        assert_eq!(click_at(&mut engine, para), InputOutcome::Consumed);
+        events.append(&mut engine.pump());
+        let said = console_of(&events);
+        assert!(
+            said.contains(&"Log: the second page was clicked".to_string()),
+            "the page on screen heard its own click: {said:?}"
+        );
+        assert!(
+            !said.iter().any(|line| line.contains("the first page")),
+            "and the page that is gone did not answer for it: {said:?}"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }

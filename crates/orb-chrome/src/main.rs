@@ -38,7 +38,8 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 
 use orb_core::engine::{
-    EngineBackend, FrameTarget, InputEvent, InputOutcome, LoadRequest, NavEvent, PixelVec,
+    EngineBackend, FrameTarget, InputEvent, InputOutcome, LoadRequest, Modifiers, NavEvent,
+    PixelVec,
 };
 use orb_engine::Engine;
 
@@ -63,6 +64,11 @@ const LINE: f32 = 60.0;
 const KEY_RETURN: u16 = 36;
 const KEY_PAD_RETURN: u16 = 76;
 const KEY_SPACE: u16 = 49;
+const KEY_TAB: u16 = 48;
+const KEY_ESCAPE: u16 = 53;
+const KEY_BACKSPACE: u16 = 51;
+const KEY_LEFT: u16 = 123;
+const KEY_RIGHT: u16 = 124;
 const KEY_DOWN: u16 = 125;
 const KEY_UP: u16 = 126;
 const KEY_PAGE_UP: u16 = 116;
@@ -443,11 +449,9 @@ impl Tab {
         let code = event.keyCode();
         let typing = self.is_typing();
 
-        // Return in the bar is the whole point of the bar.
-        if code == KEY_RETURN || code == KEY_PAD_RETURN {
-            if !typing {
-                return false;
-            }
+        // Return in the bar is the whole point of the bar — and only while the bar is what is being
+        // typed in, since a Return with the page in front of it is a key a page may want to hear.
+        if typing && (code == KEY_RETURN || code == KEY_PAD_RETURN) {
             let address = self.bar.stringValue().to_string();
             // Ending the edit first puts the caret back where a reader can watch the page arrive.
             unsafe { self.window.endEditingFor(None) };
@@ -488,6 +492,28 @@ impl Tab {
         }
         if typing {
             return false;
+        }
+        // The page hears the key before the window decides what the key was for. A page that refuses
+        // `Tab` is managing its own keyboard and gets exactly what it asked for; one that says nothing
+        // about `PageDown` leaves the scroll below to the shell, which is what a reader expects of a
+        // browser whose page has nothing to type into.
+        let chars = event.characters().map(|chars| chars.to_string());
+        if let Some((key, physical)) = key_names(event.keyCode(), chars.as_deref()) {
+            let key = InputEvent::Key { key, chars, code: physical, mods: modifiers(event) };
+            match self.engine.handle_input(&key) {
+                InputOutcome::Navigate(url) => {
+                    self.load(&url);
+                    return true;
+                }
+                // The page refused the key, and that is a change a reader may well be able to see: the
+                // focus that would have moved stays put, the scroll that would have happened doesn't.
+                InputOutcome::Consumed => {
+                    self.dirty = true;
+                    return true;
+                }
+                // The key is the window's again, and the scroll is the window's answer to it.
+                InputOutcome::Ignored => {}
+            }
         }
         let page = self.viewport.1 * 0.9;
         let steps = match code {
@@ -624,6 +650,62 @@ impl Tab {
     }
 }
 
+/// A key press, as the page would be told of it — or nothing when the shell cannot say what was
+/// pressed.
+///
+/// The two names are the ones the specification gives a key: the one a page compares against, and the
+/// one that says which piece of the keyboard it came from. Named keys are named from the physical key,
+/// because `Tab` produces no character and every layout disagrees about where `q` is; anything else is
+/// the character the layout made, which is what a page reading `e.key` to decide whether the reader is
+/// typing `j` wants. A key with neither — a modifier on its own, a function key this window has no use
+/// for, a dead key waiting for the next one — is not reported at all: a page told about a key nobody
+/// pressed is worse served than one left asking.
+fn key_names(code: u16, chars: Option<&str>) -> Option<(String, String)> {
+    let named = |key: &str| Some((key.to_string(), key.to_string()));
+    match code {
+        KEY_TAB => named("Tab"),
+        KEY_ESCAPE => named("Escape"),
+        KEY_RETURN => named("Enter"),
+        KEY_PAD_RETURN => Some(("Enter".into(), "NumpadEnter".into())),
+        KEY_BACKSPACE => named("Backspace"),
+        KEY_SPACE => Some((" ".into(), "Space".into())),
+        KEY_LEFT => named("ArrowLeft"),
+        KEY_RIGHT => named("ArrowRight"),
+        KEY_UP => named("ArrowUp"),
+        KEY_DOWN => named("ArrowDown"),
+        KEY_PAGE_UP => named("PageUp"),
+        KEY_PAGE_DOWN => named("PageDown"),
+        KEY_HOME => named("Home"),
+        KEY_END => named("End"),
+        // The `code` is left empty for a typed key on purpose: AppKit counts keys by Apple keycode,
+        // which is not the code a page reads, and a code this shell invented is one a page cannot
+        // match against anything.
+        _ => {
+            let text = chars?.trim();
+            let one = text.chars().next()?;
+            // The control characters AppKit reports for a bare key are what a text field would have
+            // eaten, not a name a page compares against.
+            if text.chars().count() == 1 && !one.is_control() {
+                Some((one.to_string(), String::new()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The modifiers held, as a page reads them. AppKit's Control is the page's `ctrl`, and its Command is
+/// the page's `meta`; the two are only the same name by accident.
+fn modifiers(event: &NSEvent) -> Modifiers {
+    let flags = event.modifierFlags();
+    Modifiers {
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        ctrl: flags.contains(NSEventModifierFlags::Control),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        meta: flags.contains(NSEventModifierFlags::Command),
+    }
+}
+
 /// The address to ask for, or none when what was typed is not one.
 ///
 /// A bar with no scheme in it is nearly always a host, so that is what it becomes. A word that
@@ -701,4 +783,33 @@ fn write_png(frame: &PixelVec, path: &Path) -> Result<(), String> {
         image::ColorType::Rgba8,
     )
     .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key is named for the piece of the keyboard it was struck on where it has a name, and for the
+    /// character the layout made of it where it has none — and a key that is neither is not mentioned to
+    /// the page at all.
+    #[test]
+    fn a_key_is_named_for_the_key_or_for_the_character_it_made() {
+        // Named for the key itself, with a code a page can match against. `Tab` and `Escape` produce no
+        // character worth reporting, which is exactly why they need a name.
+        assert_eq!(key_names(KEY_TAB, Some("\t")), Some(("Tab".into(), "Tab".into())));
+        assert_eq!(key_names(KEY_ESCAPE, Some("\u{1b}")), Some(("Escape".into(), "Escape".into())));
+        assert_eq!(key_names(KEY_DOWN, Some("\u{f701}")), Some(("ArrowDown".into(), "ArrowDown".into())));
+        // The two returns are the same key to a page and a different piece of the keyboard.
+        assert_eq!(key_names(KEY_RETURN, Some("\r")), Some(("Enter".into(), "Enter".into())));
+        assert_eq!(key_names(KEY_PAD_RETURN, Some("\r")), Some(("Enter".into(), "NumpadEnter".into())));
+        // Space is a character a page compares against *and* a key it names, and it is the only one.
+        assert_eq!(key_names(KEY_SPACE, Some(" ")), Some((" ".into(), "Space".into())));
+        // A typed key is the character the layout made, and no code is claimed for it.
+        assert_eq!(key_names(14, Some("e")), Some(("e".into(), String::new())));
+        // A lone modifier, a dead key, a function key this shell has no use for, and a control character
+        // are not keys a page is told about.
+        for (code, chars) in [(63, Some("")), (10, None), (122, Some("F1")), (104, Some("\u{1}"))] {
+            assert_eq!(key_names(code, chars), None, "keycode {code} is no key to report");
+        }
+    }
 }

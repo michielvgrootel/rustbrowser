@@ -10,6 +10,11 @@
 //! half in JavaScript keeps the Rust side free of property descriptors, and lets the objects behave
 //! like the ordinary objects a script expects — `typeof location.href == "string"` holds because it
 //! is a real getter over a real string, not a proxy that has to imitate one.
+//!
+//! One thing runs the other way. `__orbDispatch` is the prelude's own function and the only piece of
+//! JavaScript this file calls, because an event's listeners are functions and a function has no
+//! address an engine could call it by. That call is the whole of what an event costs the boundary:
+//! what happened comes in as one object, and whether the page objects to it comes back as an effect.
 
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -24,7 +29,7 @@ use boa_engine::{
 
 use orb_core::engine::ConsoleLevel;
 
-use crate::{Effect, Outcome, Page, Request};
+use crate::{Effect, Event, Outcome, Page, Request};
 
 /// What the engine is asked for when the page has no realm to run in.
 const NO_PAGE: &str = "there is no page open in the script engine";
@@ -52,6 +57,10 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
             }
             Request::Run { source, page } | Request::Evaluate { source, page } => match &mut realm {
                 Some(context) => evaluate(context, &source, &page),
+                None => Outcome { error: Some(NO_PAGE.to_string()), ..Default::default() },
+            },
+            Request::Dispatch { event, page } => match &mut realm {
+                Some(context) => dispatch(context, &event, &page),
                 None => Outcome { error: Some(NO_PAGE.to_string()), ..Default::default() },
             },
         };
@@ -100,39 +109,123 @@ fn new_realm(page: &Page) -> Context {
     context
 }
 
-/// Run one script: parse, evaluate, settle the promises it started, and report.
+/// What the realm says when its own thread is what went wrong.
+const PANIC: &str = "the script engine panicked; the next page gets a new one";
+
+/// One trip into the realm: the document it runs against, the work, and what came of it.
+///
+/// Everything that reaches the realm comes through here — a `<script>`, a timer's callback, a
+/// dispatched event — so that none of them can behave differently from the others: the same settling of
+/// the microtasks a run starts, the same caught panic, and the effects taken whatever the run left
+/// behind, so that half of a page's requests are not lost because the other half threw.
 ///
 /// A panic inside Boa is caught rather than allowed to end the thread. It should not happen — a
 /// script cannot panic an engine by specification — but a browser that dies with its page is worse
 /// than a browser that reports itself broken.
-fn evaluate(context: &mut Context, source: &str, page: &Page) -> Outcome {
+fn attempt(
+    context: &mut Context,
+    page: &Page,
+    work: impl FnOnce(&mut Context) -> Result<Outcome, JsError>,
+) -> Outcome {
     set_page(context, page);
     take_effects(context);
-    let ran = catch_unwind(AssertUnwindSafe(|| match run(context, source) {
-        Ok(value) => {
+    let ran = catch_unwind(AssertUnwindSafe(|| match work(context) {
+        Ok(outcome) => {
             // A promise's `.then` body is where a lot of pages do their work, and it only runs
             // when the microtask queue is drained. What it throws comes back as an effect.
             if let Err(err) = context.run_jobs() {
                 push(context, Effect::Console { level: ConsoleLevel::Error, text: text_of(&err) });
             }
-            Outcome { effects: take_effects(context), value: render(context, &value), error: None }
+            outcome
         }
-        Err(err) => Outcome { effects: take_effects(context), value: String::new(), error: Some(text_of(&err)) },
+        Err(err) => Outcome { value: String::new(), error: Some(text_of(&err)), ..Default::default() },
     }));
+    let effects = take_effects(context);
     match ran {
-        Ok(outcome) => outcome,
-        Err(_) => Outcome {
-            effects: take_effects(context),
-            value: String::new(),
-            error: Some("the script engine panicked; the next page gets a new one".to_string()),
-        },
+        // The work owns its value and its error; the effects are always the realm's, gathered here,
+        // which is what lets a run that threw halfway still report the half it got through.
+        Ok(mut outcome) => {
+            outcome.effects = effects;
+            outcome
+        }
+        Err(_) => Outcome { effects, value: String::new(), error: Some(PANIC.to_string()) },
     }
+}
+
+/// Run one script: parse, evaluate, settle the promises it started, and report.
+fn evaluate(context: &mut Context, source: &str, page: &Page) -> Outcome {
+    attempt(context, page, |context| {
+        let value = run(context, source)?;
+        Ok(Outcome { value: render(context, &value), ..Default::default() })
+    })
 }
 
 /// Parse and run `source` as a script in this realm's global scope.
 fn run(context: &mut Context, source: &str) -> Result<JsValue, JsError> {
     let script = Script::parse(Source::from_bytes(source.as_bytes()), None, context)?;
     script.evaluate(context)
+}
+
+/// Hand an event to the page and report what it made of it.
+///
+/// What happened, and to which element, is the engine's to know — see [`Event`]. Who hears it is the
+/// realm's: the prelude walks the element the event landed on and the elements written around it, calls
+/// whatever is hung on each, and answers whether the page refused to let the engine do what the event
+/// was heading for. That answer is filed as an [`Effect::PreventDefault`] among the run's other effects
+/// rather than carried in a field of its own, which is what keeps one answer type on the channel — and
+/// puts a page's objection in the same list as the console line it logged in the same breath.
+fn dispatch(context: &mut Context, event: &Event, page: &Page) -> Outcome {
+    attempt(context, page, |context| {
+        let refused = send(context, event)?;
+        if refused {
+            // Filed last: every listener had its turn before the verdict was handed over, and the engine
+            // reads it only once the whole run has come back.
+            push(context, Effect::PreventDefault);
+        }
+        Ok(Outcome::default())
+    })
+}
+
+/// Pass the event to the prelude's dispatcher, and report whether the page refused what it meant.
+///
+/// An event crosses as one plain object rather than as a list of arguments: what an event carries is a
+/// shape the prelude reads field by field, and nine arguments would say nothing about which of them
+/// belong to a click and which to a key. `__orbDispatch` is the prelude's own function and nothing a
+/// page writes can reach it, so its not being there is a bug in this crate rather than a document's.
+fn send(context: &mut Context, event: &Event) -> Result<bool, JsError> {
+    let dispatcher = context.global_object().get(js_string!("__orbDispatch"), context)?;
+    if !dispatcher.is_callable() {
+        return Err(JsError::from_opaque(js_string!("the prelude's dispatcher is missing").into()));
+    }
+    let function = dispatcher.as_object().expect("a callable value is an object");
+    let answer = function.call(&JsValue::undefined(), &[row_of(context, event)], context)?;
+    Ok(answer.to_boolean())
+}
+
+/// The event as the prelude wants it: the fields of the one kind that arrived, and no others — so that
+/// `event.key` on a click is the `undefined` it should be rather than a zero somebody invented for it.
+fn row_of(context: &mut Context, event: &Event) -> JsValue {
+    let mut row = ObjectInitializer::new(context);
+    match event {
+        Event::Click { target, x, y, button } => {
+            row.property(js_string!("type"), js_string!("click"), Attribute::all())
+                .property(js_string!("node"), *target, Attribute::all())
+                .property(js_string!("clientX"), *x, Attribute::all())
+                .property(js_string!("clientY"), *y, Attribute::all())
+                .property(js_string!("button"), *button as u32, Attribute::all());
+        }
+        Event::KeyDown { target, key, code, mods } => {
+            row.property(js_string!("type"), js_string!("keydown"), Attribute::all())
+                .property(js_string!("node"), *target, Attribute::all())
+                .property(js_string!("key"), js_string!(key.clone()), Attribute::all())
+                .property(js_string!("code"), js_string!(code.clone()), Attribute::all())
+                .property(js_string!("ctrlKey"), mods.ctrl, Attribute::all())
+                .property(js_string!("shiftKey"), mods.shift, Attribute::all())
+                .property(js_string!("altKey"), mods.alt, Attribute::all())
+                .property(js_string!("metaKey"), mods.meta, Attribute::all());
+        }
+    }
+    row.build().into()
 }
 
 /// The realm's own state.
@@ -390,9 +483,14 @@ fn document_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Resul
 /// read, as the JavaScript it is.
 ///
 /// What is *not* in it matters as much as what is. There is no `document.createElement`, no
-/// `innerHTML`, no `addEventListener` on an element and nothing that writes to the tree: a page that
-/// reaches for one of those gets `document.createElement is not a function`, which is the truth,
-/// rather than a stub that answers `null` and leaves the page believing its elements are merely
-/// missing. The one thing built to say so out loud is a selector this engine cannot read, which
-/// throws rather than returning the empty list it cannot honestly mean.
+/// `innerHTML`, no attribute a page may set and nothing that writes to the tree: a page that reaches
+/// for one of those gets `document.createElement is not a function`, which is the truth, rather than
+/// a stub that answers `null` and leaves the page believing its elements are merely missing. The one
+/// thing built to say so out loud is a selector this engine cannot read, which throws rather than
+/// returning the empty list it cannot honestly mean.
+///
+/// Reading the document and listening for what happens to it are two different things, and only the
+/// first of them is a snapshot: elements take listeners and the engine hands events to them. What a
+/// page can hear is still limited by what the engine can say happened — a click and a key press — and
+/// not by anything the prelude declined to write.
 const PRELUDE: &str = include_str!("prelude.js");

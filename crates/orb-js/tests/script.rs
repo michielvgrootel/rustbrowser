@@ -4,8 +4,8 @@
 //! design: an effect that only arrives when the realm is called in person is worth nothing to the
 //! engine.
 
-use orb_core::engine::ConsoleLevel;
-use orb_js::{Effect, Element, Page, Runtime};
+use orb_core::engine::{ConsoleLevel, Modifiers};
+use orb_js::{Effect, Element, Event, Outcome, Page, Runtime, NO_NODE};
 
 /// The document the fixture page is made of, written the way the engine writes it: one row per
 /// element, in document order. The node ids are the parser's rather than consecutive, because a
@@ -319,13 +319,22 @@ fn a_script_can_read_the_document_but_not_write_it() {
     // leave the page believing it had painted something.
     let out = runtime.evaluate(
         "[typeof document.createElement, typeof document.body.innerHTML, \
-         typeof document.body.addEventListener, typeof document.body.classList.add].join(',')",
+         typeof document.body.appendChild, typeof document.body.classList.add].join(',')",
         &page(),
     );
     assert_eq!(out.value, "undefined,undefined,undefined,undefined", "no half of a DOM pretends to exist");
 
-    // The three properties a page would normally write are the exception: they are there to be read,
-    // so writing one answers with the reason rather than doing nothing at all.
+    // Listening is the exception, and the only exception: an element takes a listener because there
+    // is an engine to bring events to it, which is a great deal less than pretending to be a tree a
+    // page could add to.
+    assert_eq!(
+        read(&mut runtime, "typeof document.body.addEventListener"),
+        "function",
+        "a page can hang something on an element, because the engine will knock on it"
+    );
+
+    // The three properties a page would normally write are the other exception: they are there to be
+    // read, so writing one answers with the reason rather than doing nothing at all.
     let out = runtime.run("document.getElementById('headline').textContent = 'Goodbye'", &page());
     let error = out.error.unwrap_or_default();
     assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
@@ -588,6 +597,390 @@ fn a_document_with_nothing_in_it_still_answers() {
     let error = out.error.unwrap_or_default();
     assert!(error.starts_with("TypeError"), "a missing element fails the script that reached for it: {error}");
     assert!(runtime.is_alive(), "and not the realm with it");
+}
+
+// --- Events -----------------------------------------------------------------------------------
+//
+// The engine is the only thing that can make something happen to a document, so these are written the
+// way the engine writes them: an [`Event`] naming the node it landed on, handed over the same channel a
+// script travels on, and an [`Outcome`] back.
+
+/// A click as the engine reports one: a press and a release on the same element, at a point in the
+/// window's own coordinates.
+fn click(re: &mut Runtime, node: u32) -> Outcome {
+    re.dispatch(&Event::Click { target: node, x: 40.0, y: 24.0, button: 0 }, &page())
+}
+
+/// A key the engine says was pressed while `node` had the keyboard.
+fn key(re: &mut Runtime, node: u32, name: &str) -> Outcome {
+    re.dispatch(
+        &Event::KeyDown {
+            target: node,
+            key: name.to_string(),
+            code: format!("Key{name}"),
+            mods: Modifiers { shift: false, ctrl: false, alt: true, meta: false },
+        },
+        &page(),
+    )
+}
+
+/// What a run logged, in the order it logged it, with everything else it asked for left out.
+fn said(outcome: &Outcome) -> Vec<String> {
+    outcome
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Console { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_click_travels_from_the_element_it_hit_out_to_the_document() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.getElementById('headline').addEventListener('click', function (e) {\n\
+           heard.push('h1/' + e.currentTarget.id + '/' + e.eventPhase);\n\
+         });\n\
+         document.body.addEventListener('click', function (e) {\n\
+           heard.push('body/' + e.currentTarget.className);\n\
+         });\n\
+         document.addEventListener('click', function (e) {\n\
+           heard.push('document/' + e.target.tagName);\n\
+         });",
+        &page(),
+    );
+    // The pointer landed on the `<em>` inside the heading — nobody listens for a text box's element,
+    // and the elements written around it hear it for it, nearest first and the document last. Each of
+    // them is told it is *passing* rather than arrived at, since the element it hit is elsewhere: the
+    // phase a listener reads is 3, and only a listener on the `<em>` itself would have read 2.
+    let out = click(&mut runtime, 5);
+    assert_eq!(out.error, None, "the dispatch itself should not fail: {out:?}");
+    assert!(out.effects.is_empty(), "nobody said anything, so nothing came back: {:?}", out.effects);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "h1/headline/3 | body/page | document/EM");
+}
+
+#[test]
+fn a_capture_listener_hears_it_before_the_element_it_was_heading_for() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('click', function () { heard.push('document first'); }, true);\n\
+         document.body.addEventListener('click', function (e) {\n\
+           heard.push('body capture/' + e.eventPhase);\n\
+         }, true);\n\
+         document.getElementById('headline').addEventListener('click', function () {\n\
+           heard.push('h1 at last');\n\
+         });",
+        &page(),
+    );
+    click(&mut runtime, 4);
+    // Down first and up afterwards, which is the whole of what `capture` has ever meant — and the
+    // document's own capture listeners first of all, there being nothing outside it to hear before.
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "document first | body capture/1 | h1 at last");
+}
+
+#[test]
+fn a_page_that_refuses_what_a_click_was_heading_for_says_so_back() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.querySelector('a').addEventListener('click', function (e) {\n\
+           console.log(e.type + ' on ' + e.target.getAttribute('href') + ' at ' + e.clientX + ',' + e.clientY);\n\
+           e.preventDefault();\n\
+           console.log('refused: ' + e.defaultPrevented);\n\
+         });",
+        &page(),
+    );
+    let out = click(&mut runtime, 10);
+    // One effect per thing the page asked for, and the refusal last of them: every listener had its
+    // turn before the verdict is handed over, and the engine reads it only when the run has come back.
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "click on /two.html at 40,24".to_string()
+            },
+            Effect::Console { level: ConsoleLevel::Log, text: "refused: true".to_string() },
+            Effect::PreventDefault,
+        ],
+        "the page's objection is an effect like any other, and the only one of them an event can make: \
+         {out:?}"
+    );
+}
+
+#[test]
+fn a_page_that_says_nothing_about_a_click_leaves_the_engine_a_free_hand() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('click', function () { console.log('heard'); });",
+        &page(),
+    );
+    let out = click(&mut runtime, 5);
+    assert_eq!(said(&out), vec!["heard".to_string()]);
+    assert!(
+        !out.effects.contains(&Effect::PreventDefault),
+        "a listener that did not refuse left the engine to it: {:?}",
+        out.effects
+    );
+    // A click on an element with nothing written around it is not even worth a reply.
+    let mut quiet = Runtime::new();
+    quiet.open(&page());
+    let out = click(&mut quiet, 4);
+    assert!(out.effects.is_empty() && out.error.is_none(), "{out:?}");
+}
+
+#[test]
+fn an_element_hears_its_own_type_at_its_own_element() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.body.addEventListener('mousedown', function () { heard.push('body mousedown'); });\n\
+         document.querySelector('.sel').addEventListener('click', function () { heard.push('sel'); });",
+        &page(),
+    );
+    // A `mousedown` the engine never reports stays unfired rather than being answered with the nearest
+    // event it does have, and the second `<li>` is not the first one's listener's business.
+    let out = click(&mut runtime, 8);
+    assert_eq!(read(&mut runtime, "heard.length"), "0", "nothing on that path was listening: {out:?}");
+    click(&mut runtime, 9);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "sel");
+}
+
+#[test]
+fn a_listener_can_be_taken_back_and_another_can_be_asked_for_once() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         window.knock = function () { heard.push('knock'); };\n\
+         document.body.addEventListener('click', window.knock);\n\
+         document.getElementById('headline').addEventListener('click', window.knock, { once: true });",
+        &page(),
+    );
+    click(&mut runtime, 5);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "knock | knock");
+    runtime.run("document.body.removeEventListener('click', window.knock)", &page());
+    // The `once` listener went away with its one knock and the body's was taken back, so a third click
+    // is a click nobody was told about.
+    click(&mut runtime, 5);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "knock | knock");
+}
+
+#[test]
+fn a_handler_that_throws_does_not_silence_the_one_written_behind_it() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('click', function () { throw new Error('the handler broke'); });\n\
+         document.addEventListener('click', function () { console.log('still told'); });",
+        &page(),
+    );
+    let out = click(&mut runtime, 5);
+    let lines = said(&out);
+    assert_eq!(lines.len(), 2, "both handlers had their turn: {lines:?}");
+    assert!(lines[0].contains("the handler broke"), "the page's own error, in the console: {:?}", lines[0]);
+    assert_eq!(lines[1], "still told");
+    assert_eq!(out.error, None, "one handler's throw is not the run's end: {out:?}");
+    // The realm is still itself afterwards, and the same listener still hears the next click.
+    assert!(runtime.is_alive());
+    assert_eq!(said(&click(&mut runtime, 5)).last().map(String::as_str), Some("still told"));
+}
+
+#[test]
+fn an_object_with_handle_event_is_a_listener_too() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('click', {\n\
+           handleEvent: function (e) { console.log('object on ' + e.currentTarget.id); }\n\
+         });",
+        &page(),
+    );
+    assert_eq!(said(&click(&mut runtime, 5)), vec!["object on top".to_string()]);
+}
+
+#[test]
+fn stop_propagation_keeps_an_event_off_the_elements_above_it() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.querySelector('.item').addEventListener('click', function (e) {\n\
+           heard.push('li'); e.stopPropagation();\n\
+         });\n\
+         document.querySelector('ul').addEventListener('click', function () { heard.push('ul'); });\n\
+         document.addEventListener('click', function () { heard.push('document'); });",
+        &page(),
+    );
+    // The first `<li>` hushes the event on its way out, and neither the list around it nor the document
+    // outside that hears anything of it.
+    click(&mut runtime, 8);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "li");
+    // The stopping belonged to that event and not to the listener: the other `<li>`, which never said
+    // hush, still reaches the list and the document.
+    click(&mut runtime, 9);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "li | ul | document");
+}
+
+#[test]
+fn a_stopped_event_still_answers_to_the_listeners_behind_it() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         var item = document.querySelector('.item');\n\
+         item.addEventListener('click', function (e) { heard.push('first'); e.stopPropagation(); });\n\
+         item.addEventListener('click', function () { heard.push('second'); });\n\
+         document.querySelector('ul').addEventListener('click', function () { heard.push('ul'); });",
+        &page(),
+    );
+    // The two stops are not the same stop. `stopPropagation()` keeps the event off the `<ul>` around it
+    // and off the document beyond that; the listener written behind it on this very element is still this
+    // event's to answer, and only `stopImmediatePropagation()` takes that turn away from it. Were it not,
+    // a page that stopped a click would silently hush its own other handlers.
+    click(&mut runtime, 8);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "first | second");
+    // And the stopping belonged to that event alone: clicked again, the same pair answers the same way.
+    click(&mut runtime, 8);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "first | second | first | second");
+}
+
+#[test]
+fn a_key_reaches_the_element_that_had_the_keyboard() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('keydown', function (e) {\n\
+           console.log(e.type + ' ' + e.key + ' ' + e.code + ' alt=' + e.altKey + ' on ' + e.currentTarget.id);\n\
+         });",
+        &page(),
+    );
+    // The engine names the element that had the keyboard, and the key by name — which is what the shell
+    // was told as well, so a page reading `e.key` reads what the reader pressed.
+    assert_eq!(
+        said(&key(&mut runtime, 3, "Enter")),
+        vec!["keydown Enter KeyEnter alt=true on top".to_string()]
+    );
+    // A key is not a click, and says so: no coordinates were invented for it, because none were sent.
+    assert_eq!(
+        read(&mut runtime, "window.seen = null;\n\
+                            document.body.addEventListener('click', function (e) { window.seen = e; });\n\
+                            document.body.addEventListener('keydown', function (e) { window.seen = e; });\n\
+                            'waited'"),
+        "waited"
+    );
+    key(&mut runtime, 3, "a");
+    assert_eq!(
+        read(&mut runtime, "[typeof seen.clientX, typeof seen.button, seen.key, seen.repeat].join('|')"),
+        "undefined|undefined|a|false"
+    );
+}
+
+#[test]
+fn a_key_with_nothing_focused_belongs_to_the_document() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('keydown', function (e) {\n\
+           heard.push('phase ' + e.eventPhase + ' window ' + (e.target === window) + ' document ' + (e.target === document));\n\
+         });",
+        &page(),
+    );
+    key(&mut runtime, NO_NODE, "Tab");
+    // The document is the outermost thing here and the target when nothing else was, and this realm has
+    // always kept the window's listeners and the document's in one list — so the target it hands over is
+    // the object both of them were hung on.
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "phase 2 window true document false");
+}
+
+#[test]
+fn an_event_tells_the_page_what_happened_and_to_which_element() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.seen = null;\n\
+         document.getElementById('headline').addEventListener('click', function (e) { window.seen = e; });",
+        &page(),
+    );
+    click(&mut runtime, 4);
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[seen === window.seen, seen.target === document.getElementById('headline'),
+                seen.currentTarget === seen.target, seen.type, seen.target.tagName,
+                seen.clientX, seen.clientY, seen.button, seen.bubbles, seen.cancelable,
+                seen.isTrusted, seen.defaultPrevented, typeof seen.timeStamp, typeof seen.key].join('|')"#
+        ),
+        // The target is the very element object the page would have fetched for itself — the same one
+        // `getElementById` answers with, because it is the same element — and an event nobody refused
+        // reports itself as not refused rather than leaving the page to remember whether it did.
+        "true|true|true|click|H1|40|24|0|true|true|true|false|number|undefined"
+    );
+    // And the refusal is readable from inside the handler that made it, not only from outside.
+    assert_eq!(
+        said(&{
+            runtime.run(
+                "document.querySelector('ul').addEventListener('click', function (e) {\n\
+                   e.preventDefault(); console.log('inside: ' + e.defaultPrevented);\n\
+                 });",
+                &page(),
+            );
+            click(&mut runtime, 7)
+        }),
+        vec!["inside: true".to_string()]
+    );
+    // An event's moment is its own: read twice it is the same moment, and it is reckoned from the same
+    // start as `performance.now()`, so a page can subtract one from the other and get an age.
+    assert_eq!(read(&mut runtime, "[seen.timeStamp === seen.timeStamp, seen.timeStamp < 1e10].join('|')"), "true|true");
+}
+
+#[test]
+fn a_pages_own_event_is_refused_only_when_it_was_written_to_be() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('ping', function (e) {\n\
+           e.preventDefault();\n\
+           heard.push(e.type + ' cancelable=' + e.cancelable + ' prevented=' + e.defaultPrevented);\n\
+         });\n\
+         window.cancelled = dispatchEvent({ type: 'ping', cancelable: true });\n\
+         window.plain = dispatchEvent({ type: 'ping' });\n\
+         window.notype = dispatchEvent({});",
+        &page(),
+    );
+    // Only an event written to be refused can be refused, and `dispatchEvent` says which one was: `false`
+    // for the event whose listener objected, `true` for the one that was never refusing anything — the
+    // same answer a browser gives, which is the only reason a page bothers to look at it.
+    assert_eq!(
+        read(&mut runtime, "[heard[0], heard[1], cancelled, plain, notype].join('|')"),
+        "ping cancelable=true prevented=true|ping cancelable=false prevented=false|false|true|true"
+    );
+}
+
+#[test]
+fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.addEventListener('DOMContentLoaded', function (e) {\n\
+           e.preventDefault();\n\
+           console.log(e.type + ' cancelable=' + e.cancelable + ' prevented=' + e.defaultPrevented\n\
+                       + ' ready=' + document.readyState + ' target=' + (e.target === window));\n\
+         });\n\
+         window.addEventListener('load', function (e) {\n\
+           console.log(e.type + ' ' + e.eventPhase + ' ready=' + document.readyState);\n\
+         });",
+        &page(),
+    );
+    let out = runtime.run("__orbReady()", &page());
+    assert_eq!(
+        said(&out),
+        vec!["DOMContentLoaded cancelable=false prevented=false ready=interactive target=true".to_string()]
+    );
+    assert!(
+        !out.effects.contains(&Effect::PreventDefault),
+        "a document that has arrived has nothing for a page to refuse: {:?}",
+        out.effects
+    );
+    assert_eq!(
+        said(&runtime.run("__orbLoad()", &page())),
+        vec!["load 2 ready=complete".to_string()]
+    );
 }
 
 

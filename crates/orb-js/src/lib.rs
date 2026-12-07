@@ -14,8 +14,23 @@
 //! arranges that table into `document.getElementById`, `querySelector` and element objects with
 //! `textContent` on them. It is a snapshot rather than a handle, and that is not a shortcut: a
 //! script has no way to change the tree — no `createElement`, no `innerHTML`, no attribute to set,
-//! no event to dispatch to an element — so a snapshot and a live view have exactly the same things
-//! to read, and the snapshot is the one that can cross a thread.
+//! no event of its own to dispatch — so a snapshot and a live view have exactly the same things to
+//! read, and the snapshot is the one that can cross a thread.
+//!
+//! ## What a page hears when something happens
+//!
+//! A pointer released over the element it was pressed on, and a key pressed while the document or
+//! one element inside it had the keyboard: those are the two things the engine can say have happened,
+//! and each arrives as an [`Event`] naming the element it happened to. Everything after that is the
+//! page's doing and happens inside the realm — who has a listener, in what order the element and the
+//! elements around it are told, what one of them throwing costs the rest — because a listener is a
+//! function, and a function cannot cross to another thread to be called.
+//!
+//! The one thing the engine has to learn back is whether the page objects to what the event would
+//! ordinarily do, and that arrives as an [`Effect::PreventDefault`] among the run's other effects: a
+//! link the page refused stays where it is, and a `Tab` it refused does not move the focus ring. What
+//! the engine does not have to know is *who* is listening — the realm keeps the listeners, so no
+//! element's table carries them and no answer is owed in the middle of a script.
 //!
 //! ## What a script does to the world comes out as data
 //!
@@ -43,7 +58,7 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use orb_core::engine::ConsoleLevel;
+use orb_core::engine::{ConsoleLevel, Modifiers};
 
 mod realm;
 
@@ -68,6 +83,49 @@ pub enum Effect {
     Cancel(u32),
     /// `document.title = …`: give the tab this name.
     Title(String),
+    /// `event.preventDefault()`: the page will do what this event was heading for instead of the
+    /// engine doing it. Nothing else can say this, and nothing outside the run of a dispatched event
+    /// reads it — there is no default action to refuse at any other moment.
+    PreventDefault,
+}
+
+/// Something the engine knows happened to the page, and which element it happened to.
+///
+/// The engine is the only author of these: nothing a script does moves a pointer or a keyboard, and a
+/// script has no `dispatchEvent` on an element either. That is what makes the list short and worth
+/// listing — every event a page can hear here is something that genuinely happened to it, and there is
+/// no half-second where the engine has invented a gesture on the page's behalf.
+///
+/// The engine's say in what follows lasts exactly as long as it takes to hear back whether the page
+/// objects; everything else, from the order the listeners go off in to what a throwing handler costs
+/// the next one, is the realm's. See [`Runtime::dispatch`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A press and a release on one and the same element — which is what a click is, and the reason
+    /// dragging off a link and letting go is not one.
+    Click {
+        /// The frontmost element under the pointer, which is the target the DOM would name: a text
+        /// node's click belongs to the element holding the text.
+        target: u32,
+        /// Where the pointer is, in the window's own coordinates — what `clientX` and `clientY`
+        /// report, with no further arithmetic anywhere.
+        x: f64,
+        y: f64,
+        /// Which button, in the numbering every shell arrives with: `0` is the one that means this.
+        button: u8,
+    },
+    /// A key pressed while the document, or one element inside it, had the keyboard.
+    KeyDown {
+        /// The element that had the keyboard, or [`NO_NODE`] when nothing did and the key belongs to
+        /// the document itself.
+        target: u32,
+        /// The named key (`"Enter"`, `"Tab"`) or the single character the key produced.
+        key: String,
+        /// The physical code, when the shell knows it. Empty is the honest answer when it does not.
+        code: String,
+        /// Which keys were held down with it.
+        mods: Modifiers,
+    },
 }
 
 /// One element of the document, as the engine has to say it: everything a script may read about
@@ -160,6 +218,10 @@ pub enum Request {
     Run { source: String, page: Page },
     /// Run source and keep its value, for the shell's console and for tests.
     Evaluate { source: String, page: Page },
+    /// Something happened to the document. The realm decides which listeners hear it and in what
+    /// order; the answer is an [`Outcome`] like any other run's, whose effects say whether the page
+    /// objects to what the engine was about to do in response.
+    Dispatch { event: Event, page: Page },
     /// Close the thread.
     Quit,
 }
@@ -205,6 +267,22 @@ impl Runtime {
     /// Run source and keep the value it produced.
     pub fn evaluate(&mut self, source: &str, page: &Page) -> Outcome {
         self.ask(Request::Evaluate { source: source.to_string(), page: page.clone() })
+    }
+
+    /// Tell the page what just happened to it, and let its answer come back as effects.
+    ///
+    /// The engine has already settled what happened and to which element. Which listeners run, in what
+    /// order the element and the elements around it are told, and what one of them throwing does to the
+    /// rest all happen inside the realm, because a listener is a function and a function cannot leave
+    /// the thread that made it — the same reason a timer's callback stays there and comes back as the
+    /// source that fires it.
+    ///
+    /// What comes back is an [`Outcome`] like any other run's, with one effect in it that no other run
+    /// can produce: [`Effect::PreventDefault`], the page's objection to what the event was heading for.
+    /// That is the only part of an event the engine has to read, and reading it is the only reason this
+    /// waits.
+    pub fn dispatch(&mut self, event: &Event, page: &Page) -> Outcome {
+        self.ask(Request::Dispatch { event: event.clone(), page: page.clone() })
     }
 
     /// True while the thread is answering. A shell that wants to say "scripts are not running"

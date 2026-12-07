@@ -56,34 +56,163 @@
   var t0 = Date.now();
   globalThis.performance = { now: function () { return Date.now() - t0; }, timeOrigin: t0 };
 
-  // The events a document can get without a DOM: the two the engine is able to answer for, because
-  // it is the engine that knows when a document has finished.
-  var listeners = {};
-  var on = function (type, fn) {
+  // --- What the page hears when something happens ----------------------------------------------
+  //
+  // The engine is the only thing that knows a pointer was released or a key pressed, so it is the only
+  // thing that dispatches: it says what happened and to which element, and everything after that is
+  // settled in here, where a listener is still a function that can be called.
+  //
+  // Listeners live by the node they were hung on. The document's own — which are also the window's, the
+  // two having never been told apart in this prelude — go in `listeners`, and the document is the last
+  // stop an event makes. An event goes down the tree first, outermost element first, because that is
+  // where a capture listener belongs, and back up afterwards, which is where all the others are.
+  //
+  // What is *not* dispatched is as deliberate as what is. There is no `mousedown` and no `keyup`,
+  // because a shell reports a button pressed and a key pressed and nothing else, and inventing the
+  // release would be reporting something nobody observed. There is no `focus` or `blur`: the engine
+  // moves the focus ring and does not say so. An `onclick` attribute is not read either — a page whose
+  // handlers are all written into its tags has not been listened for yet. None of these are a silence a
+  // page has to guess at: the engine says in its own list of what it can do that it cannot.
+
+  var listeners = {};           // the window's and the document's, together as they have always been
+  var on_element = new Map();   // node id -> the same shape, for the elements the engine points at
+  var NO_NODE = 4294967295;     // `orb_js::NO_NODE`: no element at all, so the document is the target
+
+  var num = function (v) { return typeof v === 'number' ? v : 0; };
+  var say = function (v) { return v === undefined || v === null ? '' : text(v); };
+  var heard_by = function (node) {
+    return node === NO_NODE ? listeners : on_element.get(node);
+  };
+  var wants = function (options, name) {
+    // `true` as the third argument is the old shape of it, and `capture` the only field of the new
+    // shape this engine has a use for. `passive` is accepted and means nothing, there being no scroll
+    // here to keep smooth.
+    return options === true ? name === 'capture' : !!(options && options[name]);
+  };
+  var hear = function (node, type, fn, options) {
     if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
-    var list = listeners[text(type)] = listeners[text(type)] || [];
-    list.push(fn);
-  };
-  var off = function (type, fn) {
-    var list = listeners[text(type)];
-    if (!list) return;
-    var i = list.indexOf(fn);
-    if (i >= 0) list.splice(i, 1);
-  };
-  var state = 'loading';
-  var fire = function (type) {
-    var list = (listeners[text(type)] || []).slice();
-    var event = {
-      type: text(type), target: globalThis, currentTarget: globalThis, timeStamp: Date.now(),
-      preventDefault: function () {}, stopPropagation: function () {},
-      stopImmediatePropagation: function () {}
-    };
-    for (var i = 0; i < list.length; i++) {
-      try {
-        var fn = list[i];
-        if (typeof fn === 'function') fn.call(globalThis, event); else fn.handleEvent(event);
-      } catch (e) { __orbConsole(2, 'Uncaught ' + text(e)); }
+    var where;
+    if (node === NO_NODE) where = listeners;
+    else {
+      where = on_element.get(node);
+      if (!where) { where = {}; on_element.set(node, where); }
     }
+    var list = where[text(type)] = where[text(type)] || [];
+    list.push({ fn: fn, capture: wants(options, 'capture'), once: wants(options, 'once') });
+  };
+  var forget = function (node, type, fn) {
+    var where = heard_by(node), list = where && where[text(type)];
+    if (!list) return;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn) { list.splice(i, 1); return; }
+    }
+  };
+  var on = function (type, fn, options) { hear(NO_NODE, type, fn, options); };
+  var off = function (type, fn) { forget(NO_NODE, type, fn); };
+  // Whose listeners are running — which is what `currentTarget` answers with — and which way past them
+  // the event is travelling, which is what `eventPhase` answers with.
+  var upon = NO_NODE, down = false;
+  var upon_target = function (node) { return node === NO_NODE ? globalThis : wrap(node); };
+
+  // The engine's way in. `row` is what happened as the engine could say it — a type, the node it
+  // happened to, and the fields of that kind of happening — and what comes back is the one thing the
+  // engine has to learn from a page: whether it refuses to let the engine do what the event was heading
+  // for.
+  globalThis.__orbDispatch = function (row) {
+    read();
+    var type = text(row.type);
+    var hit = typeof row.node === 'number' ? row.node : NO_NODE;
+    var cancel = row.cancelable === undefined ? true : !!row.cancelable;
+    // The element the event landed on and every element written around it, outermost first. The
+    // document is not an element and has no row of its own, so the walk stops below it and the
+    // document is told separately, last of all.
+    var path = [];
+    for (var at = hit; ; ) {
+      var here = rows.get(at);
+      if (!here) break;
+      path.push(at);
+      at = here.parent;
+    }
+    path.reverse();
+
+    var going = { carry: true, here: true, refused: false };
+    // What every event says about itself, and then only what this kind of event can know. A click has
+    // no `key` and a key press has no `clientX`: leaving the field out leaves the page reading
+    // `undefined` for it, which is what a browser's event answers with too, while a zero would be a
+    // pointer at the top-left corner of the window that nobody put there.
+    var event = {
+      type: type, target: upon_target(hit), relatedTarget: null,
+      bubbles: true, cancelable: cancel, composed: false, isTrusted: true,
+      detail: num(row.detail), view: globalThis,
+      get currentTarget() { return upon_target(upon); },
+      get eventPhase() { return upon === hit ? 2 : (down ? 1 : 3); },
+      get defaultPrevented() { return going.refused; },
+      // Taken once, here, rather than looked up again each time it is read: the moment a thing happened
+      // does not move because a page asked twice. And measured from the realm's own start, which is what
+      // `performance` is measured from too — a page working out how old an event is subtracts one from
+      // the other and gets an age, rather than a date minus an age.
+      timeStamp: performance.now(),
+      preventDefault: function () { if (cancel) going.refused = true; },
+      stopPropagation: function () { going.carry = false; },
+      stopImmediatePropagation: function () { going.carry = false; going.here = false; }
+    };
+    if (row.key === undefined) {
+      event.clientX = num(row.clientX); event.clientY = num(row.clientY);
+      event.button = num(row.button); event.buttons = 0;
+    } else {
+      event.key = text(row.key); event.code = say(row.code);
+      event.ctrlKey = !!row.ctrlKey; event.shiftKey = !!row.shiftKey;
+      event.altKey = !!row.altKey; event.metaKey = !!row.metaKey;
+      event.repeat = false; event.isComposing = false;
+      // `keyCode` and `charCode` are deliberately absent rather than answered with `0`: this engine is
+      // told a key's *name* and never a code, and `0` is itself the code for a key — a page reading it
+      // would act on a key that was not pressed. `undefined` at least sends the page looking.
+    }
+
+    var tell = function (node, capture) {
+      var where = heard_by(node), list = where && where[type];
+      if (!list || !list.length) return;
+      upon = node; down = capture; going.here = true;
+      // A copy goes round, as the specification's does: a listener that hangs another one on the same
+      // node while this event is still travelling is not this event's business.
+      //
+      // And the two ways to stop an event stay the two different things they are. `stopPropagation()`
+      // keeps it off the elements *above* this one — the walk that calls this checks `carry` between one
+      // node and the next — while the listeners written behind it on this same node still have their
+      // turn. Only `stopImmediatePropagation()` clears `here` as well, which is the whole of what that
+      // second one is for; hushing the neighbours here would cost a page its own delegation.
+      var round = list.slice();
+      for (var i = 0; i < round.length; i++) {
+        if (!going.here) return;
+        var held = round[i];
+        if (held.capture !== capture) continue;
+        if (held.once) forget(node, type, held.fn);
+        try {
+          if (typeof held.fn === 'function') held.fn.call(upon_target(node), event);
+          else held.fn.handleEvent(event);
+        } catch (e) { __orbConsole(2, 'Uncaught ' + text(e)); }
+      }
+    };
+
+    // Down first, outermost in — which is what a capture listener is for: hearing it before the element
+    // the pointer landed on does. The document's own come first of all, it being the outermost thing
+    // there is here.
+    tell(NO_NODE, true);
+    for (var i = 0; i < path.length && going.carry; i++) tell(path[i], true);
+    // Up again, and the document last of all: the stop a delegated page lives on, and the reason
+    // `document.addEventListener('click', …)` hears a click on an element it was never asked to name.
+    for (var i = path.length - 1; i >= 0 && going.carry; i--) tell(path[i], false);
+    if (going.carry) tell(NO_NODE, false);
+    return going.refused;
+  };
+
+  var state = 'loading';
+  // The way a whole-document event is told, now that there is a way to tell one at all. The document's
+  // two own moments come through here as nothing a page can refuse — the engine's next step does not
+  // depend on a page objecting to being told its document has arrived — and so does a page's own event,
+  // unless the page wrote `cancelable` into it.
+  var fire = function (type, cancelable) {
+    return globalThis.__orbDispatch({ type: text(type), node: NO_NODE, cancelable: !!cancelable });
   };
 
   // `location`, read out of the address the engine holds rather than stored anywhere, so it cannot
@@ -398,6 +527,17 @@
       node = row.parent;
     }
   };
+  // Listening — the one thing an element here offers that is not read out of the table the engine sent.
+  // A page hangs a function on an element and the engine brings the event to it when something happens.
+  // `capture` and `once` are honoured and `passive` is accepted and means nothing; the third argument of
+  // `removeEventListener` is taken and set down again, because a listener is found here by the function
+  // it is and the type it was hung under, and by nothing else.
+  Element.prototype.addEventListener = function (type, fn, options) {
+    hear(this.__node, type, fn, options);
+  };
+  Element.prototype.removeEventListener = function (type, fn, options) {
+    forget(this.__node, type, fn);
+  };
   Element.prototype.toString = function () {
     var r = row_of(this.__node);
     return r ? '[element ' + r.tag + ']' : '[element]';
@@ -441,7 +581,16 @@
 
   globalThis.addEventListener = on;
   globalThis.removeEventListener = off;
-  globalThis.dispatchEvent = function (event) { if (event && event.type) fire(event.type); return true; };
+  // A page can send a message of its own to the document, which is the whole of what `dispatchEvent`
+  // means here: the type arrives and is heard by whoever asked for that type, and the answer is whether
+  // anybody objected to it. The rest of the object the page wrote stays with the page — there is no
+  // `Event` to build a real one out of, and no element to send one to — except `cancelable`, which is
+  // read, because it is the field that decides whether a listener's `preventDefault()` can earn back the
+  // `false` a page checking this return value is looking for.
+  globalThis.dispatchEvent = function (event) {
+    if (event && event.type) return !fire(event.type, event.cancelable);
+    return true;
+  };
   // The engine runs these at the two moments they mean: the first when the document's own scripts
   // have all run, the second when everything the document named has come back. Split in two
   // because a page's images are not a reason to hold up its `DOMContentLoaded`. The state moves
