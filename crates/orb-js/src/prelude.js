@@ -67,12 +67,22 @@
   // stop an event makes. An event goes down the tree first, outermost element first, because that is
   // where a capture listener belongs, and back up afterwards, which is where all the others are.
   //
-  // What is *not* dispatched is as deliberate as what is. There is no `mousedown` and no `keyup`,
-  // because a shell reports a button pressed and a key pressed and nothing else, and inventing the
-  // release would be reporting something nobody observed. There is no `focus` or `blur`: the engine
-  // moves the focus ring and does not say so. An `onclick` attribute is not read either — a page whose
-  // handlers are all written into its tags has not been listened for yet. None of these are a silence a
-  // page has to guess at: the engine says in its own list of what it can do that it cannot.
+  // The pointer gets all three of the tellings a button can have: the press, the release, and the click
+  // when the two happen on one and the same element. A press is not a half-click waiting to become one —
+  // it is where a page that watches the pointer rather than the reader does its work, and it is the
+  // moment the keyboard ordinarily changes hands, which is why the engine asks about it before it focuses
+  // anything. A release is told wherever it happens, since that is where the pointer was when the reader
+  // let go; whether the press was in the same place is what decides the click, and nothing else.
+  //
+  // What is *not* dispatched is as deliberate as what is. There is no `keyup`: a shell reports a key
+  // pressed and never hears it let go, and inventing the release would be reporting something nobody
+  // observed. There is no `mousemove` either, and that one costs more than the silence — a motion is a
+  // hundred reports a second, and each of them here is a wait on the realm's thread, which the engine
+  // cannot make cheaper without learning who is listening, which is precisely what it is not allowed to
+  // know. There is no `focus` or `blur`: the engine moves the focus ring and does not say so. An
+  // `onclick` attribute is not read either — a page whose handlers are all written into its tags has not
+  // been listened for yet. None of these are a silence a page has to guess at: the engine says in its own
+  // list of what it can do that it cannot.
 
   var listeners = {};           // the window's and the document's, together as they have always been
   var on_element = new Map();   // node id -> the same shape, for the elements the engine points at
@@ -158,7 +168,13 @@
     };
     if (row.key === undefined) {
       event.clientX = num(row.clientX); event.clientY = num(row.clientY);
-      event.button = num(row.button); event.buttons = 0;
+      event.button = num(row.button);
+      // `button` is which button this event is about; `buttons` is which ones are still held once it has
+      // happened. A press leaves its own button in the hand, a release has already let go of it, and a
+      // click — a press and a release with nothing between them — reports nothing held at all. The
+      // numbering a page compares against is not the numbering a shell arrives with: `0`, `1`, `2` are
+      // left, middle and right, and the bits they stand for are `1`, `4` and `2`.
+      event.buttons = type === 'mousedown' ? [1, 4, 2][num(row.button)] || 0 : 0;
     } else {
       event.key = text(row.key); event.code = say(row.code);
       event.ctrlKey = !!row.ctrlKey; event.shiftKey = !!row.shiftKey;

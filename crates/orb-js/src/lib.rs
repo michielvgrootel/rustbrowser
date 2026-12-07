@@ -19,18 +19,19 @@
 //!
 //! ## What a page hears when something happens
 //!
-//! A pointer released over the element it was pressed on, and a key pressed while the document or
-//! one element inside it had the keyboard: those are the two things the engine can say have happened,
-//! and each arrives as an [`Event`] naming the element it happened to. Everything after that is the
-//! page's doing and happens inside the realm — who has a listener, in what order the element and the
-//! elements around it are told, what one of them throwing costs the rest — because a listener is a
-//! function, and a function cannot cross to another thread to be called.
+//! A button pressed, that button released, the click when the two land on one and the same element, and a
+//! key pressed while the document or one element inside it had the keyboard: those are the things the
+//! engine can say have happened, and each arrives as an [`Event`] naming the element it happened to.
+//! Everything after that is the page's doing and happens inside the realm — who has a listener, in what
+//! order the element and the elements around it are told, what one of them throwing costs the rest —
+//! because a listener is a function, and a function cannot cross to another thread to be called.
 //!
 //! The one thing the engine has to learn back is whether the page objects to what the event would
 //! ordinarily do, and that arrives as an [`Effect::PreventDefault`] among the run's other effects: a
-//! link the page refused stays where it is, and a `Tab` it refused does not move the focus ring. What
-//! the engine does not have to know is *who* is listening — the realm keeps the listeners, so no
-//! element's table carries them and no answer is owed in the middle of a script.
+//! press the page refused leaves the keyboard with whoever had it, a link the page refused stays where it
+//! is, and a `Tab` it refused does not move the focus ring. What the engine does not have to know is *who*
+//! is listening — the realm keeps the listeners, so no element's table carries them and no answer is owed
+//! in the middle of a script.
 //!
 //! ## What a script does to the world comes out as data
 //!
@@ -101,17 +102,39 @@ pub enum Effect {
 /// the next one, is the realm's. See [`Runtime::dispatch`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// A press and a release on one and the same element — which is what a click is, and the reason
-    /// dragging off a link and letting go is not one.
-    Click {
-        /// The frontmost element under the pointer, which is the target the DOM would name: a text
-        /// node's click belongs to the element holding the text.
+    /// The button went down. A press is its own happening and not the first half of a click: it is what
+    /// a page watching the pointer rather than the reader wants, and it is the moment the keyboard would
+    /// ordinarily change hands — which is why a press a page refuses leaves the keyboard where it was.
+    MouseDown {
+        /// The frontmost element under the pointer, or [`NO_NODE`] when the press landed on the canvas
+        /// behind the page and so belongs to the document.
         target: u32,
         /// Where the pointer is, in the window's own coordinates — what `clientX` and `clientY`
         /// report, with no further arithmetic anywhere.
         x: f64,
         y: f64,
         /// Which button, in the numbering every shell arrives with: `0` is the one that means this.
+        button: u8,
+    },
+    /// The button came back up, wherever it had gone down. The press is what decides whether a click
+    /// follows; the release is told where it happened, because that is where the pointer was when the
+    /// reader let go. Refusing one holds off nothing, a release having no action of the engine's riding
+    /// on it — the navigating belongs to the click.
+    MouseUp {
+        /// As in [`Event::MouseDown`]: the element under the pointer as the button was let go.
+        target: u32,
+        x: f64,
+        y: f64,
+        button: u8,
+    },
+    /// A press and a release on one and the same element — which is what a click is, and the reason
+    /// dragging off a link and letting go is not one.
+    Click {
+        /// The frontmost element under the pointer, which is the target the DOM would name: a text
+        /// node's click belongs to the element holding the text.
+        target: u32,
+        x: f64,
+        y: f64,
         button: u8,
     },
     /// A key pressed while the document, or one element inside it, had the keyboard.
@@ -126,6 +149,29 @@ pub enum Event {
         /// Which keys were held down with it.
         mods: Modifiers,
     },
+}
+
+impl Event {
+    /// What kind of happening this is, in the name a page compares against — the `type` of the event the
+    /// realm is handed, and the only place that name is settled.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::MouseDown { .. } => "mousedown",
+            Event::MouseUp { .. } => "mouseup",
+            Event::Click { .. } => "click",
+            Event::KeyDown { .. } => "keydown",
+        }
+    }
+
+    /// The element this happened to, or [`NO_NODE`] when the document itself is the one it happened to.
+    pub fn target(&self) -> u32 {
+        match self {
+            Event::MouseDown { target, .. }
+            | Event::MouseUp { target, .. }
+            | Event::Click { target, .. }
+            | Event::KeyDown { target, .. } => *target,
+        }
+    }
 }
 
 /// One element of the document, as the engine has to say it: everything a script may read about

@@ -605,6 +605,17 @@ fn a_document_with_nothing_in_it_still_answers() {
 // way the engine writes them: an [`Event`] naming the node it landed on, handed over the same channel a
 // script travels on, and an [`Outcome`] back.
 
+/// A press as the engine reports one: the button went down at this point, whoever had the keyboard and
+/// wherever the pointer had been a moment before.
+fn press(re: &mut Runtime, node: u32) -> Outcome {
+    re.dispatch(&Event::MouseDown { target: node, x: 40.0, y: 24.0, button: 0 }, &page())
+}
+
+/// A release, at that same point, with the button already let go of.
+fn release(re: &mut Runtime, node: u32) -> Outcome {
+    re.dispatch(&Event::MouseUp { target: node, x: 40.0, y: 24.0, button: 0 }, &page())
+}
+
 /// A click as the engine reports one: a press and a release on the same element, at a point in the
 /// window's own coordinates.
 fn click(re: &mut Runtime, node: u32) -> Outcome {
@@ -888,6 +899,56 @@ fn a_key_with_nothing_focused_belongs_to_the_document() {
     // always kept the window's listeners and the document's in one list — so the target it hands over is
     // the object both of them were hung on.
     assert_eq!(read(&mut runtime, "heard.join(' | ')"), "phase 2 window true document false");
+}
+
+/// A press and a release are each told in their own name, and a click answers to neither of them: a page
+/// written against the pointer rather than against the reader hears all three tellings of one gesture.
+#[test]
+fn a_press_is_a_mousedown_and_a_release_is_a_mouseup() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         ['mousedown', 'mouseup', 'click'].forEach(function (type) {\n\
+           document.addEventListener(type, function (e) {\n\
+             heard.push(e.type + ' on ' + e.target.tagName + ' at ' + e.clientX + ',' + e.clientY);\n\
+           });\n\
+         });",
+        &page(),
+    );
+    press(&mut runtime, 10);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "mousedown on A at 40,24");
+    release(&mut runtime, 10);
+    click(&mut runtime, 10);
+    // The click is a third telling rather than the second half of the first: nothing was carried over from
+    // the press, and each of the three came as an event of its own, carrying the point it happened at.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "mousedown on A at 40,24 | mouseup on A at 40,24 | click on A at 40,24"
+    );
+}
+
+/// Which button an event is about and which ones are still held are two facts rather than one, and the
+/// pair of them is what a page dragging something reads: a press leaves its button in the hand, a release
+/// has already let go of it.
+#[test]
+fn a_press_reports_the_button_it_left_held() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('mousedown', function (e) {\n\
+           heard.push('down ' + e.button + '/' + e.buttons + ' key ' + typeof e.key);\n\
+         });\n\
+         document.addEventListener('mouseup', function (e) {\n\
+           heard.push('up ' + e.button + '/' + e.buttons);\n\
+         });",
+        &page(),
+    );
+    runtime.dispatch(&Event::MouseDown { target: 10, x: 40.0, y: 24.0, button: 2 }, &page());
+    runtime.dispatch(&Event::MouseUp { target: 10, x: 40.0, y: 24.0, button: 2 }, &page());
+    // The shell's numbering — `2` the right button — becomes the bit a page compares against (`2` again,
+    // left being `1` and middle `4`), and the release reports nothing left held. A pointer's event still
+    // has no `key` invented for it, which is what the third field of the first line is checking.
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "down 2/2 key undefined | up 2/0");
 }
 
 #[test]

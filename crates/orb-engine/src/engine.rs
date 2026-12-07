@@ -1668,11 +1668,12 @@ impl Engine {
     /// what the event was heading for.
     ///
     /// A page that never ran a script is not asked. Nothing in it can have hung a listener on anything
-    /// — an `onclick` attribute is not read here — so a click on a page of text and pictures costs
-    /// nothing at all, which is the same economy that leaves such a page with no realm to ask.
+    /// — an `onclick` attribute is not read here — so a press, a release or a click on a page of text and
+    /// pictures costs nothing at all, which is the same economy that leaves such a page with no realm to ask.
     ///
-    /// What follows the answer is the engine's own doing and happens after the wait: a link the page
-    /// refused is not navigated, a `Tab` it refused leaves the focus ring where it was. The wait itself
+    /// What follows the answer is the engine's own doing and happens after the wait: a press the page
+    /// refused leaves the keyboard with whoever had it, a link the page refused a click on is not
+    /// navigated, and a `Tab` it refused leaves the focus ring where it was. The wait itself
     /// is on the thread that answers the window, and a handler that never returns holds its tab — which
     /// is what a page's own click handler does to a browser too.
     fn dispatch_event(&mut self, event: JsEvent) -> bool {
@@ -2010,18 +2011,34 @@ impl Engine {
 
     /// Press.
     ///
-    /// Focus and `:active` are the whole of a press. The navigation, if there is one, waits
-    /// for the release, so dragging off a link and letting go means what the reader meant.
+    /// The page hears the press before the engine does anything a press ordinarily does, and `:active` and
+    /// the keyboard are what follow it. The navigation, if there is one, waits for the release, so dragging
+    /// off a link and letting go means what the reader meant.
     fn pointer_down(&mut self, x: f32, y: f32, primary: bool) -> InputOutcome {
         let Some(hit) = self.hit(x, y) else {
             self.pressed = None;
             // A press on the canvas behind the page takes the focus away from whatever had
-            // it — the behaviour expected of the one gesture that means "nothing here".
-            self.focus_node(None);
+            // it — the behaviour expected of the one gesture that means "nothing here". There is no
+            // element under the pointer to report the press at, so the document is the one told.
+            let refused = self.dispatch_event(JsEvent::MouseDown {
+                target: NO_NODE,
+                x: x as f64,
+                y: y as f64,
+                button: 0,
+            });
+            if !refused {
+                self.focus_node(None);
+            }
             if self.style.set_active(None) {
                 self.need_style = true;
             }
-            return InputOutcome::Ignored;
+            return if refused {
+                // A page that refused the press took the gesture, which is as much an answer as a
+                // control taking a click; one that said nothing has left the shell free to use it.
+                InputOutcome::Consumed
+            } else {
+                InputOutcome::Ignored
+            };
         };
         if !primary {
             // A middle press means "somewhere else". Windows are the shell's, so the resolved
@@ -2038,22 +2055,48 @@ impl Engine {
         if self.style.set_active(Some(hit.node)) {
             self.need_style = true;
         }
+        // The page is asked before the keyboard changes hands, because changing hands is the ordinary
+        // thing a press does and a page that has taken the press — running a drag of its own, managing
+        // the keyboard of its own widget — does not want the engine moving it mid-gesture. What the page
+        // cannot take back is the press itself: the element still wears `:active`, and a release here is
+        // still a click, a link waiting on the release rather than on this. A handler that navigates
+        // takes the press with the document it left, `pressed` being one of the things a new page clears.
+        let refused = self.dispatch_event(JsEvent::MouseDown {
+            target: hit.node.0,
+            x: hit.x as f64,
+            y: hit.y as f64,
+            button: 0,
+        });
         // The control a press lands on is the one the keyboard belongs to from now on —
         // provided the page could have reached it with `Tab`, which is what stops a click on
-        // a `<div>` being a focus change.
-        let order = self.page.extracted.focusable.clone();
-        let target = hit.nearest(&order);
-        self.focus_node(target);
+        // a `<div>` being a focus change, and provided the page did not take the press.
+        if !refused {
+            let order = self.page.extracted.focusable.clone();
+            let target = hit.nearest(&order);
+            self.focus_node(target);
+        }
         InputOutcome::Consumed
     }
 
-    /// Release: a click is a press and a release on one and the same element.
+    /// Release: the page hears it wherever it happened, and a click is a press and a release on one and
+    /// the same element.
     fn pointer_up(&mut self, x: f32, y: f32) -> InputOutcome {
         let pressed = self.pressed.take();
         if self.style.set_active(None) {
             self.need_style = true;
         }
         let Some(hit) = self.hit(x, y) else { return InputOutcome::Ignored };
+        // The release is told wherever the pointer was when the reader let go, whether or not the press
+        // began in the same place, and before the click that may follow it. What the page can refuse here
+        // is nothing: a release carries no action of the engine's — the navigating belongs to the click —
+        // so a handler that refuses one is watching the pointer rather than stopping anything, and gets
+        // the click it refused nothing.
+        self.dispatch_event(JsEvent::MouseUp {
+            target: hit.node.0,
+            x: hit.x as f64,
+            y: hit.y as f64,
+            button: 0,
+        });
         let Some(node) = pressed else { return InputOutcome::Ignored };
         if hit.node != node {
             // Released somewhere else: the press is withdrawn and nothing follows it.
@@ -2175,11 +2218,12 @@ impl Engine {
 const NOTES: &[&str] = &[
     "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all \
      reach the engine — a script can read its own document, and a page is told when something \
-     happens to it: a click reaches the element it landed on and travels out to the document, a key \
-     press reaches whatever has the keyboard, and `preventDefault()` holds off the navigation or the \
-     focus move that would have followed. What a script cannot do is write: no `createElement`, no \
-     `innerHTML`, no `focus` or `blur` to mark the focus moving, no `mousedown` or `keyup`, no \
-     handler written into a tag as an `onclick`.",
+     happens to it: a press, a release, and the click when the two land on one element reach the \
+     element they landed on and travel out to the document, a key press reaches whatever has the \
+     keyboard, and `preventDefault()` holds off the navigation, the focus change or the focus move \
+     that would have followed. What a script cannot do is write: no `createElement`, no `innerHTML`, \
+     no handler written into a tag as an `onclick`. Nor is everything reported: no `keyup` and no \
+     `mousemove`, and no `focus` or `blur` to mark the focus moving.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
@@ -2193,11 +2237,11 @@ impl EngineBackend for Engine {
 
     /// The pipeline minus the parts that are not here. What a reader notices is named in
     /// [`NOTES`], and what is worth saying about the first of them is that the two boxes it leans on are
-    /// both true: scripts run, so `javascript` is set, and a click reaches a page's listeners while
-    /// `preventDefault()` is obeyed, so `dom_events` is. What is missing from that pair — `mousedown`,
-    /// `keyup`, focus, a handler written into a tag — is a page's problem rather than a checkbox's, and
-    /// the note says which of them. A shell that greys out a menu item because one of these is false is
-    /// doing exactly what the field is for.
+    /// both true: scripts run, so `javascript` is set, and a press, a release and a click reach a page's
+    /// listeners while `preventDefault()` is obeyed, so `dom_events` is. What is missing from that pair —
+    /// `keyup`, `mousemove`, focus, a handler written into a tag — is a page's problem rather than a
+    /// checkbox's, and the note says which of them. A shell that greys out a menu item because one of
+    /// these is false is doing exactly what the field is for.
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             javascript: true,
@@ -3307,6 +3351,134 @@ mod tests {
             !saw(&events, |e| matches!(e, NavEvent::Started)),
             "the engine did not begin what the page refused: {:?}",
             console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The three tellings of one gesture arrive in the order the pointer did them: the press, the release
+    /// that followed it, and the click when the two landed on one and the same element. A page written
+    /// against the pointer rather than against the reader is written against these.
+    #[test]
+    fn a_page_hears_the_press_then_the_release_then_the_click() {
+        let page = "\
+            <title>Pointer</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <script>\n\
+              ['mousedown', 'mouseup', 'click'].forEach(function (type) {\n\
+                document.addEventListener(type, function (e) {\n\
+                  console.log(e.type + ' on ' + e.target.id + ' held ' + e.buttons);\n\
+                });\n\
+              });\n\
+            </script>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        assert!(matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)));
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec![
+                "Log: mousedown on onward held 1".to_string(),
+                "Log: mouseup on onward held 0".to_string(),
+                "Log: click on onward held 0".to_string(),
+            ],
+            "the press, then the release, then the click: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A press is the moment the keyboard ordinarily changes hands, so the press a page refuses leaves the
+    /// keyboard with whoever had it. What a page cannot take back is the press itself: the release that
+    /// follows it is still the click the link was waiting for.
+    #[test]
+    fn a_press_the_page_refuses_leaves_the_keyboard_where_it_was() {
+        let page = "\
+            <title>Held</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>\n\
+            <script>\n\
+              document.getElementById('onward').addEventListener('mousedown', function (e) {\n\
+                e.preventDefault();\n\
+                console.log('the page keeps the keyboard');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        let rect = engine.box_for(link).expect("the link was given a box").rect;
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        engine.handle_input(&InputEvent::PointerDown { x, y, button: 0, click_count: 1 });
+        events.append(&mut engine.pump());
+        assert!(engine.focus.is_none(), "the press the page refused moved the keyboard nowhere");
+        assert!(
+            console_of(&events).contains(&"Log: the page keeps the keyboard".to_string()),
+            "and the page said so: {:?}",
+            console_of(&events)
+        );
+        assert!(
+            matches!(
+                engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 }),
+                InputOutcome::Navigate(_)
+            ),
+            "the release that followed was still the click the link was waiting for"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A release is told wherever the pointer happened to be when the reader let go, and refusing one stops
+    /// nothing — a release carries no action of the engine's, the navigating belonging to the click.
+    #[test]
+    fn a_release_is_told_wherever_it_happened_and_stops_nothing() {
+        let page = "\
+            <title>Released</title>\n\
+            <style>a, p { display: block; width: 240px; height: 40px }</style>\n\
+            <script>\n\
+              document.addEventListener('mouseup', function (e) {\n\
+                console.log('released over ' + e.target.id);\n\
+                e.preventDefault();\n\
+              });\n\
+            </script>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>\n\
+            <p id=\"elsewhere\">not a link</p>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        let away = engine.element_by_id("elsewhere").expect("the paragraph below it is in it too");
+        let press = engine.box_for(link).expect("the link was given a box").rect;
+        let over = engine.box_for(away).expect("the paragraph was given a box").rect;
+        // Pressed on the link and let go over the paragraph: the release is still told, over the element
+        // the pointer was over, and no click follows a press that did not end where it began.
+        engine.handle_input(&InputEvent::PointerDown {
+            x: press.x + press.w / 2.0,
+            y: press.y + press.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(
+            engine.handle_input(&InputEvent::PointerUp {
+                x: over.x + over.w / 2.0,
+                y: over.y + over.h / 2.0,
+                button: 0
+            }),
+            InputOutcome::Consumed
+        );
+        events.append(&mut engine.pump());
+        assert!(
+            console_of(&events).contains(&"Log: released over elsewhere".to_string()),
+            "the release was told where it happened: {:?}",
+            console_of(&events)
+        );
+        assert_eq!(engine.page_info().title, "Released", "and no click followed the press");
+        // Pressed and released on the link itself: the page refused that release too, and the link goes
+        // anyway, a link waiting on a click rather than on the release, and the click was never refused.
+        assert!(
+            matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)),
+            "a refused release holds off nothing"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }

@@ -206,11 +206,16 @@ fn send(context: &mut Context, event: &Event) -> Result<bool, JsError> {
 /// `event.key` on a click is the `undefined` it should be rather than a zero somebody invented for it.
 fn row_of(context: &mut Context, event: &Event) -> JsValue {
     let mut row = ObjectInitializer::new(context);
+    // What happened and to which element every event carries; only what a pointer can tell a keyboard
+    // apart is settled below, so that a page reading `event.key` on a press reads `undefined` rather
+    // than a zero, and one reading `clientX` on a key gets the same courtesy.
+    row.property(js_string!("type"), js_string!(event.kind()), Attribute::all())
+        .property(js_string!("node"), event.target(), Attribute::all());
     match event {
-        Event::Click { target, x, y, button } => {
-            row.property(js_string!("type"), js_string!("click"), Attribute::all())
-                .property(js_string!("node"), *target, Attribute::all())
-                .property(js_string!("clientX"), *x, Attribute::all())
+        Event::Click { x, y, button, .. }
+        | Event::MouseDown { x, y, button, .. }
+        | Event::MouseUp { x, y, button, .. } => {
+            row.property(js_string!("clientX"), *x, Attribute::all())
                 .property(js_string!("clientY"), *y, Attribute::all())
                 .property(js_string!("button"), *button as u32, Attribute::all());
         }
