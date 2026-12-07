@@ -78,7 +78,7 @@ use orb_layout::{layout_flow_with_images, Images, TextMeasurer};
 use orb_net::{Client, Destination, Request, Url};
 use orb_paint::{display_list_with_glyphs, render_scaled};
 
-use crate::extract::{extract, Css, Extracted, Script};
+use crate::extract::{extract, Css, Extracted, Loading, Script};
 use crate::history::{Entry, History};
 use crate::input::{box_of, hit_test, move_focus, FocusDirection, Hit};
 use crate::resource::{decode_image, Resources};
@@ -431,12 +431,22 @@ pub struct Engine {
     /// The page's timer ids to the clock's. The realm counts its own and [`Timers`] counts
     /// its own, and `clearTimeout` arrives speaking the realm's.
     js_timers: FxHashMap<u32, u32>,
-    /// The scripts this document wrote that have not run yet, in the order it wrote them.
-    /// A classic `<script src>` holds up everything behind it, inline included, so this is a
-    /// queue and not a list of what is left: the front is the only thing allowed to run.
+    /// The scripts this document wrote that have not run yet, in the order it wrote them — the
+    /// ones the document waits for. A classic `<script src>` holds up everything behind it, inline
+    /// included, so this is a queue and not a list of what is left: the front is the only thing
+    /// allowed to run.
     js_scripts: VecDeque<JsScript>,
-    /// Whether `DOMContentLoaded` has been said for this document. Said once, from the moment
-    /// the queue above runs dry, which may be several pumps after the document arrived.
+    /// `<script async>`: fetched alongside everything else and run the moment its bytes are in
+    /// hand, which may be before a script written ahead of it. Nothing waits for these — not the
+    /// scripts behind them, and not `DOMContentLoaded`.
+    js_async: VecDeque<JsScript>,
+    /// `<script defer>`: fetched alongside everything else, then run in the order the page wrote
+    /// them once the document's own scripts have all run — still before `DOMContentLoaded`, which
+    /// is the whole reason a page marks a script `defer` instead of `async`.
+    js_defer: VecDeque<JsScript>,
+    /// Whether `DOMContentLoaded` has been said for this document — where the document has got to,
+    /// rather than what a realm has been told. Said once, from the moment the two queues the page
+    /// waits for have both run dry, which may be several pumps after the document arrived.
     js_ready: bool,
     /// A script that moved the address bar, with the reason it gave. Taken as a navigation at
     /// the end of the pump rather than where it was written: `location.href` in the middle of
@@ -510,6 +520,8 @@ impl Engine {
             js_open: false,
             js_timers: FxHashMap::default(),
             js_scripts: VecDeque::new(),
+            js_async: VecDeque::new(),
+            js_defer: VecDeque::new(),
             js_ready: false,
             js_nav: None,
             resources: Resources::default(),
@@ -652,6 +664,8 @@ impl Engine {
         // costs no realm at all.
         self.js_timers.clear();
         self.js_scripts.clear();
+        self.js_async.clear();
+        self.js_defer.clear();
         self.js_ready = false;
         self.js_open = false;
         self.js_nav = None;
@@ -1352,6 +1366,15 @@ impl Engine {
 const READY: &str = "__orbReady()";
 const LOAD: &str = "__orbLoad()";
 
+/// Which of the two script queues that keep document order is being run. Which queue a script lands
+/// in is the page's choice, written as `defer`; that both of them keep the order the page wrote its
+/// scripts in is not.
+#[derive(Clone, Copy)]
+enum Ordered {
+    Document,
+    Deferred,
+}
+
 /// One `<script>` the document wrote that has not run yet.
 #[derive(Debug)]
 struct JsScript {
@@ -1367,13 +1390,21 @@ struct JsScript {
 }
 
 impl Engine {
-    /// Put the document's scripts in order and run what can run.
+    /// Put the document's scripts into the queue each one was marked for, and run what can run.
     ///
-    /// Document order is the rule and a queue is how it is kept: a classic `<script src>` holds
-    /// up everything written behind it, inline included, so the queue runs from the front and
-    /// stops at whatever is still on the wire. Running them as they arrive instead would make a
-    /// page's order depend on which of its servers answers first, which is how a page that works
-    /// on a fast connection breaks on a slow one.
+    /// Document order is the rule for the scripts a page waits for, and a queue is how it is kept:
+    /// a classic `<script src>` holds up everything written behind it, inline included, so that
+    /// queue runs from the front and stops at whatever is still on the wire. Running them as they
+    /// arrive instead would make a page's order depend on which of its servers answers first, which
+    /// is how a page that works on a fast connection breaks on a slow one. `async` is the page
+    /// saying that risk is fine, and `defer` saying it is fine for the fetch but not for the
+    /// running; both are sorted out here, and run by [`Self::pump_scripts`].
+    ///
+    /// The asks all go out here, at the moment the document lands, rather than one by one as the
+    /// queues are worked through — the same choice a `<link>` makes, in an engine that has the
+    /// finished document in hand rather than a parser at the point where the tag appears. That is
+    /// also the whole gift `async` and `defer` have to give an engine like this one: nothing about
+    /// *when the bytes are asked for* changes, only whose turn it is to run.
     fn queue_scripts(&mut self) {
         let mut modules = 0usize;
         // The list is taken rather than borrowed, because running a script can set a cookie,
@@ -1390,25 +1421,35 @@ impl Engine {
                 }
                 continue;
             }
-            match script {
-                Script::Inline { text, .. } => self.js_scripts.push_back(JsScript {
-                    key: String::new(),
-                    text: Some(text),
-                    expected: false,
-                }),
+            // The queue a script belongs to is the page's choice, and the walk has already read
+            // it: an inline script arrives here marked `Blocking` whatever was written on the tag,
+            // because both marks are about a fetch there was never going to be. See
+            // [`crate::extract::Loading`].
+            let loading = script.loading();
+            let entry = match script {
+                Script::Inline { text, .. } => {
+                    JsScript { key: String::new(), text: Some(text), expected: false }
+                }
                 Script::External { src, .. } => {
                     let Some(url) = self.resolve(&src) else {
                         self.console(ConsoleLevel::Error, format!("script has no address: {src}"));
                         continue;
                     };
+                    // The serialized address is what a reply comes back speaking, so it is what
+                    // this entry has to be recognised by.
                     let key = url.serialize();
-                    self.js_scripts.push_back(JsScript { key, text: None, expected: true });
-                    self.request(url, What::Script, self.page.generation);
                     // Part of the page's household of requests now: the meter counts it and
                     // `complete` waits for it, so a page with a script still on the wire is not
-                    // finished with.
+                    // finished with. `async` asks for the bytes early, not for fewer of them.
                     self.page.sub_expected += 1;
+                    self.request(url, What::Script, self.page.generation);
+                    JsScript { key, text: None, expected: true }
                 }
+            };
+            match loading {
+                Loading::Blocking => self.js_scripts.push_back(entry),
+                Loading::Async => self.js_async.push_back(entry),
+                Loading::Deferred => self.js_defer.push_back(entry),
             }
         }
         if modules > 0 {
@@ -1420,21 +1461,66 @@ impl Engine {
         self.pump_scripts();
     }
 
-    /// Run from the front of the queue and stop there: nothing behind a script that is still on
-    /// the wire gets to go first. Called from the document arriving and from every script reply,
-    /// so the queue empties itself as its pieces land.
+    /// Run what is runnable, in the three orders a page is allowed to ask for. Called from the
+    /// document arriving and from every script reply, so the queues empty themselves as their
+    /// pieces land.
     fn pump_scripts(&mut self) {
+        // The document's own scripts first and in document order: these are the ones the page waits
+        // for, and nothing written behind one gets to go early.
+        self.run_ordered(Ordered::Document);
+        // Then whatever marked `async` has landed. It goes ahead of the deferred scripts because
+        // these have been waiting for nothing but their own bytes; a real browser races the two and
+        // a page that depends on which wins has already lost, so the only promise made here is that
+        // neither waits on the other.
+        self.run_async();
+        // `defer` is the mark that means *after the document's own scripts, and in the order I
+        // wrote them*, so it cannot begin until the queue above has run dry. Asking for that by
+        // running the queue is not the same question: `run_ordered` stops at a script still owed a
+        // reply rather than emptying the queue, so the queue is non-empty for exactly as long as the
+        // page is still waiting, and the deferred scripts wait with it. Started regardless, a
+        // `<script defer>` whose bytes happened to turn up first would run ahead of a blocking
+        // script written above it — and which of two servers answers first deciding what a page's
+        // initialisation looks like is the one thing `defer` exists to rule out.
+        if self.js_scripts.is_empty() {
+            self.run_ordered(Ordered::Deferred);
+        }
+        // Everything the document wrote — its own and its deferred — has now run, which is the whole
+        // of what `DOMContentLoaded` means here. A script still on the wire that was marked `async`
+        // is not waited for; that is exactly what the mark is for.
+        //
+        // The moment passes whether or not a realm is standing to hear it, because the flag marks
+        // where the *document* has got to, not what the realm has been told: a document whose only
+        // scripts are `async` ones has its ready moment while those scripts are still out, and
+        // holding the announcement back until one lands would hand it an event every browser has
+        // already finished delivering. What such a late realm is still told wrongly is its
+        // `readyState`, which starts at `loading` and is never brought up to date.
+        if !self.js_ready && self.js_scripts.is_empty() && self.js_defer.is_empty() {
+            self.js_ready = true;
+            if self.js_open {
+                self.run_script(READY);
+            }
+        }
+    }
+
+    /// Run from the front of one of the two ordered queues and stop there: nothing behind a script
+    /// that is still on the wire gets to go first.
+    fn run_ordered(&mut self, which: Ordered) {
         loop {
             // What stops the queue is a reply that is *owed*, which is not the same question as
             // one whose body is missing: a `<script src>` that came back as a 404 has no text for
             // the same reason an empty `<script></script>` has none, and treating that as a script
             // still out would leave every script written behind it — and the page's `load` event —
-            // waiting on a reply that has already arrived.
-            if self.js_scripts.front().is_none_or(|front| front.expected && front.text.is_none()) {
-                break;
+            // waiting on a reply that has already arrived. A queue that has run out is done for
+            // now in the same breath, and that is what makes the pop below safe.
+            let done_for_now = self
+                .ordered(which)
+                .front()
+                .is_none_or(|front| front.expected && front.text.is_none());
+            if done_for_now {
+                return;
             }
-            // Checked one line above, so this cannot fail.
-            let script = self.js_scripts.pop_front().expect("a front was just checked");
+            // Checked in the line above, so this cannot fail.
+            let script = self.ordered(which).pop_front().expect("a front was just checked");
             // A script that never arrived and an empty `<script></script>` both have nothing to
             // run, and skipping them is not tidiness: running nothing is no reason to build a
             // realm, and a realm built for a page with nothing in it would then be told about a
@@ -1445,12 +1531,37 @@ impl Engine {
             }
             self.run_script(&text);
         }
-        // Everything the document wrote has now run, which is the whole of what
-        // `DOMContentLoaded` means here. Once per document: a reply arriving later, or a timer
-        // firing an hour later, does not make the page ready a second time.
-        if self.js_open && !self.js_ready && self.js_scripts.is_empty() {
-            self.js_ready = true;
-            self.run_script(READY);
+    }
+
+    /// Run every `async` script whose bytes are in hand, and leave the rest on the wire for the
+    /// reply that will bring it.
+    fn run_async(&mut self) {
+        if self.js_async.is_empty() {
+            return;
+        }
+        let mut ready: Vec<String> = Vec::new();
+        let mut pending = VecDeque::new();
+        for script in std::mem::take(&mut self.js_async) {
+            match script.text {
+                Some(text) if !text.is_empty() => ready.push(text),
+                Some(_) => {}
+                None => pending.push_back(script),
+            }
+        }
+        // Filed back before one of them runs, rather than after: running a script is where a page
+        // can decide to leave, and what is still on the wire belongs to the document being left.
+        self.js_async = pending;
+        for text in ready {
+            self.run_script(&text);
+        }
+    }
+
+    /// One of the two queues whose scripts keep the order the page wrote them in. Which of them a
+    /// script lands in is the page's `defer` attribute; that they keep document order is not.
+    fn ordered(&mut self, which: Ordered) -> &mut VecDeque<JsScript> {
+        match which {
+            Ordered::Document => &mut self.js_scripts,
+            Ordered::Deferred => &mut self.js_defer,
         }
     }
 
@@ -1475,9 +1586,11 @@ impl Engine {
             }
             Ok(Payload::Image(_)) => None,
         };
+        // Whichever of the three queues the page wrote this script into, the reply only knows the
+        // address it was asked for, so it has to be looked for in all of them.
         let mut found = false;
-        for slot in self.js_scripts.iter_mut() {
-            if slot.expected && slot.key == key {
+        for queue in [&mut self.js_scripts, &mut self.js_async, &mut self.js_defer] {
+            if let Some(slot) = queue.iter_mut().find(|s| s.expected && s.key == key) {
                 slot.text = text;
                 slot.expected = false;
                 found = true;
@@ -1485,7 +1598,7 @@ impl Engine {
             }
         }
         if !found {
-            // The document moved on while this was out. A navigation clears the queue, and the
+            // The document moved on while this was out. A navigation clears the queues, and the
             // generation normally drops the reply before it is ever applied.
             return;
         }
@@ -3168,6 +3281,200 @@ mod tests {
         ] {
             assert!(lines.iter().any(|l| l == expected), "{lines:?} has no {expected:?}");
         }
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    // -- async and defer -------------------------------------------------------------------------
+    //
+    // `async` and `defer` are the page saying which of the two things it is willing to give up:
+    // waiting for the bytes, or running in the order it wrote them. An engine that has the whole
+    // document in hand already asks for every script the moment it lands, so what the marks are
+    // worth here is the waiting they take away — and which queues the document empties before it
+    // calls itself ready.
+
+    /// `defer` is the mark on a script the page would rather not wait for, but still wants run in the
+    /// order it wrote it and before `DOMContentLoaded`. Both halves matter: run deferred scripts as
+    /// they arrive and a page whose two deferred files come back the other way round runs its
+    /// initialisation backwards, which is a bug that shows up on somebody else's connection rather
+    /// than in review.
+    #[test]
+    fn a_deferred_script_waits_for_the_page_and_keeps_its_place_in_it() {
+        let page = "<title>Deferred</title>\n\
+             <script>console.log('first, inline');</script>\n\
+             <script defer src=\"second.js\"></script>\n\
+             <script defer src=\"third.js\"></script>\n\
+             <script>\n\
+             console.log('fourth, inline');\n\
+             document.addEventListener('DOMContentLoaded', function () { console.log('sixth, ready'); });\n\
+             </script>\n";
+        let second = "console.log('second, deferred');";
+        let third = "console.log('third, deferred');";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("second.js", second.as_bytes()),
+            ("third.js", third.as_bytes()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        let turn = |what: &str| {
+            lines
+                .iter()
+                .position(|l| l.contains(what))
+                .unwrap_or_else(|| panic!("{lines:?} has no {what:?}"))
+        };
+        assert!(
+            turn("first, inline") < turn("fourth, inline"),
+            "a deferred script holds up nothing written beside it: {lines:?}"
+        );
+        assert!(
+            turn("fourth, inline") < turn("second, deferred"),
+            "and it waits for the scripts written behind it as well, which is the other half of \
+             the mark: {lines:?}"
+        );
+        assert_eq!(
+            lines[turn("second, deferred") + 1],
+            "Log: third, deferred",
+            "the two deferred scripts ran in the order the page wrote them, not the order its \
+             files came back: {lines:?}"
+        );
+        assert!(
+            turn("third, deferred") < turn("sixth, ready"),
+            "`DOMContentLoaded` waiting for the deferred scripts is the reason `defer` exists: {lines:?}"
+        );
+        assert_eq!(engine.page.requests, 3, "the page and the two scripts it asked for");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The half of `defer` above is a rule about two queues rather than about one, and no page
+    /// fixture can put them out of step: every script a `file:` page names is asked for in the pump
+    /// the document lands in and answered in the next, so the blocking script is always in hand
+    /// before the deferred queue is looked at. The state the rule is about is therefore built here —
+    /// a blocking script still owed a reply, a deferred one already holding its bytes — because that
+    /// is the state one slow server and one fast one put a real page in, and the only state in which
+    /// running the deferred queue early is something an engine can get wrong.
+    #[test]
+    fn a_deferred_script_waits_for_a_blocking_one_still_on_the_wire() {
+        let mut engine = Engine::new();
+        engine.js_scripts.push_back(JsScript { key: "slow.js".into(), text: None, expected: true });
+        engine.js_defer.push_back(JsScript {
+            key: "ready.js".into(),
+            text: Some("console.log('deferred');".into()),
+            expected: false,
+        });
+        engine.pump_scripts();
+        assert!(
+            console_of(&engine.events).is_empty(),
+            "a deferred script holds its bytes and its turn while the page waits for a script \
+             written above it"
+        );
+        assert_eq!(engine.js_defer.len(), 1, "and stays in the queue that waits for the page");
+        assert!(!engine.js_ready, "a page still waiting for a script has not reached ready");
+
+        // The reply the page was waiting for arrives. Everything queued behind it — the rest of its
+        // own scripts, then the deferred ones — goes in the order the page wrote them.
+        let front = engine.js_scripts.front_mut().expect("the blocking script is still queued");
+        front.text = Some("console.log('blocking');".into());
+        front.expected = false;
+        engine.pump_scripts();
+        assert_eq!(
+            console_of(&engine.events),
+            ["Log: blocking", "Log: deferred"],
+            "the page's own script ran first and the deferred one followed it"
+        );
+        assert!(
+            engine.js_ready,
+            "and only once both queues had run dry did the document call itself ready"
+        );
+    }
+
+
+    /// An `async` script is the page saying *do not wait for this one*. In an engine that already
+    /// has every byte of the document there is no earlier moment it could have been asked for, so
+    /// everything the mark is worth here is the waiting it removes: the document calls itself ready
+    /// with the script still out. The load does wait for it, because what `async` gives up is the
+    /// order and the waiting, not the page's own household of requests.
+    #[test]
+    fn an_async_script_runs_when_it_lands_and_nobody_waits_for_it() {
+        let page = "<title>Async</title>\n\
+             <script async src=\"late.js\"></script>\n\
+             <script>\n\
+             console.log('inline, and not waiting');\n\
+             document.addEventListener('DOMContentLoaded', function () { console.log('ready, and not waiting'); });\n\
+             </script>\n";
+        let late = "console.log('late, when it landed');\n\
+                    window.addEventListener('load', function () { console.log('whole, with it'); });";
+        let dir = workspace(&[("page.html", page.as_bytes()), ("late.js", late.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            console_of(&events),
+            [
+                "Log: inline, and not waiting",
+                "Log: ready, and not waiting",
+                "Log: late, when it landed",
+                "Log: whole, with it",
+            ],
+            "the document got ready around the script that was still out, and that script still \
+             made it in time for the load"
+        );
+        let info = engine.page_info();
+        assert_eq!(info.title, "Async", "the page kept the name its own script gave it");
+        assert!(!info.loading && info.progress >= 0.999, "and the page finished, async script and all");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Both marks ask for the same thing where a script has no `src`: there is no fetch for either
+    /// of them to be about. HTML reads neither, so an inline script marked `async` runs exactly
+    /// where it is written — worth pinning down, because sorting on the mark alone would push it
+    /// behind scripts the page wrote after it.
+    #[test]
+    fn a_mark_on_a_script_with_nothing_to_fetch_marks_nothing() {
+        let page = "<title>Marks without a fetch</title>\n\
+             <script async>console.log('first, marked async');</script>\n\
+             <script defer>console.log('second, marked defer');</script>\n\
+             <script>console.log('third, marked nothing');</script>\n";
+        let dir = workspace(&[("page.html", page.as_bytes())]);
+        let (_, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            console_of(&events),
+            [
+                "Log: first, marked async",
+                "Log: second, marked defer",
+                "Log: third, marked nothing",
+            ],
+            "three inline scripts ran in the order they were written, marks and all"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A deferred or async script that is not there is the same accident as a blocking one that is
+    /// not there, and it is the worse for happening in a queue that holds `DOMContentLoaded` in its
+    /// hand: a deferred script never treated as answered is a page that never becomes ready, over a
+    /// script the page had already said it did not want to wait for.
+    #[test]
+    fn a_deferred_or_async_script_that_is_not_there_is_still_an_answer() {
+        let page = "<title>Neither came</title>\n\
+             <script async src=\"nope-async.js\"></script>\n\
+             <script defer src=\"nope-defer.js\"></script>\n\
+             <script>\n\
+             document.addEventListener('DOMContentLoaded', function () { console.log('ready'); });\n\
+             </script>\n";
+        let dir = workspace(&[("page.html", page.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        for missing in ["nope-async.js", "nope-defer.js"] {
+            assert!(
+                lines.iter().any(|l| l.starts_with("Error:") && l.contains(missing)),
+                "the page was told which of its scripts it is missing: {lines:?}"
+            );
+        }
+        assert!(lines.iter().any(|l| l == "Log: ready"), "and the document got ready regardless: {lines:?}");
+        let info = engine.page_info();
+        assert_eq!(info.title, "Neither came", "the page that did arrive keeps its own name");
+        assert!(
+            !info.loading && info.progress >= 0.999,
+            "and nothing is left waiting on a file that was never there"
+        );
+        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "the load finished, two scripts short");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

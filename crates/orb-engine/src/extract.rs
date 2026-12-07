@@ -68,12 +68,34 @@ pub enum Css {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Script {
     /// The element's own text.
-    Inline { text: String, typ: String },
+    Inline { text: String, typ: String, loading: Loading },
     /// The element's `src`; the engine resolves it against the base URL.
-    External { src: String, typ: String },
+    External { src: String, typ: String, loading: Loading },
+}
+
+/// How the page says a `<script>` may be loaded — the difference between a script the document
+/// waits for and one it does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loading {
+    /// Neither mark: the document waits for this script, and everything written behind it waits
+    /// with it. This is what a `<script>` with nothing written on it means.
+    Blocking,
+    /// `async`: fetched alongside everything else and run the moment it is in hand, in no order
+    /// with the rest of the page's scripts.
+    Async,
+    /// `defer`: fetched alongside everything else and kept until the document's own scripts have
+    /// all run, then run in the order the page wrote them — before `DOMContentLoaded`.
+    Deferred,
 }
 
 impl Script {
+    /// When this script is the engine's to run.
+    pub fn loading(&self) -> Loading {
+        match self {
+            Script::Inline { loading, .. } | Script::External { loading, .. } => *loading,
+        }
+    }
+
     /// Whether the page means this as JavaScript it expects to run now.
     ///
     /// HTML says a `type` of nothing at all is JavaScript, and so is a MIME type that names it;
@@ -175,6 +197,8 @@ struct Names {
     typ: Option<orb_core::Atom>,
     disabled: Option<orb_core::Atom>,
     tabindex: Option<orb_core::Atom>,
+    async_: Option<orb_core::Atom>,
+    defer: Option<orb_core::Atom>,
 }
 
 impl Names {
@@ -198,6 +222,8 @@ impl Names {
             typ: doc.lookup("type"),
             disabled: doc.lookup("disabled"),
             tabindex: doc.lookup("tabindex"),
+            async_: doc.lookup("async"),
+            defer: doc.lookup("defer"),
         }
     }
 }
@@ -237,12 +263,24 @@ pub fn extract(doc: &Document) -> Extracted {
             // `src` and text are not both a thing: HTML reads `src` and ignores the element's
             // contents when it is there, and the walk keeps that choice rather than inventing one.
             let typ = attr(doc, id, n.typ).unwrap_or("").to_string();
-            if let Some(src) = attr(doc, id, n.src) {
-                out.scripts.push(Script::External { src: src.to_string(), typ });
+            // `async` and `defer` are both about the fetch, so on a script whose text came with
+            // the document there is no fetch for either to describe and HTML reads neither: an
+            // inline script runs where it is written. Where both are written on an external one,
+            // `async` wins and the document stops waiting for it, which is the milder of the two
+            // promises and the one HTML gives.
+            let marked = |name: Option<orb_core::Atom>| name.is_some_and(|a| doc.has_attr(id, a));
+            let src = attr(doc, id, n.src);
+            let loading = match src {
+                Some(_) if marked(n.async_) => Loading::Async,
+                Some(_) if marked(n.defer) => Loading::Deferred,
+                _ => Loading::Blocking,
+            };
+            if let Some(src) = src {
+                out.scripts.push(Script::External { src: src.to_string(), typ, loading });
             } else {
                 let text = doc.text_content(id);
                 if !text.trim().is_empty() {
-                    out.scripts.push(Script::Inline { text, typ });
+                    out.scripts.push(Script::Inline { text, typ, loading });
                 }
             }
         } else if is(n.link) {
@@ -348,6 +386,45 @@ mod tests {
         );
         assert!(x.scripts[0].is_javascript() && x.scripts[1].is_javascript());
         assert!(!x.scripts[2].is_javascript(), "a JSON block is data that happens to live in a <script>");
+    }
+
+    /// `async` and `defer` are a fact about the tag, and the three queues the engine builds its
+    /// script order out of come from nothing else. Where both are written HTML reads `async` alone;
+    /// where there is no `src` there is no fetch for either mark to be about.
+    #[test]
+    fn a_script_carries_the_mark_the_page_put_on_it() {
+        let doc = orb_html::parse(
+            "<script src=\"plain.js\"></script>\n\
+             <script async src=\"fast.js\"></script>\n\
+             <script defer src=\"last.js\"></script>\n\
+             <script async defer src=\"both.js\"></script>\n\
+             <script defer>var inline = 1;</script>",
+        )
+        .doc;
+        let x = extract(&doc);
+        let marks: Vec<(&str, Loading)> = x
+            .scripts
+            .iter()
+            .map(|s| match s {
+                Script::External { src, .. } => (src.as_str(), s.loading()),
+                Script::Inline { text, .. } => (text.as_str(), s.loading()),
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("plain.js", Loading::Blocking),
+                ("fast.js", Loading::Async),
+                ("last.js", Loading::Deferred),
+                // One tag, both marks: `async` is the one HTML reads, because a script to be run
+                // whenever its bytes turn up is not also one being kept for the end of the page.
+                ("both.js", Loading::Async),
+                // Nothing to fetch, so nothing to defer: the mark describes a fetch that is never
+                // going to happen and the script runs where it is written.
+                ("var inline = 1;", Loading::Blocking),
+            ],
+            "each script came out with the mark the page wrote on it"
+        );
     }
 
     #[test]
