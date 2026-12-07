@@ -61,7 +61,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 
-use orb_core::dom::{Document, NodeId};
+use orb_core::dom::{Document, NodeId, NodeKind};
 use orb_core::engine::{
     ConsoleLevel, EngineBackend, EngineCapabilities, EngineError, EngineStats, FrameInfo,
     FrameTarget, InputEvent, InputOutcome, LoadReason, LoadRequest, NavEvent, PageInfo, PixelVec,
@@ -73,7 +73,9 @@ use orb_core::paint::{Backgrounds, DisplayList, ImageBits};
 use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
-use orb_js::{Effect, Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime};
+use orb_js::{
+    Effect, Element as JsElement, Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime,
+};
 use orb_layout::{layout_flow_with_images, Images, TextMeasurer};
 use orb_net::{Client, Destination, Request, Url};
 use orb_paint::{display_list_with_glyphs, render_scaled};
@@ -1650,7 +1652,52 @@ impl Engine {
             cookie: self.document_cookies(),
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
+            elements: self.js_elements(),
         }
+    }
+
+    /// The document as a script reads it: one row per element, in document order, carrying the
+    /// handful of facts about an element that a script is allowed to ask for.
+    ///
+    /// Rebuilt for every script rather than kept next to the document, which is affordable because
+    /// the tree cannot change while a script holds it — nothing in the realm writes to it — and
+    /// because the alternative is a realm that asks the engine a question mid-script, which the
+    /// one-request-one-answer channel cannot carry: the engine is the one waiting on the script.
+    ///
+    /// Note what this gives a page that a browser does not: the whole document, including the
+    /// elements written *behind* the running script. This engine parses a document and only then
+    /// runs its scripts, so there is no half-parsed moment for a script to look around in.
+    fn js_elements(&self) -> Vec<JsElement> {
+        let doc = &self.page.doc;
+        let found = doc.descendants(NodeId::ROOT);
+        let mut out = Vec::with_capacity(found.len());
+        for id in found {
+            let Some(node) = doc.node(id) else { continue };
+            if node.kind != NodeKind::Element {
+                continue;
+            }
+            // Text nodes have no row of their own; they arrive as the `text` of the element they
+            // are inside, which is all of them a script can ask for.
+            let children = doc
+                .children(id)
+                .into_iter()
+                .filter(|c| doc.node(*c).is_some_and(|n| n.kind == NodeKind::Element))
+                .map(|c| c.0)
+                .collect();
+            out.push(JsElement {
+                node: id.0,
+                tag: doc.atom(node.tag).to_string(),
+                // `NULL` and `orb_js::NO_NODE` are the same number on purpose: the document node is
+                // not an element, so an element under it has no row to be found in.
+                parent: node.parent.0,
+                children,
+                id: node.id_attr.map_or_else(String::new, |a| doc.atom(a).to_string()),
+                classes: node.classes.iter().map(|c| doc.atom(*c).to_string()).collect(),
+                attrs: node.attrs.iter().map(|(k, v)| (doc.atom(*k).to_string(), v.clone())).collect(),
+                text: doc.text_content(id),
+            });
+        }
+        out
     }
 
     /// The jar's pairs for the address on screen, with the `HttpOnly` ones left out — those exist
@@ -2036,10 +2083,10 @@ impl Engine {
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
     "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all \
-     reach the engine — but they run in a realm with no document in it: there is no DOM, so \
-     `document.querySelector` and everything built on it answers with a `TypeError` in the \
-     console rather than a half-updated page. A script-driven page is therefore worth reading \
-     for what it writes, not for what it builds.",
+     reach the engine — and a script can read its own document: `getElementById`, `querySelector` \
+     and the elements under them answer. What it cannot do is write: no `createElement`, no \
+     `innerHTML`, no listener on an element, so a script-driven page is worth reading for what it \
+     changes and for what it says, not for what it builds.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
@@ -2053,9 +2100,10 @@ impl EngineBackend for Engine {
 
     /// The pipeline minus the parts that are not here. What a reader notices is named in
     /// [`NOTES`], and the first of them is deliberately not this list's business: scripts run, so
-    /// `javascript` is true, but they run with no document to reach into, which is a different
-    /// complaint and a page's problem rather than a checkbox's. A shell that greys out a menu
-    /// item because `dom_events` is false is doing exactly what that field is for.
+    /// `javascript` is true, and they can read the document they were written into; what they cannot
+    /// do is change it or hear about a click, which is a different complaint and a page's problem
+    /// rather than a checkbox's. A shell that greys out a menu item because `dom_events` is false is
+    /// doing exactly what that field is for.
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             javascript: true,
@@ -3064,6 +3112,54 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
+    /// The document a script reads is the document the page was written with. This is the test for
+    /// the engine's half of that — the element table it hands the realm — since the realm's own
+    /// tests can only say what it does with the table it is given.
+    #[test]
+    fn a_script_reads_the_document_it_was_written_into() {
+        // The script is written *first*, ahead of everything it reads. A browser would hand it an
+        // empty page here — the parser there runs the script the moment it finishes the tag, with the
+        // rest of the document still to come. This engine parses the document and then runs its
+        // scripts, so the whole tree is there, and a page written for the other order still finds
+        // what it was looking for.
+        let page = "<title>Read</title>\n\
+                    <script>\n\
+                      console.log(document.getElementById('headline').textContent);\n\
+                      console.log(document.querySelectorAll('.list .item').length);\n\
+                      console.log(document.querySelector('a').getAttribute('href'));\n\
+                      console.log(document.documentElement.contains(document.querySelector('li')));\n\
+                      console.log(document.querySelector('li').parentElement.className);\n\
+                      document.getElementById('headline').textContent = 'Rewritten';\n\
+                    </script>\n\
+                    <h1 id=\"headline\">Hello <em>world</em></h1>\n\
+                    <ul class=\"list\"><li class=\"item\">one</li><li class=\"item sel\">two</li></ul>\n\
+                    <p>Two <a href=\"two.html\">links</a> and <a href=\"three.html\">one</a> more.</p>";
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        for expected in [
+            "Log: Hello world",
+            "Log: 2",
+            "Log: two.html",
+            "Log: true",
+            "Log: list",
+        ] {
+            assert!(lines.iter().any(|line| line == expected), "{lines:?} has no {expected:?}");
+        }
+        // `textContent` is a thing a page writes, and this document cannot be written: the page is
+        // told so, on its own console, and the document it painted is the one it was served.
+        assert!(
+            lines.iter().any(|line| line.starts_with("Error") && line.contains("cannot change this document")),
+            "the write is refused out loud: {lines:?}"
+        );
+        assert_eq!(
+            engine.evaluate("document.getElementById('headline').textContent").ok().as_deref(),
+            Some("Hello world"),
+            "and the refusal means it afterwards as well"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
     #[test]
     fn a_script_fills_the_jar_and_reads_it_back() {
         let page = scripted(
@@ -3113,14 +3209,15 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_reaches_for_the_dom_is_told_so_and_the_next_script_still_runs() {
-        // There is no `document.querySelector` in this realm yet, and it says so rather than
-        // answering `null`: a stub that reports the element as merely missing leaves a page waiting
-        // for something that will never arrive. What is worth testing at the engine is that a throw
-        // ends the script that threw and not the document — the scripts after it are still queued,
-        // still run, and still get their effects applied.
+    fn a_page_that_reaches_for_what_is_not_built_is_told_so_and_the_next_script_still_runs() {
+        // The document can be read and not written, so there is no `document.createElement` here,
+        // and it says so rather than answering with an object nothing can be attached to: a stub
+        // that reports success leaves a page waiting for an element that will never be painted. What
+        // is worth testing at the engine is that a throw ends the script that threw and not the
+        // document — the scripts after it are still queued, still run, and still get their effects
+        // applied.
         let page = r#"<title>Two scripts</title>
-             <script>console.log("before"); document.querySelector("p"); console.log("never");</script>
+             <script>console.log("before"); document.createElement("p"); console.log("never");</script>
              <script>console.log("second script"); document.title = "The second script got here";</script>"#;
         let dir = workspace(&[("page.html", page)]);
         let (engine, events) = open(&address(&dir, "page.html"));
@@ -3252,9 +3349,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
-    /// The two moments a document can be asked about when there is no DOM to hang listeners on:
-    /// its own scripts having run, and everything it named having come back. They are two moments
-    /// rather than one because a picture is not a reason to hold up a page's scripts, and
+    /// The two moments a document can be asked about while nothing is dispatched to the elements
+    /// inside it: its own scripts having run, and everything it named having come back. They are two
+    /// moments rather than one because a picture is not a reason to hold up a page's scripts, and
     /// `readyState` is what a listener reads to work out which of them it is being told about.
     #[test]
     fn a_document_says_when_its_scripts_are_done_and_when_it_is_whole() {

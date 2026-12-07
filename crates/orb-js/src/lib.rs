@@ -1,11 +1,21 @@
 //! Script: a realm the engine answers for.
 //!
-//! A page's `<script>` runs here, in a [Boa](boa_engine) realm with the few objects a script
-//! reaches for first — `console`, `location`, `document.cookie`, `setTimeout` — and nothing else.
-//! There is no DOM. A script that calls `document.getElementById` gets a `TypeError` back as a
-//! console line rather than a broken page, because *this page wanted a DOM this engine does not
-//! have* is a fact worth reporting, and silently doing nothing is how a page ends up blank with no
-//! explanation anywhere.
+//! A page's `<script>` runs here, in a [Boa](boa_engine) realm with the objects a script reaches
+//! for first — `console`, `location`, `document.cookie`, `setTimeout`, and the document's own
+//! elements to read — and nothing else. What is not here answers for itself: a script that calls
+//! `document.createElement` gets a `TypeError` back as a console line rather than a broken page,
+//! because *this page wanted something this engine does not have* is a fact worth reporting, and
+//! silently doing nothing is how a page ends up blank with no explanation anywhere.
+//!
+//! ## What a script can read of the document
+//!
+//! [`Page::elements`] carries the whole document in data — one [`Element`] per element, in document
+//! order, with its tag, `id`, classes, attributes, text and place in the tree — and the prelude
+//! arranges that table into `document.getElementById`, `querySelector` and element objects with
+//! `textContent` on them. It is a snapshot rather than a handle, and that is not a shortcut: a
+//! script has no way to change the tree — no `createElement`, no `innerHTML`, no attribute to set,
+//! no event to dispatch to an element — so a snapshot and a live view have exactly the same things
+//! to read, and the snapshot is the one that can cross a thread.
 //!
 //! ## What a script does to the world comes out as data
 //!
@@ -60,6 +70,38 @@ pub enum Effect {
     Title(String),
 }
 
+/// One element of the document, as the engine has to say it: everything a script may read about
+/// an element, and nothing it could use to change one.
+///
+/// The list of these in [`Page::elements`] *is* the document as far as a script can see it — every
+/// element, in document order, elements only. Text has no row of its own; it arrives as the
+/// `text` of the element it is inside, which is the whole of what a script can ask it for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Element {
+    /// The engine's own handle for the node. Nothing here can do anything with it except tell one
+    /// element from another, which is all it is used for.
+    pub node: u32,
+    /// The tag, lowercase as HTML stores it. `tagName` reads it back uppercased, as the DOM does.
+    pub tag: String,
+    /// The element this one sits in, or [`NO_NODE`] for the outermost element, whose parent is the
+    /// document and so has no row to be found in.
+    pub parent: u32,
+    /// The elements inside this one, in document order — `children`, which is not `childNodes`.
+    pub children: Vec<u32>,
+    /// `id`, empty when the element carries none.
+    pub id: String,
+    /// `class`, already split the way HTML splits it.
+    pub classes: Vec<String>,
+    /// Every attribute the element carries, `id` and `class` among them, as the page wrote them.
+    pub attrs: Vec<(String, String)>,
+    /// The text of the whole subtree — `textContent` — with the whitespace and line breaks the
+    /// parser left in it, which is what makes `textContent.trim()` worth its keep.
+    pub text: String,
+}
+
+/// The parent no element has: the document node, which has no row because it is not an element.
+pub const NO_NODE: u32 = u32::MAX;
+
 /// What the host knows about the page a script is about to run against.
 ///
 /// Passed with every command rather than remembered, so the realm always answers with what the
@@ -77,6 +119,13 @@ pub struct Page {
     pub user_agent: String,
     /// The tab's name, which is what `document.title` reads.
     pub title: String,
+    /// The document's elements, in document order, as [`Element`] describes them. Empty for a tab
+    /// that has no document — `about:blank` has no elements either — and, like everything else
+    /// here, read-only: the realm is told what the document holds, never asked to change it.
+    ///
+    /// The realm walks it once per document, the first time a script asks for an element, and
+    /// nothing in a script can make it a moment out of date.
+    pub elements: Vec<Element>,
 }
 
 /// A script's answer: what it said, what it did, and what it produced.

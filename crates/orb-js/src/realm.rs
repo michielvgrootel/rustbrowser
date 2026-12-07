@@ -15,7 +15,12 @@ use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, Sender};
 
-use boa_engine::{js_string, Context, JsError, JsValue, NativeFunction, Script, Source};
+use boa_engine::{
+    js_string,
+    object::{builtins::JsArray, ObjectInitializer},
+    property::Attribute,
+    Context, JsError, JsValue, NativeFunction, Script, Source,
+};
 
 use orb_core::engine::ConsoleLevel;
 
@@ -70,6 +75,7 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__orbReload", 0, reload_native),
     ("__orbArm", 3, arm_native),
     ("__orbCancel", 1, cancel_native),
+    ("__orbDocument", 0, document_native),
 ];
 
 /// What one of those looks like, before it is wrapped in a `NativeFunction`.
@@ -341,11 +347,52 @@ fn cancel_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Resul
     Ok(JsValue::undefined())
 }
 
+/// The document's elements, as the prelude wants them: one plain object per element, in document
+/// order, holding nothing a script could use to change any of it.
+///
+/// Asked for once per document rather than handed over with every script, because the page that
+/// never reaches for an element should not pay for a walk of a tree it will not look at. What the
+/// realm is given stays right for as long as the realm is the one for this document — a script
+/// cannot add, remove or rewrite an element, so there is nothing for the table to fall behind, and
+/// a new document arrives with a new realm.
+fn document_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let rows = JsArray::new(context)?;
+    for element in &page.elements {
+        let children = JsArray::from_iter(element.children.iter().map(|n| JsValue::from(*n)), context);
+        let classes =
+            JsArray::from_iter(element.classes.iter().map(|c| js_string!(c.clone()).into()), context);
+        let attributes = {
+            let mut attrs = ObjectInitializer::new(context);
+            for (name, value) in &element.attrs {
+                attrs.property(js_string!(name.clone()), js_string!(value.clone()), Attribute::all());
+            }
+            attrs.build()
+        };
+        let row = {
+            let mut row = ObjectInitializer::new(context);
+            row.property(js_string!("node"), element.node, Attribute::all())
+                .property(js_string!("tag"), js_string!(element.tag.clone()), Attribute::all())
+                .property(js_string!("parent"), element.parent, Attribute::all())
+                .property(js_string!("children"), children, Attribute::all())
+                .property(js_string!("id"), js_string!(element.id.clone()), Attribute::all())
+                .property(js_string!("class"), classes, Attribute::all())
+                .property(js_string!("attrs"), attributes, Attribute::all())
+                .property(js_string!("text"), js_string!(element.text.clone()), Attribute::all());
+            row.build()
+        };
+        rows.push(row, context)?;
+    }
+    Ok(rows.into())
+}
+
 /// The window, as far as a page is concerned — kept in a file of its own so that it is written, and
 /// read, as the JavaScript it is.
 ///
-/// What is *not* in it matters as much as what is. There is no `document.getElementById`, no
-/// `querySelector`, no `addEventListener` on any element: a page that reaches for the DOM gets
-/// `document.getElementById is not a function`, which is the truth, rather than a stub that answers
-/// `null` and leaves the page believing its elements are merely missing.
+/// What is *not* in it matters as much as what is. There is no `document.createElement`, no
+/// `innerHTML`, no `addEventListener` on an element and nothing that writes to the tree: a page that
+/// reaches for one of those gets `document.createElement is not a function`, which is the truth,
+/// rather than a stub that answers `null` and leaves the page believing its elements are merely
+/// missing. The one thing built to say so out loud is a selector this engine cannot read, which
+/// throws rather than returning the empty list it cannot honestly mean.
 const PRELUDE: &str = include_str!("prelude.js");

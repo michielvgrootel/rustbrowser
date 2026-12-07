@@ -2018,10 +2018,13 @@ fn caps_says_what_this_build_cannot_do() {
     assert!(report.status.success(), "{}", err(&report));
     let text = out(&report);
     assert!(text.contains("HTML5 parser") && text.contains("yes"), "{text}");
-    // Scripts genuinely run now, so saying `no` about them would be as much a lie as saying `yes`
-    // about the DOM. The row is only honest next to a note that says what running them does not
-    // buy: a realm with no document inside it.
+    // Scripts genuinely run now, and so does the document inside the realm, so saying `no` about
+    // either would be a lie. The row is only honest next to a note that says which half is missing:
+    // a page can read its elements and cannot write one.
     assert!(text.contains("yes  JavaScript"), "scripts run, so the report has to say so: {text}");
     assert!(text.contains("no  DOM events"), "and must not claim what the DOM is built on: {text}");
-    assert!(text.contains("note:") && text.contains("no DOM"), "and has to say why: {text}");
+    assert!(
+        text.contains("note:") && text.contains("cannot do is write"),
+        "and has to say which part of the DOM a script is missing: {text}"
+    );
 }
