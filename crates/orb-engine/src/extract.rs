@@ -48,6 +48,11 @@ pub struct Extracted {
     pub focusable: Vec<NodeId>,
     /// `<a href>` count, for the devtools panel.
     pub links: usize,
+    /// `<script>` in document order, interleaving the ones whose text came with the document and
+    /// the ones the engine has to go and fetch. Like [`Extracted::css`], this is a list the
+    /// engine may not group by kind: a page is entitled to expect its scripts to run in the order
+    /// it wrote them, and that order is the only thing `document.write`-free code relies on.
+    pub scripts: Vec<Script>,
 }
 
 /// One stylesheet the page names, in the place the page put it.
@@ -57,6 +62,52 @@ pub enum Css {
     Inline(String),
     /// A `<link rel=stylesheet>`, whose text the engine has to go and fetch.
     External(SheetLink),
+}
+
+/// One `<script>` the page names, in the place the page put it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Script {
+    /// The element's own text.
+    Inline { text: String, typ: String },
+    /// The element's `src`; the engine resolves it against the base URL.
+    External { src: String, typ: String },
+}
+
+impl Script {
+    /// Whether the page means this as JavaScript it expects to run now.
+    ///
+    /// HTML says a `type` of nothing at all is JavaScript, and so is a MIME type that names it;
+    /// everything else — `application/json`, `importmap` — is data that merely lives in a
+    /// `<script>`, and running it would be worse than not running it. A `module` is JavaScript
+    /// but not *this* JavaScript: it wants an import graph, so it is [`Script::is_module`]'s to
+    /// answer for and the engine's to say something about.
+    pub fn is_javascript(&self) -> bool {
+        let typ = match self {
+            Script::Inline { typ, .. } | Script::External { typ, .. } => typ,
+        };
+        let typ = typ.trim();
+        typ.is_empty()
+            || matches!(
+                typ.to_ascii_lowercase().as_str(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "application/x-javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+                    | "text/jscript"
+            )
+    }
+
+    /// `<script type=module>` is a script this engine has no runner for: modules are parsed
+    /// differently (`import` is a syntax error to a classic script), so it cannot even be
+    /// attempted as a fallback.
+    pub fn is_module(&self) -> bool {
+        match self {
+            Script::Inline { typ, .. } | Script::External { typ, .. } => {
+                typ.trim().eq_ignore_ascii_case("module")
+            }
+        }
+    }
 }
 
 impl Extracted {
@@ -109,6 +160,7 @@ struct Names {
     title: Option<orb_core::Atom>,
     link: Option<orb_core::Atom>,
     style: Option<orb_core::Atom>,
+    script: Option<orb_core::Atom>,
     img: Option<orb_core::Atom>,
     base: Option<orb_core::Atom>,
     a: Option<orb_core::Atom>,
@@ -131,6 +183,7 @@ impl Names {
             title: doc.lookup("title"),
             link: doc.lookup("link"),
             style: doc.lookup("style"),
+            script: doc.lookup("script"),
             img: doc.lookup("img"),
             base: doc.lookup("base"),
             a: doc.lookup("a"),
@@ -179,6 +232,18 @@ pub fn extract(doc: &Document) -> Extracted {
             let css = doc.text_content(id);
             if !css.trim().is_empty() {
                 out.css.push(Css::Inline(css));
+            }
+        } else if is(n.script) {
+            // `src` and text are not both a thing: HTML reads `src` and ignores the element's
+            // contents when it is there, and the walk keeps that choice rather than inventing one.
+            let typ = attr(doc, id, n.typ).unwrap_or("").to_string();
+            if let Some(src) = attr(doc, id, n.src) {
+                out.scripts.push(Script::External { src: src.to_string(), typ });
+            } else {
+                let text = doc.text_content(id);
+                if !text.trim().is_empty() {
+                    out.scripts.push(Script::Inline { text, typ });
+                }
             }
         } else if is(n.link) {
             if let Some(h) = attr(doc, id, n.href) {
@@ -229,6 +294,9 @@ fn page() -> orb_core::dom::Document {
              <link rel=icon href=favicon.ico>
              <link href=norel.css>
              <style>p { color: red }</style>
+             <script>var first = 1;</script>
+             <script src=app.js></script>
+             <script type="application/json">{"data": "not code"}</script>
            </head><body>
              <p>Text with <a href="x.html">a link</a> and <a name="anchor">no href</a>.</p>
              <img src=i.png><img src=i.png alt="twice">
@@ -265,6 +333,48 @@ mod tests {
         assert_eq!(kinds, ["link", "link", "link", "style"], "cascade order is document order");
         assert_eq!(x.images, vec!["i.png", "i.png"], "the count is the stat");
         assert_eq!(x.links, 1, "an <a> with no href is not a link");
+        let scripts: Vec<&str> = x
+            .scripts
+            .iter()
+            .map(|s| match s {
+                Script::Inline { text, .. } => text.as_str(),
+                Script::External { src, .. } => src.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            scripts,
+            ["var first = 1;", "app.js", "{\"data\": \"not code\"}"],
+            "document order, the ones with a body and the ones with a src interleaved"
+        );
+        assert!(x.scripts[0].is_javascript() && x.scripts[1].is_javascript());
+        assert!(!x.scripts[2].is_javascript(), "a JSON block is data that happens to live in a <script>");
+    }
+
+    #[test]
+    fn a_script_body_is_code_and_not_markup() {
+        // `<` and `</p>` inside a script are the reason raw-text elements exist: were the body
+        // tokenised as markup, this page would end at the `</p>` and carry a script cut in half.
+        let doc = orb_html::parse("<script>if (a < b) { go('</p>'); }</script><p>after</p>").doc;
+        let x = extract(&doc);
+        let Some(Script::Inline { text, .. }) = x.scripts.first() else {
+            panic!("a script with no src is its own text: {:?}", x.scripts);
+        };
+        assert_eq!(text, "if (a < b) { go('</p>'); }", "raw text, entities and all, untokenised");
+    }
+
+    #[test]
+    fn what_a_script_is_typed_as_decides_whether_it_runs() {
+        let doc = orb_html::parse(
+            "<script type=' text/javascript '>a()</script>\
+             <script type=module>import x from 'y'</script>\
+             <script type=importmap>{}</script>",
+        )
+        .doc;
+        let x = extract(&doc);
+        assert_eq!(x.scripts.len(), 3);
+        assert!(x.scripts[0].is_javascript(), "a MIME type that means JavaScript, spaced as authored");
+        assert!(x.scripts[1].is_module() && !x.scripts[1].is_javascript());
+        assert!(!x.scripts[2].is_javascript() && !x.scripts[2].is_module());
     }
 
     #[test]

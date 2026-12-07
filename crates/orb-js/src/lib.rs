@@ -1,1 +1,205 @@
-//! stub, filled in during phase build
+//! Script: a realm the engine answers for.
+//!
+//! A page's `<script>` runs here, in a [Boa](boa_engine) realm with the few objects a script
+//! reaches for first — `console`, `location`, `document.cookie`, `setTimeout` — and nothing else.
+//! There is no DOM. A script that calls `document.getElementById` gets a `TypeError` back as a
+//! console line rather than a broken page, because *this page wanted a DOM this engine does not
+//! have* is a fact worth reporting, and silently doing nothing is how a page ends up blank with no
+//! explanation anywhere.
+//!
+//! ## What a script does to the world comes out as data
+//!
+//! [`Runtime::run`] answers with an [`Outcome`]: the value the script evaluated to and the
+//! [`Effect`]s it had — a line for the console, a cookie for the jar, an address to navigate to, a
+//! timer to arm or cancel. The engine applies them in its own terms. That boundary is what keeps
+//! this a stage of the pipeline rather than a second engine: nothing here names a URL, a socket or
+//! a DOM node, and a test can say exactly what a script did without any of them.
+//!
+//! ## Why the realm has a thread of its own
+//!
+//! A Boa realm is full of non-atomic reference counts, so it is not `Send`, while
+//! [`EngineBackend`] is — the shell is allowed to move an engine between threads. Holding the realm
+//! inside the engine would break one of those two, so the realm runs on a thread and the two ends
+//! pass requests and outcomes. It is the same shape as the fetch client's thread in `orb-net`, and
+//! it is why `pump` can answer without owning a garbage collector.
+//!
+//! What that costs is worth saying plainly: a script that never returns holds its thread, and the
+//! tab with it, exactly as a real browser's tab hangs. There is no interrupt and no watchdog here.
+//! A script that *panics* the realm instead is survivable: the panic is caught and answered, and
+//! the next [`Runtime::open`] builds a fresh realm, so one bad page cannot take the browser with it.
+//!
+//! [`EngineBackend`]: orb_core::engine::EngineBackend
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use orb_core::engine::ConsoleLevel;
+
+mod realm;
+
+/// What the page asked the world to do, as data the engine can act on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// `console.log` and friends, already rendered to text.
+    Console { level: ConsoleLevel, text: String },
+    /// `document.cookie = "…"`, the string as the page wrote it. The jar decides what it means.
+    Cookie(String),
+    /// `location.href = …`, `assign`, `replace`, or `location = …`. The address is **raw**: the
+    /// engine resolves it against the document, because that is where the base URL lives.
+    Navigate(String),
+    /// `location.reload()`.
+    Reload,
+    /// Arm a timer. `every` marks an interval, which the engine re-arms rather than drops.
+    /// `source` is what to run when it comes due — the realm writes `__orbFire(id)` — and running
+    /// it is all the engine has to do: the callback itself stays in the realm's own registry, so
+    /// no function, closure or Boa value ever crosses here.
+    Arm { id: u32, delay_ms: u64, every: bool, source: String },
+    /// A timer the page called off.
+    Cancel(u32),
+    /// `document.title = …`: give the tab this name.
+    Title(String),
+}
+
+/// What the host knows about the page a script is about to run against.
+///
+/// Passed with every command rather than remembered, so the realm always answers with what the
+/// engine believes *now*: a page that reads `document.cookie` after a navigation sees the cookies
+/// of the page it is on, not of the one that set them.
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    /// The document's address, as `location.href` should answer.
+    pub url: String,
+    /// What `document.cookie` should read: the jar's pairs for this address, `name=value` joined by
+    /// `"; "`. `HttpOnly` ones are the engine's to leave out before they get here.
+    pub cookie: String,
+    /// `navigator.userAgent`, so a script that branches on it sees the request that was actually
+    /// made rather than Boa's own.
+    pub user_agent: String,
+    /// The tab's name, which is what `document.title` reads.
+    pub title: String,
+}
+
+/// A script's answer: what it said, what it did, and what it produced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    /// Everything the script asked the host for, in the order it asked.
+    pub effects: Vec<Effect>,
+    /// The completion value, rendered for a person.
+    pub value: String,
+    /// The script's own failure — a syntax error, a thrown value. A page does not end here: the
+    /// engine reports it and carries on with the document that parsed.
+    pub error: Option<String>,
+}
+
+impl Outcome {
+    /// The one answer a lost realm thread can give, and the reason losing it is not a hang.
+    fn gone() -> Self {
+        Outcome {
+            effects: Vec::new(),
+            value: String::new(),
+            error: Some("the script engine is gone".to_string()),
+        }
+    }
+}
+
+/// One command for the realm thread, with the page it runs against.
+#[derive(Clone, Debug)]
+pub enum Request {
+    /// A new document: build a fresh realm, dropping the last page's globals, timers and closures.
+    Open { page: Page },
+    /// Run a `<script>` body. The source a timer armed comes back the same way.
+    Run { source: String, page: Page },
+    /// Run source and keep its value, for the shell's console and for tests.
+    Evaluate { source: String, page: Page },
+    /// Close the thread.
+    Quit,
+}
+
+/// The engine's end of the realm thread.
+///
+/// Every call is a round trip: the engine asks, the realm answers with an [`Outcome`]. `pump` must
+/// not block, so the engine decides how often to ask — a script runs when its document arrives and
+/// a timer when it comes due, and nothing is asked in between.
+pub struct Runtime {
+    to: Sender<Request>,
+    from: Receiver<Outcome>,
+    /// Cleared once the thread is lost, so the first failure is reported and later calls do not
+    /// hand work to a thread that is not there.
+    live: bool,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Runtime {
+    /// Start a realm thread. It holds no page until [`Runtime::open`].
+    pub fn new() -> Runtime {
+        let (to_tx, to_rx) = channel::<Request>();
+        let (from_tx, from_rx) = channel::<Outcome>();
+        let worker = thread::Builder::new()
+            .name("orb-js".to_string())
+            .spawn(move || realm::serve(to_rx, from_tx))
+            .expect("a thread to run scripts in");
+        Runtime { to: to_tx, from: from_rx, live: true, worker: Some(worker) }
+    }
+
+    /// A document arrived. The old page's realm — its globals, its held closures, whatever it was
+    /// mid-way through — goes with it.
+    pub fn open(&mut self, page: &Page) -> Outcome {
+        self.ask(Request::Open { page: page.clone() })
+    }
+
+    /// Run one `<script>` body against `page`. A timer that came due comes back through here too,
+    /// running the `source` its [`Effect::Arm`] named.
+    pub fn run(&mut self, source: &str, page: &Page) -> Outcome {
+        self.ask(Request::Run { source: source.to_string(), page: page.clone() })
+    }
+
+    /// Run source and keep the value it produced.
+    pub fn evaluate(&mut self, source: &str, page: &Page) -> Outcome {
+        self.ask(Request::Evaluate { source: source.to_string(), page: page.clone() })
+    }
+
+    /// True while the thread is answering. A shell that wants to say "scripts are not running"
+    /// rather than nothing at all asks this once after a failure.
+    pub fn is_alive(&self) -> bool {
+        self.live
+    }
+
+    /// One round trip. A realm thread that has stopped answering is reported, not waited for.
+    fn ask(&mut self, request: Request) -> Outcome {
+        if !self.live || self.to.send(request).is_err() {
+            self.live = false;
+            return Outcome::gone();
+        }
+        match self.from.recv() {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                self.live = false;
+                Outcome::gone()
+            }
+        }
+    }
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Runtime::new()
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // Asked politely first: the thread ends its loop and the join is instant. A page whose
+        // script never returns would leave that request unread, and a browser closing a tab must
+        // not wait for the page in it — so the thread is left to itself in that case.
+        let _ = self.to.send(Request::Quit);
+        if let Some(worker) = self.worker.take() {
+            if worker.is_finished() {
+                // A panic inside the realm was already turned into an `Outcome::error` for the
+                // caller that was waiting; nothing left to say when the handle goes away.
+                let _ = worker.join();
+            } else {
+                drop(worker);
+            }
+        }
+    }
+}

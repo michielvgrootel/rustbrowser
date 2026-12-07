@@ -1,11 +1,14 @@
 //! The pipeline, wired: one struct that takes a URL and produces a frame.
 //!
 //! [`Engine`] owns a tab's whole world — the document, its styles, its boxes, the
-//! subresources still arriving, the back list, the timers — and speaks nothing to the
-//! shell but [`EngineBackend`]. All of it runs on one thread, the shell's, driven by
-//! [`EngineBackend::pump`]. The only thing that happens anywhere else is *waiting for
-//! bytes*, and that is a worker thread blocking on a socket precisely so that the pump
-//! never has to.
+//! subresources still arriving, the back list, the timers, and a realm for its scripts —
+//! and speaks nothing to the shell but [`EngineBackend`]. All of it runs on one thread,
+//! the shell's, driven by [`EngineBackend::pump`]. Two things happen elsewhere: *waiting
+//! for bytes*, which is a worker thread blocking on a socket precisely so that the pump
+//! never has to, and *running a script*, which [`orb_js`] does on a thread of its own
+//! because a garbage collector is not something a tab may be moved between. The realm
+//! answers with data — [`Effect`](orb_js::Effect)s — and each one is then performed here,
+//! in the engine's own terms. Nothing a page asks for is acted on inside the realm.
 //!
 //! # A navigation, start to finish
 //!
@@ -16,8 +19,9 @@
 //!   worker      Client::fetch_blocking, or std::fs for `file:`
 //!        v
 //!   pump()      decode_html -> orb_html::parse -> Document
-//!               extract: title, <base>, sheets, images, tab stops
-//!               plan CSS, resolve it, queue every <link> and <img>
+//!               extract: title, <base>, sheets, scripts, images, tab stops
+//!               plan CSS, resolve it, queue every <link>, <script src> and <img>
+//!               run the document's scripts: console lines, cookies, titles and timers
 //!        v
 //!   each reply  Resources -> StyleCache::restyle -> layout_flow -> DisplayList
 //!        v
@@ -31,8 +35,11 @@
 //!
 //! # What the pump promises
 //!
-//! * **Nothing blocks.** A reply is a message on a channel and `try_recv` does not wait
-//!   for one, so a server that never answers costs a spinner and not a frozen window.
+//! * **Nothing blocks on the network.** A reply is a message on a channel and `try_recv`
+//!   does not wait for one, so a server that never answers costs a spinner and not a
+//!   frozen window. The one round trip that does wait is a script's, and what bounds it is
+//!   the page's own code: a script that never returns holds the tab, which is precisely
+//!   what a hung tab is.
 //! * **A reply nobody wants is dropped.** Every job carries the generation of the
 //!   navigation that spawned it; a new navigation or `stop()` raises the counter, and a
 //!   reply bearing an older one is discarded unread. That is the whole of navigation
@@ -50,14 +57,14 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 
 use orb_core::dom::{Document, NodeId};
 use orb_core::engine::{
-    EngineBackend, EngineCapabilities, EngineError, EngineStats, FrameInfo, FrameTarget,
-    InputEvent, InputOutcome, LoadReason, LoadRequest, NavEvent, PageInfo, PixelVec,
+    ConsoleLevel, EngineBackend, EngineCapabilities, EngineError, EngineStats, FrameInfo,
+    FrameTarget, InputEvent, InputOutcome, LoadReason, LoadRequest, NavEvent, PageInfo, PixelVec,
     Result as EngineResult,
 };
 use orb_core::geometry::{Pt, Sz};
@@ -66,16 +73,17 @@ use orb_core::paint::{Backgrounds, DisplayList, ImageBits};
 use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
+use orb_js::{Effect, Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime};
 use orb_layout::{layout_flow_with_images, Images, TextMeasurer};
 use orb_net::{Client, Destination, Request, Url};
 use orb_paint::{display_list_with_glyphs, render_scaled};
 
-use crate::extract::{extract, Css, Extracted};
+use crate::extract::{extract, Css, Extracted, Script};
 use crate::history::{Entry, History};
 use crate::input::{box_of, hit_test, move_focus, FocusDirection, Hit};
 use crate::resource::{decode_image, Resources};
 use crate::style::{SheetRef, StyleCache};
-use crate::timers::Timers;
+use crate::timers::{Task, Timers};
 
 /// How many exchanges may be out at once. Six is what a browser per host used to be,
 /// and it is enough that a page of images streams without a thread per picture.
@@ -128,6 +136,10 @@ pub struct Page {
     // ---- what getting here cost, for the inspector ----
     pub network_ms: f64,
     pub parse_ms: f64,
+    /// Everything spent inside the realm: the document's scripts, its timer callbacks, and
+    /// whatever the shell asked `evaluate` to run. Counted as one because a page that hangs
+    /// does it in all three.
+    pub script_ms: f64,
     pub style_ms: f64,
     pub layout_ms: f64,
     pub paint_ms: f64,
@@ -162,6 +174,7 @@ impl Page {
             state: LoadState::Empty,
             network_ms: 0.0,
             parse_ms: 0.0,
+            script_ms: 0.0,
             style_ms: 0.0,
             layout_ms: 0.0,
             paint_ms: 0.0,
@@ -204,6 +217,11 @@ enum CssPlan {
 enum What {
     Document,
     Sheet,
+    /// A `<script src>`. Its body goes to the realm rather than to the box tree, which is
+    /// the only reason it is a variant of its own: a script's text must not be run through
+    /// the document's encoding sniffing, and a reply for one must not be mistaken for a
+    /// stylesheet that arrived late.
+    Script,
     Image,
 }
 
@@ -326,6 +344,12 @@ fn run_job(job: Job) -> Done {
                 // Decoded here rather than in the pump: a megabyte of PNG is neither
                 // parsed nor measured on the thread that answers the window server.
                 decode_image(&f.body, &done.url).map(Payload::Image)
+            } else if what == What::Script {
+                // Not the document's sniffer: a script's bytes are UTF-8 by the rules, and
+                // guessing a Windows-1252 window for one only turns a single stray byte into a
+                // syntax error the page never had. The body is not parsed here for the same
+                // reason it is not parsed for a stylesheet: it is not the engine's grammar.
+                Ok(Payload::Text(String::from_utf8_lossy(&f.body).into_owned()))
             } else {
                 Ok(Payload::Text(decode_html(&f.body, f.charset.as_deref()).text))
             }
@@ -397,6 +421,27 @@ pub struct Engine {
     pending: Option<Pending>,
     history: History,
     timers: Timers,
+    /// The page's script realm — a handle on a thread, never a garbage collector, because
+    /// a Boa realm is not `Send` and an engine is allowed to be.
+    js: JsRuntime,
+    /// True once a document has had a script to run. A page of text and pictures never
+    /// builds a realm at all, and `ready` and `load` are worth nothing until one exists:
+    /// a listener can only have been written by a script.
+    js_open: bool,
+    /// The page's timer ids to the clock's. The realm counts its own and [`Timers`] counts
+    /// its own, and `clearTimeout` arrives speaking the realm's.
+    js_timers: FxHashMap<u32, u32>,
+    /// The scripts this document wrote that have not run yet, in the order it wrote them.
+    /// A classic `<script src>` holds up everything behind it, inline included, so this is a
+    /// queue and not a list of what is left: the front is the only thing allowed to run.
+    js_scripts: VecDeque<JsScript>,
+    /// Whether `DOMContentLoaded` has been said for this document. Said once, from the moment
+    /// the queue above runs dry, which may be several pumps after the document arrived.
+    js_ready: bool,
+    /// A script that moved the address bar, with the reason it gave. Taken as a navigation at
+    /// the end of the pump rather than where it was written: `location.href` in the middle of
+    /// installing a document would otherwise be answered by a page not on screen yet.
+    js_nav: Option<(Url, LoadReason)>,
     resources: Resources,
     style: StyleCache,
     /// One shaper per tab, because finding the system fonts costs more than a layout
@@ -461,6 +506,12 @@ impl Engine {
             pending: None,
             history: History::new(),
             timers: Timers::new(),
+            js: JsRuntime::new(),
+            js_open: false,
+            js_timers: FxHashMap::default(),
+            js_scripts: VecDeque::new(),
+            js_ready: false,
+            js_nav: None,
             resources: Resources::default(),
             style: StyleCache::new(StyleCache::media_of(viewport, 2.0, false, false)),
             text: TextMeasurer::new(),
@@ -595,6 +646,15 @@ impl Engine {
         self.resources.forget_pending();
         self.queued.clear();
         self.timers.clear();
+        // The old page's timers, listeners and closures die with it, and so does the queue of
+        // its scripts that had not run yet. The realm itself is rebuilt by the first script of
+        // the new document rather than here, so a navigation to a page with no scripts in it
+        // costs no realm at all.
+        self.js_timers.clear();
+        self.js_scripts.clear();
+        self.js_ready = false;
+        self.js_open = false;
+        self.js_nav = None;
         self.emit(NavEvent::Started);
         self.emit(NavEvent::UrlChanged(url.serialize()));
         self.request(url, What::Document, gen);
@@ -605,6 +665,7 @@ impl Engine {
         let dest = match what {
             What::Document => Destination::Document,
             What::Sheet => Destination::Stylesheet,
+            What::Script => Destination::Script,
             What::Image => Destination::Image,
         };
         // The key is what the page wrote, not what a redirect ended on: a stylesheet's
@@ -951,19 +1012,29 @@ impl Engine {
             match done.what {
                 What::Document => self.apply_document(done),
                 What::Sheet => self.apply_sheet(done),
+                What::Script => self.apply_script(done),
                 What::Image => self.apply_image(done),
             }
         }
-        // Timers still fire on the shell's clock so that an interval's deadlines stay honest
-        // and a navigation clears the queue, but there is nothing here to run them with:
-        // [`Engine::evaluate`] says so, and a script that could arm a timer could not have
-        // armed it in the first place.
+        // Timers fire on the shell's clock, so an interval's deadlines stay honest and a
+        // navigation clears the queue. A `Rust` task is the engine's own business; a `Js` one
+        // is the page's, and what it runs is the realm's expression for a callback that never
+        // left the realm.
         if !self.timers.is_empty() {
             let mut due = Vec::new();
             self.timers.due(Instant::now(), &mut due);
             for (_, task) in due {
-                task.run();
+                match task {
+                    Task::Js(source) => self.run_script(&source),
+                    Task::Rust(_) => task.run(),
+                }
             }
+        }
+        // A script that left the page leaves here, once every reply of this turn has been
+        // applied and the timers have had their turn. `navigate` rewrites half the engine's
+        // state, so it cannot be answered from the middle of a document being installed.
+        if let Some((url, reason)) = self.js_nav.take() {
+            self.navigate(url, reason, None);
         }
         self.run_pipeline();
     }
@@ -1021,6 +1092,10 @@ impl Engine {
         self.page.bytes = done.bytes;
         self.page.network_ms = done.ms;
         self.page.parse_ms = parse_ms;
+        // Time in the realm belongs to the document that wrote the scripts, so the page this
+        // one replaces stops being measured here. Unlike `parse_ms` this one goes on growing
+        // after the page is on screen: a timer that fires a minute later is still this page's.
+        self.page.script_ms = 0.0;
         self.page.state = LoadState::Loading;
         self.page.title =
             collapsed(self.page.extracted.title.as_deref().unwrap_or_default());
@@ -1049,6 +1124,13 @@ impl Engine {
         }
 
         self.plan_and_queue();
+        // Scripts are queued last among the things the document decides for itself, because a
+        // `<script src>` has to be added to a subresource total that is otherwise final. The
+        // queue this fills may drain in this same pump — a page whose scripts are all inline is
+        // finished with them before the function returns, and says `DOMContentLoaded` from
+        // here; one with a `<script src>` on the wire leaves the queue waiting, and the ready
+        // event waits with it.
+        self.queue_scripts();
         // Those headers were for this fetch. The next page gets its cache back.
         self.no_cache = false;
         self.need_style = true;
@@ -1215,9 +1297,21 @@ impl Engine {
         if self.fetch.inflight > 0 || !self.queued.is_empty() {
             return;
         }
+        // A script that has already sent the tab elsewhere leaves nothing to finish: the page
+        // the handler would be told about is on its way out, and calling it `complete` would
+        // have the shell redraw a document that is about to be replaced.
+        if self.js_nav.is_some() {
+            return;
+        }
         self.page.state = LoadState::Complete;
         self.emit(NavEvent::Progress(1.0));
         self.emit(NavEvent::Finished);
+        // And the page's own `load` listeners are told last, once the document is complete by
+        // the time a handler can ask what the state is. A page with no scripts has no realm and
+        // nobody to tell: `load` happened, and nothing was listening.
+        if self.js_open {
+            self.run_script(LOAD);
+        }
     }
 
     /// Record where we are.
@@ -1248,8 +1342,308 @@ impl Engine {
 }
 
 // ---------------------------------------------------------------------------
+// scripts
+// ---------------------------------------------------------------------------
+
+/// What the realm is told to run once the document's own scripts have all been run, and once
+/// again when the document has all of it. Both are defined by the realm's own prelude and both
+/// do nothing unless the page put a listener behind them — which is only possible for a page
+/// that had a script, and a page that had one is exactly who is worth asking.
+const READY: &str = "__orbReady()";
+const LOAD: &str = "__orbLoad()";
+
+/// One `<script>` the document wrote that has not run yet.
+#[derive(Debug)]
+struct JsScript {
+    /// The address a `<script src>` was asked for, which is how its reply finds its place in the
+    /// queue again. Empty for an inline script, whose text arrived with the document.
+    key: String,
+    /// The body, once there is one. `None` means the reply has not come in yet.
+    text: Option<String>,
+    /// Whether a reply is still owed. A script that comes back as a 404 is still an answer, and
+    /// has to be treated as one: a page whose ad script is missing otherwise waits for a reply
+    /// that is never coming, and takes the `load` event with it.
+    expected: bool,
+}
+
+impl Engine {
+    /// Put the document's scripts in order and run what can run.
+    ///
+    /// Document order is the rule and a queue is how it is kept: a classic `<script src>` holds
+    /// up everything written behind it, inline included, so the queue runs from the front and
+    /// stops at whatever is still on the wire. Running them as they arrive instead would make a
+    /// page's order depend on which of its servers answers first, which is how a page that works
+    /// on a fast connection breaks on a slow one.
+    fn queue_scripts(&mut self) {
+        let mut modules = 0usize;
+        // The list is taken rather than borrowed, because running a script can set a cookie,
+        // rename the tab or ask for another page, and all of those want `&mut self`.
+        let scripts = std::mem::take(&mut self.page.extracted.scripts);
+        for script in scripts {
+            if !script.is_javascript() {
+                // Something that sits inside a `<script>` without being one — a block of JSON, an
+                // import map — is not this engine's to run. A module is a different case and is
+                // counted, because a page written entirely in modules is a page that does not run
+                // here at all, and deserves one line saying so rather than silence.
+                if script.is_module() {
+                    modules += 1;
+                }
+                continue;
+            }
+            match script {
+                Script::Inline { text, .. } => self.js_scripts.push_back(JsScript {
+                    key: String::new(),
+                    text: Some(text),
+                    expected: false,
+                }),
+                Script::External { src, .. } => {
+                    let Some(url) = self.resolve(&src) else {
+                        self.console(ConsoleLevel::Error, format!("script has no address: {src}"));
+                        continue;
+                    };
+                    let key = url.serialize();
+                    self.js_scripts.push_back(JsScript { key, text: None, expected: true });
+                    self.request(url, What::Script, self.page.generation);
+                    // Part of the page's household of requests now: the meter counts it and
+                    // `complete` waits for it, so a page with a script still on the wire is not
+                    // finished with.
+                    self.page.sub_expected += 1;
+                }
+            }
+        }
+        if modules > 0 {
+            self.console(
+                ConsoleLevel::Warn,
+                format!("{modules} `<script type=module>` left unrun: this engine loads no modules"),
+            );
+        }
+        self.pump_scripts();
+    }
+
+    /// Run from the front of the queue and stop there: nothing behind a script that is still on
+    /// the wire gets to go first. Called from the document arriving and from every script reply,
+    /// so the queue empties itself as its pieces land.
+    fn pump_scripts(&mut self) {
+        loop {
+            // What stops the queue is a reply that is *owed*, which is not the same question as
+            // one whose body is missing: a `<script src>` that came back as a 404 has no text for
+            // the same reason an empty `<script></script>` has none, and treating that as a script
+            // still out would leave every script written behind it — and the page's `load` event —
+            // waiting on a reply that has already arrived.
+            if self.js_scripts.front().is_none_or(|front| front.expected && front.text.is_none()) {
+                break;
+            }
+            // Checked one line above, so this cannot fail.
+            let script = self.js_scripts.pop_front().expect("a front was just checked");
+            // A script that never arrived and an empty `<script></script>` both have nothing to
+            // run, and skipping them is not tidiness: running nothing is no reason to build a
+            // realm, and a realm built for a page with nothing in it would then be told about a
+            // `load` event nobody could have listened for.
+            let Some(text) = script.text else { continue };
+            if text.is_empty() {
+                continue;
+            }
+            self.run_script(&text);
+        }
+        // Everything the document wrote has now run, which is the whole of what
+        // `DOMContentLoaded` means here. Once per document: a reply arriving later, or a timer
+        // firing an hour later, does not make the page ready a second time.
+        if self.js_open && !self.js_ready && self.js_scripts.is_empty() {
+            self.js_ready = true;
+            self.run_script(READY);
+        }
+    }
+
+    /// A `<script src>` that has come back, filed in its place in the queue rather than run on
+    /// the spot: the script written before it may still be out on the wire.
+    fn apply_script(&mut self, done: Done) {
+        let key = done.url.clone();
+        // Counted like any other subresource, whatever it came back as: a page is not finished
+        // while one of its scripts is still out.
+        self.page.requests += 1;
+        self.page.sub_done += 1;
+        let text = match done.outcome {
+            Ok(Payload::Text(text)) => {
+                self.page.bytes += done.bytes;
+                Some(text)
+            }
+            // A script that is not there is a page missing that script, not a navigation that
+            // failed. The reader stays where they are and the console says what is missing.
+            Err(err) => {
+                self.console(ConsoleLevel::Error, format!("could not load script {key}: {err}"));
+                None
+            }
+            Ok(Payload::Image(_)) => None,
+        };
+        let mut found = false;
+        for slot in self.js_scripts.iter_mut() {
+            if slot.expected && slot.key == key {
+                slot.text = text;
+                slot.expected = false;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            // The document moved on while this was out. A navigation clears the queue, and the
+            // generation normally drops the reply before it is ever applied.
+            return;
+        }
+        self.emit(NavEvent::Progress(self.progress()));
+        self.pump_scripts();
+        self.finish_if_done();
+    }
+
+    /// Run `source` for the page and do what it asks. Every script the document wrote, both
+    /// readiness moments and every timer that comes due come through here, which is the point:
+    /// one path, so a callback cannot behave differently from the script that armed it.
+    fn run_script(&mut self, source: &str) {
+        self.ask_realm(source, false);
+    }
+
+    /// The one place the engine waits on another thread.
+    ///
+    /// What it waits for is the page's own code rather than a server, which is the difference
+    /// that makes it tolerable on the thread that answers the window server: a script that never
+    /// returns holds its tab, which is the same failure a real tab has, and `stop()` and closing
+    /// the tab are the same answer. Everything that comes back is data — a value, one error and
+    /// the effects — because a Boa value cannot leave the thread that made it.
+    fn ask_realm(&mut self, source: &str, keep_value: bool) -> JsOutcome {
+        let page = self.js_page();
+        if !self.js_open {
+            // The document's first script. Built here rather than when the document arrived, so
+            // that a page of text and pictures costs nothing; and `open` is also what throws away
+            // the page before, since an engine that rebuilt its boxes but kept the last page's
+            // `window` would be the worst of both.
+            self.js_open = true;
+            let opened = self.js.open(&page);
+            self.apply_effects(&opened);
+        }
+        let started = Instant::now();
+        let outcome =
+            if keep_value { self.js.evaluate(source, &page) } else { self.js.run(source, &page) };
+        self.page.script_ms += elapsed_ms(started);
+        self.apply_effects(&outcome);
+        outcome
+    }
+
+    /// The page as the realm is told about it: where it is, what it is called, what it calls
+    /// itself, and what the jar will let a script see. Read at the moment of the call rather than
+    /// kept, because a script that set a cookie on the line before is entitled to read it back —
+    /// and it is the jar, not the realm, that decides whether it is there.
+    fn js_page(&self) -> JsPage {
+        JsPage {
+            url: self.doc_url.clone(),
+            cookie: self.document_cookies(),
+            user_agent: self.user_agent.clone(),
+            title: self.page.title.clone(),
+        }
+    }
+
+    /// The jar's pairs for the address on screen, with the `HttpOnly` ones left out — those exist
+    /// precisely so that a script cannot read them, and a script that asks is handed the cookie
+    /// string without them rather than an error about it.
+    fn document_cookies(&self) -> String {
+        let now = now_secs();
+        self.client
+            .jar()
+            .iter()
+            .filter(|c| !c.http_only && c.matches(&self.page.url, now))
+            .map(|c| c.header_pair())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// A line for the tab's console. What a page logs and what the engine has to complain about
+    /// share the channel, because both are what a person reads to find out why a page is not what
+    /// they expected.
+    fn console(&mut self, level: ConsoleLevel, text: String) {
+        self.emit(NavEvent::Console { level, text });
+    }
+
+    /// Do what the page asked, in the order it asked for it. A script that logs, sets a cookie
+    /// and then moves the address bar has to be heard, remembered and then moved; an effect list
+    /// applied in any other order is a page doing things in an order it never wrote.
+    fn apply_effects(&mut self, outcome: &JsOutcome) {
+        if let Some(error) = &outcome.error {
+            // A page's mistake is a line in its console, not a fault in the engine. This is also
+            // where a realm that died taking its thread with it gets reported: once, on the next
+            // page, rather than in a log nobody reads.
+            self.console(ConsoleLevel::Error, format!("uncaught: {error}"));
+        }
+        for effect in &outcome.effects {
+            match effect {
+                Effect::Console { level, text } => self.console(*level, text.clone()),
+                Effect::Cookie(raw) => {
+                    // The `false` is the difference between this and a `Set-Cookie` header: the jar
+                    // will not let a script overwrite or read back an `HttpOnly` cookie, and
+                    // refusing is the only way that rule means anything in an engine with one jar.
+                    let url = self.page.url.clone();
+                    self.client.jar().set_from_response(&url, raw, false, now_secs());
+                }
+                Effect::Navigate(raw) => match self.resolve(raw) {
+                    Some(url) if is_loadable(&url) => {
+                        self.js_nav = Some((url, LoadReason::Script));
+                    }
+                    // A page can name an address this engine will not fetch. `mailto:` is the one
+                    // it writes most, and handing it to whatever does answer for it is the shell's
+                    // job; from inside a tab, saying so is all that can be done.
+                    Some(url) => self.console(
+                        ConsoleLevel::Warn,
+                        format!("this engine will not go to {}", url.serialize()),
+                    ),
+                    None => self.console(ConsoleLevel::Warn, format!("unusable address: {raw}")),
+                },
+                Effect::Reload => self.js_nav = Some((self.page.url.clone(), LoadReason::Reload)),
+                Effect::Title(title) => {
+                    // The same shape as a `<title>`: folded onto one line, and only worth an event
+                    // when the tab's name has really changed.
+                    let title = collapsed(title);
+                    if title != self.page.title {
+                        self.page.title = title.clone();
+                        self.emit(NavEvent::Title(title));
+                    }
+                }
+                Effect::Arm { id, delay_ms, every, source } => {
+                    // The clock is the engine's, because that is the clock a navigation and
+                    // `stop()` can empty and the one the shell's cadence drives. `source` is the
+                    // realm's own expression for a callback that never left the realm, so this is
+                    // the whole of what has to be remembered about it.
+                    let at = Instant::now();
+                    let delay = Duration::from_millis(*delay_ms);
+                    let task = Task::Js(source.clone());
+                    let timer = if *every {
+                        self.timers.interval(at, delay, task)
+                    } else {
+                        self.timers.timeout(at, delay, task)
+                    };
+                    self.js_timers.insert(*id, timer);
+                }
+                Effect::Cancel(id) => {
+                    // The page's numbers and the clock's are separate counters, and this is the
+                    // only place they meet. A number the page never armed is a number to forget.
+                    if let Some(timer) = self.js_timers.remove(id) {
+                        self.timers.cancel(timer);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whole seconds since the epoch, which is the unit the cookie jar counts expiry in. `orb_net`
+/// brings its own clock when it is the one answering a `Set-Cookie` header; here the engine reads
+/// the jar's contents by hand and so has to bring one to the comparison.
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+// ---------------------------------------------------------------------------
 // geometry, focus, scroll
 // ---------------------------------------------------------------------------
+
+
+
 
 impl Engine {
     /// The page as the pipeline holds it, for the things that have to read a document rather
@@ -1528,7 +1922,11 @@ impl Engine {
 /// What this build does and does not do, in the words a shell prints in its engine menu.
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
-    "No JavaScript: a `<script>` is ignored and `evaluate` answers `Unimplemented`, so a script-driven page stays blank.",
+    "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all \
+     reach the engine — but they run in a realm with no document in it: there is no DOM, so \
+     `document.querySelector` and everything built on it answers with a `TypeError` in the \
+     console rather than a half-updated page. A script-driven page is therefore worth reading \
+     for what it writes, not for what it builds.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
@@ -1540,12 +1938,14 @@ impl EngineBackend for Engine {
         EngineKind::Native
     }
 
-    /// The pipeline minus the parts that are not here. The two a reader notices are named in
-    /// [`NOTES`]; a shell that greys out a menu item because `javascript` is false is doing
-    /// exactly what this field is for.
+    /// The pipeline minus the parts that are not here. What a reader notices is named in
+    /// [`NOTES`], and the first of them is deliberately not this list's business: scripts run, so
+    /// `javascript` is true, but they run with no document to reach into, which is a different
+    /// complaint and a page's problem rather than a checkbox's. A shell that greys out a menu
+    /// item because `dom_events` is false is doing exactly what that field is for.
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
-            javascript: false,
+            javascript: true,
             dom_events: false,
             // A picture is fetched, decoded, sized from its own pixels and blitted into
             // its box, `object-fit` and `object-position` and all — what is not here is
@@ -1757,7 +2157,7 @@ impl EngineBackend for Engine {
             style_ms: self.page.style_ms,
             layout_ms: self.page.layout_ms,
             paint_ms: self.page.paint_ms,
-            script_ms: 0.0,
+            script_ms: self.page.script_ms,
             total_ms: self.page.total_ms,
             extra: vec![
                 // The client is shared with the rest of the profile, so this count is wider
@@ -1797,14 +2197,20 @@ impl EngineBackend for Engine {
         }
     }
 
-    /// There is no script engine in this build.
+    /// Run `source` in the page's realm and hand back what it came to.
     ///
-    /// Saying so is the whole of the honesty required here: `Ok(String::new())` would look to
-    /// a caller exactly like a page that ran and answered nothing, which is how a missing
-    /// integration gets mistaken for a working one. A `<script>` on a page is ignored for the
-    /// same reason, and [`EngineBackend::capabilities`] says both.
-    fn evaluate(&mut self, _source: &str) -> EngineResult<String> {
-        Err(EngineError::Unimplemented("javascript"))
+    /// A page with no scripts in it has no realm, and asking it a question builds one on the
+    /// spot: the question is the same one a script would have asked and deserves the same answer.
+    /// An error stays an error — a page that throws is reported as throwing rather than answered
+    /// with an empty string, which is how a broken integration gets mistaken for a working one.
+    /// The same mistake also reaches the console, because that is where a person looking at the
+    /// page would find it.
+    fn evaluate(&mut self, source: &str) -> EngineResult<String> {
+        let outcome = self.ask_realm(source, true);
+        match outcome.error {
+            Some(error) => Err(EngineError::Js(error)),
+            None => Ok(outcome.value),
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1997,7 +2403,7 @@ mod tests {
         assert!(stats.matched_rules > 0, "the cascade found something to apply");
         assert!(stats.layout_boxes > 0, "a body with two links in it has boxes");
         assert_eq!(stats.engine, EngineKind::Native);
-        assert_eq!(stats.script_ms, 0.0, "there is no script engine to spend time in");
+        assert_eq!(stats.script_ms, 0.0, "this page writes no scripts, so no realm was built");
         // The words of the two links reach the list as glyph quads, which is what the sheet the
         // measurer filled them from is for.
         assert!(stats.glyphs > 0, "a page with sentences in it paints sentences");
@@ -2350,14 +2756,32 @@ mod tests {
         let mut engine = Engine::new();
         assert_eq!(engine.kind(), EngineKind::Native);
         let caps = engine.capabilities();
-        assert!(!caps.javascript && !caps.dom_events, "no script engine in this build");
+        assert!(caps.javascript, "a `<script>` reaches the realm");
+        assert!(!caps.dom_events, "and nothing reaches it from a click");
         assert!(!caps.gpu_raster, "every frame here is a CPU raster");
         assert!(caps.images, "a picture is fetched, decoded, sized and painted");
+        // An empty tab has no realm until it is asked a question, and then answers it like any
+        // other page would: `about:blank` is a document, and its title is nothing.
+        assert_eq!(engine.evaluate("1 + 1").ok().as_deref(), Some("2"), "the realm answers");
+        assert_eq!(
+            engine.evaluate("document.title").ok().as_deref(),
+            Some(""),
+            "a blank has no title"
+        );
         assert!(
-            matches!(engine.evaluate("document.title"), Err(EngineError::Unimplemented(_))),
-            "asking this engine for a value is refused, not answered with nothing"
+            matches!(engine.evaluate("nope("), Err(EngineError::Js(_))),
+            "a page that does not compile is reported as not compiling, not as answering nothing"
         );
         assert_eq!(engine.stats().requests, 0, "a tab nobody has typed an address into");
+        // What the realm complained about comes out as console events, the same channel a page's
+        // `console.error` uses — the uncompiled expression above is one of them. Drained here so
+        // that the reload below is measured on its own rather than against a queue this test
+        // filled.
+        let console = engine.pump();
+        assert!(
+            saw(&console, |e| matches!(e, NavEvent::Console { level: ConsoleLevel::Error, .. })),
+            "a page that does not compile says so, in the console like any other mistake"
+        );
         let info = engine.snapshot(FrameTarget::Cpu(PixelVec::blank(400, 300, 1.0)));
         assert!(info.is_ok(), "an empty tab is still a tab: {:?}", info.err());
         assert!(!engine.page_info().loading, "and it is not waiting for anything");
@@ -2459,6 +2883,373 @@ mod tests {
         assert_eq!(engine.stats().requests, 0, "nothing was applied to the tab");
         assert_eq!(engine.page_info().title, "", "there is no document to name");
         assert!(!engine.page_info().loading, "and nothing is being waited for");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    // -- scripts ------------------------------------------------------------------------------
+    //
+    // These are the tests the realm was wired in for: a page writes a sentence, and something the
+    // shell can see changes. Every one of them runs the real Boa integration, so what breaks here
+    // is the seam rather than a mock of it.
+
+    /// The console lines a run was told about, each with the level it arrived at in front of it.
+    /// A page that logs at three levels should be able to tell them apart afterwards, and a list
+    /// of strings says so in the assertion's own output rather than in a match arm per line.
+    fn console_of(events: &[NavEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                NavEvent::Console { level, text } => Some(format!("{level:?}: {text}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A page whose whole content is one script, so the fixture is about what that script says.
+    fn scripted(body: &str) -> String {
+        format!("<title>Scripted</title><script>{body}</script>")
+    }
+
+    #[test]
+    fn a_scripts_words_come_out_of_the_console() {
+        let page = scripted(
+            r#"console.log("hello", 1 + 1, true, null, undefined);
+               console.warn("careful");
+               console.error("broken");
+               console.log("no trailing newline");"#,
+        );
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (_, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        // `1 + 1` and `true` and `null` are all strings by the time they reach the shell —
+        // `undefined` included, which is the argument most likely to be quietly dropped.
+        for expected in [
+            "Log: hello 2 true null undefined",
+            "Warn: careful",
+            "Error: broken",
+            "Log: no trailing newline",
+        ] {
+            assert!(lines.iter().any(|line| line == expected), "{lines:?} has no {expected:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_script_can_rename_the_tab() {
+        let page = scripted("document.title = 'Written by the page';");
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            engine.page_info().title,
+            "Written by the page",
+            "the tab says what the page said"
+        );
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Title(t) if t == "Written by the page")),
+            "and the shell was told, rather than only the engine knowing"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_script_fills_the_jar_and_reads_it_back() {
+        let page = scripted(
+            r#"document.cookie = "orb=seen; Path=/";
+               document.cookie = "second=two; Path=/";
+               console.log("read:" + document.cookie);"#,
+        );
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        // The cookie out of a script is the cookie the same page reads back a line later, and the
+        // cookie the network half would send on the next request: one jar, not a script-side copy
+        // of one. Both are session cookies, so the clock they are compared against does not
+        // matter here and `0` says so without pretending to know what time it is.
+        let url = engine.page.url.clone();
+        let jar = engine.client.jar();
+        let written = jar.get(&url, "orb", 0).map(|c| c.value.clone());
+        let second = jar.get(&url, "second", 0).map(|c| c.value.clone());
+        assert_eq!(written.as_deref(), Some("seen"), "the jar the network holds is the jar the script wrote to");
+        assert_eq!(second.as_deref(), Some("two"), "and holds both of them");
+        let read = console_of(&events)
+            .into_iter()
+            .find(|line| line.starts_with("Log: read:"))
+            .expect("the page read its own cookies back");
+        assert!(read.contains("orb=seen") && read.contains("second=two"), "the page read {read:?}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_script_that_moves_the_address_bar_moves_the_tab() {
+        let first = r#"<title>First</title><script>console.log("before");
+               location.href = "second.html";</script>"#;
+        let dir = workspace(&[("first.html", first), ("second.html", "<title>Second</title>")]);
+        let (engine, events) = open(&address(&dir, "first.html"));
+        assert_eq!(
+            engine.page_info().url,
+            address(&dir, "second.html"),
+            "the tab is on the page the script named"
+        );
+        assert_eq!(engine.page_info().title, "Second", "and shows what that page is called");
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Started)),
+            "a move a script made is a navigation the shell sees like any other"
+        );
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: before"), "the script said what it said first");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_page_that_reaches_for_the_dom_is_told_so_and_the_next_script_still_runs() {
+        // There is no `document.querySelector` in this realm yet, and it says so rather than
+        // answering `null`: a stub that reports the element as merely missing leaves a page waiting
+        // for something that will never arrive. What is worth testing at the engine is that a throw
+        // ends the script that threw and not the document — the scripts after it are still queued,
+        // still run, and still get their effects applied.
+        let page = r#"<title>Two scripts</title>
+             <script>console.log("before"); document.querySelector("p"); console.log("never");</script>
+             <script>console.log("second script"); document.title = "The second script got here";</script>"#;
+        let dir = workspace(&[("page.html", page)]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: before"), "the first script ran up to the call it cannot make");
+        assert!(
+            !lines.iter().any(|l| l.contains("never")),
+            "a throw stops the statement after it, which is what a throw is for: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Error: uncaught:")),
+            "and it says what went wrong rather than going quiet: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "Log: second script"),
+            "the document kept the scripts behind the one that failed: {lines:?}"
+        );
+        assert_eq!(
+            engine.page_info().title,
+            "The second script got here",
+            "and those scripts still reach the engine"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_timer_waits_and_a_timer_cancelled_does_not() {
+        let page = scripted(
+            r#"var n = 0;
+               var id = setInterval(function () {
+                 n = n + 1;
+                 console.log("tick " + n);
+                 if (n === 3) { clearInterval(id); }
+               }, 20);
+               setTimeout(function () { console.log("once"); }, 5);
+               clearTimeout(setTimeout(function () { console.log("never"); }, 300));"#,
+        );
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        // The clock is the shell's, so a test that wants a timer to have waited has to wait; the
+        // pump is what moves it, and nothing inside the engine sleeps on its own.
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            events.extend(engine.pump());
+            if !engine.has_pending_work() && console_of(&events).iter().any(|l| l == "Log: tick 3") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: once"), "a timeout waited out its delay: {lines:?}");
+        for n in 1..=3 {
+            assert!(
+                lines.iter().any(|l| l == &format!("Log: tick {n}")),
+                "an interval fired its {n}th time: {lines:?}"
+            );
+        }
+        assert!(
+            !lines.iter().any(|l| l.contains("never")),
+            "a timeout cleared before it came due is not a timeout that fired"
+        );
+        assert!(
+            !engine.has_pending_work(),
+            "and the clock is empty again once the page has cancelled what it armed"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A classic `<script src>` holds up every script written behind it, the inline ones included,
+    /// so the order the console comes out in is the whole of the proof that the fetched script ran
+    /// in the place the page wrote it rather than whenever its bytes happened to land. Running
+    /// scripts as they arrive would make a page's order depend on which of its files is read
+    /// first, which is how a page that works on a fast machine breaks on a slow one.
+    #[test]
+    fn a_script_in_another_file_runs_where_the_page_wrote_it() {
+        let page = "<title>Ordered</title>\n\
+             <script>console.log('first, inline');</script>\n\
+             <script src=\"app.js\"></script>\n\
+             <script>console.log('third, inline');</script>\n";
+        // The file's script renames the tab as well as speaking, so the assertions below cover the
+        // effects of a script that came in from a file and not only its position in the queue.
+        let app = "console.log('second, from the file'); document.title = 'Named by the file';";
+        let dir = workspace(&[("page.html", page.as_bytes()), ("app.js", app.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            console_of(&events),
+            ["Log: first, inline", "Log: second, from the file", "Log: third, inline"],
+            "document order, with the script that had to be fetched in the middle of it"
+        );
+        assert_eq!(
+            engine.page_info().title,
+            "Named by the file",
+            "a script read off disk renames the tab exactly as one written into the page does"
+        );
+        assert_eq!(engine.page.requests, 2, "the page and the script it asked for");
+        assert_eq!(engine.page.state, LoadState::Complete, "and the load waited for the script");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A script that is not there is a page missing one script, not a page that failed to load:
+    /// the reader stays where they are, the console says which script is missing, and the scripts
+    /// written behind it still run. A missing reply still has to be *treated* as an answer — a
+    /// queue that waited on a file that will never arrive takes the `load` event with it, and the
+    /// tab spins for the rest of the afternoon.
+    #[test]
+    fn a_script_that_is_not_there_is_said_so_and_holds_nothing_up() {
+        let page = "<title>Half a page</title>\n\
+             <script src=\"missing.js\"></script>\n\
+             <script>\n\
+             console.log('the one behind it');\n\
+             document.addEventListener('DOMContentLoaded', function () { console.log('ready anyway'); });\n\
+             </script>\n";
+        let dir = workspace(&[("page.html", page.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Error:") && l.contains("missing.js")),
+            "the page was told which of its scripts it is missing: {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "Log: the one behind it"), "and went on regardless: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "Log: ready anyway"),
+            "a script that refused to arrive is still an answer, so the document gets ready: {lines:?}"
+        );
+        let info = engine.page_info();
+        assert!(!info.loading && info.progress >= 0.999, "a missing script leaves no tab loading forever");
+        assert_eq!(info.title, "Half a page", "the page that did arrive keeps its own name");
+        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "the load finished, one script short");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The two moments a document can be asked about when there is no DOM to hang listeners on:
+    /// its own scripts having run, and everything it named having come back. They are two moments
+    /// rather than one because a picture is not a reason to hold up a page's scripts, and
+    /// `readyState` is what a listener reads to work out which of them it is being told about.
+    #[test]
+    fn a_document_says_when_its_scripts_are_done_and_when_it_is_whole() {
+        let page = "<title>Ready</title><img src=\"pic.png\">\n\
+             <script>\n\
+             console.log('during: ' + document.readyState);\n\
+             document.addEventListener('DOMContentLoaded', function () {\n\
+               console.log('ready: ' + document.readyState);\n\
+             });\n\
+             window.addEventListener('load', function () {\n\
+               console.log('whole: ' + document.readyState);\n\
+             });\n\
+             console.log('after: ' + document.readyState);\n\
+             </script>\n";
+        let pic = png(2, 2, [40, 120, 40, 255]);
+        let dir = workspace(&[("page.html", page.as_bytes()), ("pic.png", pic.as_slice())]);
+        let (_, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        for expected in [
+            "Log: during: loading",
+            "Log: after: loading",
+            "Log: ready: interactive",
+            "Log: whole: complete",
+        ] {
+            assert!(lines.iter().any(|l| l == expected), "{lines:?} has no {expected:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A `<script>` whose `type` names something other than JavaScript is data that happens to
+    /// live in a `<script>`, and running it would be worse than leaving it: a block of JSON thrown
+    /// at the realm is a syntax error the page never wrote. A module is the one that deserves a
+    /// line of its own — it cannot even be parsed as a classic script, so a page written entirely
+    /// in modules does not run here at all, and silence would leave that page blank with no
+    /// explanation anywhere.
+    #[test]
+    fn what_a_page_writes_as_data_is_left_alone_and_a_module_says_it_was_left_out() {
+        let page = "<title>Types</title>\n\
+             <script type=\"application/json\">console.log('the json ran');</script>\n\
+             <script type=\"module\">console.log('the module ran');</script>\n\
+             <script type=\"text/javascript\">console.log('the classic ran');</script>\n";
+        let dir = workspace(&[("page.html", page.as_bytes())]);
+        let (_, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: the classic ran"), "a type that means JavaScript runs: {lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("json ran")), "a block of JSON is not code: {lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("module ran")),
+            "a module wants an import graph this engine has no runner for, so it is not attempted: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Warn:") && l.contains("module")),
+            "and the page is told one script was left out rather than left guessing: {lines:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// One jar and two views of it: a cookie the server marked `HttpOnly` goes out on the wire and
+    /// never near a script, and a script may not write over the one that is there. Refusing both is
+    /// the only way the mark means anything in an engine with a single jar, and the page reading
+    /// `document.cookie` back is where a leak of it would show up.
+    #[test]
+    fn a_cookie_the_server_kept_from_scripts_stays_kept() {
+        let page = scripted("console.log('read:' + document.cookie); document.cookie = 'token=written-by-the-page';");
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let url = address(&dir, "page.html");
+        let mut engine = Engine::new();
+        let parsed = Url::parse(&url).expect("a file address parses");
+        // Both go in through the door the network uses — `from_http` is what marks one as the
+        // server's own — so the only difference between them is the mark the server put on it.
+        engine.client.jar().set_from_response(&parsed, "plain=visible; Path=/", true, now_secs());
+        engine.client.jar().set_from_response(&parsed, "token=secret; Path=/; HttpOnly", true, now_secs());
+        let mut events = Vec::new();
+        engine.load(&LoadRequest::new(&url, 800.0, 600.0)).expect("a file address is loadable");
+        settle(&mut engine, &mut events);
+
+        let read = console_of(&events)
+            .into_iter()
+            .find(|line| line.starts_with("Log: read:"))
+            .expect("the page read its own cookies");
+        assert!(read.contains("plain=visible"), "the ordinary one is the page's to read: {read}");
+        assert!(!read.contains("secret"), "the `HttpOnly` one is not, on a page that reached it \
+             through a script: {read}");
+        assert_eq!(
+            engine.client.jar().get(&parsed, "token", now_secs()).map(|c| c.value.clone()),
+            Some("secret".to_string()),
+            "and a script that wrote over an `HttpOnly` cookie wrote nothing at all"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Time inside the realm is a row of its own in the inspector, which is only worth having if
+    /// the number is measured: a page that spent half a second in its own callbacks should not
+    /// have it charged to the network, and a page of text and pictures should show nothing there
+    /// at all because it never had a realm built for it.
+    #[test]
+    fn what_a_page_spent_in_the_realm_is_measured_and_nobody_elses_is_charged_for_it() {
+        let page = scripted("var total = 0; for (var i = 0; i < 60000; i++) { total += i; } console.log('sum ' + total);");
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let stats = engine.stats();
+        assert!(stats.script_ms > 0.0, "a page with a realm in it spent measurable time in it: {stats:?}");
+        assert_eq!(stats.requests, 1, "and none of that time was spent waiting for a server");
+        assert!(
+            console_of(&events).iter().any(|l| l == "Log: sum 1799970000"),
+            "the loop the page wrote is the loop that ran: {:?}",
+            console_of(&events)
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 }

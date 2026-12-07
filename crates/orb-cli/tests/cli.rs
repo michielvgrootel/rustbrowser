@@ -37,6 +37,11 @@ const FIRST: &str = r#"<!doctype html>
 
 const SECOND: &str = "<!doctype html><title>Second fixture</title><p>the one behind the first</p>";
 
+/// A page that edits its own tab while it loads. `document.title` is what a script writes reaching
+/// the shell, and the `console.log` is the same for the event trail — both asked of the binary, so
+/// the realm is tested through the pipe a window would use rather than a library call.
+const SPOKEN: &str = "<!doctype html><title>Written by the fixture</title><p>read me</p>\n<script>console.log('twice ' + (21 * 2)); document.title = 'Renamed by the page';</script>\n";
+
 const SHEET: &str = "body { background: rgb(240, 240, 240) }\n";
 
 /// A page forty blocks of a hundred pixels tall: taller than any viewport, so a scroll has
@@ -115,6 +120,25 @@ fn load_reports_the_page_that_arrived() {
     // The words of the page reached the display list as glyphs, which is what a shell paints.
     assert!(text.contains("glyphs"), "{text}");
     assert!(!text.contains(" 0 glyphs"), "a page with sentences in it has glyphs: {text}");
+}
+
+#[test]
+fn a_script_that_speaks_is_heard_by_the_report() {
+    let dir = workspace(&[("spoken.html", SPOKEN)]);
+    let page = orb(&dir, &["load", &address(&dir, "spoken.html")]);
+    let text = out(&page);
+    assert!(page.status.success(), "a page that runs a script still exits 0: {text}{}", err(&page));
+
+    // The title the script wrote overtook the one the markup carried, which is the effect a tab
+    // most visibly shows.
+    assert!(text.contains("Renamed by the page"), "a script's title is the tab's title: {text}");
+    assert!(!text.contains("Written by the fixture"), "and the title it replaced is gone: {text}");
+
+    let events = text.lines().find(|line| line.trim().starts_with("events")).unwrap_or_default();
+    assert!(events.contains("console"), "the script's own words are in the trail: {text}");
+
+    let timed = text.lines().any(|line| line.trim().starts_with("script "));
+    assert!(timed, "the time the scripts took is reported, measured rather than invented: {text}");
 }
 
 #[test]
@@ -1994,6 +2018,10 @@ fn caps_says_what_this_build_cannot_do() {
     assert!(report.status.success(), "{}", err(&report));
     let text = out(&report);
     assert!(text.contains("HTML5 parser") && text.contains("yes"), "{text}");
-    assert!(text.contains("no  JavaScript"), "the engine must not claim a script engine: {text}");
-    assert!(text.contains("note:"), "and has to say why: {text}");
+    // Scripts genuinely run now, so saying `no` about them would be as much a lie as saying `yes`
+    // about the DOM. The row is only honest next to a note that says what running them does not
+    // buy: a realm with no document inside it.
+    assert!(text.contains("yes  JavaScript"), "scripts run, so the report has to say so: {text}");
+    assert!(text.contains("no  DOM events"), "and must not claim what the DOM is built on: {text}");
+    assert!(text.contains("note:") && text.contains("no DOM"), "and has to say why: {text}");
 }

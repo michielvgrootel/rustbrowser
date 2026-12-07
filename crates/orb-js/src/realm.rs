@@ -1,0 +1,351 @@
+//! The realm: Boa, a thread of its own, and the few globals a page can reach.
+//!
+//! The realm thread is the only place a Boa [`Context`] exists. Requests come in over a channel and
+//! [`Outcome`]s go back, so the engine stays [`Send`] even though nothing in a Boa heap is; see the
+//! crate docs for why that matters.
+//!
+//! The globals are installed in two moves: a handful of native functions named `__orb…`, which are
+//! the only way a script can touch anything outside itself, and a JavaScript prelude that arranges
+//! them into `console`, `location`, `document.cookie`, `setTimeout` and the rest. Doing the second
+//! half in JavaScript keeps the Rust side free of property descriptors, and lets the objects behave
+//! like the ordinary objects a script expects — `typeof location.href == "string"` holds because it
+//! is a real getter over a real string, not a proxy that has to imitate one.
+
+use std::cell::RefCell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{Receiver, Sender};
+
+use boa_engine::{js_string, Context, JsError, JsValue, NativeFunction, Script, Source};
+
+use orb_core::engine::ConsoleLevel;
+
+use crate::{Effect, Outcome, Page, Request};
+
+/// What the engine is asked for when the page has no realm to run in.
+const NO_PAGE: &str = "there is no page open in the script engine";
+
+/// The engine's answer for the page the realm is running, kept inside the realm so it cannot
+/// outlive the document it describes.
+#[derive(Debug, Default)]
+struct Host {
+    page: Page,
+    /// What the script has asked for since the last answer was taken.
+    effects: Vec<Effect>,
+}
+
+/// Take the realm's loop: one request, one answer, until asked to stop.
+pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
+    // No realm until a document arrives: a tab that has not gone anywhere has no script engine,
+    // which is also what `about:blank` means here.
+    let mut realm: Option<Context> = None;
+    while let Ok(request) = requests.recv() {
+        let reply = match request {
+            Request::Quit => break,
+            Request::Open { page } => {
+                realm = Some(new_realm(&page));
+                Outcome::default()
+            }
+            Request::Run { source, page } | Request::Evaluate { source, page } => match &mut realm {
+                Some(context) => evaluate(context, &source, &page),
+                None => Outcome { error: Some(NO_PAGE.to_string()), ..Default::default() },
+            },
+        };
+        if replies.send(reply).is_err() {
+            break;
+        }
+    }
+}
+
+/// Every way a script reaches out. The list is the honest answer to "what can a page do here?", so
+/// anything added to it should be argued for rather than slid in.
+const NATIVES: &[(&str, usize, Native)] = &[
+    ("__orbConsole", 2, console_native),
+    ("__orbSetCookie", 1, set_cookie_native),
+    ("__orbCookie", 0, cookie_native),
+    ("__orbUrl", 0, url_native),
+    ("__orbTitle", 0, title_native),
+    ("__orbSetTitle", 1, set_title_native),
+    ("__orbUserAgent", 0, user_agent_native),
+    ("__orbNavigate", 1, navigate_native),
+    ("__orbReload", 0, reload_native),
+    ("__orbArm", 3, arm_native),
+    ("__orbCancel", 1, cancel_native),
+];
+
+/// What one of those looks like, before it is wrapped in a `NativeFunction`.
+type Native = fn(&JsValue, &[JsValue], &mut Context) -> Result<JsValue, JsError>;
+
+/// A realm for one document: the natives, then the objects built out of them.
+fn new_realm(page: &Page) -> Context {
+    let mut context = Context::default();
+    context.insert_data(RefCell::new(Host { page: page.clone(), effects: Vec::new() }));
+    for &(name, length, body) in NATIVES {
+        if context.register_global_callable(js_string!(name), length, NativeFunction::from_fn_ptr(body)).is_err() {
+            // The global object of a fresh realm does not refuse properties, so a name that will
+            // not install is a bug in this file rather than anything a page did.
+            unreachable!("the global of a new realm refused `{name}`");
+        }
+    }
+    // The prelude is this crate's own code, so a failure here is a bug worth pointing at.
+    if let Err(err) = run(&mut context, PRELUDE) {
+        unreachable!("the prelude does not parse: {err}");
+    }
+    let _ = context.run_jobs();
+    context
+}
+
+/// Run one script: parse, evaluate, settle the promises it started, and report.
+///
+/// A panic inside Boa is caught rather than allowed to end the thread. It should not happen — a
+/// script cannot panic an engine by specification — but a browser that dies with its page is worse
+/// than a browser that reports itself broken.
+fn evaluate(context: &mut Context, source: &str, page: &Page) -> Outcome {
+    set_page(context, page);
+    take_effects(context);
+    let ran = catch_unwind(AssertUnwindSafe(|| match run(context, source) {
+        Ok(value) => {
+            // A promise's `.then` body is where a lot of pages do their work, and it only runs
+            // when the microtask queue is drained. What it throws comes back as an effect.
+            if let Err(err) = context.run_jobs() {
+                push(context, Effect::Console { level: ConsoleLevel::Error, text: text_of(&err) });
+            }
+            Outcome { effects: take_effects(context), value: render(context, &value), error: None }
+        }
+        Err(err) => Outcome { effects: take_effects(context), value: String::new(), error: Some(text_of(&err)) },
+    }));
+    match ran {
+        Ok(outcome) => outcome,
+        Err(_) => Outcome {
+            effects: take_effects(context),
+            value: String::new(),
+            error: Some("the script engine panicked; the next page gets a new one".to_string()),
+        },
+    }
+}
+
+/// Parse and run `source` as a script in this realm's global scope.
+fn run(context: &mut Context, source: &str) -> Result<JsValue, JsError> {
+    let script = Script::parse(Source::from_bytes(source.as_bytes()), None, context)?;
+    script.evaluate(context)
+}
+
+/// The realm's own state.
+///
+/// A `RefCell` rather than a plain field because Boa hands a native function only a shared borrow of
+/// the context. Each of these calls borrows for the length of one line and never across a call back
+/// into JavaScript, which is what keeps the borrow from ever being contested.
+type State = RefCell<Host>;
+
+/// The realm's state, or nothing when the context is not one this file made.
+fn host(context: &Context) -> Option<&State> {
+    context.get_data::<State>()
+}
+
+/// Tell the realm which document the script it is about to run belongs to.
+fn set_page(context: &Context, page: &Page) {
+    if let Some(host) = host(context) {
+        host.borrow_mut().page = page.clone();
+    }
+}
+
+/// The effects gathered so far, leaving the realm ready for the next script.
+fn take_effects(context: &Context) -> Vec<Effect> {
+    match host(context) {
+        Some(host) => std::mem::take(&mut host.borrow_mut().effects),
+        None => Vec::new(),
+    }
+}
+
+/// Record one thing the page asked for.
+fn push(context: &Context, effect: Effect) {
+    if let Some(host) = host(context) {
+        host.borrow_mut().effects.push(effect);
+    }
+}
+
+/// The page, or the empty one a realm with no host data implies.
+fn page_of(context: &Context) -> Page {
+    host(context).map(|host| host.borrow().page.clone()).unwrap_or_default()
+}
+
+/// A value as a person reading a console would want it.
+fn render(context: &mut Context, value: &JsValue) -> String {
+    // `undefined` and `null` have no interesting string form, and every caller here is a human
+    // reading a completion value, so the type name says more than the empty string would.
+    if value.is_undefined() {
+        "undefined".to_string()
+    } else if value.is_null() {
+        "null".to_string()
+    } else {
+        value
+            .to_string(context)
+            .map(|s| s.to_std_string_lossy())
+            .unwrap_or_else(|_| "<a value that will not stringify>".to_string())
+    }
+}
+
+/// An error's own words.
+fn text_of(err: &JsError) -> String {
+    err.to_string()
+}
+
+/// An argument as the script wrote it. `undefined` reads as the empty string rather than as the
+/// word "undefined", because that is what `console.log(undefined)` and `location.href = undefined`
+/// both mean.
+fn arg(args: &[JsValue], index: usize, context: &mut Context) -> String {
+    match args.get(index) {
+        // The prelude hands these functions text. A page that calls a native directly gets the same
+        // conversion `String(v)` would, rather than the empty string for anything not already one.
+        Some(value) if !value.is_undefined() && !value.is_null() => value
+            .to_string(context)
+            .map(|s| s.to_std_string_lossy())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// A number of milliseconds as a page wrote it: anything that is not a positive number means now.
+fn millis(args: &[JsValue], index: usize) -> u64 {
+    args.get(index)
+        .and_then(|v| v.as_number())
+        .filter(|n| *n > 0.0 && n.is_finite())
+        .map(|n| n as u64)
+        .unwrap_or(0)
+}
+
+/// A timer id, which is a number by specification and a page's problem if it is not.
+fn ordinal(args: &[JsValue], index: usize) -> u32 {
+    args.get(index).and_then(|v| v.as_number()).filter(|n| *n >= 0.0).map(|n| n as u32).unwrap_or(0)
+}
+
+/// `console.log`, `-warn`, `-error` and `-info` arrive here with the level already chosen by the
+/// prelude, which also owns how arguments are joined — `console.log(1, "x")` is `"1 x"`.
+fn console_native(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let level = match ordinal(args, 0) {
+        1 => ConsoleLevel::Warn,
+        2 => ConsoleLevel::Error,
+        3 => ConsoleLevel::Info,
+        _ => ConsoleLevel::Log,
+    };
+    let text = arg(args, 1, context);
+    push(context, Effect::Console { level, text });
+    Ok(JsValue::undefined())
+}
+
+/// `document.cookie = "…"`. Whether the page may have it is the jar's to decide, not this realm's.
+fn set_cookie_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let raw = arg(args, 0, context);
+    push(context, Effect::Cookie(raw.clone()));
+    // The write is also folded into the page the realm is holding, because `document.cookie` is a
+    // property a page writes on one line and reads on the next.
+    if let Some(host) = host(context) {
+        fold_cookie(&mut host.borrow_mut().page, &raw);
+    }
+    Ok(JsValue::undefined())
+}
+
+/// Fold one `document.cookie` write into the string the same document reads back.
+///
+/// The jar is where a cookie lands and whether it lands is the engine's to decide; this is the
+/// document's own view of what it has asked for, kept so that a write and a read of it in one
+/// script behave like one exchange rather than two. Only the pair in front of the first `;` is the
+/// cookie — the attributes behind it say where it goes and when it stops, which is the jar's
+/// business. `Max-Age=0` is the deletion this realm can see; a past `Expires` the jar notices and
+/// the cookie is gone by the next script, which is the one difference between the two views worth
+/// knowing about.
+fn fold_cookie(page: &mut Page, raw: &str) {
+    let mut attributes = raw.split(';').map(str::trim);
+    let Some(pair) = attributes.next() else { return };
+    let Some((name, _)) = pair.split_once('=') else { return };
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let deleted = attributes.any(|attr| match attr.split_once('=') {
+        Some((key, value)) => {
+            key.eq_ignore_ascii_case("max-age") && value.trim().parse::<i64>().is_ok_and(|s| s <= 0)
+        }
+        None => false,
+    });
+    let mut kept: Vec<&str> = page
+        .cookie
+        .split("; ")
+        .filter(|entry| {
+            !entry.is_empty() && !entry.split_once('=').is_some_and(|(seen, _)| seen == name)
+        })
+        .collect();
+    if !deleted {
+        kept.push(pair);
+    }
+    page.cookie = kept.join("; ");
+}
+
+/// What `document.cookie` reads. `HttpOnly` cookies are already missing from the string: the engine
+/// left them where a script cannot see them.
+fn cookie_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    Ok(js_string!(page_of(context).cookie).into())
+}
+
+/// `location.href`, and everything the prelude derives from it.
+fn url_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    Ok(js_string!(page_of(context).url).into())
+}
+
+/// What the tab shows as the page's name.
+fn title_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    Ok(js_string!(page_of(context).title).into())
+}
+
+/// `document.title = "…"` — the one thing outside the page a script may rewrite without asking for
+/// anything else.
+fn set_title_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let title = arg(args, 0, context);
+    push(context, Effect::Title(title));
+    Ok(JsValue::undefined())
+}
+
+/// `navigator.userAgent` — the string that was actually put on the wire for this page.
+fn user_agent_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    Ok(js_string!(page_of(context).user_agent).into())
+}
+
+/// `location.href = …`, `location.assign`, `location.replace` and `location = …`.
+fn navigate_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let target = arg(args, 0, context);
+    push(context, Effect::Navigate(target));
+    Ok(JsValue::undefined())
+}
+
+/// `location.reload()`.
+fn reload_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    push(context, Effect::Reload);
+    Ok(JsValue::undefined())
+}
+
+/// Arm a timer. The callback stays in the realm's own registry; the engine is told only the source
+/// that fires it, which is what keeps a Boa object on the side that can hold one.
+fn arm_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    push(context, Effect::Arm {
+        id,
+        delay_ms: millis(args, 1),
+        every: args.get(2).map(|v| v.to_boolean()).unwrap_or(false),
+        source: format!("__orbFire({id})"),
+    });
+    Ok(JsValue::undefined())
+}
+
+/// `clearTimeout` / `clearInterval`.
+fn cancel_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    push(context, Effect::Cancel(ordinal(args, 0)));
+    Ok(JsValue::undefined())
+}
+
+/// The window, as far as a page is concerned — kept in a file of its own so that it is written, and
+/// read, as the JavaScript it is.
+///
+/// What is *not* in it matters as much as what is. There is no `document.getElementById`, no
+/// `querySelector`, no `addEventListener` on any element: a page that reaches for the DOM gets
+/// `document.getElementById is not a function`, which is the truth, rather than a stub that answers
+/// `null` and leaves the page believing its elements are merely missing.
+const PRELUDE: &str = include_str!("prelude.js");
