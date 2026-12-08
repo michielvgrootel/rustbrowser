@@ -34,16 +34,40 @@ const NEVER_BLOCKS_ENTER: &[&str] =
 /// boxes have a choice in them for a label to settle — see [`labelled`].
 const LABELABLE: &[&str] = &["button", "input", "select", "textarea"];
 
-/// The `<form>` a control is inside: the nearest ancestor that is one.
+/// The `<form>` a control belongs to: the one its `form` attribute names, or — nothing being said — the
+/// one it stands inside.
 ///
-/// HTML lets a control join a form it is not inside at all — the `form=` attribute names one anywhere in
-/// the document, which is how a table full of fields and a button underneath it are one form — and that
-/// is not here, which leaves nesting as the whole of the question. `None` is the answer for a control
-/// standing outside every form, and it is a common answer rather than an edge: a `<button>` with no form
-/// around it is a page's own control, and its words go nowhere this engine knows about.
+/// HTML lets a control join a form it is not inside at all, which is how a page whose fields sit in one
+/// part of the layout and whose button sits in another is still one form: a search box up in a header, the
+/// submit at the foot of the page, a table of fields with its button written after the `</form>`. Naming is
+/// the page saying which form it means, so a name outranks standing inside — and it outranks even when it
+/// matches nothing, the control then belonging to no form rather than to the one it happens to be standing
+/// in. `None` is a common answer rather than an edge: a `<button>` on the open page is a page's own
+/// control, and its words go nowhere this engine knows about.
 pub fn form_of(doc: &Document, node: NodeId) -> Option<NodeId> {
     let form = doc.lookup("form")?;
+    if let Some(name) = said(doc, node, "form") {
+        return doc
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|id| doc.tag_of(*id) == Some(form) && named(doc, *id, "id") == name);
+    }
     doc.ancestors(node).into_iter().find(|a| doc.tag_of(*a) == Some(form))
+}
+
+/// The controls of a form, in the order the document holds them: every control whose form this is, whether
+/// it stands inside the `<form>` tag or names it with a `form=` from wherever the page put it. That order
+/// is the order a form sends its words in, inside the form and out of it alike.
+///
+/// The whole document is walked rather than the form's own subtree because a control that names its form
+/// may be standing anywhere in it. The three questions that ask it — who sends, who blocks `Enter`, what
+/// goes — therefore cost the document rather than the form, which is affordable: they are asked on a press
+/// and not on a frame.
+fn members(doc: &Document, form: NodeId) -> Vec<NodeId> {
+    doc.descendants(NodeId::ROOT)
+        .into_iter()
+        .filter(|id| form_of(doc, *id) == Some(form))
+        .collect()
 }
 
 /// The control a press is a press *of*, out of a hit chain — frontmost first, as a hit reports it, which
@@ -53,10 +77,11 @@ pub fn submitter_in(doc: &Document, chain: &[NodeId]) -> Option<NodeId> {
     chain.iter().copied().find(|id| submits(doc, *id))
 }
 
-/// The first submit control inside `form`: the one `Enter` stands for when the reader pressed nothing,
-/// and the reason a form's words can include a button's name and value with no button touched.
+/// The first submit of a form: the one `Enter` stands for when the reader pressed nothing, and the reason
+/// a form's words can include a button's name and value with no button touched. The document's order is
+/// asked in, so a button written outside the form it names is found wherever the page wrote it.
 pub fn default_button(doc: &Document, form: NodeId) -> Option<NodeId> {
-    doc.descendants(form).into_iter().find(|id| submits(doc, *id))
+    members(doc, form).into_iter().find(|id| submits(doc, *id))
 }
 
 /// Whether pressing this control sends the form it stands in: an `<input type=submit>`, or a `<button>`
@@ -99,7 +124,7 @@ pub fn posts(doc: &Document, form: NodeId) -> bool {
 
 /// Whether `Enter` in one of this form's fields is the reader asking it to send.
 ///
-/// HTML answers twice. A form with a submit button takes `Enter` from anywhere inside it, the button
+/// HTML answers twice. A form with a submit button takes `Enter` from any of its fields, the button
 /// being the page having already said what sending means. A form *without* one takes `Enter` only while
 /// it holds a single field a reader could be writing in: two boxes and no button is the page not having
 /// said which of them the reader meant to send, and a browser that navigated anyway would be guessing an
@@ -113,7 +138,7 @@ pub fn enters(doc: &Document, form: NodeId) -> bool {
                 .any(|typ| named(doc, id, "type").eq_ignore_ascii_case(typ))
     };
     let mut boxes_ = 0;
-    for id in doc.descendants(form) {
+    for id in members(doc, form) {
         if submits(doc, id) {
             return true;
         }
@@ -239,18 +264,24 @@ pub fn settle(doc: &mut Document, node: NodeId) -> bool {
 }
 
 /// The other radios this one belongs to: the same `name`, in the same form, however the page spelled the
-/// name — names are the page's own words rather than keywords, so they are compared as written. A radio
-/// standing outside every form is grouped with the document, which is HTML's answer and the reason a page
-/// of loose radios still behaves as one question.
+/// name — names are the page's own words rather than keywords, so they are compared as written. Which form
+/// a radio belongs to is [`form_of`]'s answer, so a radio written outside its form and joining it by name
+/// keeps its group with the form it named. A radio standing outside every form is grouped with the
+/// document, which is HTML's answer and the reason a page of loose radios still behaves as one question.
 fn group(doc: &Document, node: NodeId) -> Vec<NodeId> {
     if !is_radio(doc, node) {
         return Vec::new();
     }
     let name = named(doc, node, "name");
-    let scope = form_of(doc, node).unwrap_or(NodeId::ROOT);
-    doc.descendants(scope)
+    let owner = form_of(doc, node);
+    doc.descendants(NodeId::ROOT)
         .into_iter()
-        .filter(|id| *id != node && is_radio(doc, *id) && named(doc, *id, "name") == name)
+        .filter(|id| {
+            *id != node
+                && is_radio(doc, *id)
+                && named(doc, *id, "name") == name
+                && form_of(doc, *id) == owner
+        })
         .collect()
 }
 
@@ -271,8 +302,8 @@ fn settled_words(doc: &Document, node: NodeId) -> String {
     }
 }
 
-/// What the form sends: every named control it holds, in the order the page wrote them, and the control
-/// that was pressed after all of them if it has a name.
+/// What the form sends: every named control whose form this is, in the order the document holds them, and
+/// the control that was pressed after all of them if it has a name.
 ///
 /// Named is the whole of the filter. A control with no `name` has nothing to be sent *as*, and a
 /// `disabled` one is the page saying it is not part of the answer — which is a different thing from
@@ -287,7 +318,7 @@ fn settled_words(doc: &Document, node: NodeId) -> String {
 /// move here, so nothing is sent for one, and nothing below pretends otherwise.
 pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for id in doc.descendants(form) {
+    for id in members(doc, form) {
         // The control that was pressed is sent last wherever it stands, so leaving it out of the walk
         // loses nothing and sends it no twice.
         if Some(id) == submitter || unusable(doc, id) {
@@ -495,7 +526,7 @@ mod tests {
     }
 
     /// Which form a control belongs to is which form it is standing in — nearest, and nobody's if the page
-    /// wrote no form around it.
+    /// wrote no form around it. Naming a form with a `form=` is the other way in, and outranks this one.
     #[test]
     fn the_form_a_control_is_in_is_the_nearest_one() {
         let d = doc("<div id=out><form id=in><input id=q name=q></form></div><button id=b>Loose</button>");
@@ -505,6 +536,65 @@ mod tests {
         assert_eq!(form_of(&d, inner), None, "a form is in no form: it is the one");
         assert_eq!(form_of(&d, outer), None, "and a div around it belongs to none either");
         assert_eq!(form_of(&d, loose), None, "a button on the open page is a page's own control");
+    }
+
+    /// A control joins the form its `form=` names from wherever the page put it, which is how a page with
+    /// its fields in one corner of the layout and its button in another is still one form. A name outranks
+    /// standing inside, so a control whose name matches nothing is in no form at all — the one it happens to
+    /// be standing in included.
+    #[test]
+    fn a_control_reaches_the_form_it_names() {
+        let d = doc(
+            "<form id=card><input id=inside name=a value=1>                            \
+             <input id=stray name=b value=2 form=nope></form>                          \
+             <input id=joined name=c value=3 form=card>                                \
+             <input id=loose name=d value=4>                                           \
+             <footer><button id=go name=go value=Send form=card>Send</button></footer>",
+        );
+        let card = by_id(&d, "card");
+        assert_eq!(form_of(&d, by_id(&d, "joined")), Some(card), "the form it names from outside it");
+        assert_eq!(
+            form_of(&d, by_id(&d, "stray")),
+            None,
+            "a name that matches nothing beats the form it is standing in"
+        );
+        assert_eq!(form_of(&d, by_id(&d, "loose")), None, "and naming nothing leaves a control its own");
+        assert_eq!(
+            default_button(&d, card),
+            Some(by_id(&d, "go")),
+            "the form's first submit is the one written outside it, it being the only one it has"
+        );
+        assert_eq!(
+            entries(&d, card, Some(by_id(&d, "go"))),
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("c".to_string(), "3".to_string()),
+                ("go".to_string(), "Send".to_string()),
+            ],
+            "the control that joined by name goes in document order, and the one that named nothing stays"
+        );
+        // One field and a button the field cannot see: `Enter` is still the reader asking the form to send,
+        // the button having said what sending means wherever the page wrote it.
+        assert!(enters(&d, card), "a form whose button stands outside it takes `Enter` all the same");
+    }
+
+    /// Radios of one name are one question where their form is one form, and a radio written outside the
+    /// `<form>` tag it names is of that form — so settling it takes the choice off the radios inside. A
+    /// same-named radio that belongs to no form is a different question, and keeps its own answer.
+    #[test]
+    fn a_radio_outside_its_form_is_still_of_its_group() {
+        let mut d = doc(
+            "<form id=f><input id=inside type=radio name=c value=in></form> \
+             <input id=joined type=radio name=c value=out form=f>           \
+             <input id=loose type=radio name=c value=loose>",
+        );
+        let (inside, joined, loose) = (by_id(&d, "inside"), by_id(&d, "joined"), by_id(&d, "loose"));
+        assert!(settle(&mut d, inside), "the radio inside the form takes the choice");
+        assert!(settle(&mut d, loose), "the radio belonging to nothing is another question");
+        assert!(is_settled(&d, inside), "settling it does not reach across forms");
+        assert!(settle(&mut d, joined), "the radio that joined by name is the same question as the one inside");
+        assert!(!is_settled(&d, inside), "and settling it takes the choice off the one inside");
+        assert!(is_settled(&d, loose), "still its own question, and still answered");
     }
 
     /// Method and action, read the way HTML reads them: absent is the default, and the default of an

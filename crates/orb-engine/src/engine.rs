@@ -3233,11 +3233,13 @@ const NOTES: &[&str] = &[
      or `name=on` where the page wrote no value; a box nobody settled is not sent as anything, and the page \
      is told with an `input` and then a `change`. The word written beside a box — its `<label>`, whether it \
      names the box with a `for` or holds it — is the same press aimed at the box, and carries the keyboard \
-     to it with the mark. What is not here is the rest of a form: a `post` is declined rather than sent \
-     with its words left behind, a `<select>` offers nothing to open and adds nothing to what is sent, \
-     `form=` does not reach the form a control stands outside, \
-     and past choosing there is nothing to copy, cut or paste — no `selectionStart` a page could read the \
-     choice from, and no scrolling a long value to keep the caret in sight.",
+     to it with the mark. A control belongs to the form it stands in, or to the one its `form=` names from \
+     wherever in the page it stands, and a form's words are gathered in the order the document holds them, \
+     whichever side of the `<form>` tag each control was written on. What is not here is the rest of a \
+     form: a `post` is declined rather than sent with its words left behind, a `<select>` offers nothing to \
+     open and adds nothing to what is sent, a button's `formaction` sends nowhere of its own, and past \
+     choosing there is nothing to copy, cut or paste — no `selectionStart` a page could read the choice \
+     from, and no scrolling a long value to keep the caret in sight.",
 ];
 
 impl EngineBackend for Engine {
@@ -3263,10 +3265,11 @@ impl EngineBackend for Engine {
             images: true,
             // A control takes the keyboard, holds what the reader writes and chooses words in it; a checkbox
             // and a radio take a press or the space bar — or a press of the `<label>` written beside them —
-            // and go with the words they were settled to. The form around them sends those words as the
-            // query of the address its `action` names. What is not here — a `post` body, a `<select>`, a
-            // `form=` attribute — is spelled out by the third of [`NOTES`], which is also why a page that
-            // needs them is left where it was rather than sent off with its words missing.
+            // and go with the words they were settled to. The form a control belongs to is the one it
+            // stands in or the one its `form=` names, and that form sends its words as the query of the
+            // address its `action` names. What is not here — a `post` body, a `<select>`, a `formaction` —
+            // is spelled out by the third of [`NOTES`], which is also why a page that needs them is left
+            // where it was rather than sent off with its words missing.
             forms: true,
             gpu_raster: false,
             notes: NOTES,
@@ -5270,6 +5273,70 @@ mod tests {
         assert!(!matches!(outcome, InputOutcome::Navigate(_)), "no form, no address: {outcome:?}");
         settle(&mut engine, &mut events);
         assert_eq!(engine.page_info().title, "Loose", "and the reader is still on the page they pressed on");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The other half of that: a `<button>` written outside the `<form>` it names sends that form all the
+    /// same, which is how a page with its box up in a header and its submit at the foot of the card still
+    /// has one answer to send. What goes is the form's controls in the order the document holds them,
+    /// whichever side of the `<form>` tag each was written on — and nothing at all for a control whose name
+    /// matched no form, which belongs to none.
+    #[test]
+    fn a_button_written_outside_a_form_sends_it_by_name() {
+        const ASK: &str = "\
+            <title>Card</title>\n\
+            <style>input, button { display: block; width: 240px; height: 32px }</style>\n\
+            <form id=\"card\" action=\"results.html\">\
+              <input id=\"q\" name=\"q\" value=\"cat\">\
+              <input id=\"stray\" name=\"stray\" value=\"nowhere\" form=\"nope\">\
+            </form>\n\
+            <input id=\"extra\" name=\"extra\" value=\"3\" form=\"card\">\n\
+            <footer><button id=\"go\" name=\"go\" value=\"Send\" form=\"card\">Send the card</button></footer>";
+        const ANSWER: &str = "<title>Results</title><p>here is what was asked</p>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", ANSWER)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let button = engine.element_by_id("go").expect("the button outside the form is in its document");
+
+        let outcome = click_at(&mut engine, button);
+        let InputOutcome::Navigate(gone) = outcome else {
+            panic!("a press of the button that names a form is a navigation, not {outcome:?}");
+        };
+        assert!(
+            gone.ends_with("results.html?q=cat&extra=3&go=Send"),
+            "the field inside, the one that joined by name, then the button; nothing for the stray: {gone}"
+        );
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page_info().title, "Results", "and the page named is the one that answered");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `Enter` in a box stands for the form's first button wherever the page wrote it, so a form whose
+    /// submit stands outside its own tag is still sent from a box inside it, button and all.
+    #[test]
+    fn entering_a_box_means_the_button_written_outside_the_form() {
+        const ASK: &str = "\
+            <title>Card</title>\n\
+            <style>input, button { display: block; width: 240px; height: 32px }</style>\n\
+            <form id=\"card\" action=\"results.html\"><input id=\"q\" name=\"q\"></form>\n\
+            <button id=\"go\" name=\"go\" value=\"Send\" form=\"card\">Send</button>";
+        const ANSWER: &str = "<title>Results</title><p>here is what was asked</p>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", ANSWER)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "the keyboard reaches the box");
+        for ch in ['m', 'a', 'r', 's'] {
+            key_char(&mut engine, ch);
+        }
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Consumed,
+            "the box sends, though the button it means is not inside the form"
+        );
+        settle(&mut engine, &mut events);
+        let gone = engine.page.url.serialize();
+        assert!(gone.ends_with("results.html?q=mars&go=Send"), "the button's words went with it: {gone}");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
