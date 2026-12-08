@@ -85,8 +85,10 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
     "(KHTML, like Gecko) Orb/0.1 Safari/605.1.15"
 );
 
-/// Version marker of the UA stylesheet shipped inside `orb-css`.
-pub const UA_SHEET_VERSION: &str = "orb-ua-1";
+/// Version marker of the UA stylesheet shipped inside `orb-css`. It goes up when a rule of that
+/// sheet changes what a page looks like, so that a picture that came out different can be blamed
+/// on the sheet rather than on the page.
+pub const UA_SHEET_VERSION: &str = "orb-ua-2";
 
 /// Default viewport used by the CLI when the caller does not pass one.
 pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 800.0);
@@ -191,7 +193,7 @@ mod tests {
     fn user_agent_identifies_orb() {
         assert!(DEFAULT_USER_AGENT.contains("Orb/0.1"));
         assert!(DEFAULT_USER_AGENT.starts_with("Mozilla/5.0 (Macintosh"));
-        assert_eq!(UA_SHEET_VERSION, "orb-ua-1");
+        assert_eq!(UA_SHEET_VERSION, "orb-ua-2");
     }
 }
 

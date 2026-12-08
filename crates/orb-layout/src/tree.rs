@@ -39,10 +39,57 @@ use orb_core::style::{ComputedStyle, Display, Float as CssFloat, WhiteSpace};
 
 /// Tags that render as a replaced box: their content comes from outside the
 /// document, so the formatter sizes them instead of laying children out.
+///
+/// Form controls are deliberately not in this list. A field's words are not content from
+/// outside: they are the document's own, held in the element's text or in its `value`, and a box
+/// that refused children would show a `<button>` with no label on it and a field with nothing in
+/// it however much the reader has typed.
 const REPLACED_TAGS: &[&str] = &[
-    "img", "canvas", "video", "audio", "iframe", "embed", "object", "input", "textarea",
-    "select", "button", "progress", "meter", "svg",
+    "img", "canvas", "video", "audio", "iframe", "embed", "object", "select", "progress", "meter",
+    "svg",
 ];
+
+/// The `<input>` types whose `value` is words the reader sees: the fields a person writes into.
+///
+/// An `<input>` is a void tag, so unlike a `<textarea>` or a `<button>` it has no child to hold
+/// its text, and the words have to come out of the attribute. Not every type has words: a
+/// checkbox's `value` is what the form carries to the server, not what the page shows beside the
+/// box, and printing it would put a word where the reader expects a tick. A `type` the page leaves
+/// off is `text`, which is what the empty name in this list stands for.
+const TEXTUAL_TYPES: &[&str] =
+    &["", "text", "search", "email", "tel", "url", "password", "number"];
+
+/// The controls that are a button written as an `<input>`: their `value` is the label on them.
+const BUTTON_TYPES: &[&str] = &["submit", "button", "reset"];
+
+/// What an `<input>` shows the reader, or `None` when it shows nothing.
+///
+/// The one place that question is answered, because two things have to agree on the answer: the
+/// box the words are laid out in, and the caret, which stands *between* two of them and is placed
+/// by measuring the ones to its left.
+///
+/// A password is answered with bullets, one for each character it holds. What a field holds and
+/// what a field shows are different questions here on purpose — the document keeps the characters,
+/// and what is shaped into letters never sees them — and length is the one thing that comes
+/// through, which is exactly what a bullet is for.
+pub fn control_text(doc: &Document, node: NodeId) -> Option<String> {
+    if doc.tag_of(node).map(|a| doc.atom(a)) != Some("input") {
+        return None;
+    }
+    // A name this document never mentions is a name no element carries, which answers the same as
+    // the attribute being absent: an `<input>` with no `type` written on it is a text field.
+    let named = |what: &str| doc.lookup(what).and_then(|a| doc.attr(node, a)).unwrap_or("");
+    let typ = named("type").trim();
+    let value = named("value");
+    if typ.eq_ignore_ascii_case("password") {
+        return Some("•".repeat(value.chars().count())).filter(|t| !t.is_empty());
+    }
+    let shows_its_value = TEXTUAL_TYPES
+        .iter()
+        .chain(BUTTON_TYPES.iter())
+        .any(|name| name.eq_ignore_ascii_case(typ));
+    shows_its_value.then(|| value.to_string()).filter(|text| !text.is_empty())
+}
 
 /// One box of the arena.
 #[derive(Debug)]
@@ -223,7 +270,14 @@ impl BoxTree {
             return idx;
         }
 
-        let kids = self.build_children_of(doc, node, Some(style));
+        // An `<input>` has no children to walk — it is a void tag — so the words it shows are made
+        // here, in the same kind of leaf box a run of text anywhere else on the page makes. They
+        // are the field's own style and the field's own node, so the value is written in the
+        // field's font and a press that lands on the words has landed on the field.
+        let kids = match control_text(doc, node) {
+            Some(text) => vec![self.push(control_box(node, style, text))],
+            None => self.build_children_of(doc, node, Some(style)),
+        };
         // A plain inline's children join the parent's inline context directly.
         // Everything else — block containers and atomic inlines alike — is its own
         // block container, and so is allowed anonymous boxes.
@@ -328,6 +382,25 @@ impl BoxTree {
         } else {
             !matches!(ws, WhiteSpace::BreakSpaces)
         }
+    }
+}
+
+/// The leaf text box of a control that keeps its words in an attribute rather than in a child —
+/// see [`control_text`]. It is an ordinary text box in every other respect: measured, broken
+/// across lines and painted by the same code as the words of a paragraph.
+fn control_box(node: NodeId, style: &Arc<ComputedStyle>, text: String) -> FlowNode {
+    FlowNode {
+        node: Some(node),
+        kind: BoxKind::Text,
+        style: style.clone(),
+        text: Some(Arc::new(text)),
+        inline_level: true,
+        out_of_flow: false,
+        floats: false,
+        replaced: false,
+        bfc_root: false,
+        delegated: false,
+        children: Vec::new(),
     }
 }
 

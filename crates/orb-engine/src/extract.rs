@@ -312,7 +312,12 @@ pub fn extract(doc: &Document) -> Extracted {
         let interactive =
             is(n.input) || is(n.button) || is(n.textarea) || is(n.select) || (is(n.a) && has_href);
         let stop = in_tab_order(doc, id, n.tabindex, interactive);
-        if stop && !n.disabled.is_some_and(|d| doc.has_attr(id, d)) {
+        // A hidden field is the form's own business: the user-agent sheet gives it no box, and a
+        // keyboard that stopped somewhere the reader cannot see — with no ring to show and nothing
+        // typed into — would be worse than a keyboard that never mentioned it.
+        let hidden =
+            is(n.input) && attr(doc, id, n.typ).is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+        if stop && !hidden && !n.disabled.is_some_and(|d| doc.has_attr(id, d)) {
             out.focusable.push(id);
         }
     }
@@ -475,6 +480,25 @@ mod tests {
             ["a", "input:q", "button", "div"],
             "in document order: the disabled input never counts, and `tabindex=-1` \
              puts even the <textarea> and the <div> out of the keyboard's reach"
+        );
+    }
+
+    /// A hidden field belongs to the form and not to the page: it is given no box, and it is not
+    /// somewhere the keyboard can be. `type` is a keyword, so a page writing `HIDDEN` meant the
+    /// same field.
+    #[test]
+    fn a_hidden_field_is_not_a_stop_for_the_keyboard() {
+        let doc = orb_html::parse(
+            "<input name=a><input type=hidden name=h><input type=HIDDEN name=j>\\\n             <input type=checkbox name=c><input name=b>",
+        )
+        .doc;
+        let x = extract(&doc);
+        let name = doc.lookup("name").unwrap();
+        let names: Vec<&str> =
+            x.focusable.iter().map(|id| attr(&doc, *id, Some(name)).unwrap()).collect();
+        assert_eq!(
+            names, ["a", "c", "b"],
+            "hidden is out in either case, and a checkbox — which has a box to wear a ring in — is not"
         );
     }
 

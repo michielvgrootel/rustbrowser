@@ -2294,7 +2294,8 @@ const NOTES: &[&str] = &[
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
-    "Forms take focus and the focus ring; nothing is typed into them and no form submits.",
+    "Forms take focus and the focus ring, and a field shows what it holds; nothing is typed into \
+     them and no form submits.",
 ];
 
 impl EngineBackend for Engine {
@@ -2861,6 +2862,56 @@ mod tests {
             frame.chunks_exact(4).any(|pixel| pixel == [10, 20, 30, 255]),
             "the sheet the two pages share was applied to the one that just arrived"
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// What a field holds reaches the picture. A form control was a replaced box — content from
+    /// outside the document, so nothing to lay out — which for a field and a button meant a box
+    /// with no content at all: no label on the `<button>`, nothing in the field whether the page
+    /// had written a `value` or a reader had typed one, and a page whose only words lived inside
+    /// its controls came out as empty rectangles.
+    #[test]
+    fn a_field_shows_what_it_holds_on_the_page() {
+        const FORM: &str = "<!doctype html><title>Field</title>\\\n        \
+                            <p><input id=q value=search><button id=b>Go</button>\\\n        \
+                            <input id=h type=hidden value=away>";
+        let dir = workspace(&[("form.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "form.html"));
+
+        let (field, hidden, button) = {
+            let doc = &engine.page.doc;
+            let of = |name: &str| -> Vec<NodeId> {
+                let tag = doc.lookup(name).expect("the tag was interned while parsing");
+                doc.descendants(NodeId::ROOT)
+                    .into_iter()
+                    .filter(|id| doc.tag_of(*id) == Some(tag))
+                    .collect()
+            };
+            let inputs = of("input");
+            (inputs[0], inputs[1], of("button")[0])
+        };
+
+        assert!(engine.stats().glyphs > 0, "the value and the label are shaped into letters");
+        let field_box = engine.box_for(field).expect("a field has a box");
+        assert!(
+            field_box.rect.w > 40.0 && field_box.rect.h > 10.0,
+            "and it is a box a reader can see, not a collapsed one: {:?}",
+            field_box.rect
+        );
+        assert!(
+            !engine.box_for(button).expect("a button has a box").children.is_empty(),
+            "the button holds the label the page wrote on it"
+        );
+        assert!(engine.box_for(hidden).is_none(), "a hidden field is nowhere on the page");
+
+        let frame = engine
+            .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
+            .expect("a frame")
+            .pixels
+            .expect("a CPU buffer")
+            .rgba;
+        let inked = frame.chunks_exact(4).filter(|p| p[0] < 60 && p[1] < 60 && p[2] < 60).count();
+        assert!(inked > 20, "the words inside the controls are inked, not merely in the tree");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

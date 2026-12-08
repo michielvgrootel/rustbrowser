@@ -2235,6 +2235,23 @@ mod tests {
         }
     }
 
+    /// The words a box renders, in its own text or in any leaf box under it — what a reader sees
+    /// inside the border of the box `id="…"`, run together as one string.
+    fn shown(b: &LayoutBox, doc: &Document, id: &str) -> String {
+        let mut out = String::new();
+        gather(by_id(b, doc, id), &mut out);
+        out
+    }
+
+    fn gather(b: &LayoutBox, out: &mut String) {
+        if let Some(text) = &b.text {
+            out.push_str(text);
+        }
+        for c in &b.children {
+            gather(c, out);
+        }
+    }
+
     /// Whether a click at `(x, y)` reaches the box `id="…"` generated.
     fn clicked(root: &LayoutBox, doc: &Document, id: &str, x: f32, y: f32) -> bool {
         let want = node_of(doc, id);
@@ -4505,4 +4522,94 @@ mod tests {
             assert_eq!((i.rect.w, i.rect.h), want, "the same clamp, on the line: {css}");
         }
     }
+
+    // ---- what a form control shows ------------------------------------------
+
+    /// The words a box shows, in the order a reader meets them, whitespace and all. A line's
+    /// fragments do not carry the spaces between them — the gap between two words *is* the space,
+    /// not a glyph — so asking a box what it says has to be asked one word at a time.
+    fn shown_words(b: &LayoutBox, doc: &Document, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        gather_words(by_id(b, doc, id), &mut out);
+        out
+    }
+
+    fn gather_words(b: &LayoutBox, out: &mut Vec<String>) {
+        if let Some(text) = &b.text {
+            out.extend(text.split_whitespace().map(str::to_string));
+        }
+        for c in &b.children {
+            gather_words(c, out);
+        }
+    }
+
+    /// A control is a box with words in it. An `<input>` is a void tag, so the value it shows has
+    /// no child to come from and the text box is generated from the attribute; a `<button>` and a
+    /// `<textarea>` keep their words where every other element keeps them, as their own content —
+    /// which a box that refused children, on the grounds that its content came from outside the
+    /// document, would never have shown.
+    #[test]
+    fn a_control_shows_what_it_holds() {
+        let (doc, root, _) = layout(
+            "<p><input id=f value=\"typed in\"><button id=b>Go</button>\\\n             <textarea id=t>a note</textarea>",
+            "",
+            600.0,
+        );
+        assert_eq!(shown_words(&root, &doc, "f"), ["typed", "in"], "the value is written in the field");
+        assert_eq!(shown_words(&root, &doc, "b"), ["Go"], "a button says what it is for");
+        assert_eq!(shown_words(&root, &doc, "t"), ["a", "note"], "a textarea shows the note it holds");
+        for id in ["f", "b", "t"] {
+            let b = by_id(&root, &doc, id);
+            assert!(b.rect.w > 0.0 && b.rect.h > 0.0, "#{id} is a box the reader can see");
+        }
+    }
+
+    /// What a field holds and what it shows are two questions, and for a password only one of them
+    /// is answered with the characters: the document keeps those, and what reaches the letters
+    /// shaped for the frame is a bullet apiece. Length is the one thing that comes through, which
+    /// is what a bullet is for — and it is from these same bullets that a caret is later measured.
+    #[test]
+    fn a_password_shows_one_bullet_for_every_character() {
+        let (doc, root, _) = layout("<input id=p type=password value=hunter2>", "", 400.0);
+        let words = shown(&root, &doc, "p");
+        assert_eq!(words.chars().count(), 7, "as many bullets as characters");
+        assert!(!words.contains('h') && !words.contains('2'), "never the word itself: {words}");
+    }
+
+    /// A `type` is a keyword rather than a name: written in any case it means the same control, and
+    /// an `<input>` with no `type` written on it at all — the commonest field on the web — is a
+    /// text field, which is why the empty name is in the table and not an unknown one that would
+    /// leave the field showing nothing however much was typed into it.
+    #[test]
+    fn the_type_is_a_keyword_and_no_type_means_text() {
+        let (doc, root, _) = layout(
+            "<p><input id=a value=one><input id=b type='' value=two><input id=c type=TEXT value=three>",
+            "",
+            600.0,
+        );
+        assert_eq!(shown_words(&root, &doc, "a"), ["one"], "no `type` written is a text field");
+        assert_eq!(shown_words(&root, &doc, "b"), ["two"], "an empty `type` is that field again");
+        assert_eq!(shown_words(&root, &doc, "c"), ["three"], "`TEXT` is the keyword, not a new name");
+    }
+
+    /// The values a form carries to a server are not words for the page: a checkbox's `value` is
+    /// `on`, and printing it would set a word down where the reader looks for a tick. A hidden
+    /// field is not on the page at all — no box, so nothing for a click or a focus ring to land on.
+    #[test]
+    fn a_value_written_for_the_form_is_not_shown_to_the_reader() {
+        let (doc, root, _) = layout(
+            "<p><input id=c type=checkbox value=on><input id=r type=radio value=r1>\\\n             <input id=h type=hidden value=gone>",
+            "",
+            600.0,
+        );
+        assert_eq!(shown(&root, &doc, "c"), "", "a checkbox holds a tick, not the word `on`");
+        assert_eq!(shown(&root, &doc, "r"), "", "nor does a radio print which group it is in");
+        let c = by_id(&root, &doc, "c");
+        assert!(c.rect.w > 0.0 && c.rect.h > 0.0, "and it is still a box the reader can see");
+        assert!(
+            find(&root, node_of(&doc, "h")).is_none(),
+            "a hidden field generates no box for a press or a ring to land on"
+        );
+    }
+
 }

@@ -219,6 +219,29 @@ fn a_page_with_no_stylesheet_still_paints() {
     assert_eq!(picture.get_pixel(0, 0).0, [255, 255, 255, 255], "on a canvas nobody coloured");
 }
 
+/// A control shows what it holds. A page whose only words are inside a field used to render as an
+/// empty rectangle, because a form control counted as a box whose content came from outside the
+/// document and so laid out nothing at all — no value in the field, no label on the button.
+#[test]
+fn a_field_paints_what_it_holds() {
+    const FIELD: &str = "<!doctype html><title>Field fixture</title><input value=\"orbit browser\">";
+    let dir = workspace(&[("field.html", FIELD)]);
+    let page = orb(&dir, &["render", &address(&dir, "field.html"), "-o", "field.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("field.png")).expect("a PNG").to_rgba8();
+    // The border of the box is the grey the user-agent sheet gives it; only the value is written in
+    // the black of the text colour, so counting dark pixels asks whether the field has words in it
+    // rather than merely having edges.
+    let letters = (0..picture.width())
+        .flat_map(|x| (0..picture.height()).map(move |y| (x, y)))
+        .filter(|&(x, y)| {
+            let p = picture.get_pixel(x, y).0;
+            p[0] < 60 && p[1] < 60 && p[2] < 60
+        })
+        .count();
+    assert!(letters > 100, "a field's value reaches the picture as ink: {letters} dark pixels");
+}
+
 /// The one background that is not a box: `background-clip: text` puts the colour on the ink and
 /// leaves nothing in the room between the letters — which is the trick pages write the property for,
 /// and the reason it cannot be answered by painting the box and hoping. Three paragraphs of the same
