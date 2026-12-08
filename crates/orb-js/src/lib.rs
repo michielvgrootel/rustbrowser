@@ -202,6 +202,19 @@ pub enum Event {
         /// The field whose words changed — a text field or a `<textarea>`, never a button.
         target: u32,
     },
+    /// The reader asked a form to send its words: `Enter` in one of its fields or a press of its submit
+    /// button, both of which are this one telling, and told to the `<form>` rather than to the control
+    /// that moved — which is whose name and value ride along with the rest.
+    ///
+    /// It is the one telling here that the engine waits on. Every other is either told after the thing
+    /// has already happened or refuses only the engine's own small piece of it; a submission is the whole
+    /// of what the reader asked for, and a page that runs its own validation, or its own request, or its
+    /// own idea of what the words mean takes the navigation by refusing this.
+    Submit {
+        /// The `<form>` being sent, whether the reader pressed its button or typed `Enter` into a field
+        /// standing inside it.
+        target: u32,
+    },
 }
 
 impl Event {
@@ -217,6 +230,7 @@ impl Event {
             Event::Blur { .. } => "blur",
             Event::Focus { .. } => "focus",
             Event::Input { .. } => "input",
+            Event::Submit { .. } => "submit",
         }
     }
 
@@ -230,7 +244,8 @@ impl Event {
             | Event::KeyUp { target, .. }
             | Event::Blur { target, .. }
             | Event::Focus { target, .. }
-            | Event::Input { target, .. } => *target,
+            | Event::Input { target, .. }
+            | Event::Submit { target, .. } => *target,
         }
     }
 

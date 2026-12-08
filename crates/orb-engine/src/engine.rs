@@ -84,6 +84,7 @@ use orb_net::{Client, Destination, Request, Url};
 use orb_paint::{display_list_with_glyphs, render_scaled};
 
 use crate::extract::{extract, Css, Extracted, Loading, Script};
+use crate::form;
 use crate::history::{Entry, History};
 use crate::input::{box_of, hit_test, move_focus, FocusDirection, Hit};
 use crate::resource::{decode_image, Resources};
@@ -2290,6 +2291,21 @@ impl Engine {
 // pointer, keyboard
 // ---------------------------------------------------------------------------
 
+/// What a form did when the reader asked it to send, which is three answers rather than two because a
+/// page taking the submission is neither the reader going somewhere nor the request having come to
+/// nothing: it is the page having taken the whole of what the reader asked for, which claims the key or
+/// the click just as surely as the navigation does.
+enum Sent {
+    /// The reader is on their way here.
+    Going(Url),
+    /// The page refused, meaning it is doing something of its own with the words.
+    Taken,
+    /// Nothing to send — a `post` body this engine cannot carry, or an `action` that is no address at
+    /// all. The reader stays where they were, and the press that asked becomes only the plain click or
+    /// key it was before a form was asked about.
+    Nothing,
+}
+
 impl Engine {
     /// Move the pointer.
     ///
@@ -2485,6 +2501,22 @@ impl Engine {
             // The reader asked for the page's own answer and the page gave one: the link stays where it
             // is, and a `target="_blank"` goes unopened. The click is still the engine's to have taken.
             return InputOutcome::Consumed;
+        }
+        // A press of the control that sends a form is that: the words the reader wrote go to the address
+        // the form names. The chain is asked rather than the node, frontmost first, because a reader
+        // presses a button and not the letter inside it — and a submit control standing outside every
+        // form is a page's own button, which this engine has nothing to do with.
+        if let Some(button) = form::submitter_in(&self.page.doc, &hit.chain) {
+            if let Some(form) = form::form_of(&self.page.doc, button) {
+                match self.submit_form(form, Some(button)) {
+                    Sent::Going(url) => return InputOutcome::Navigate(url.serialize()),
+                    // The page took the submission — its own validation, or a request of its own — which
+                    // is as complete an answer to the reader's press as the navigation would have been.
+                    Sent::Taken => return InputOutcome::Consumed,
+                    // Nothing to send, so the press is still only a click on whatever the button is.
+                    Sent::Nothing => {}
+                }
+            }
         }
         let Some(href) = hit.href(&self.page.doc) else { return InputOutcome::Consumed };
         let Some(url) = self.resolve(href) else { return InputOutcome::Consumed };
@@ -2699,6 +2731,21 @@ impl Engine {
             return true;
         }
 
+        // `Enter` in a field with one line is no character to write: it is the reader asking that what
+        // they wrote go somewhere. A note takes the newline instead and asks nothing of the form around
+        // it, a newline being exactly what a reader means at the end of a line of a note — and a note has
+        // more lines to write before they are done. A field standing outside every form, and a form whose
+        // two boxes have left the page not saying which one is meant, leave the key as unanswered as it
+        // has always been.
+        if key == "Enter" && !field.multiline {
+            let Some(form) = form::form_of(&self.page.doc, node) else { return false };
+            if !form::enters(&self.page.doc, form) {
+                return false;
+            }
+            let button = form::default_button(&self.page.doc, form);
+            return !matches!(self.submit_form(form, button), Sent::Nothing);
+        }
+
         // Everything else is asked of the words, and asked in one shape: what to take out, what to put
         // in, and where the caret ends up afterwards. A choice is taken out whole, whichever of the two
         // deletion keys asked for it — the difference between them is only what a lone caret does — and
@@ -2777,6 +2824,53 @@ impl Engine {
             // Nothing else is written into, and nothing else arrives here.
             _ => {}
         }
+    }
+
+    /// Send a form's words to the address it names, and go there.
+    ///
+    /// `submitter` is the control whose name and value go with the words: the one the reader pressed, or
+    /// for `Enter` the form's own first submit button where it has one — which is how a page telling its
+    /// three buttons apart by their names is told them though the reader only pressed a key.
+    ///
+    /// `Going` is where the reader went, which a press hands back to the shell the way a link's does;
+    /// `Taken` is the page having refused, and so having taken the whole of what the reader asked for;
+    /// `Nothing` is the engine having nothing to send, which leaves the key or the click as unclaimed as
+    /// it was before the form was asked about.
+    fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) -> Sent {
+        // A `post` form would have to send its words as a body, and that body would have to travel with
+        // the load, the history entry and the cache — all three built on an address being enough to ask
+        // for the same document again. Declining is the honest half of this: a page that arrives with
+        // none of its words and no reason given is worse than one that stays where it was.
+        if form::posts(&self.page.doc, form) {
+            return Sent::Nothing;
+        }
+        // The page is asked before the address changes, which makes this the one telling whose answer the
+        // engine waits on: refusing a submission is a page saying the words are its own to do something
+        // with — validate them, fetch with them, put them somewhere of its own — and the navigation is
+        // the whole of what the reader asked for, so taking it is a complete answer rather than half one.
+        if self.dispatch_event(JsEvent::Submit { target: form.0 }) {
+            return Sent::Taken;
+        }
+        let entries = form::entries(&self.page.doc, form, submitter);
+        // An `action` is an address the way a link's is: the base is what makes a relative one into a
+        // destination, and one the engine cannot reach leaves the reader where they were. With none
+        // written at all, a form sends to this document's own address, which is what a page means by
+        // leaving it off — the same page again, out of the words as they now stand.
+        let raw = form::action(&self.page.doc, form).map(str::to_string);
+        let target = match raw.as_deref() {
+            Some(raw) => match self.resolve(raw) {
+                Some(url) => url,
+                // An action that is no address at all is the reader staying where they are, which is what
+                // a link to nowhere already answers.
+                None => return Sent::Nothing,
+            },
+            None => self.page.url.clone(),
+        };
+        // The words *are* the query now, over the top of whatever the address carried: a form does not
+        // amend an address, it writes a new one.
+        let url = target.with_query(&entries);
+        self.navigate(url.clone(), LoadReason::Form, None);
+        Sent::Going(url)
     }
 }
 
@@ -3002,9 +3096,15 @@ const NOTES: &[&str] = &[
      the words chooses as it goes, and a second press in one place takes the whole word it landed on. What \
      is chosen is painted — under the letters rather than over them, in one colour, since `::selection` is \
      not here — and a letter written, `Backspace` or `Delete` takes the whole of it rather than one letter \
-     beside the caret. What is not here is everything past choosing: nothing to copy, cut or paste, no \
-     `selectionStart` a page could read the choice from, no scrolling a long value to keep the caret in \
-     sight, and no form that submits.",
+     beside the caret. A form sends: `Enter` in a field with one line, or a press of a submit button, \
+     gathers the named controls of the form, writes them as the whole query of the address its `action` \
+     names, and goes there — the old query replaced rather than amended, the fragment dropped, `Enter` \
+     standing for the form's own first button so a page telling buttons apart by name is told them, and a \
+     page that refuses the `submit` event keeps the reader where it was. What is not here is the rest of \
+     a form: a `post` is declined rather than sent with its words left behind, a `<select>`, a checkbox \
+     and a radio add nothing to what is sent, `form=` does not reach the form a control stands outside, \
+     and past choosing there is nothing to copy, cut or paste — no `selectionStart` a page could read the \
+     choice from, and no scrolling a long value to keep the caret in sight.",
 ];
 
 impl EngineBackend for Engine {
@@ -3028,6 +3128,12 @@ impl EngineBackend for Engine {
             // the *choosing* of a picture (`srcset`, `<picture>`) and the drawing of a
             // CSS `url()`, both of which the first note spells out.
             images: true,
+            // A control takes the keyboard, holds what the reader writes and chooses words in it, and the
+            // form around it sends those words as the query of the address its `action` names. What is not
+            // here — a `post` body, a `<select>`, a checkbox, a radio, a `form=` attribute — is spelled
+            // out by the third of [`NOTES`], which is also why a page that needs them is left where it was
+            // rather than sent off with its words missing.
+            forms: true,
             gpu_raster: false,
             notes: NOTES,
             ..EngineCapabilities::native()
@@ -4846,6 +4952,190 @@ mod tests {
             "which leaves the choice standing where it was, still worth showing"
         );
         assert!(!highlight_of(&mut engine).is_empty(), "and the page still shows it");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    // -- sending a form ---------------------------------------------------------------------------
+    //
+    // A field's words are the reader's, and a form is what sends them somewhere. These drive the two ways
+    // a reader says "now" — `Enter` in a box, a press of the button — through a real navigation, because
+    // the interesting half of a submission is not the gathering of the words but the address they end up
+    // written into, and the page that answers it.
+
+    /// `Enter` in a box with one line is the end of the reader's question and the start of the page's
+    /// answer: the words go to the address the form names, written into its query.
+    #[test]
+    fn entering_a_box_sends_its_form_and_the_words_go_as_the_query() {
+        const ASK: &str = "\
+            <title>Ask</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <form action=\"results.html\"><input id=\"q\" name=\"q\"></form>";
+        const ANSWER: &str = "<title>Results</title><p>nothing on it yet</p>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", ANSWER)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        for ch in ['r', 'e', 'd', ' ', 'c', 'a', 'r'] {
+            key_char(&mut engine, ch);
+        }
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Consumed,
+            "a box inside a form has an answer for `Enter`, unlike a box loose on a page"
+        );
+        settle(&mut engine, &mut events);
+
+        let gone = engine.page.url.serialize();
+        assert!(gone.ends_with("results.html?q=red+car"), "the words went as the query, spaces and all: {gone}");
+        assert_eq!(engine.page_info().title, "Results", "and the page named is the one that answered");
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::UrlChanged(u) if u.ends_with("q=red+car"))),
+            "and the address bar was told where the reader now is: {events:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A pressed button goes with the words it was pressed with: its name and value are added after the
+    /// fields, which is how a page with three buttons under one box tells which one the reader meant.
+    #[test]
+    fn a_pressed_button_goes_with_the_words_it_was_pressed_with() {
+        const ASK: &str = "\
+            <title>Choose</title>\n\
+            <style>input, button { display: block; width: 240px; height: 32px }</style>\n\
+            <form>\
+              <input id=\"q\" name=\"q\" value=\"cat\">\
+              <button id=\"go\" name=\"go\" value=\"search\">Go on</button>\
+            </form>";
+        let dir = workspace(&[("one.html", ASK)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let button = engine.element_by_id("go").expect("the page's button is in its document");
+        let rect = engine.box_for(button).expect("a button has a box").rect;
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+
+        press(&mut engine, x, y, 1);
+        assert_eq!(engine.focus, Some(button), "the press handed the button the keyboard as it always does");
+        let outcome = engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 });
+        let InputOutcome::Navigate(gone) = outcome else {
+            panic!("a press of the button that sends a form is a navigation, not {outcome:?}");
+        };
+        // No `action` was written, which is the page saying "here again" — the same address, out of the
+        // words as they stand now.
+        assert!(gone.ends_with("one.html?q=cat&go=search"), "{gone}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Refusing a `submit` is a page taking the whole of what the reader asked for — its own validation,
+    /// or a request of its own — and the reader stays exactly where they were, which is the point of the
+    /// engine asking before it navigates rather than after.
+    #[test]
+    fn a_page_that_refuses_the_submission_keeps_the_reader_put() {
+        let page = "\
+            <title>Held</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <form id=\"f\" action=\"results.html\"><input id=\"q\" name=\"q\" value=\"cat\"></form>\n\
+            <script>\n\
+              document.getElementById('f').addEventListener('submit', function (e) {\n\
+                e.preventDefault();\n\
+                console.log('held the words back');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("results.html", "<title>Results</title>")]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Consumed,
+            "the key is still the field's, refusal and all"
+        );
+        settle(&mut engine, &mut events);
+
+        assert!(
+            engine.page.url.serialize().ends_with("one.html"),
+            "the reader did not go anywhere: {}",
+            engine.page.url.serialize()
+        );
+        assert_eq!(engine.page_info().title, "Held", "the page they were on is still the page they are on");
+        assert!(
+            console_of(&events).contains(&"Log: held the words back".to_string()),
+            "and the page is the one that said so: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A `post` form has no answer here, and the honest version of that is the reader staying where they
+    /// were with the key handed back: a page that arrived at the action with none of its words on it
+    /// would look like a broken form rather than an unfinished engine.
+    #[test]
+    fn a_form_that_posts_is_left_alone() {
+        const ASK: &str = "\
+            <title>Posting</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <form action=\"results.html\" method=\"post\"><input id=\"q\" name=\"q\" value=\"cat\"></form>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Ignored,
+            "the engine has no way to carry the words and says so by handing the key back"
+        );
+        settle(&mut engine, &mut events);
+        assert!(engine.page.url.serialize().ends_with("one.html"), "the reader stayed put");
+        assert_eq!(engine.page_info().title, "Posting");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Two boxes and no button is the page not having said which of its answers the reader meant to send,
+    /// so `Enter` in either of them stays the dead key it has always been. HTML's rule, and the reason a
+    /// search page with a lone box behaves differently from a settings page with six.
+    #[test]
+    fn two_boxes_and_no_button_leave_enter_unanswered() {
+        const ASK: &str = "\
+            <title>Two</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <form action=\"results.html\">\
+              <input id=\"a\" name=\"a\" value=\"one\">\
+              <input id=\"b\" name=\"b\" value=\"two\">\
+            </form>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(key_press(&mut engine, "Enter"), InputOutcome::Ignored, "the first box");
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(key_press(&mut engine, "Enter"), InputOutcome::Ignored, "and the second box alike");
+        settle(&mut engine, &mut events);
+        assert!(engine.page.url.serialize().ends_with("one.html"), "nothing was guessed at");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A `<button>` with no form around it is a page's own control — a thing a page's script listens for
+    /// and acts on itself — and a press of one is a click and nothing more.
+    #[test]
+    fn a_button_outside_every_form_is_only_a_button() {
+        const ASK: &str = "\
+            <title>Loose</title>\n\
+            <style>button { display: block; width: 240px; height: 32px }</style>\n\
+            <button id=\"go\" name=\"go\" value=\"search\">Go on</button>";
+        let dir = workspace(&[("one.html", ASK)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let button = engine.element_by_id("go").expect("the page's button is in its document");
+        let rect = engine.box_for(button).expect("a button has a box").rect;
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+
+        press(&mut engine, x, y, 1);
+        let outcome = engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 });
+        assert!(!matches!(outcome, InputOutcome::Navigate(_)), "no form, no address: {outcome:?}");
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page_info().title, "Loose", "and the reader is still on the page they pressed on");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

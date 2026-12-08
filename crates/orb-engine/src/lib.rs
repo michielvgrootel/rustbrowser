@@ -40,13 +40,15 @@
 //! # Modules
 //!
 //! [`engine`] holds the state and the pipeline; [`input`] is the hit test and the
-//! focus order, which are DOM questions the shell asks an engine; [`resource`] is
-//! the subresource store and the image budget; [`style`] is the computed-style
-//! cache and the `dom -> box tree` mapping layout eats; [`history`] and
-//! [`timers`] are the two lists a browser tab is obliged to carry.
+//! focus order, which are DOM questions the shell asks an engine; [`form`] is which
+//! form a control belongs to and what sending it writes into an address;
+//! [`resource`] is the subresource store and the image budget; [`style`] is the
+//! computed-style cache and the `dom -> box tree` mapping layout eats; [`history`]
+//! and [`timers`] are the two lists a browser tab is obliged to carry.
 
 pub mod engine;
 pub mod extract;
+pub mod form;
 pub mod history;
 pub mod input;
 pub mod resource;

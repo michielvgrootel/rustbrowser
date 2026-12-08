@@ -241,6 +241,26 @@ impl Url {
         self
     }
 
+    /// The whole query, replaced by `pairs` — which is what a form submission is, rather than the
+    /// adding-to of [`Url::with_query_param`]. A `GET` form does not amend the address it posts to: it
+    /// writes a new query over the old, so a parameter the page left off the form is gone from the
+    /// address the reader lands on. An empty list still yields a query of nothing at all, which is how a
+    /// form with no named controls arrives as `?` and not as the bare action.
+    ///
+    /// The fragment goes with it. A submission has no place to put one, and leaving the old one glued to
+    /// the end of a new query would be the reader carried somewhere the form never said.
+    pub fn with_query(mut self, pairs: &[(String, String)]) -> Url {
+        self.query = Some(
+            pairs
+                .iter()
+                .map(|(k, v)| format!("{}={}", encode_form(k), encode_form(v)))
+                .collect::<Vec<_>>()
+                .join("&"),
+        );
+        self.fragment = None;
+        self
+    }
+
     /// Local filesystem path of a `file:` URL.
     pub fn to_file_path(&self) -> Option<String> {
         if self.scheme != "file" {
@@ -773,6 +793,21 @@ mod tests {
         assert_eq!(added.query.as_deref(), Some("a=1&b=two+words"));
         let replaced = u("https://e.com/s?a=1").with_query_param("a", "2");
         assert_eq!(replaced.query.as_deref(), Some("a=2"));
+
+        // A form's pairs are the whole of the new query, not an amendment to the old one.
+        let pairs = vec![
+            ("q".to_string(), "two words".to_string()),
+            ("empty".to_string(), String::new()),
+        ];
+        let sent = u("https://e.com/s?a=1&lang=nl#frag").with_query(&pairs);
+        assert_eq!(sent.query.as_deref(), Some("q=two+words&empty="));
+        assert_eq!(sent.fragment, None, "the fragment a submission did not write goes");
+        assert_eq!(sent.serialize(), "https://e.com/s?q=two+words&empty=");
+        assert_eq!(
+            u("https://e.com/s").with_query(&[]).query.as_deref(),
+            Some(""),
+            "a form with nothing on it still submits, `?` and all"
+        );
     }
 
     #[test]

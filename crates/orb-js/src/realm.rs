@@ -245,7 +245,7 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
         // themselves are not in the row: they were written into the document before this was sent, and
         // a page reads them off the element, which is the only place they can still be found when the
         // listener is one the page hung on the document.
-        Event::Input { .. } => {}
+        Event::Input { .. } | Event::Submit { .. } => {}
     }
     row.build().into()
 }
