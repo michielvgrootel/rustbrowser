@@ -74,15 +74,19 @@
   // anything. A release is told wherever it happens, since that is where the pointer was when the reader
   // let go; whether the press was in the same place is what decides the click, and nothing else.
   //
-  // What is *not* dispatched is as deliberate as what is. There is no `keyup`: a shell reports a key
-  // pressed and never hears it let go, and inventing the release would be reporting something nobody
-  // observed. There is no `mousemove` either, and that one costs more than the silence — a motion is a
-  // hundred reports a second, and each of them here is a wait on the realm's thread, which the engine
-  // cannot make cheaper without learning who is listening, which is precisely what it is not allowed to
-  // know. There is no `focus` or `blur`: the engine moves the focus ring and does not say so. An
-  // `onclick` attribute is not read either — a page whose handlers are all written into its tags has not
-  // been listened for yet. None of these are a silence a page has to guess at: the engine says in its own
-  // list of what it can do that it cannot.
+  // The keyboard gets the same pair of tellings, for the same reason: the shell is told a key pressed and
+  // a key let go, and the engine passes both on. Each carries the modifiers as they stand *after* the key
+  // it is about — `shiftKey` on the release of the shift key itself is false, the way `buttons` on a
+  // release is the button already dropped — and a key the shell cannot name, a bare modifier whose
+  // characters AppKit keeps to itself, is never pressed in the first place and so is never let go either.
+  //
+  // What is *not* dispatched is as deliberate as what is. There is no `mousemove`, and that one costs
+  // more than the silence — a motion is a hundred reports a second, and each of them here is a wait on
+  // the realm's thread, which the engine cannot make cheaper without learning who is listening, which is
+  // precisely what it is not allowed to know. There is no `focus` or `blur`: the engine moves the focus
+  // ring and does not say so. An `onclick` attribute is not read either — a page whose handlers are all
+  // written into its tags has not been listened for yet. None of these are a silence a page has to guess
+  // at: the engine says in its own list of what it can do that it cannot.
 
   var listeners = {};           // the window's and the document's, together as they have always been
   var on_element = new Map();   // node id -> the same shape, for the elements the engine points at

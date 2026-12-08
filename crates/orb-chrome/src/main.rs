@@ -131,6 +131,10 @@ struct Tab {
     engine: Engine,
     /// The link under the pointer, which the address shown stands aside for while it lasts.
     hover: Option<String>,
+    /// The last key the page was told about, kept as AppKit counts keys because that is what a release
+    /// arrives with. A release is only a page's to hear if its press was, which is what this remembers: a
+    /// Return typed into the bar is answered by the bar, and the letting go of it is the bar's too.
+    keyed: Option<u16>,
     /// The viewport the engine was last told about, in CSS pixels.
     viewport: (f32, f32),
     scale: f32,
@@ -221,6 +225,7 @@ impl Tab {
             bar,
             engine: Engine::new(),
             hover: None,
+            keyed: None,
             viewport: (cli.width.max(1.0), cli.height.max(1.0)),
             scale: cli.scale.max(1.0).max(2.0),
             forced: (cli.scale > 0.0).then_some(cli.scale),
@@ -362,6 +367,10 @@ impl Tab {
             if self.key(event) {
                 return;
             }
+        } else if kind == NSEventType::KeyUp {
+            if self.let_go(event) {
+                return;
+            }
         } else if kind == NSEventType::ScrollWheel {
             if self.wheel(event) {
                 return;
@@ -499,6 +508,9 @@ impl Tab {
         // browser whose page has nothing to type into.
         let chars = event.characters().map(|chars| chars.to_string());
         if let Some((key, physical)) = key_names(event.keyCode(), chars.as_deref()) {
+            // The page is being told about this press, so the release that follows it is the page's to hear
+            // as well — which is what [`Tab::keyed`] is for.
+            self.keyed = Some(code);
             let key = InputEvent::Key { key, chars, code: physical, mods: modifiers(event) };
             match self.engine.handle_input(&key) {
                 InputOutcome::Navigate(url) => {
@@ -527,6 +539,30 @@ impl Tab {
         };
         self.scroll(steps);
         true
+    }
+
+    /// A key let go. True means the page took the release; false sends it back to AppKit, which is where
+    /// every release has gone since this shell began, and where they all still go when the page had no
+    /// part in the press.
+    ///
+    /// Only a key whose press the page was told about is released to it, which is the rule that keeps a
+    /// Return typed into the bar from reaching the page as a release with no press behind it: the bar
+    /// answered that press, so the bar answers the letting go too.
+    fn let_go(&mut self, event: &NSEvent) -> bool {
+        let code = event.keyCode();
+        if self.is_typing() || self.keyed != Some(code) {
+            return false;
+        }
+        self.keyed = None;
+        let chars = event.characters().map(|chars| chars.to_string());
+        let Some((key, physical)) = key_names(code, chars.as_deref()) else { return false };
+        // The modifiers go as AppKit reports them at this moment, which is after the key came up: the
+        // release of a shift says no shift, and a page comparing against that is comparing against the
+        // state after its own key rather than the one it pressed in.
+        let release = InputEvent::KeyUp { key, code: physical, mods: modifiers(event) };
+        // Nothing on a release is the window's to answer for the page — no scroll, no caret — so a release
+        // the page said nothing about carries straight back to AppKit, and one it took stops here.
+        matches!(self.engine.handle_input(&release), InputOutcome::Consumed)
     }
 
     /// The reload the keys ask for. `⇧⌘R` is the one that does not trust the cache.

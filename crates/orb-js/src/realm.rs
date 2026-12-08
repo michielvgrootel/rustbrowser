@@ -219,10 +219,8 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
                 .property(js_string!("clientY"), *y, Attribute::all())
                 .property(js_string!("button"), *button as u32, Attribute::all());
         }
-        Event::KeyDown { target, key, code, mods } => {
-            row.property(js_string!("type"), js_string!("keydown"), Attribute::all())
-                .property(js_string!("node"), *target, Attribute::all())
-                .property(js_string!("key"), js_string!(key.clone()), Attribute::all())
+        Event::KeyDown { key, code, mods, .. } | Event::KeyUp { key, code, mods, .. } => {
+            row.property(js_string!("key"), js_string!(key.clone()), Attribute::all())
                 .property(js_string!("code"), js_string!(code.clone()), Attribute::all())
                 .property(js_string!("ctrlKey"), mods.ctrl, Attribute::all())
                 .property(js_string!("shiftKey"), mods.shift, Attribute::all())

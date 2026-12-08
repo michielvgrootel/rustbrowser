@@ -2152,9 +2152,8 @@ impl Engine {
     /// A key press.
     ///
     /// The page hears it before the engine gives its own answer — which is the focus ring and nothing
-    /// else, since nothing is typed here — and a page that refuses the key gets the ring left where it
-    /// was. A `keydown` with no `keyup` behind it is the honest shape of what a shell reports: a key
-    /// pressed, and no news of it being let go.
+    /// else, since nothing is typed here — and a page that refuses the key gets the ring left where it was.
+    /// The release that follows it is the page's to hear as well, and is told by [`Self::key_up`].
     fn key(&mut self, key: &str, code: &str, mods: &Modifiers) -> InputOutcome {
         if mods.ctrl || mods.meta {
             // The shell owns accelerators — reload, back, every address-bar gesture arrives as
@@ -2207,6 +2206,39 @@ impl Engine {
             }
         }
     }
+
+    /// A key let go.
+    ///
+    /// The release is told after the press it belongs to, and the press is what decided anything: a release
+    /// carries no action of the engine's — there is no caret to move and nothing to submit, and the ring
+    /// moved when the key went down, not when it comes up. So a page that refuses one is not holding off
+    /// part of the page's own behaviour; it is saying the gesture ended somewhere it had use for, and the
+    /// one thing the engine can keep from the window on that word is the release itself.
+    fn key_up(&mut self, key: &str, code: &str, mods: &Modifiers) -> InputOutcome {
+        if mods.ctrl || mods.meta {
+            // The shell's accelerators again. The page was never told the key went down, and a release
+            // announced for a press that never was would leave a page counting presses against releases
+            // with one it cannot account for — worse than not being told at all.
+            return InputOutcome::Ignored;
+        }
+        // The keyboard has not changed hands between the press and this release unless a listener or a
+        // scroll did it, so the release is told to whoever holds it now rather than to whoever had the key.
+        let target = self.focus.map_or(NO_NODE, |node| node.0);
+        let refused = self.dispatch_event(JsEvent::KeyUp {
+            target,
+            key: key.to_string(),
+            code: code.to_string(),
+            mods: *mods,
+        });
+        // Nothing moved and nothing was restyled, so the answer the shell gets is only about the release
+        // being taken: `Ignored` leaves it to the window, which is what a release of a key the page said
+        // nothing about always did.
+        if refused {
+            InputOutcome::Consumed
+        } else {
+            InputOutcome::Ignored
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2219,11 +2251,11 @@ const NOTES: &[&str] = &[
     "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all \
      reach the engine — a script can read its own document, and a page is told when something \
      happens to it: a press, a release, and the click when the two land on one element reach the \
-     element they landed on and travel out to the document, a key press reaches whatever has the \
-     keyboard, and `preventDefault()` holds off the navigation, the focus change or the focus move \
-     that would have followed. What a script cannot do is write: no `createElement`, no `innerHTML`, \
-     no handler written into a tag as an `onclick`. Nor is everything reported: no `keyup` and no \
-     `mousemove`, and no `focus` or `blur` to mark the focus moving.",
+     element they landed on and travel out to the document, a key press and the release after it \
+     reach whatever has the keyboard, and `preventDefault()` holds off the navigation, the focus \
+     change or the focus move that would have followed. What a script cannot do is write: no \
+     `createElement`, no `innerHTML`, no handler written into a tag as an `onclick`. Nor is \
+     everything reported: no `mousemove`, and no `focus` or `blur` to mark the focus moving.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
@@ -2239,7 +2271,7 @@ impl EngineBackend for Engine {
     /// [`NOTES`], and what is worth saying about the first of them is that the two boxes it leans on are
     /// both true: scripts run, so `javascript` is set, and a press, a release and a click reach a page's
     /// listeners while `preventDefault()` is obeyed, so `dom_events` is. What is missing from that pair —
-    /// `keyup`, `mousemove`, focus, a handler written into a tag — is a page's problem rather than a
+    /// `mousemove`, focus, a handler written into a tag — is a page's problem rather than a
     /// checkbox's, and the note says which of them. A shell that greys out a menu item because one of
     /// these is false is doing exactly what the field is for.
     fn capabilities(&self) -> EngineCapabilities {
@@ -2369,6 +2401,10 @@ impl EngineBackend for Engine {
             // what a text field would have been given, and there is no text field to give them to;
             // `code` is the physical key, which a page listening for `W` on any layout asked for.
             InputEvent::Key { key, code, mods, .. } => self.key(key, code, mods),
+            // The release of that press, told the same way and answering with less: nothing of the
+            // engine's moves on a key coming up, so a `Consumed` here can only be the page having taken
+            // the release rather than the engine having used it.
+            InputEvent::KeyUp { key, code, mods } => self.key_up(key, code, mods),
             // Focus and visibility change what is worth painting, not what is true: a hidden
             // page keeps its timers for the same reason it keeps its styles, and nothing here
             // holds a caret that has to be handed back.
@@ -3031,6 +3067,14 @@ mod tests {
             InputOutcome::Ignored,
             "an accelerator with the control key on it belongs to the shell"
         );
+        // And so does the letting go of it. The page was never told that key went down, and a release
+        // announced for a press that never was would be half a gesture out of nowhere.
+        let shortcut_release = InputEvent::KeyUp {
+            key: "r".into(),
+            code: "KeyR".into(),
+            mods: Modifiers { ctrl: true, ..Default::default() },
+        };
+        assert_eq!(engine.handle_input(&shortcut_release), InputOutcome::Ignored);
         // A page no taller than the window has nowhere to scroll to, so the wheel is not the
         // engine's to keep.
         let wheel = InputEvent::Wheel { x: 40.0, y: 40.0, dx: 0.0, dy: 120.0 };
@@ -3320,6 +3364,17 @@ mod tests {
         })
     }
 
+    /// The same key let go afterwards, nothing else held, and no more about it than [`key_press`] says —
+    /// including that a real shell reports the modifiers as they stand once the key is up, which the engine
+    /// passes on exactly as it is told them.
+    fn key_release(engine: &mut Engine, key: &str) -> InputOutcome {
+        engine.handle_input(&InputEvent::KeyUp {
+            key: key.to_string(),
+            code: String::new(),
+            mods: Modifiers::default(),
+        })
+    }
+
     /// A page's script can refuse what a click was heading for, and that refusal is worth something: the
     /// link the page took over stays exactly where it was, and the reader is not moved.
     #[test]
@@ -3479,6 +3534,91 @@ mod tests {
         assert!(
             matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)),
             "a refused release holds off nothing"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A key is told twice, the second time as its own event rather than as the press over again. It goes to
+    /// whoever holds the keyboard by the time it arrives, which after a `Tab` the engine answered is the
+    /// element the ring just moved to — a page watching releases is watching the keyboard change hands.
+    #[test]
+    fn a_key_is_heard_pressed_and_let_go_in_that_order() {
+        let page = "\
+            <title>Keyboard</title>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>\n\
+            <script>\n\
+              ['keydown', 'keyup'].forEach(function (type) {\n\
+                document.addEventListener(type, function (e) {\n\
+                  console.log(e.type + ' ' + e.key + ' on ' + (e.target.id || 'document'));\n\
+                });\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        assert_eq!(
+            key_press(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "the ring is the engine's to move, and moving it is the press's answer"
+        );
+        assert_eq!(
+            key_release(&mut engine, "Tab"),
+            InputOutcome::Ignored,
+            "a release the page said nothing about is still the window's to have"
+        );
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec![
+                "Log: keydown Tab on document".to_string(),
+                "Log: keyup Tab on onward".to_string(),
+            ],
+            "the press, then the release, each in its own name: {:?}",
+            console_of(&events)
+        );
+        assert_eq!(engine.page_info().title, "Keyboard", "a release navigates nothing of its own");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The release is the one telling that carries nothing of the engine's on it, so a page that refuses one
+    /// is not holding off part of its own behaviour. What it does hold off is the release going back to the
+    /// window, which is the whole of the default here and what `Consumed` tells the shell it took.
+    #[test]
+    fn a_page_can_take_the_release_of_a_key_it_was_told_about() {
+        let page = "\
+            <title>Taken</title>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>\n\
+            <script>\n\
+              document.addEventListener('keyup', function (e) {\n\
+                e.preventDefault();\n\
+                console.log('the release is the page\\'s: ' + e.defaultPrevented);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        key_press(&mut engine, "Tab");
+        events.append(&mut engine.pump());
+        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        assert_eq!(engine.focus, Some(link), "the press gave the keyboard to the link");
+        events.clear();
+        assert_eq!(
+            key_release(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "the page took the release, so the window is not also given it"
+        );
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: the release is the page's: true".to_string()],
+            "and said so from inside the event: {:?}",
+            console_of(&events)
+        );
+        assert_eq!(engine.focus, Some(link), "a taken release leaves the keyboard where the press put it");
+        assert_eq!(
+            engine.page_info().title,
+            "Taken",
+            "and holds off no navigation, there being none to hold off"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }

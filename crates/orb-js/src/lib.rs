@@ -149,6 +149,20 @@ pub enum Event {
         /// Which keys were held down with it.
         mods: Modifiers,
     },
+    /// The same key coming back up, told to whatever holds the keyboard. It is reported because a shell
+    /// hears it — the window says so, and nothing here has to invent the release — and it is the one
+    /// telling that holds nothing off: there is no caret to move and nothing to submit, so the only
+    /// default an engine that writes no text can give away is the release going back to the window.
+    KeyUp {
+        /// As in [`Event::KeyDown`]: the element holding the keyboard, or [`NO_NODE`] when nothing does.
+        target: u32,
+        /// The key being let go and the code it was named by, as the press reported them.
+        key: String,
+        code: String,
+        /// What was held down with it — the state after the release rather than the one during it, which
+        /// is why the release of a shift key reports no shift.
+        mods: Modifiers,
+    },
 }
 
 impl Event {
@@ -160,6 +174,7 @@ impl Event {
             Event::MouseUp { .. } => "mouseup",
             Event::Click { .. } => "click",
             Event::KeyDown { .. } => "keydown",
+            Event::KeyUp { .. } => "keyup",
         }
     }
 
@@ -169,7 +184,8 @@ impl Event {
             Event::MouseDown { target, .. }
             | Event::MouseUp { target, .. }
             | Event::Click { target, .. }
-            | Event::KeyDown { target, .. } => *target,
+            | Event::KeyDown { target, .. }
+            | Event::KeyUp { target, .. } => *target,
         }
     }
 }

@@ -635,6 +635,20 @@ fn key(re: &mut Runtime, node: u32, name: &str) -> Outcome {
     )
 }
 
+/// A key the engine says was let go, `node` still holding the keyboard. The modifiers travel as the shell
+/// found them *after* the key came up, which is why this one holds nothing where [`key`] holds `alt`.
+fn let_go(re: &mut Runtime, node: u32, name: &str) -> Outcome {
+    re.dispatch(
+        &Event::KeyUp {
+            target: node,
+            key: name.to_string(),
+            code: format!("Key{name}"),
+            mods: Modifiers::default(),
+        },
+        &page(),
+    )
+}
+
 /// What a run logged, in the order it logged it, with everything else it asked for left out.
 fn said(outcome: &Outcome) -> Vec<String> {
     outcome
@@ -949,6 +963,37 @@ fn a_press_reports_the_button_it_left_held() {
     // left being `1` and middle `4`), and the release reports nothing left held. A pointer's event still
     // has no `key` invented for it, which is what the third field of the first line is checking.
     assert_eq!(read(&mut runtime, "heard.join(' | ')"), "down 2/2 key undefined | up 2/0");
+}
+
+/// The keyboard is told twice about one key, the way the pointer is: the press and the release are separate
+/// tellings in separate names, each carrying the key's own `key` and `code` and the modifiers as they stood
+/// once that key had been dealt with — which is how a page tells the release of a shift key from the release
+/// of a letter typed while holding it.
+#[test]
+fn a_key_is_told_pressed_and_let_go() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         ['keydown', 'keyup'].forEach(function (type) {\n\
+           document.body.addEventListener(type, function (e) {\n\
+             heard.push(e.type + ' ' + e.key + '/' + e.code + ' alt=' + e.altKey\n\
+                        + ' x=' + typeof e.clientX + ' on ' + e.currentTarget.id);\n\
+           });\n\
+         });",
+        &page(),
+    );
+    key(&mut runtime, 3, "Enter");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "keydown Enter/KeyEnter alt=true x=undefined on top"
+    );
+    let_go(&mut runtime, 3, "Enter");
+    // Two tellings rather than one event changing its mind: the release arrived as an event of its own,
+    // named for the release, and carries no coordinates because no pointer was in it.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "keydown Enter/KeyEnter alt=true x=undefined on top | keyup Enter/KeyEnter alt=false x=undefined on top"
+    );
 }
 
 #[test]

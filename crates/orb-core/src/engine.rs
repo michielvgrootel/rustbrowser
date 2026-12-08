@@ -96,6 +96,20 @@ pub enum InputEvent {
         code: String,
         mods: Modifiers,
     },
+    /// The same key coming back up, which the shell hears as an event of its own. It is a variant rather
+    /// than a field on the press for the reason `PointerUp` is not `PointerDown` with a flag added: the
+    /// two arrive at different moments and a page waiting for one should not have to filter the other
+    /// out. There is no `chars` — letting go of a key writes nothing.
+    KeyUp {
+        /// The key being let go, named exactly as the press named it.
+        key: String,
+        /// Physical code ("KeyA") when the shell knows it.
+        code: String,
+        /// What was held down as it came up. This is the state *after* the release: a shift that has
+        /// been let go is not a shift still held, which is how a page tells the release of a modifier
+        /// from the release of a letter typed while holding it.
+        mods: Modifiers,
+    },
     /// Tab/window became (or stopped being) key.
     Focus(bool),
     Visibility(bool),
