@@ -1352,7 +1352,9 @@ fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
 // A `<select>` keeps no words of its own: what it holds is which of its options it stands at, which is a
 // mark on one of its children rather than an attribute of its own. A page reaches for it under the same
 // name it reaches for a field's words, so the realm reads it out of the options — the same answer the
-// cascade paints the mark from, the painter draws, and the form sends.
+// cascade paints the mark from, the painter draws, and the form sends. The list it stands in comes with
+// it: `options`, `length`, `selectedIndex`, and `selected` on the one of them it stands at, since a page
+// that offers a choice wants to count the choices and know which one the reader is standing on.
 //
 // ```html
 // <select id="marked"><option id="m-a" value="a">Alpha</option>
@@ -1366,6 +1368,8 @@ fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
 //                    <option id="t-b" value="tb" selected>Two</option></select>
 // <select id="bare"></select>
 // <p id="nothing">not a control</p>
+// <datalist id="hints"><option id="d-a" value="da" selected>Hint one</option>
+//                      <option id="d-b" value="db">Hint two</option></datalist>
 // ```
 
 /// One `<option>` row: its `id`, its `value` where the page wrote one, its words, and the `selected` mark
@@ -1389,7 +1393,7 @@ fn selects() -> Page {
                 node: 2,
                 tag: "body".into(),
                 parent: 1,
-                children: vec![3, 8, 12, 16, 19, 20],
+                children: vec![3, 8, 12, 16, 19, 20, 21],
                 ..Default::default()
             },
             Element {
@@ -1472,6 +1476,21 @@ fn selects() -> Page {
                 text: "not a control".into(),
                 ..Default::default()
             },
+            // A `<datalist>` is a page's own list of suggestions: its options belong to no `<select>`, so
+            // nothing stands at them and the engine's load-time mark never lands on one. What the page
+            // wrote is the whole of what they say.
+            Element {
+                node: 21,
+                tag: "datalist".into(),
+                parent: 2,
+                children: vec![22, 23],
+                id: "hints".into(),
+                attrs: vec![("id".into(), "hints".into())],
+                text: "Hint oneHint two".into(),
+                ..Default::default()
+            },
+            option(22, 21, "d-a", Some("da"), "Hint one", true),
+            option(23, 21, "d-b", Some("db"), "Hint two", false),
         ],
         ..page()
     }
@@ -1589,3 +1608,149 @@ fn a_choice_made_between_events_is_read_as_the_choice_it_now_is() {
          and through the one the page looks out again: {told:?}"
     );
 }
+
+/// The whole list, not only the answer at the end of it. A page that offers its reader a choice wants to
+/// count the choices, walk them, and know which one the reader is standing on; every one of those is the
+/// same one answer the form sends, told as a place rather than as words.
+#[test]
+fn a_select_shows_a_script_the_list_it_stands_in() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('marked').options.length,
+                document.getElementById('grouped').options.length,
+                document.getElementById('bare').options.length,
+                document.getElementById('marked').length,
+                document.getElementById('bare').length].join('|')"#
+        ),
+        "3|2|0|3|0",
+        "a page counts the options as the reader reads them down the list, an `<optgroup>`'s options \
+         among them rather than behind it; `length` is the select's own word for the same count; and a \
+         select with nothing in it counts nothing rather than refusing to answer"
+    );
+
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('marked').selectedIndex,
+                document.getElementById('unmarked').selectedIndex,
+                document.getElementById('grouped').selectedIndex,
+                document.getElementById('twice').selectedIndex,
+                document.getElementById('bare').selectedIndex].join('|')"#
+        ),
+        "1|0|1|1|-1",
+        "`selectedIndex` is where the select stands in that list: the option the page marked, its first \
+         where the page marked none, the last of two marked, and `-1` where it has no option to stand at"
+    );
+
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"var s = document.getElementById('marked');
+               s.options.map(function (o) { return o.value; }).join(',')
+                 + ' at ' + s.options[s.selectedIndex].textContent
+                 + ' standing=' + s.options[1].selected
+                 + ' other=' + s.options[0].selected
+                 + ' same object=' + (s.options[1] === document.getElementById('m-b'))"#
+        ),
+        "a,b,c at Beta standing=true other=false same object=true",
+        "the list walks and maps like the one `querySelectorAll` hands back, every option answering with \
+         the words the form would send; one of them says it is the one the select stands at and it is the \
+         one `selectedIndex` points at; and an option read out of the list is the object the page already \
+         has, not a twin of it"
+    );
+
+    // A select the page left unmarked stands at its first option and says so the same way whichever way
+    // it is asked — the engine writes that mark into a real document before a page hears anything.
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"var u = document.getElementById('unmarked');
+               u.selectedIndex + ' ' + u.options[0].selected + ' ' + u.options[1].selected"#
+        ),
+        "0 true false",
+        "asking an option and asking its select cannot disagree about where the select stands"
+    );
+
+    // The list belongs to a `<select>` and the mark to an `<option>`; on anything else there is no such
+    // thing, which is the same answer `value` gives a paragraph.
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[String(document.getElementById('nothing').options),
+                String(document.getElementById('nothing').length),
+                String(document.getElementById('nothing').selectedIndex),
+                String(document.getElementById('nothing').selected)].join('|')"#
+        ),
+        "undefined|undefined|undefined|undefined",
+        "a paragraph has no list to stand in and nothing to stand at; answering `0` or `-1` there would \
+         tell a page it was looking at an empty select"
+    );
+
+    // A `<datalist>`'s options belong to no select and nothing stands at them, so each says exactly what
+    // the page wrote it with — the mark as written, and not the first-of-the-list answer a select's
+    // options are given.
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r"[document.getElementById('d-a').value, document.getElementById('d-a').selected,
+               document.getElementById('d-b').selected].join('|')"
+        ),
+        "da|true|false",
+        "a suggestion nobody stands at still answers with its `value`, and its mark is the one the page \
+         wrote rather than one the engine handed it"
+    );
+
+    // Choosing from a script is refused out loud, like every other way a page might try to move the
+    // document it is only allowed to read: the reader chooses, with a pointer or the keyboard.
+    for (id, write) in
+        [("marked", "selectedIndex = 2"), ("marked", "options = []"), ("m-b", "selected = true")]
+    {
+        let out = runtime.run(&format!("document.getElementById('{id}').{write}"), &selects());
+        let error = out.error.unwrap_or_default();
+        assert!(
+            error.contains("cannot change this document"),
+            "`{write}` has to be refused out loud: {error}"
+        );
+    }
+    assert_eq!(
+        read_selects(&mut runtime, "document.getElementById('marked').selectedIndex"),
+        "1",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+/// The list is read out of the document every time it is asked about, so the reader's choice is already in
+/// it by the time the page is told about the choice — the same bargain a typed character keeps with
+/// `input`. A select that went on answering with the list it read when the document opened would tell a
+/// page its reader had chosen nothing.
+#[test]
+fn the_list_a_page_reads_moves_with_the_choice_the_reader_made() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    runtime.run(
+        "document.getElementById('marked').addEventListener('change', function (e) {\n\
+           var s = e.target;\n\
+           console.log('at ' + s.selectedIndex + ' of ' + s.options.length\n\
+                    + ' value ' + s.value\n\
+                    + ' standing on ' + s.options[s.selectedIndex].id\n\
+                    + ' left behind ' + !s.options[1].selected);\n\
+         });",
+        &selects(),
+    );
+
+    // The reader pressed the third option, so the mark is on that one and off the one it was on.
+    let told = runtime.dispatch(&Event::Change { target: 3 }, &selects_with_mark_on(6));
+    assert_eq!(
+        told.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "at 2 of 3 value c standing on m-c left behind true".to_string()
+        }],
+        "the place, the answer and the mark all moved before the page heard of the choice, and they moved \
+         together: {told:?}"
+    );
+}
+

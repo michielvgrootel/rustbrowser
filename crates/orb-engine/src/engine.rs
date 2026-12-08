@@ -3320,7 +3320,10 @@ const NOTES: &[&str] = &[
      moves with it, the select takes the keyboard a press brings, an `input` and a `change` follow, and what \
      it stands at goes with the form's words as that option's `value`, or as its own words where the page \
      wrote none — those same words being what a page reads back as the select's `value`, or as an option's \
-     when it asks one. An option the page closed is not one a reader can choose and a closed select sends \
+     when it asks one. A page that wants the list rather than the answer is given the list: `options` the \
+     options as the page wrote them, `length` how many, `selectedIndex` where the select stands among them, \
+     and `selected` on the one it stands at — one mark, told four ways, and never two ways at once. An \
+     option the page closed is not one a reader can choose and a closed select sends \
      nothing, and `multiple` asks for nothing extra: a select here has one answer, the one it stands at. \
      A control belongs to the form it stands in, or to the one its `form=` names from wherever in the page \
      it stands, \
@@ -3355,7 +3358,9 @@ impl EngineBackend for Engine {
             // A control takes the keyboard, holds what the reader writes and chooses words in it; a checkbox
             // and a radio take a press or the space bar — or a press of the `<label>` written beside them —
             // and go with the words they were settled to. A `<select>` lists the options the page wrote and
-            // sends the one it stands at, which a press or the arrows move. The form a control belongs to is
+            // sends the one it stands at, which a press or the arrows move — that same standing being what a
+            // page reads back as the select's `value` and `selectedIndex`, and down the list as an option's
+            // `selected`. The form a control belongs to is
             // the one it stands in or the one its `form=` names, and that form sends its words as the query
             // of the address its `action` names. What is not here — a `post` body, a `formaction`, clipboard
             // and `selectionStart` — is spelled out by the third of [`NOTES`], which is also why a page that
@@ -5920,6 +5925,85 @@ mod tests {
             engine.evaluate("document.getElementById('size').value").ok().as_deref(),
             Some("m"),
             "and it is still what the page reads once the telling is over"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The list a select offers a page is the list the engine paints and steps the keyboard down, and in a
+    /// real document the engine has already written where the select stands before a page asks: a page that
+    /// marks none of its options still finds its first one standing there, marked. A press then moves the
+    /// place, the answer and the mark together, which is what a page counting or walking the list needs —
+    /// three tellings of one choice, and no way for a page to be told two different ones.
+    #[test]
+    fn a_page_reads_the_list_its_select_stands_in() {
+        const PAGE: &str = "\
+            <title>List</title>\n\
+            <style>select { display: block }\n\
+                    option { height: 20px }</style>\n\
+            <select id=\"size\" name=\"size\">\
+              <option id=\"s\">Small</option>\
+              <optgroup label=\"big\">\
+                <option id=\"m\" value=\"m\">Medium</option>\
+                <option id=\"l\" value=\"l\">Large</option>\
+              </optgroup>\
+            </select>\n\
+            <script>\n\
+              document.getElementById('size').addEventListener('change', function (e) {\n\
+                var s = e.target;\n\
+                console.log('at ' + s.selectedIndex + ' of ' + s.options.length\n\
+                          + ' named ' + s.options[s.selectedIndex].textContent);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let list = "document.getElementById('size')";
+        // One line of script per question, every expression of the same select, joined into one answer the
+        // assertion can read whole.
+        let asks = |what: &[&str]| {
+            let each: Vec<String> = what.iter().map(|one| format!("{list}.{one}")).collect();
+            format!("[{}].join('|')", each.join(", "))
+        };
+
+        assert_eq!(
+            engine
+                .evaluate(&asks(&[
+                    "options.length",
+                    "selectedIndex",
+                    "options[0].selected",
+                    "options[1].selected",
+                    "value",
+                ]))
+                .ok()
+                .as_deref(),
+            Some("3|0|true|false|Small"),
+            "the group's options are the select's own so a page counts three, and the select came standing \
+             at its first option — the engine wrote that mark in when the document arrived, so asking the \
+             select and asking its first option answer the same question the same way"
+        );
+
+        let large = engine.element_by_id("l").expect("the page's last option is in its document");
+        click_at(&mut engine, large);
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: at 2 of 3 named Large".to_string()],
+            "the handler written on the select finds the choice the document holds by then, in the list as \
+             well as in the answer"
+        );
+        assert_eq!(
+            engine
+                .evaluate(&asks(&[
+                    "selectedIndex",
+                    "value",
+                    "options[0].selected",
+                    "options[2].selected",
+                ]))
+                .ok()
+                .as_deref(),
+            Some("2|l|false|true"),
+            "and afterwards the place has moved to the option the reader pressed, the answer is that \
+             option's, and the mark has come off the one it was on and on to this one"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }

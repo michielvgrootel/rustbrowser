@@ -516,27 +516,63 @@
   var word_of = function (option) {
     return holds(option.attrs, 'value') ? option.attrs.value : String(option.text).trim();
   };
-  // What a `<select>` stands at: the option of its own wearing the `selected` mark, or the first of them
-  // where the page marked none. The engine has written that mark into the document before a script is
-  // asked anything, the first-option rule included, so the fallback here is a second telling of one rule
-  // rather than a rule of the realm's own. Where two options wear the mark the last of them is the one the
-  // select stands at, which is the answer the form sends and so the answer a page has to be given. An
-  // option under an `<optgroup>` is one of its own like any other, `below` not asking what it walks
-  // through; a select with no options in it has no answer, and answers the empty string rather than
-  // nothing, so that a page comparing it to what the reader left there still compares to something.
-  var stood_at = function (node) {
-    var under = below(node), first = null, marked = null;
+  // The options a `<select>` offers its reader, in the order the page wrote them: everything inside the
+  // select that is an `<option>`, an `<optgroup>` walked through rather than answered because a group's
+  // options belong to the select the group stands in. This is the list the engine steps the keyboard down
+  // and paints, so the one a page counts is the one a reader reads down.
+  var its_options = function (node) {
+    var under = below(node), list = [];
     for (var i = 0; i < under.length; i++) {
       var option = rows.get(under[i]);
-      if (!option || option.tag !== 'option') continue;
-      if (first === null) first = option;
-      if (holds(option.attrs, 'selected')) marked = option;
+      if (option && option.tag === 'option') list.push(under[i]);
     }
-    return marked ? word_of(marked) : (first ? word_of(first) : '');
+    return list;
+  };
+  // Where a `<select>` stands among its own options: the last of them wearing the `selected` mark, or the
+  // first of them where the page marked none. The engine has written that mark into the document before a
+  // script is asked anything — `mark_default_options` says the first-option rule once, at load — so the
+  // fallback here is a second telling of one rule rather than a rule of the realm's own, and it is the
+  // same rule that decides what the form sends. Where a page marks two, which no page means, it stands at
+  // the last of them. A select with no options stands at nothing at all, and says `-1` rather than the
+  // first of an empty list.
+  var stood_at = function (list) {
+    var at = -1;
+    for (var i = 0; i < list.length; i++) {
+      if (holds(rows.get(list[i]).attrs, 'selected')) at = i;
+    }
+    return at >= 0 ? at : (list.length ? 0 : -1);
+  };
+  // The row of the option a select stands at, and nothing where it has no options to stand at.
+  var stood_upon = function (node) {
+    var list = its_options(node), at = stood_at(list);
+    return at < 0 ? null : rows.get(list[at]);
+  };
+  // The `<select>` an option belongs to: the nearest element above it that is one, `<optgroup>` and
+  // everything else walked through — the same bargain the engine's `select_of` makes.
+  var select_over = function (node) {
+    var above = row_of(node);
+    var at = above ? above.parent : NO_NODE;
+    for (;;) {
+      var row = row_of(at);
+      if (!row) return null;
+      if (row.tag === 'select') return at;
+      at = row.parent;
+    }
+  };
+  // Whether an option is the one its select stands at, which is what `option.selected` means. Asked of the
+  // select rather than of the mark alone, so that asking an option and asking the select's
+  // `selectedIndex` cannot disagree — a select the page left unmarked stands at its first option and says
+  // so both ways. An option with no select above it, which is a `<datalist>`'s, has no select to answer
+  // for it and is what the page wrote it: the mark as it stands.
+  var stands_here = function (node, row) {
+    var select = select_over(node);
+    if (select === null) return holds(row.attrs, 'selected');
+    var list = its_options(select);
+    return list[stood_at(list)] === node;
   };
   // What one element will tell a script. Every one of these is read out of the row the engine sent
-  // rather than stored, so there is nowhere for the two to disagree; and the three a page would
-  // normally write say what cannot be done instead of doing nothing.
+  // rather than stored, so there is nowhere for the two to disagree; and the ones a page would normally
+  // write say what cannot be done instead of doing nothing.
   Object.defineProperties(Element.prototype, {
     nodeType: { get: function () { return 1; } },
     tagName: { get: function () { var r = row_of(this.__node); return r ? r.tag.toUpperCase() : ''; } },
@@ -564,10 +600,41 @@
       var r = row_of(this.__node);
       if (!r) return undefined;
       if (r.tag === 'textarea') return r.text;
-      if (r.tag === 'select') return stood_at(this.__node);
+      if (r.tag === 'select') {
+        var stood = stood_upon(this.__node);
+        return stood ? word_of(stood) : '';
+      }
       if (r.tag === 'option') return word_of(r);
       if (r.tag !== 'input') return undefined;
       return holds(r.attrs, 'value') ? r.attrs.value : '';
+    }, set: cannot },
+    // The list itself, for the page that wants more of it than the answer: `options` being the options in
+    // the order the page wrote them, `length` how many there are, and `selectedIndex` where the select
+    // stands among them — the same one answer `value` gives, told as a place rather than as words. One
+    // answer is all a select here has, so `selectedIndex` is one number and not a list, and `multiple` is
+    // taken and set down again. `options` is an array rather than a collection of its own, the way this
+    // realm already answers `querySelectorAll`: it counts, it indexes and it walks, and `item` and
+    // `namedItem` are not among it — a page that calls one gets `not a function` for its trouble. On
+    // anything but a select none of these three is a thing, exactly as `value` is not.
+    options: { get: function () {
+      var r = row_of(this.__node);
+      return r && r.tag === 'select' ? some(its_options(this.__node)) : undefined;
+    }, set: cannot },
+    length: { get: function () {
+      var r = row_of(this.__node);
+      return r && r.tag === 'select' ? its_options(this.__node).length : undefined;
+    }, set: cannot },
+    selectedIndex: { get: function () {
+      var r = row_of(this.__node);
+      return r && r.tag === 'select' ? stood_at(its_options(this.__node)) : undefined;
+    }, set: cannot },
+    // Whether this option is the one its select stands at: the mark the cascade paints, the choice the form
+    // sends, and the place `selectedIndex` points at — three tellings of one attribute, which is what the
+    // engine moves with the reader's choice. An option no `<select>` stands over has no select to answer
+    // for it and says what the page wrote it with.
+    selected: { get: function () {
+      var r = row_of(this.__node);
+      return r && r.tag === 'option' ? stands_here(this.__node, r) : undefined;
     }, set: cannot },
     classList: { get: function () {
       var r = row_of(this.__node), list = r ? r.class : [];
