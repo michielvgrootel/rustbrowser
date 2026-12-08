@@ -29,6 +29,11 @@ use orb_layout::control_of;
 const NEVER_BLOCKS_ENTER: &[&str] =
     &["hidden", "image", "submit", "reset", "button", "checkbox", "radio"];
 
+/// The controls a `<label>` is written to speak for. HTML's list is `button`, `input`, `meter`, `output`,
+/// `progress`, `select` and `textarea`; this engine lays out four of the seven, and among those only the
+/// boxes have a choice in them for a label to settle — see [`labelled`].
+const LABELABLE: &[&str] = &["button", "input", "select", "textarea"];
+
 /// The `<form>` a control is inside: the nearest ancestor that is one.
 ///
 /// HTML lets a control join a form it is not inside at all — the `form=` attribute names one anywhere in
@@ -120,21 +125,65 @@ pub fn enters(doc: &Document, form: NodeId) -> bool {
 }
 
 /// The control a press is a press *of* where a reader settles a choice, out of a hit chain — frontmost
-/// first, as a hit reports it, which is the order that finds the box rather than the `<label>` or `<p>`
-/// written around it.
+/// first, as a hit reports it, which is the order that finds the box rather than the `<p>` written around
+/// it.
+///
+/// A `<label>` in the chain answers for the box it was written beside, which is what makes the word next to
+/// a box a second way of settling it — see [`labelled`]. Either way the answer handed back is the *box*, so
+/// the mark, the `input` and the `change` are the box's and not the label's, which is what a page listening
+/// on the box is waiting for.
 pub fn settler_in(doc: &Document, chain: &[NodeId]) -> Option<NodeId> {
-    chain.iter().copied().find(|id| settles(doc, *id))
+    chain.iter().copied().find_map(|id| {
+        // The box the pointer landed on, or the box a label written around it speaks for.
+        let box_ = chooses(doc, id).then_some(id).or_else(|| labelled(doc, id))?;
+        settles(doc, box_).then_some(box_)
+    })
 }
 
-/// Whether pressing this control settles it: an `<input>` whose `type` is `checkbox` or `radio`, and which
-/// is not closed. These are the two controls a reader *chooses* rather than writes — a box either stands
-/// settled or it does not, and there is nothing in between to type.
-pub fn settles(doc: &Document, node: NodeId) -> bool {
-    if unusable(doc, node) || tag(doc, node) != Some("input") {
+/// The box a `<label>` speaks for: the control its `for` names, or — there being no other way for a page to
+/// say which box a word belongs to, and holding a box being how most pages say it — the first control
+/// written inside the label.
+///
+/// Only a box answers. A label pointing at a field the reader writes in is left alone, since a field has no
+/// choice to settle, and a label that holds a field and a box speaks for the field the way HTML says: the
+/// first control inside is the one the label is about, whichever of them this engine can settle. A page that
+/// closes its box gets this answer too and settles nothing, the box keeping the mark the page wrote.
+fn labelled(doc: &Document, label: NodeId) -> Option<NodeId> {
+    if tag(doc, label) != Some("label") {
+        return None;
+    }
+    // A `for` is the page saying out loud which control it means, and so reaches anywhere in the document
+    // by `id`; with nothing said, the label reaches only into itself.
+    match said(doc, label, "for") {
+        Some(id) => doc
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|d| named(doc, *d, "id") == id)
+            .filter(|d| chooses(doc, *d)),
+        None => doc
+            .descendants(label)
+            .into_iter()
+            .find(|d| LABELABLE.iter().any(|t| tag(doc, *d) == Some(*t)))
+            .filter(|d| chooses(doc, *d)),
+    }
+}
+
+/// Whether this control is one a reader *chooses* rather than writes — an `<input>` whose `type` is
+/// `checkbox` or `radio` — before any question of whether the page has closed it. These are the two whose
+/// state has nothing in between: a box either stands settled or it does not, and there are no words in it.
+fn chooses(doc: &Document, node: NodeId) -> bool {
+    if tag(doc, node) != Some("input") {
         return false;
     }
     let typ = named(doc, node, "type");
     typ.eq_ignore_ascii_case("checkbox") || typ.eq_ignore_ascii_case("radio")
+}
+
+/// Whether pressing this control settles it: a box a reader chooses, and the door not closed. A closed box
+/// keeps whatever mark its page wrote for it and settles for nobody, which is the same answer the form gives
+/// it — not to be sent at all.
+pub fn settles(doc: &Document, node: NodeId) -> bool {
+    !unusable(doc, node) && chooses(doc, node)
 }
 
 /// Whether this control stands settled, which is where the reader's choice is kept: a checkbox's `checked`
@@ -566,10 +615,50 @@ mod tests {
             "<label id=l><input id=shut type=checkbox name=s disabled></label>  \
              <p id=p><input id=ok type=checkbox name=o></p>",
         );
-        let (shut, ok, word) = (by_id(&d, "shut"), by_id(&d, "ok"), by_id(&d, "p"));
+        let (shut, ok, about, label) =
+            (by_id(&d, "shut"), by_id(&d, "ok"), by_id(&d, "p"), by_id(&d, "l"));
         assert!(!settles(&d, shut), "a closed box presses nothing");
         assert!(!settle(&mut d, shut), "nor is it settled by anything else");
-        assert_eq!(settler_in(&d, &[ok, word]), Some(ok), "the box, not the paragraph around it");
-        assert_eq!(settler_in(&d, &[word]), None, "a paragraph is nobody's choice");
+        assert_eq!(settler_in(&d, &[ok, about]), Some(ok), "the box, not the paragraph around it");
+        assert_eq!(settler_in(&d, &[about]), None, "a paragraph is nobody's choice");
+        assert_eq!(
+            settler_in(&d, &[label]),
+            None,
+            "and neither is the word written beside a box the page has closed"
+        );
+    }
+
+    /// The word beside a box is a second way of settling it. A `<label>` speaks for the box its `for` names,
+    /// from wherever the page put either of them, or for the box it holds; a label whose control is a field
+    /// the reader writes in has no choice to settle and so says nothing.
+    #[test]
+    fn the_word_beside_a_box_is_a_second_way_to_settle_it() {
+        let mut d = doc(
+            "<label id=word for=terms>Agree</label>                        \
+             <input id=terms type=checkbox name=terms>                     \
+             <label id=inside>Red <input id=red type=radio name=c></label> \
+             <label id=name>Name <input id=write type=text></label>        \
+             <label id=both>Both <input id=also type=text><input id=later type=checkbox></label>",
+        );
+        let (word, inside, name, both) =
+            (by_id(&d, "word"), by_id(&d, "inside"), by_id(&d, "name"), by_id(&d, "both"));
+        let (terms, red, later) = (by_id(&d, "terms"), by_id(&d, "red"), by_id(&d, "later"));
+        assert_eq!(settler_in(&d, &[word]), Some(terms), "a `for` reaches the box it names from anywhere");
+        assert_eq!(settler_in(&d, &[inside]), Some(red), "and a label holding a box speaks for that box");
+        assert_eq!(settler_in(&d, &[name]), None, "a label about a field has nothing a reader settles");
+        assert_eq!(
+            settler_in(&d, &[both]),
+            None,
+            "and a label holding a field and a box is about the field, which is HTML's rule"
+        );
+        assert_eq!(
+            settler_in(&d, &[later, both]),
+            Some(later),
+            "while the box itself answers for a press that landed on it"
+        );
+
+        let pressed = settler_in(&d, &[word]).expect("the word speaks for a box");
+        assert!(settle(&mut d, pressed), "and a press of the word settles the box it was written for");
+        assert!(is_settled(&d, terms), "the mark is on the box, where the painter and the form look");
     }
 }

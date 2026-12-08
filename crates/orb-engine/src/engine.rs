@@ -2933,10 +2933,16 @@ impl Engine {
     /// The cascade is told the document moved because it has no other way of finding out: it compares
     /// sheets and pointer states, and neither mentions an attribute. That is a hover's cost spent on a
     /// click, which is roughly how often each happens.
+    ///
+    /// The box takes the keyboard along with its mark. Pressed on the box the keyboard is already there and
+    /// this says nothing; pressed on the word beside it — a `<label>`, which settles the box it was written
+    /// for — nothing brought the keyboard here, and a reader who ticks a box and reaches for the space bar
+    /// expects the box to answer it.
     fn settle_box(&mut self, node: NodeId) -> bool {
         if !form::settle(&mut self.page.doc, node) {
             return false;
         }
+        self.focus_node(Some(node));
         self.style.invalidate_document();
         self.need_style = true;
         self.need_list = true;
@@ -3197,8 +3203,9 @@ const NOTES: &[&str] = &[
      happens to it: a press, a release, and the click when the two land on one element reach the \
      element they landed on and travel out to the document, a key press and the release after it \
      reach whatever has the keyboard, and the keyboard changing hands is told to the element that \
-     gave it up and the one that took it. `preventDefault()` holds off the navigation, the focus \
-     change or the focus move that would have followed, though not that last move once made. What \
+     gave it up and the one that took it. `preventDefault()` holds off the navigation, the settling \
+     of a box, the focus change or the focus move that would have followed, though not that last move \
+     once made. What \
      a script cannot do is write: no `createElement`, no `innerHTML`, no handler written into a tag \
      as an `onclick`. Nor is everything reported: no `mousemove`; the two tellings of the keyboard \
      do not bubble, and `focusin`, `focusout` and the window's own focus have no dispatch here.",
@@ -3224,10 +3231,11 @@ const NOTES: &[&str] = &[
      document the way a field keeps its words, show a tick or a dot, obey `:checked`, take the choice off \
      the rest of a radio's group when one of it is chosen, and go with the form's words as `name=value`, \
      or `name=on` where the page wrote no value; a box nobody settled is not sent as anything, and the page \
-     is told with an `input` and then a `change`. What is not here is the rest of \
-     a form: a `post` is declined rather than sent with its words left behind, a `<select>` offers nothing \
-     to open and adds nothing to what is sent, the word written beside a box in a `<label>` is not a second \
-     way to tick it, `form=` does not reach the form a control stands outside, \
+     is told with an `input` and then a `change`. The word written beside a box — its `<label>`, whether it \
+     names the box with a `for` or holds it — is the same press aimed at the box, and carries the keyboard \
+     to it with the mark. What is not here is the rest of a form: a `post` is declined rather than sent \
+     with its words left behind, a `<select>` offers nothing to open and adds nothing to what is sent, \
+     `form=` does not reach the form a control stands outside, \
      and past choosing there is nothing to copy, cut or paste — no `selectionStart` a page could read the \
      choice from, and no scrolling a long value to keep the caret in sight.",
 ];
@@ -3254,11 +3262,11 @@ impl EngineBackend for Engine {
             // CSS `url()`, both of which the first note spells out.
             images: true,
             // A control takes the keyboard, holds what the reader writes and chooses words in it; a checkbox
-            // and a radio take a press or the space bar and go with the words they were settled to. The
-            // form around them sends those words as the query of the address its `action` names. What is not
-            // here — a `post` body, a `<select>`, a `<label>`, a `form=` attribute — is spelled
-            // out by the third of [`NOTES`], which is also why a page that needs them is left where it was
-            // rather than sent off with its words missing.
+            // and a radio take a press or the space bar — or a press of the `<label>` written beside them —
+            // and go with the words they were settled to. The form around them sends those words as the
+            // query of the address its `action` names. What is not here — a `post` body, a `<select>`, a
+            // `form=` attribute — is spelled out by the third of [`NOTES`], which is also why a page that
+            // needs them is left where it was rather than sent off with its words missing.
             forms: true,
             gpu_raster: false,
             notes: NOTES,
@@ -5450,6 +5458,99 @@ mod tests {
         assert_eq!(key_press(&mut engine, " "), InputOutcome::Consumed, "so is the next space");
         assert!(!settled(&engine, box_), "which un-ticked it");
         assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "a box takes no characters");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The word beside a box is a second way of settling it: a press of a `<label>` settles the box its
+    /// `for` names, a press of the words a label holds settles the box written inside it, and the tellings go
+    /// to the box — the control the page wrote its listeners on — with the marks reaching the address the
+    /// form sends to.
+    #[test]
+    fn the_word_beside_a_box_ticks_it() {
+        let page = "\
+            <title>Agree</title>\n\
+            <style>#a, button { display: block; height: 24px }\n\
+                    label { display: block; width: 220px }</style>\n\
+            <form action=\"results.html\">\
+              <label id=\"word\" for=\"a\">I agree to every term of this page, all of them</label>\
+              <input id=\"a\" type=\"checkbox\" name=\"a\">\
+              <label id=\"inside\">Red is the colour I like best of the ones offered here \
+                <input id=\"b\" type=\"radio\" name=\"b\" value=\"red\"></label>\
+              <button id=\"go\">Go on</button>\
+            </form>\
+            <script>\n\
+              document.getElementById('a').addEventListener('change', function () {\n\
+                console.log('the reader agreed');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("results.html", "<title>Results</title>")]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let word = engine.element_by_id("word").expect("the page's word is in its document");
+        let agree = engine.element_by_id("a").expect("and so is the box it names");
+        let inside = engine.element_by_id("inside").expect("and the word that holds a box");
+        let red = engine.element_by_id("b").expect("and the box held inside it");
+        let button = engine.element_by_id("go").expect("and so is the form's button");
+
+        assert_eq!(
+            click_at(&mut engine, word),
+            InputOutcome::Consumed,
+            "a press of the word is a press of the box it was written for"
+        );
+        settle(&mut engine, &mut events);
+        assert!(settled(&engine, agree), "and the mark is on the box, not on the word");
+        assert!(
+            console_of(&events).contains(&"Log: the reader agreed".to_string()),
+            "the box is what the page is told about: {:?}",
+            console_of(&events)
+        );
+        assert_eq!(engine.focus, Some(agree), "and the box a word settled has the keyboard now");
+
+        // The premise of the press that follows: the pointer is among the words, and not on the little box
+        // the label holds — a press landing on the box would settle it by the box's own route and prove
+        // nothing about the word beside it.
+        let words = engine.box_for(inside).expect("the word was given a box").rect;
+        let held = engine.box_for(red).expect("and so was the box held among it").rect;
+        assert!(
+            !held.contains(words.x + words.w / 2.0, words.y + words.h / 2.0),
+            "the press that follows lands among the words, not on the box written among them"
+        );
+
+        click_at(&mut engine, inside);
+        assert!(settled(&engine, red), "a label holding a box is the same press on the box inside it");
+
+        let outcome = click_at(&mut engine, button);
+        let InputOutcome::Navigate(gone) = outcome else {
+            panic!("a form whose boxes were settled by their words still sends, not {outcome:?}");
+        };
+        assert!(gone.ends_with("results.html?a=on&b=red"), "both answers are on the address: {gone}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A box written inside the label that speaks for it answers for itself when it is the thing the pointer
+    /// landed on — the chain carries the box and the label around it, and the settling is one settling. Two
+    /// would be a box that refuses to be ticked, the second settling taking back the first.
+    #[test]
+    fn a_box_pressed_inside_its_label_is_settled_once() {
+        let page = "\
+            <title>Once</title>\n\
+            <style>label { display: block } input { width: 24px; height: 24px }</style>\
+            <label id=\"l\"><input id=\"c\" type=\"checkbox\" name=\"c\"> and I said so</label>\
+            <script>\n\
+              document.getElementById('c').addEventListener('change', function () {\n\
+                console.log('told');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+
+        assert_eq!(click_at(&mut engine, box_), InputOutcome::Consumed, "the box is what was pressed");
+        settle(&mut engine, &mut events);
+        assert!(settled(&engine, box_), "and it stands ticked, not ticked and un-ticked again");
+        let told = console_of(&events).iter().filter(|line| *line == "Log: told").count();
+        assert_eq!(told, 1, "one settling is told once: {:?}", console_of(&events));
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
