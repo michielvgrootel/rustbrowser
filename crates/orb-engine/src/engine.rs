@@ -61,6 +61,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::FxHashMap;
 
+use orb_core::color::Color;
 use orb_core::dom::{Document, NodeId, NodeKind};
 use orb_core::engine::{
     ConsoleLevel, EngineBackend, EngineCapabilities, EngineError, EngineStats, FrameInfo,
@@ -495,10 +496,24 @@ pub struct Engine {
     /// Kept apart from [`Engine::focus`] on purpose: the keyboard sits on plenty of elements one cannot
     /// write into, and a caret of its own would be a lie about those. `None` is that case, and the
     /// reader entering a field is answered from the field's own length where the caret is read.
+    ///
+    /// A choice is this caret and [`Engine::anchor`] together, the caret being the end that moves:
+    /// which of the two is the lower is not known, and is not needed until the words are painted or
+    /// written over.
     caret: Option<usize>,
+    /// The end a choice was measured from — where the reader's place stood when they began pressing
+    /// shift or the pointer. `None` is the ordinary case of nobody choosing anything, and it is also
+    /// what a choice that has been narrowed to a single place comes back to, since an anchor standing
+    /// on the caret is a choice of nothing.
+    anchor: Option<usize>,
     /// What the last `PointerDown` landed on: a release only becomes a click when it
     /// lands on the same element, which is why dragging off a link does not follow it.
     pressed: Option<NodeId>,
+    /// The field a press put the reader's place in, for as long as the button is held: motion after it is
+    /// a reader dragging a choice out rather than a pointer moving about the page. Only a press the page
+    /// left alone sets it, which is what keeps a page running a widget of its own from finding the
+    /// engine choosing words inside it mid-gesture.
+    dragging: Option<NodeId>,
     hover_link: Option<String>,
     /// Raised by every navigation. A reply carrying a lower one belongs to a page
     /// nobody is looking at any more.
@@ -557,7 +572,9 @@ impl Engine {
             events: Vec::new(),
             focus: None,
             caret: None,
+            anchor: None,
             pressed: None,
+            dragging: None,
             hover_link: None,
             gen: 0,
         };
@@ -1005,6 +1022,11 @@ impl Engine {
         // questions: the walk below borrows the tree and then holds the measurer for the whole of the
         // list, and the caret needs a width out of that measurer.
         let caret = self.caret_item();
+        // The chosen words are measured in the same breath, while the measurer can still be asked. Where
+        // they go is decided afterwards, once the walk has said where the field's own letters are — a
+        // highlight lies behind words rather than over them, which is the one thing the walk has no way
+        // of knowing.
+        let choice = self.selection_fills();
         let Some(tree) = self.page.tree.as_ref() else {
             self.need_list = false;
             return;
@@ -1022,6 +1044,9 @@ impl Engine {
             // the engine is the one that knows where the reader is, which the walk has no way of asking
             // and no business guessing.
             list.push(caret);
+        }
+        if let Some(choice) = choice {
+            under_the_words(&mut list.items, choice.area, choice.fills);
         }
         let micro = elapsed_micro(started);
         self.list = Some(list);
@@ -1073,6 +1098,58 @@ impl Engine {
         })
     }
 
+    /// What a reader has chosen as the painter needs it: one rule as wide as the chosen letters on each
+    /// line they touch, and the box of the field those letters were measured in. `None` when nothing is
+    /// chosen, or when the field holding the choice has no box to paint in.
+    ///
+    /// Measured the way the caret is — the same shown words, the same lines, the same measurement — so
+    /// the highlight cannot end where the words the reader was looking at do not. Each line is measured
+    /// out to both of the ends the choice has on it, which for a line at either end of a choice is where
+    /// the choice stops and for any line between them is the whole of the line. A newline is nobody's
+    /// character and gets no rule of its own, the same as the caret refuses to stand after one.
+    fn selection_fills(&mut self) -> Option<Choice> {
+        let node = self.focus?;
+        let field = orb_layout::control_of(&self.page.doc, node)?;
+        let shown: Vec<char> = field.shown.chars().collect();
+        let (lo, hi) = self.chosen(shown.len())?;
+        let field_box = self.box_for(node)?;
+        let content = field_box.content();
+        let style = field_box.style.clone()?;
+        let heights: Vec<f32> = field_box.lines.iter().map(|line| line.rect.h).collect();
+        // Words a field cannot show run on past its box and are cut there, so a highlight that measured
+        // further than the cut would be a bar laid across whatever the field is standing next to.
+        let cut = content.x + content.w;
+
+        let mut fills = Vec::new();
+        for line in line_of(&shown, lo)..=line_of(&shown, hi - 1) {
+            let (start, end) = line_span(&shown, line);
+            let (from, to) = (lo.max(start), hi.min(end));
+            if to <= from {
+                continue;
+            }
+            let run = |engine: &mut Engine, n: usize| {
+                let words: String = shown[start..start + n].iter().collect();
+                engine.text.measure(&words, &style.font).w
+            };
+            let left = (content.x + run(self, from - start)).clamp(content.x, cut);
+            let right = (content.x + run(self, to - start)).clamp(content.x, cut);
+            if right <= left {
+                continue;
+            }
+            fills.push(PaintItem::Fill {
+                rect: Rect::new(
+                    left,
+                    content.y + line_top(&heights, style.font.size, line),
+                    right - left,
+                    line_height(&heights, style.font.size, line),
+                ),
+                color: HIGHLIGHT,
+                radii: Corners::default(),
+            });
+        }
+        (!fills.is_empty()).then_some(Choice { area: content, fills })
+    }
+
     /// Where a pointer standing at the window's `(x, y)` puts the caret inside a field: the character
     /// of what the field *shows* whose rule the pointer came nearest, on the line it is standing
     /// over. A field's words are the one part of a page a reader points at to work on, and a click
@@ -1087,14 +1164,19 @@ impl Engine {
     /// end of a line means the end of the line rather than nowhere at all.
     ///
     /// A node with no words of its own has no line to be over and no character to stand between, so
-    /// nothing happens for one.
-    fn place_caret(&mut self, node: NodeId, x: f32, y: f32) {
-        let Some(field) = orb_layout::control_of(&self.page.doc, node) else { return };
+    /// nothing happens for one — and the answer says so, which is how a caller holding a press knows
+    /// whether the pointer's next move is one it can read as a choice.
+    ///
+    /// `extend` is the difference between a press and a drag: a press decides where the reader is and
+    /// leaves nothing chosen, and a drag holds the end it started from while the pointer walks away
+    /// from it.
+    fn place_caret(&mut self, node: NodeId, x: f32, y: f32, extend: bool) -> bool {
+        let Some(field) = orb_layout::control_of(&self.page.doc, node) else { return false };
         // What the box knows is taken out before the measurer is asked, the same pair of hands being
         // borrowed from the engine for both.
-        let Some(field_box) = self.box_for(node) else { return };
+        let Some(field_box) = self.box_for(node) else { return false };
         let content = field_box.content();
-        let Some(style) = field_box.style.clone() else { return };
+        let Some(style) = field_box.style.clone() else { return false };
         let heights: Vec<f32> = field_box.lines.iter().map(|line| line.rect.h).collect();
         // A pointer arrives in the window's space and the boxes are in the layer's, which differ by
         // the scroll; both are then told of the field's own content box, where its words begin.
@@ -1133,9 +1215,77 @@ impl Engine {
                 low += 1;
             }
         }
-        self.caret = Some(start + low);
+        let at = start + low;
+        if extend {
+            // Where the pointer had already been is the end being held: a drag that began with a press
+            // has that press's place to measure from, and a drag that began at the end of the words has
+            // the end of the words.
+            let from = self.caret.map_or(shown.len(), |here| here.min(shown.len()));
+            self.extend_to(at, from);
+        } else {
+            self.collapse_to(at);
+        }
         // Nothing about the words moved, so only where the rule stands needs saying again.
         self.need_list = true;
+        true
+    }
+
+    /// The node a press in the field holding the keyboard chooses, and how: a second press in one place
+    /// takes the word it stands in rather than the place itself.
+    ///
+    /// The word is found from the same measurement a single press makes of where the pointer stands, so a
+    /// reader who double-clicks near the start of a word and one who double-clicks near its end choose the
+    /// same word. The reader's place then goes to the end of it, which is where a letter typed next
+    /// belongs and where `shift`-arrows carry on from; the anchor takes the start.
+    ///
+    /// A press with nothing but punctuation around it — a run of dashes, the space at the start of a line
+    /// before its first word is reached — chooses nothing and leaves the caret where the place of it said,
+    /// which is the answer a single press would have given.
+    fn choose_word(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        let Some(field) = orb_layout::control_of(&self.page.doc, node) else { return false };
+        let shown: Vec<char> = field.shown.chars().collect();
+        if !self.place_caret(node, x, y, false) {
+            return false;
+        }
+        let at = self.caret.unwrap_or_default().min(shown.len());
+        let Some((lo, hi)) = word_span(&shown, at) else { return true };
+        self.caret = Some(hi);
+        self.anchor = Some(lo);
+        self.need_list = true;
+        true
+    }
+
+    /// What a reader has chosen in the field that has the keyboard, out of a field `held` characters
+    /// long: the caret and its anchor in the order they stand in the words rather than the order they
+    /// were made, and each brought back inside what the field holds — a page may have written it
+    /// shorter since either end was placed, and a caret left standing past the end of the words would
+    /// reach a range the words cannot fill.
+    ///
+    /// `None` covers both the ordinary case of nobody having chosen anything and the choice that has
+    /// been narrowed until its two ends stand on one place, there being nothing between them to show
+    /// or to write over. Counted, like both ends, in characters of what the field *shows*.
+    fn chosen(&self, held: usize) -> Option<(usize, usize)> {
+        let anchor = self.anchor?.min(held);
+        let here = self.caret.unwrap_or(held).min(held);
+        let (lo, hi) = (anchor.min(here), anchor.max(here));
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Move the reader's place and leave nothing chosen. A caret that goes anywhere on its own — a
+    /// letter typed, a press somewhere else, an arrow with nothing held — is the reader having decided
+    /// where they are, which is an end to any choice they had.
+    fn collapse_to(&mut self, at: usize) {
+        self.caret = Some(at);
+        self.anchor = None;
+    }
+
+    /// …and move it with the far end held where it was. The first extension of a gesture takes the
+    /// place the caret stood in as that far end, and every extension after it moves one end only —
+    /// which is what lets a drag across a sentence, or a shift held down, keep reaching letters rather
+    /// than choosing the same two over again.
+    fn extend_to(&mut self, at: usize, from: usize) {
+        self.caret = Some(at);
+        self.anchor = Some(self.anchor.unwrap_or(from));
     }
 }
 
@@ -1241,7 +1391,9 @@ impl Engine {
         self.page.scroll = Pt::ZERO;
         self.focus = None;
         self.caret = None;
+        self.anchor = None;
         self.pressed = None;
+        self.dragging = None;
         self.hover_link = None;
         // The cascade's states are node ids too, and this document's ids are new numbers standing
         // for new elements, so what the old page earned goes here — along with the answer that
@@ -2063,8 +2215,14 @@ impl Engine {
         // The caret goes with the element that had the keyboard rather than being carried across: a
         // reader who comes back to a field starts at the end of what it holds now, which may not be what
         // it held when they left it — a script may have written it, or the page may have navigated and
-        // given the same number to a different element.
+        // given the same number to a different element. A choice goes with it for the same reason, and
+        // because words highlighted in one field and typed into another would be written into the wrong
+        // ones.
         self.caret = None;
+        self.anchor = None;
+        // A drag that was in progress belongs to the keyboard that has just changed hands: the pointer
+        // may still be moving, but what it is moving over is another element now.
+        self.dragging = None;
         if let Some(out) = out {
             self.dispatch_event(JsEvent::Blur { target: out.0, related: arrived });
         }
@@ -2135,10 +2293,11 @@ impl Engine {
 impl Engine {
     /// Move the pointer.
     ///
-    /// Three things can follow, and they are checked cheapest first: the address the status
-    /// bar shows, the element `:hover` applies to, and — only if a hover rule actually
-    /// changed a computed style — the boxes. A page whose links do not change colour under
-    /// the cursor costs one string comparison and no cascade at all.
+    /// Four things can follow, and the three that belong to *looking* are checked cheapest first: the
+    /// address the status bar shows, the element `:hover` applies to, and — only if a hover rule actually
+    /// changed a computed style — the boxes. A page whose links do not change colour under the cursor costs
+    /// one string comparison and no cascade at all. The fourth belongs to the pointer only while a press is
+    /// still open, and is [`Engine::dragged`].
     fn pointer_move(&mut self, x: f32, y: f32) -> InputOutcome {
         let hit = self.hit(x, y);
         // What goes into the status bubble is an address, not an attribute. `two.html` on its
@@ -2164,7 +2323,10 @@ impl Engine {
         } else {
             false
         };
-        if restyled || self.hover_link.is_some() {
+        // Asked before the answer is weighed rather than inside it: a drag is a drag whether or not the
+        // pointer also crossed something worth restyling on the way, and `||` would rather not ask.
+        let choosing = self.dragged(x, y);
+        if restyled || choosing || self.hover_link.is_some() {
             InputOutcome::Consumed
         } else {
             // A page with no hover rules and nothing under the cursor: the shell may still
@@ -2173,12 +2335,32 @@ impl Engine {
         }
     }
 
+    /// Motion with the button still held: a reader dragging a choice out rather than moving a pointer
+    /// about the page. The place the press left the caret at is held and this place is where the choice
+    /// now reaches, so the whole of a sentence is one press and one pull of the pointer.
+    ///
+    /// Asked of the field the press put the reader's place in, which is not necessarily the field the
+    /// pointer is over — a reader who means to choose half of a note and pulls the pointer off the edge of
+    /// the window is answered at the edge the pointer went out of, the words on that side being chosen,
+    /// rather than the choice letting go of them. `false` for a move that is not a drag, which is nearly
+    /// every move there is: the field a press leaves behind is `None` almost all the time, and asking
+    /// costs nothing.
+    fn dragged(&mut self, x: f32, y: f32) -> bool {
+        match self.dragging {
+            Some(field) => self.place_caret(field, x, y, true),
+            None => false,
+        }
+    }
+
     /// Press.
     ///
     /// The page hears the press before the engine does anything a press ordinarily does, and `:active` and
     /// the keyboard are what follow it. The navigation, if there is one, waits for the release, so dragging
     /// off a link and letting go means what the reader meant.
-    fn pointer_down(&mut self, x: f32, y: f32, primary: bool) -> InputOutcome {
+    ///
+    /// `clicks` is how many presses in nearly the same spot this one is, which the shell counts: one puts
+    /// the reader's place among the words under the pointer, and two take the whole word they stand in.
+    fn pointer_down(&mut self, x: f32, y: f32, primary: bool, clicks: u8) -> InputOutcome {
         let Some(hit) = self.hit(x, y) else {
             self.pressed = None;
             // A press on the canvas behind the page takes the focus away from whatever had
@@ -2248,7 +2430,15 @@ impl Engine {
             // press keeps its own caret where it had it, the same way it keeps the keyboard where it
             // had that.
             if let Some(node) = self.focus {
-                self.place_caret(node, hit.x, hit.y);
+                let placed = if clicks >= 2 {
+                    self.choose_word(node, hit.x, hit.y)
+                } else {
+                    self.place_caret(node, hit.x, hit.y, false)
+                };
+                // And the motion after this press belongs to the engine to read as a choice — of the
+                // field whose words it just placed the caret among. A press that landed on something with
+                // no words to choose, or a press the page took, leaves nothing behind.
+                self.dragging = placed.then_some(node);
             }
         }
         InputOutcome::Consumed
@@ -2258,6 +2448,9 @@ impl Engine {
     /// the same element.
     fn pointer_up(&mut self, x: f32, y: f32) -> InputOutcome {
         let pressed = self.pressed.take();
+        // Whatever the pointer was choosing is chosen now: the button is off, and the next move is a
+        // pointer moving about the page rather than a reader choosing as they go.
+        self.dragging = None;
         if self.style.set_active(None) {
             self.need_style = true;
         }
@@ -2386,7 +2579,7 @@ impl Engine {
                 // field. Where the keyboard is nowhere one writes into the answer is still `Ignored`:
                 // the key reached the engine and the engine had no use for it, and `Consumed` would tell
                 // the shell a field had taken a key that no field was listening for.
-                let written = !refused && self.edit_field(key, chars);
+                let written = !refused && self.edit_field(key, chars, mods.shift);
                 if written || refused {
                     InputOutcome::Consumed
                 } else {
@@ -2434,12 +2627,16 @@ impl Engine {
     /// keyboard is nowhere one writes into, or the key is one a field has no answer for — which is what
     /// leaves it to the window, as it always did.
     ///
+    /// `extend` is shift being held: the caret keys then take the far end of any choice with them, which
+    /// is how a reader chooses words without a pointer, and a plain key does the opposite — a letter
+    /// written over a choice replaces it, and an arrow that goes somewhere on its own ends it.
+    ///
     /// A key reaches here only after the page was asked about it, so `preventDefault()` is what keeps a
     /// character out of the field: the page took the key, and the engine has no text to write.
     ///
     /// The edit is written into the document and only then told to the page, because `input` says "look
     /// at what the field holds now", and a page that looked would otherwise find what it wrote last time.
-    fn edit_field(&mut self, key: &str, chars: Option<&str>) -> bool {
+    fn edit_field(&mut self, key: &str, chars: Option<&str>, extend: bool) -> bool {
         let Some(node) = self.focus else { return false };
         let Some(field) = orb_layout::control_of(&self.page.doc, node) else {
             return false;
@@ -2451,6 +2648,11 @@ impl Engine {
         // character — so the caret that is drawn and the one the edit moves cannot disagree.
         let end = text.len();
         let at = self.caret.unwrap_or(end).min(end);
+        // And whatever the reader chose, if they chose anything: the caret is one end of a choice and the
+        // anchor the other, and which of them came first is only asked now, when something has to be
+        // taken out or painted. Counted in the characters the field *shows*, which for a password is one
+        // mark apiece for the letters behind them — the same length as the words the choice picks out.
+        let (from, to) = self.chosen(end).unwrap_or((at, at));
 
         // The caret keys first: they move the reader's place and change nothing, and a `readonly` field
         // lets them through as gladly as an editable one — looking is not writing.
@@ -2483,20 +2685,30 @@ impl Engine {
             }),
             _ => None,
         };
-        if let Some(at) = moved {
-            self.caret = Some(at);
+        if let Some(next) = moved {
+            // Shift keeps the end the reader started from, so a key held down walks the choice further
+            // and further rather than choosing the same letter twice; let go, and the next arrow is the
+            // reader saying where they are, which ends the choice.
+            if extend {
+                self.extend_to(next, at);
+            } else {
+                self.collapse_to(next);
+            }
             // The boxes are still right; only where the caret stands is not.
             self.need_list = true;
             return true;
         }
 
         // Everything else is asked of the words, and asked in one shape: what to take out, what to put
-        // in, and where the caret ends up afterwards.
+        // in, and where the caret ends up afterwards. A choice is taken out whole, whichever of the two
+        // deletion keys asked for it — the difference between them is only what a lone caret does — and
+        // what is written goes where the choice began, over the top of it.
         let edit = match key {
+            "Backspace" | "Delete" if from < to => Some((from, to, Vec::new(), from)),
             "Backspace" if at > 0 => Some((at - 1, at, Vec::new(), at - 1)),
             "Delete" if at < end => Some((at, at + 1, Vec::new(), at)),
-            "Enter" if field.multiline => Some((at, at, vec!['\n'], at + 1)),
-            _ => typed_char(key, chars).map(|c| (at, at, vec![c], at + 1)),
+            "Enter" if field.multiline => Some((from, to, vec!['\n'], from + 1)),
+            _ => typed_char(key, chars).map(|c| (from, to, vec![c], from + 1)),
         };
         let Some((from, to, insert, after)) = edit else {
             return false;
@@ -2510,7 +2722,8 @@ impl Engine {
         text.splice(from..to, insert);
         let words: String = text.into_iter().collect();
         self.set_field_words(node, &words);
-        self.caret = Some(after);
+        // Whatever was chosen has been written over, and the reader's place is now after what they wrote.
+        self.collapse_to(after);
         // The field's words are what sizes it and what is painted, so everything downstream of the
         // document has to be done again.
         self.need_layout = true;
@@ -2583,6 +2796,75 @@ fn typed_char(key: &str, chars: Option<&str>) -> Option<char> {
     chars.and_then(one).or_else(|| one(key))
 }
 
+/// The colour a chosen word is written on.
+///
+/// Real browsers take this from the operating system, and CSS has a `::selection` pseudo-element for a
+/// page to pick it; neither is here, so it is the one colour for every field — chosen because a field's
+/// own dark words stay readable over it, which taking the field's own colour would not have managed.
+const HIGHLIGHT: Color = Color::rgb(180, 213, 255);
+
+/// What a reader has chosen, ready for the painter: the highlight's rules, and the box of the field they
+/// were measured in, which is what says whose words they are to lie behind.
+struct Choice {
+    /// That field's content box, in the same layer coordinates the list is written in.
+    area: Rect,
+    fills: Vec<PaintItem>,
+}
+
+/// Put a reader's chosen words *behind* the words themselves.
+///
+/// A highlight is not like the caret, which stands over the letters and so belongs at the end of the
+/// list: drawn there it would cover the very words it is meant to mark out. So it goes in where the walk
+/// put the field's own background — before the first run of that field's glyphs, which the list is asked
+/// for rather than known: the walk paints a field's background before its words, and nothing else's
+/// letters are lying inside a field's content box. Coming in there also sets the rules under the clip
+/// the field paints its words through, which is what keeps a value longer than its box from carrying the
+/// highlight out into the page.
+///
+/// A field whose letters are nowhere on the list gets no highlight, which is the same answer the choice
+/// itself gives: a field with no words has none chosen.
+fn under_the_words(list: &mut Vec<PaintItem>, area: Rect, fills: Vec<PaintItem>) {
+    let Some(first) = list.iter().position(|item| match item {
+        PaintItem::Text(run) => run.quads.first().is_some_and(|quad| {
+            // The middle of the first letter, rather than its corner: a glyph's box is where its ink
+            // sits, which starts a little inside the line the letters were laid out on.
+            area.contains(quad.dst.x + quad.dst.w / 2.0, quad.dst.y + quad.dst.h / 2.0)
+        }),
+        _ => false,
+    }) else {
+        return;
+    };
+    list.splice(first..first, fills);
+}
+
+/// The word standing around `at` in a field's shown words, for a second press that means the word it
+/// landed on: the run of letters, numbers and underscores the place is inside, or failing that the one
+/// beginning just after it. A reader who stops at the end of a word is standing inside it rather than in
+/// front of the next, so the word behind the pointer is the one taken, and the word after it only when
+/// there is nothing but a break behind — which is what a press at the very start of a line does. A place
+/// with nothing but punctuation either side has no word to take and answers `None`, which leaves the caret
+/// where the press alone would have left it.
+///
+/// A newline is not a word's company, so a word never reaches across a line of a note the way a
+/// reader's eye does not either.
+fn word_span(shown: &[char], at: usize) -> Option<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let at = at.min(shown.len());
+    let inside = if at > 0 && word(shown[at - 1]) {
+        at - 1
+    } else if at < shown.len() && word(shown[at]) {
+        at
+    } else {
+        return None;
+    };
+    let lo = shown[..=inside].iter().rposition(|c| !word(*c)).map_or(0, |i| i + 1);
+    let hi = shown[inside..]
+        .iter()
+        .position(|c| !word(*c))
+        .map_or(shown.len(), |i| inside + i);
+    Some((lo, hi))
+}
+
 /// How tall one line of a field's words is, out of the lines its box was laid out with.
 ///
 /// A field whose words have been laid out has one line apiece. One that has not been laid out, or
@@ -2618,6 +2900,13 @@ fn line_at(heights: &[f32], font_size: f32, y: f32) -> usize {
         line += 1;
     }
     line
+}
+
+/// Which line of a field's shown words its character at `at` is on — one for each newline before it,
+/// which is how the caret counts the line it stands on and how a choice counts the two lines it may
+/// stretch between.
+fn line_of(shown: &[char], at: usize) -> usize {
+    shown[..at.min(shown.len())].iter().filter(|c| **c == '\n').count()
 }
 
 /// The characters of the given line of a field's shown text, counted the way the caret is drawn: a
@@ -2708,9 +2997,14 @@ const NOTES: &[&str] = &[
      about inside it, a newline included for a `<textarea>` — and the page is told with an `input` \
      event whose target already holds the new words. A click in a field takes the keyboard in the same \
      press and puts that caret under the pointer, on the line of the words it stood over, and a click \
-     past the end of them means the end. What is not here is everything past putting one caret in one \
-     field: no selection, so nothing to copy, cut, paste or replace, and no word taken by a double \
-     click; no scrolling a long value to keep the caret in sight; and no form that submits.",
+     past the end of them means the end. Words are chosen the way a reader chooses them: `shift` with the \
+     arrows, `Home` or `End` reaches a choice out from where the caret stood, the pointer pulled across \
+     the words chooses as it goes, and a second press in one place takes the whole word it landed on. What \
+     is chosen is painted — under the letters rather than over them, in one colour, since `::selection` is \
+     not here — and a letter written, `Backspace` or `Delete` takes the whole of it rather than one letter \
+     beside the caret. What is not here is everything past choosing: nothing to copy, cut or paste, no \
+     `selectionStart` a page could read the choice from, no scrolling a long value to keep the caret in \
+     sight, and no form that submits.",
 ];
 
 impl EngineBackend for Engine {
@@ -2837,8 +3131,11 @@ impl EngineBackend for Engine {
             InputEvent::PointerMove { x, y } => self.pointer_move(*x, *y),
             // `0` is the left button in every shell's numbering, and the only one with a
             // meaning here; the middle button's "somewhere else" is answered by the press,
-            // which is the moment the button is still known.
-            InputEvent::PointerDown { x, y, button, .. } => self.pointer_down(*x, *y, *button == 0),
+            // which is the moment the button is still known. How many presses in one place this
+            // is travels with it, because the second of them means the word rather than the spot.
+            InputEvent::PointerDown { x, y, button, click_count } => {
+                self.pointer_down(*x, *y, *button == 0, *click_count)
+            }
             InputEvent::PointerUp { x, y, .. } => self.pointer_up(*x, *y),
             InputEvent::Wheel { dx, dy, .. } => {
                 if self.scroll(self.page.scroll.x + dx, self.page.scroll.y + dy) {
@@ -4083,6 +4380,472 @@ mod tests {
             "and said so: {:?}",
             console_of(&events)
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    // -- choosing ----------------------------------------------------------------------------
+    //
+    // A caret says where a reader is; a choice says which of the words they mean. The two ends of one are
+    // the engine's to keep and the painter's to lay behind the letters, and these take the pair through
+    // the three ways a reader makes a choice: shift held down, the pointer pulled across the words, and
+    // the same place pressed twice.
+
+    /// A key with shift held — how a reader chooses words without reaching for the pointer. A capital
+    /// letter arrives the same way from a real shell and is a letter rather than a choice, the engine
+    /// telling them apart by whether the key wrote anything; these are the named keys, where shift does
+    /// the engine's work.
+    fn shift_press(engine: &mut Engine, key: &str) -> InputOutcome {
+        engine.handle_input(&InputEvent::Key {
+            key: key.to_string(),
+            chars: None,
+            code: String::new(),
+            mods: Modifiers { shift: true, ..Default::default() },
+        })
+    }
+
+    /// A press, written out in full often enough in this file to be worth a name. `clicks` is the count a
+    /// shell keeps of presses in one place, the second of them meaning the word rather than the spot.
+    fn press(engine: &mut Engine, x: f32, y: f32, clicks: u8) {
+        engine.handle_input(&InputEvent::PointerDown { x, y, button: 0, click_count: clicks });
+    }
+
+    /// …and the button coming back up, which is where a choice stops growing.
+    fn release(engine: &mut Engine, x: f32, y: f32) {
+        engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 });
+    }
+
+    /// The pointer moving. Whether a button is held is not in the event — the shell sends the same motion
+    /// either way — and is the engine's own business, which is what these tests are partly about.
+    fn move_to(engine: &mut Engine, x: f32, y: f32) {
+        engine.handle_input(&InputEvent::PointerMove { x, y });
+    }
+
+    /// What the painter was told to highlight, each with the place it holds in the list, in the order it
+    /// will be painted: the rules in the chosen colour, and nothing when nothing is chosen.
+    fn highlight_of(engine: &mut Engine) -> Vec<(usize, Rect)> {
+        engine.pump();
+        engine
+            .list
+            .as_ref()
+            .map(|list| {
+                list.items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, item)| match item {
+                        PaintItem::Fill { rect, color, .. } if *color == HIGHLIGHT => {
+                            Some((at, *rect))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Where a field's letters begin in the list — the place a highlight has to come before, and found
+    /// the way the painter finds it: the first run of glyphs standing inside the field's own content box.
+    fn first_ink_of(engine: &Engine, area: Rect) -> Option<usize> {
+        engine.list.as_ref()?.items.iter().position(|item| match item {
+            PaintItem::Text(run) => run.quads.first().is_some_and(|quad| {
+                area.contains(quad.dst.x + quad.dst.w / 2.0, quad.dst.y + quad.dst.h / 2.0)
+            }),
+            _ => false,
+        })
+    }
+
+    /// Shift and the arrows choose words, and the highlight they leave behind is painted *under* the
+    /// letters it marks out — the one thing about a choice a caret has no counterpart for, a rule drawn at
+    /// the end of the list covering the very words it was asked to point at.
+    #[test]
+    fn holding_shift_while_the_arrows_walk_leaves_words_chosen() {
+        const FORM: &str = "\
+            <title>Chosen</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello\">";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "Home");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(0), None),
+            "at the start of the word and choosing nothing"
+        );
+
+        assert_eq!(shift_press(&mut engine, "ArrowRight"), InputOutcome::Consumed);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(1), Some(0)),
+            "one letter chosen, its beginning held"
+        );
+        shift_press(&mut engine, "ArrowRight");
+        assert_eq!(engine.anchor, Some(0), "held through the next step as well");
+        assert_eq!(engine.caret, Some(2), "while the caret walks on");
+
+        let marks = highlight_of(&mut engine);
+        assert_eq!(marks.len(), 1, "one line of words is one rule of highlight");
+        let (at, mark) = marks[0];
+        assert!(mark.w > 0.0 && mark.h > 4.0, "a rule with letters to stand on: {mark:?}");
+        assert!(
+            (mark.x - content.x).abs() <= 1.0,
+            "beginning where the word begins: {mark:?} against {content:?}"
+        );
+        let ink = first_ink_of(&engine, content).expect("the field's letters are on the list");
+        assert!(at < ink, "and behind them rather than over them: {at} against {ink}");
+        assert!(caret_of(&mut engine).is_some(), "the caret stands at the end of the choice");
+
+        // And in the pixels of a frame, since a list is not a picture: the highlight colour, in a patch
+        // big enough to be the letters it was asked to lie under rather than one antialiased edge.
+        let frame = engine
+            .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
+            .expect("a frame")
+            .pixels
+            .expect("a CPU buffer")
+            .rgba;
+        let lit = frame
+            .chunks_exact(4)
+            .filter(|p| p[0] == HIGHLIGHT.r && p[1] == HIGHLIGHT.g && p[2] == HIGHLIGHT.b)
+            .count();
+        assert!(lit > 100, "the chosen letters stand on highlight: {lit} pixels of it");
+
+        // Further still, with the far end not moving at all — which is what a key held down is for, and
+        // what an engine that moved both ends of a choice never manages.
+        shift_press(&mut engine, "End");
+        assert_eq!((engine.caret, engine.anchor), (Some(5), Some(0)), "the whole of the word");
+        let whole = highlight_of(&mut engine);
+        assert_eq!(whole.len(), 1);
+        assert!(whole[0].1.w > mark.w, "a wider rule for more words: {:?} against {mark:?}", whole[0].1);
+
+        // And a plain arrow is the reader saying where they are, which is an end to the choosing.
+        key_press(&mut engine, "ArrowLeft");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(4), None),
+            "the caret moved and the choice went with it"
+        );
+        assert!(highlight_of(&mut engine).is_empty(), "and the page has stopped showing it");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// What a choice is for: a key works on the whole of it rather than on one letter beside a caret. Both
+    /// deletion keys take all of the chosen words, which is the one place the two agree, and a letter
+    /// written goes over the top of them.
+    #[test]
+    fn a_key_works_on_the_whole_of_a_choice() {
+        const FORM: &str = "\
+            <title>Over</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello\">";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "Home");
+        for _ in 0..2 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        assert_eq!(engine.chosen(5), Some((0, 2)), "the first two letters of the word");
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "Xllo", "the two that were chosen, gone");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(1), None),
+            "the reader standing after what they wrote"
+        );
+
+        key_press(&mut engine, "Home");
+        for _ in 0..2 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "lo", "the whole choice, not the letter before the caret");
+        assert_eq!(engine.caret, Some(0), "and the caret at the place the choice began");
+
+        for _ in 0..3 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        assert_eq!(
+            engine.chosen(2),
+            Some((0, 2)),
+            "the whole of what the field holds now, and no further than it holds"
+        );
+        assert_eq!(
+            key_press(&mut engine, "Delete"),
+            InputOutcome::Consumed,
+            "which `Delete` takes as gladly as `Backspace`"
+        );
+        assert_eq!(words_of(&engine, field), "", "the field emptied of it");
+        assert_eq!((engine.caret, engine.anchor), (Some(0), None));
+
+        // With nothing chosen the keys are still the ordinary ones, one letter at a time.
+        for ch in ['a', 'b', 'c'] {
+            key_char(&mut engine, ch);
+        }
+        assert_eq!(words_of(&engine, field), "abc");
+        assert_eq!(engine.caret, Some(3));
+        assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "ab", "one letter, as it always was");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A press and a pull of the pointer is how most readers choose words: the place the press left the
+    /// caret at is the end that holds, so the words between it and wherever the pointer got to are chosen.
+    /// Letting go ends the choosing, and a move after that is a pointer moving about the page.
+    #[test]
+    fn a_drag_across_the_words_takes_them() {
+        const FORM: &str = "\
+            <title>Dragged</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello world\">";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+        let middle = content.y + content.h / 2.0;
+
+        // Six letters in, taken from where the keyboard's own caret was drawn there. The engine measures a
+        // pointer against the same words it measures a caret from, and a drag aimed at a coordinate the
+        // caret itself was drawn at is the test that the two agree.
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "Home");
+        for _ in 0..6 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        assert_eq!(engine.chosen(11), Some((0, 6)), "the word and the space after it");
+        let six = caret_of(&mut engine).expect("a caret six letters in").x;
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+
+        press(&mut engine, content.x + 0.5, middle, 1);
+        assert_eq!(engine.focus, Some(field), "the press handed the field the keyboard");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(0), None),
+            "and put the reader at the start of the words"
+        );
+        move_to(&mut engine, six - 0.5, middle);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(6), Some(0)),
+            "the pointer walked on and the start stayed"
+        );
+        let marks = highlight_of(&mut engine);
+        assert_eq!(marks.len(), 1, "one rule, the length of the choice");
+        assert!(marks[0].1.w > 20.0, "wide enough to be the word and its space: {:?}", marks[0].1);
+
+        release(&mut engine, six - 0.5, middle);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(6), Some(0)),
+            "letting go keeps what was chosen"
+        );
+        move_to(&mut engine, content.x + content.w - 1.0, middle);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(6), Some(0)),
+            "and a pointer moving afterwards chooses nothing further"
+        );
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "Xworld", "the chosen words written over");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A second press in one place means the word rather than the place, which is what a reader who means
+    /// a whole word retyped does rather than holding shift through ten letters. The reader's place ends at
+    /// the end of the word, where a letter typed next belongs.
+    #[test]
+    fn a_second_press_in_one_place_takes_the_word() {
+        const FORM: &str = "\
+            <title>Twice</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello world\">";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+        let middle = content.y + content.h / 2.0;
+
+        // Both words aimed at by the places the engine's own caret was drawn at the ends of them, which is
+        // the same round trip a click makes: the word the reader gets is the word the letters were.
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "Home");
+        for _ in 0..5 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        let end_of_first = caret_of(&mut engine).expect("a caret at the end of the first word").x;
+        shift_press(&mut engine, "ArrowRight");
+        let start_of_second = caret_of(&mut engine).expect("…and at the start of the second").x;
+
+        // Once is the place, twice is the word — which is the only difference the shell's count makes, and
+        // worth proving before the word is written over.
+        press(&mut engine, start_of_second + 1.0, middle, 1);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(6), None),
+            "one press stands between two letters and chooses nothing"
+        );
+
+        press(&mut engine, start_of_second + 1.0, middle, 2);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(11), Some(6)),
+            "the second word, its start held and the reader past its end"
+        );
+        let marks = highlight_of(&mut engine);
+        assert_eq!(marks.len(), 1, "one word is one rule");
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "hello X", "the word written over, the space left standing");
+
+        // A press at the end of the first word is inside it, which is the word the pointer came out of.
+        press(&mut engine, end_of_first - 0.5, middle, 2);
+        assert_eq!((engine.caret, engine.anchor), (Some(5), Some(0)), "the first word, whole");
+        assert_eq!(key_char(&mut engine, 'Y'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "Y X", "and this one gone the same way");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A note has more than one line for a choice to lie across, and what gets painted is one rule per line
+    /// the choice touches rather than one bar down the side of the note — the lines being counted and
+    /// measured the way the caret counts and measures its own.
+    #[test]
+    fn a_choice_across_a_note_lies_on_every_line_it_touches() {
+        const FORM: &str = "\
+            <title>Note</title>\n\
+            <style>textarea { display: block; width: 240px; height: 90px }</style>\n\
+            <textarea id=\"n\">one\ntwo\nthree</textarea>";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let note = engine
+            .element_by_id("n")
+            .expect("the page's note is in its document");
+        let content = engine.box_for(note).expect("a note has a box").content();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        // Three keys to the top of the note: `Home` on a note is its line's beginning, and the keyboard
+        // starts a reader at the end of what the note holds.
+        key_press(&mut engine, "Home");
+        key_press(&mut engine, "ArrowUp");
+        key_press(&mut engine, "ArrowUp");
+        assert_eq!(engine.caret, Some(0), "the first letter of the first line");
+
+        assert_eq!(shift_press(&mut engine, "ArrowDown"), InputOutcome::Consumed);
+        shift_press(&mut engine, "ArrowDown");
+        assert_eq!(engine.chosen(13), Some((0, 8)), "two whole lines and the breaks that end them");
+
+        let marks = highlight_of(&mut engine);
+        assert_eq!(marks.len(), 2, "a rule on each of the two lines, and none for a break");
+        let (first, second) = (marks[0].1, marks[1].1);
+        assert!(second.y > first.y, "one under the other: {first:?} against {second:?}");
+        assert!(
+            (first.x - content.x).abs() <= 1.0 && (second.x - content.x).abs() <= 1.0,
+            "both beginning at the left of the note: {first:?} {second:?}"
+        );
+        assert!(first.w > 0.0 && second.w > 0.0, "and each as wide as the line it stands on");
+        let ink = first_ink_of(&engine, content).expect("the note's letters are on the list");
+        assert!(marks.iter().all(|(at, _)| *at < ink), "every rule behind the words it marks");
+
+        shift_press(&mut engine, "ArrowRight");
+        assert_eq!(engine.chosen(13), Some((0, 9)), "the third line touched by a single letter");
+        assert_eq!(highlight_of(&mut engine).len(), 3, "…and a third rule to show for it");
+
+        key_press(&mut engine, "ArrowUp");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(5), None),
+            "and one arrow with nothing held leaves the reader somewhere and chooses nothing"
+        );
+        assert!(highlight_of(&mut engine).is_empty(), "which is what the page shows");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A page that takes the press keeps the choosing with the caret: a page running a widget of its own,
+    /// or running a drag of its own, does not want the engine choosing words inside it mid-gesture. The
+    /// pointer moves the same either way, so this is the one place the engine's refusal has to be
+    /// remembered — until the press it belongs to is over.
+    #[test]
+    fn a_page_that_takes_the_press_refuses_the_drag_with_it() {
+        let page = "\
+            <title>Refused</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello\">\n\
+            <script>\n\
+              document.getElementById('q').addEventListener('mousedown', function (e) {\n\
+                e.preventDefault();\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+        let middle = content.y + content.h / 2.0;
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "Home");
+        assert_eq!(engine.caret, Some(0), "the reader at the start of the word");
+
+        press(&mut engine, content.x + content.w - 1.0, middle, 1);
+        move_to(&mut engine, content.x + 20.0, middle);
+        move_to(&mut engine, content.x + 1.0, middle);
+        assert_eq!(engine.caret, Some(0), "the refused press moved nothing, and the moves after it move nothing");
+        assert_eq!(engine.anchor, None, "and choose nothing either");
+        assert!(highlight_of(&mut engine).is_empty(), "so there is nothing for the page to show");
+
+        // Letting go ends the refusal — but the refusal was of the press, not of the keyboard: shift and an
+        // arrow choose the same as they do in a field nobody wrote a handler for.
+        release(&mut engine, content.x + 1.0, middle);
+        assert_eq!(shift_press(&mut engine, "ArrowRight"), InputOutcome::Consumed);
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(1), Some(0)),
+            "one letter chosen, from the keyboard rather than the pointer"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `readonly` closes a field to writing and not to choosing, which follows from what the attribute
+    /// says: the words are not the reader's to change, and a choice changes nothing.
+    #[test]
+    fn a_choice_in_a_closed_field_is_shown_and_not_written() {
+        const FORM: &str = "\
+            <title>Closed</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"r\" value=\"hello\" readonly>";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("r")
+            .expect("the page's closed field is in its document");
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "Home");
+        for _ in 0..3 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        assert_eq!(engine.chosen(5), Some((0, 3)), "three letters chosen in a field that cannot be written");
+        let marks = highlight_of(&mut engine);
+        assert_eq!(marks.len(), 1, "and shown as chosen, the same as in an open field");
+
+        assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed, "the key is still the field's");
+        assert_eq!(words_of(&engine, field), "hello", "and the words are still the page's");
+        assert_eq!(
+            engine.chosen(5),
+            Some((0, 3)),
+            "which leaves the choice standing where it was, still worth showing"
+        );
+        assert!(!highlight_of(&mut engine).is_empty(), "and the page still shows it");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
