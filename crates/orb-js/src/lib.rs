@@ -19,9 +19,11 @@
 //!
 //! ## What a page hears when something happens
 //!
-//! A button pressed, that button released, the click when the two land on one and the same element, and a
-//! key pressed while the document or one element inside it had the keyboard: those are the things the
-//! engine can say have happened, and each arrives as an [`Event`] naming the element it happened to.
+//! A button pressed, that button released, the click when the two land on one and the same element, a
+//! key pressed and let go while the document or one element inside it had the keyboard, and the keyboard
+//! itself moving from one element to another — which is two tellings, one to the element that lost it and
+//! one to the element that gained it: those are the things the engine can say have happened, and each
+//! arrives as an [`Event`] naming the element it happened to.
 //! Everything after that is the page's doing and happens inside the realm — who has a listener, in what
 //! order the element and the elements around it are told, what one of them throwing costs the rest —
 //! because a listener is a function, and a function cannot cross to another thread to be called.
@@ -32,6 +34,11 @@
 //! is, and a `Tab` it refused does not move the focus ring. What the engine does not have to know is *who*
 //! is listening — the realm keeps the listeners, so no element's table carries them and no answer is owed
 //! in the middle of a script.
+//!
+//! The keyboard's own two tellings are the exception, and are shaped by one decision: they arrive once the
+//! ring has already moved, because the press or key that moved it was itself refused or allowed a moment
+//! earlier. A page cannot be asked to approve the move twice, so [`Event::cancelable`] is false for them
+//! and [`Event::bubbles`] is false with it — as they are in a DOM, and for the same reason.
 //!
 //! ## What a script does to the world comes out as data
 //!
@@ -163,6 +170,28 @@ pub enum Event {
         /// is why the release of a shift key reports no shift.
         mods: Modifiers,
     },
+    /// The keyboard has just left an element. This one is told *after* the ring has moved rather than
+    /// before, because the move is not the page's to approve: a press, a `Tab` or an `Escape` did it, and
+    /// each of those the page was already asked about. What is told here is that the ring is somewhere
+    /// else now, which is what a page validating a field or dismissing its own tooltip needs to hear.
+    Blur {
+        /// The element that has lost the keyboard. There is always one: an element that never had it is
+        /// not being told it has lost it.
+        target: u32,
+        /// The element that has taken the keyboard, or [`NO_NODE`] when nothing has — which is what
+        /// `Escape` and a press on bare canvas leave behind.
+        related: u32,
+    },
+    /// The keyboard has just come to an element, told to the element holding it now. The pairing with
+    /// [`Event::Blur`] is the DOM's own and not a convenience: the one that lost the keyboard is told
+    /// first, and each names the other as its `relatedTarget`.
+    Focus {
+        /// The element that has taken the keyboard, which is the one now wearing the ring.
+        target: u32,
+        /// The element that gave it up, or [`NO_NODE`] when the keyboard came from nowhere — the first
+        /// `Tab` into a page that had no focus.
+        related: u32,
+    },
 }
 
 impl Event {
@@ -175,6 +204,8 @@ impl Event {
             Event::Click { .. } => "click",
             Event::KeyDown { .. } => "keydown",
             Event::KeyUp { .. } => "keyup",
+            Event::Blur { .. } => "blur",
+            Event::Focus { .. } => "focus",
         }
     }
 
@@ -185,8 +216,31 @@ impl Event {
             | Event::MouseUp { target, .. }
             | Event::Click { target, .. }
             | Event::KeyDown { target, .. }
-            | Event::KeyUp { target, .. } => *target,
+            | Event::KeyUp { target, .. }
+            | Event::Blur { target, .. }
+            | Event::Focus { target, .. } => *target,
         }
+    }
+
+    /// Whether this event travels out from the element it happened to to the elements written around it.
+    ///
+    /// The keyboard's two tellings do not, exactly as they do not in a DOM — which is worth a page knowing,
+    /// because it is the reason `document.addEventListener('focus', …)` hears nothing while the same call
+    /// listening in the capture phase hears everything. The pair that *does* travel, `focusin` and
+    /// `focusout`, is not dispatched here; capture is what a delegated page has to work with.
+    pub fn bubbles(&self) -> bool {
+        !matches!(self, Event::Blur { .. } | Event::Focus { .. })
+    }
+
+    /// Whether a page can hold off what this event was heading for by refusing it.
+    ///
+    /// Every other event here arrives *before* the engine's own answer to it, which is what makes a
+    /// refusal worth asking for. These two arrive after the ring has moved, the style redrawn and the new
+    /// element scrolled into view, so there is nothing left for a page to say no to — and a refusal that
+    /// changed nothing would be a worse answer than a page being told, by `cancelable` being false, that
+    /// it cannot try.
+    pub fn cancelable(&self) -> bool {
+        !matches!(self, Event::Blur { .. } | Event::Focus { .. })
     }
 }
 

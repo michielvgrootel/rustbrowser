@@ -996,6 +996,67 @@ fn a_key_is_told_pressed_and_let_go() {
     );
 }
 
+/// The keyboard changing hands is two tellings rather than one, each told to the element it belongs to and
+/// each naming the other as the element on the far side of the move. Neither of them travels past the
+/// element it is told to — a document delegated to hear them hears nothing, while one listening on the way
+/// in hears everything — and neither can be refused, the ring having moved before either was spoken.
+#[test]
+fn the_keyboard_changing_hands_names_whoever_stands_on_either_side() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('focus', function (e) {\n\
+           heard.push('document saw ' + e.type + ' phase ' + e.eventPhase);\n\
+         }, true);\n\
+         document.addEventListener('blur', function (e) {\n\
+           heard.push('document saw ' + e.type + ' phase ' + e.eventPhase);\n\
+         }, true);\n\
+         document.addEventListener('focus', function (e) { heard.push('delegated ' + e.type); });\n\
+         document.addEventListener('blur', function (e) { heard.push('delegated ' + e.type); });\n\
+         document.getElementById('top').addEventListener('blur', function (e) {\n\
+           e.preventDefault();\n\
+           heard.push('left ' + e.target.id + ' for ' + e.relatedTarget.id + ' bubbles=' + e.bubbles\n\
+                    + ' cancelable=' + e.cancelable + ' prevented=' + e.defaultPrevented\n\
+                    + ' phase ' + e.eventPhase);\n\
+         });\n\
+         document.getElementById('headline').addEventListener('focus', function (e) {\n\
+           heard.push('arrived ' + e.target.id + ' from ' + e.relatedTarget.id + ' key=' + typeof e.key);\n\
+         });\n\
+         document.getElementById('headline').addEventListener('blur', function (e) {\n\
+           heard.push('left ' + e.target.id + ' for ' + (e.relatedTarget === null\n\
+                    ? 'nobody' : e.relatedTarget.id));\n\
+         });",
+        &page(),
+    );
+    // The keyboard passing from `<body id=top>` to the `<h1 id=headline>` inside it, the way the engine
+    // does it: the one that loses it first, and each of the two naming the other.
+    let gone = runtime.dispatch(&Event::Blur { target: 3, related: 4 }, &page());
+    let come = runtime.dispatch(&Event::Focus { target: 4, related: 3 }, &page());
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document saw blur phase 1 \
+         | left top for headline bubbles=false cancelable=false prevented=false phase 2 \
+         | document saw focus phase 1 \
+         | arrived headline from top key=undefined",
+        "each side told, nobody above them, and nothing delegated to the document"
+    );
+    // A page cannot refuse either of them, and does not get to pretend it has: the move is not on the
+    // table any more by the time the page hears of it, so `preventDefault()` finds nothing to hold off.
+    assert!(
+        !gone.effects.contains(&Effect::PreventDefault) && !come.effects.contains(&Effect::PreventDefault),
+        "the keyboard moving is not a thing a page can refuse: {gone:?} {come:?}"
+    );
+    // And a keyboard handed back with nothing to take it is told as nobody rather than as the document,
+    // the window or any other element the engine would have to invent to fill the field.
+    runtime.run("heard = []", &page());
+    runtime.dispatch(&Event::Blur { target: 4, related: NO_NODE }, &page());
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document saw blur phase 1 | left headline for nobody",
+        "a move to nowhere leaves `relatedTarget` null"
+    );
+}
+
 #[test]
 fn an_event_tells_the_page_what_happened_and_to_which_element() {
     let mut runtime = opened();

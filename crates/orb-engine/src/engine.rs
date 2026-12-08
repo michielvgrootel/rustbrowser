@@ -652,7 +652,9 @@ impl Engine {
         let gen = self.gen;
         self.pending = Some(Pending { reason, restore, started: Instant::now() });
         self.page.state = LoadState::Fetching;
-        // Interaction state belongs to the document that earned it.
+        // Interaction state belongs to the document that earned it — and the document losing it is told
+        // nothing of the keyboard going, because the element that had it belongs to a page on its way out.
+        // A `blur` there would be news about an element the moment afterwards has no name for.
         self.focus = None;
         self.pressed = None;
         self.hover_link = None;
@@ -1099,7 +1101,9 @@ impl Engine {
         let parse_ms = elapsed_ms(parsed);
 
         // Everything the old page was goes here, in four assignments — and with the document go
-        // its boxes, its list and its focus, which are all addresses inside it.
+        // its boxes, its list and its focus, which are all addresses inside it. The keyboard goes
+        // unheard: the node ids its listeners are hung on belong to the document being replaced, while
+        // the table the realm reads them back from by now describes the one replacing it.
         self.page.generation = done.gen;
         self.page.doc = doc;
         self.page.extracted = extracted;
@@ -1896,16 +1900,38 @@ impl Engine {
     ///
     /// The ring belongs to the focused element, so this is a style change; the element is
     /// also scrolled into view, because a caret the reader cannot see has not been placed.
+    ///
+    /// The page is told afterwards, in the DOM's two names for the one movement: `blur` to the element that
+    /// gave the keyboard up and `focus` to the one that has it now. Afterwards rather than beforehand,
+    /// because the move is not the thing being asked about — every caller here is a press or a key the page
+    /// was put to a moment ago and either refused or let through, and asking a second time about the move
+    /// the first answer decided would be asking the page to approve something the engine can no longer
+    /// undo. What a page is owed is the news, which is what a field's validation and a tooltip's dismissal
+    /// are written against.
     fn focus_node(&mut self, node: Option<NodeId>) {
         if node == self.focus {
             return;
         }
+        let out = self.focus;
         self.focus = node;
         if self.style.set_focus(node) {
             self.need_style = true;
         }
         if let Some(node) = node {
             self.scroll_into_view(node);
+        }
+        // Lost before gained, the order the DOM has them in, and each names the other as the element on
+        // the far side of the move. `NO_NODE` on either side is the honest answer for a keyboard that came
+        // from or went to nowhere: an element dismissed with `Escape` leaves the ring on nobody, and the
+        // `<body>` is not invented as its successor — an element with no ring, no `:focus` style and no
+        // keys of its own is not a thing this engine could point at and call the focused one.
+        let gone = out.map_or(NO_NODE, |node| node.0);
+        let arrived = node.map_or(NO_NODE, |node| node.0);
+        if let Some(out) = out {
+            self.dispatch_event(JsEvent::Blur { target: out.0, related: arrived });
+        }
+        if let Some(node) = node {
+            self.dispatch_event(JsEvent::Focus { target: node.0, related: gone });
         }
     }
 
@@ -2180,8 +2206,9 @@ impl Engine {
                 let order = self.page.extracted.focusable.clone();
                 let dir = if mods.shift { FocusDirection::Backward } else { FocusDirection::Forward };
                 self.focus_node(move_focus(&order, self.focus, dir));
-                // Nothing is reported: the ring is drawn from the focused element's own
-                // `:focus` style, which is why the focus change cost a restyle just now.
+                // The page hears the movement from inside `focus_node`, once the ring has actually moved;
+                // the ring itself is drawn from the focused element's own `:focus` style, which is why the
+                // change cost a restyle just now.
                 InputOutcome::Consumed
             }
             "Escape" => {
@@ -2252,10 +2279,12 @@ const NOTES: &[&str] = &[
      reach the engine — a script can read its own document, and a page is told when something \
      happens to it: a press, a release, and the click when the two land on one element reach the \
      element they landed on and travel out to the document, a key press and the release after it \
-     reach whatever has the keyboard, and `preventDefault()` holds off the navigation, the focus \
-     change or the focus move that would have followed. What a script cannot do is write: no \
-     `createElement`, no `innerHTML`, no handler written into a tag as an `onclick`. Nor is \
-     everything reported: no `mousemove`, and no `focus` or `blur` to mark the focus moving.",
+     reach whatever has the keyboard, and the keyboard changing hands is told to the element that \
+     gave it up and the one that took it. `preventDefault()` holds off the navigation, the focus \
+     change or the focus move that would have followed, though not that last move once made. What \
+     a script cannot do is write: no `createElement`, no `innerHTML`, no handler written into a tag \
+     as an `onclick`. Nor is everything reported: no `mousemove`; the two tellings of the keyboard \
+     do not bubble, and `focusin`, `focusout` and the window's own focus have no dispatch here.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
@@ -2271,7 +2300,7 @@ impl EngineBackend for Engine {
     /// [`NOTES`], and what is worth saying about the first of them is that the two boxes it leans on are
     /// both true: scripts run, so `javascript` is set, and a press, a release and a click reach a page's
     /// listeners while `preventDefault()` is obeyed, so `dom_events` is. What is missing from that pair —
-    /// `mousemove`, focus, a handler written into a tag — is a page's problem rather than a
+    /// `mousemove`, `focusin`, a handler written into a tag — is a page's problem rather than a
     /// checkbox's, and the note says which of them. A shell that greys out a menu item because one of
     /// these is false is doing exactly what the field is for.
     fn capabilities(&self) -> EngineCapabilities {
@@ -3742,6 +3771,139 @@ mod tests {
             "the key went to the element that had the keyboard: {:?}",
             console_of(&events)
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The keyboard changing hands is told to both sides of the move, in the DOM's own order and each
+    /// naming the other, and it is told *after* the ring has moved rather than asked beforehand. That is
+    /// why a handler refusing one changes nothing: the press or key the page was asked about is what
+    /// decided the move, and the move is the answer it was given.
+    #[test]
+    fn a_moving_keyboard_says_who_lost_it_and_who_took_it() {
+        let page = "\
+            <title>Moving</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <a id=\"one\" href=\"two.html\">one</a><a id=\"two\" href=\"two.html\">two</a>\n\
+            <script>\n\
+              var say = function (e) {\n\
+                e.preventDefault();\n\
+                console.log(e.type + ' ' + e.target.id + ' -> '\n\
+                          + (e.relatedTarget ? e.relatedTarget.id : 'nobody'));\n\
+              };\n\
+              document.addEventListener('focus', say, true);\n\
+              document.addEventListener('blur', say, true);\n\
+              document.addEventListener('focus', function () {\n\
+                console.log('focus reached the document');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let two = engine.element_by_id("two").expect("the page's second link is in its document");
+        // `Tab` with nothing focused: the keyboard arrives somewhere and there is nobody to say it left.
+        key_press(&mut engine, "Tab");
+        events.append(&mut engine.pump());
+        assert!(engine.focus.is_some(), "the ring landed on the first link");
+        // A press on the other control: the pair, the one that lost it first, each naming the other.
+        let rect = engine.box_for(two).expect("the second link was given a box").rect;
+        engine.handle_input(&InputEvent::PointerDown {
+            x: rect.x + rect.w / 2.0,
+            y: rect.y + rect.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        events.append(&mut engine.pump());
+        // And `Escape` hands it back, with no element on the far side to take it.
+        key_press(&mut engine, "Escape");
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec![
+                "Log: focus one -> nobody".to_string(),
+                "Log: blur one -> two".to_string(),
+                "Log: focus two -> one".to_string(),
+                "Log: blur two -> nobody".to_string(),
+            ],
+            "each side of each move told once, and never the document at large: {:?}",
+            console_of(&events)
+        );
+        assert!(engine.focus.is_none(), "the ring is nowhere, however much the page objected to it moving");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A press on part of the page that cannot take a keyboard — a paragraph, a `<div>` — is the reader
+    /// pointing at nothing in particular, and the element holding the keyboard is told it has lost it.
+    /// What it is not told is that anything gained it: the keyboard has gone nowhere, and an engine that
+    /// named the paragraph, or the `<body>`, as its new holder would be reporting a ring that is not drawn
+    /// and a `:focus` that matches nothing.
+    #[test]
+    fn a_press_where_no_keyboard_can_go_gives_it_back() {
+        let page = "\
+            <title>Plain</title>\n\
+            <style>a, p { display: block; width: 240px; height: 40px }</style>\n\
+            <a id=\"one\" href=\"two.html\">one</a>\n\
+            <p id=\"plain\">not a control</p>\n\
+            <script>\n\
+              var say = function (e) { console.log(e.type + ' ' + e.target.id); };\n\
+              document.addEventListener('focus', say, true);\n\
+              document.addEventListener('blur', say, true);\n\
+            </script>";
+        let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let link = engine.element_by_id("one").expect("the page's link is in its document");
+        let plain = engine.element_by_id("plain").expect("so is the paragraph under it");
+        // Pressed, twice, and never released: the second press is the one that means somewhere else.
+        for node in [link, plain] {
+            let rect = engine.box_for(node).expect("the element was given a box").rect;
+            engine.handle_input(&InputEvent::PointerDown {
+                x: rect.x + rect.w / 2.0,
+                y: rect.y + rect.h / 2.0,
+                button: 0,
+                click_count: 1,
+            });
+            events.append(&mut engine.pump());
+        }
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: focus one".to_string(), "Log: blur one".to_string()],
+            "the keyboard arrived once and left once, nobody being told it arrived again: {:?}",
+            console_of(&events)
+        );
+        assert!(engine.focus.is_none(), "a press on a paragraph leaves the keyboard with nobody");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A document being left behind is told nothing, this among it: the element that had the keyboard goes
+    /// with the page whose listeners have no moment left to act on the news, and the numbers that element
+    /// and the next document's elements are known by belong to two different documents.
+    #[test]
+    fn a_page_being_left_behind_is_told_nothing_about_its_keyboard() {
+        let first = "\
+            <title>First</title>\n\
+            <style>a { display: block; width: 240px; height: 40px }</style>\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>\n\
+            <script>\n\
+              var say = function (e) { console.log(e.type + ' ' + e.target.id); };\n\
+              document.addEventListener('focus', say, true);\n\
+              document.addEventListener('blur', say, true);\n\
+            </script>";
+        let dir = workspace(&[("one.html", first), ("two.html", SECOND)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        assert!(
+            matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)),
+            "the press took the keyboard and the release spent the page on it"
+        );
+        settle(&mut engine, &mut events);
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: focus onward".to_string()],
+            "the keyboard arriving was news while the page still held it: {:?}",
+            console_of(&events)
+        );
+        assert!(engine.focus.is_none(), "the new document has nothing focused");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

@@ -83,10 +83,18 @@
   // What is *not* dispatched is as deliberate as what is. There is no `mousemove`, and that one costs
   // more than the silence — a motion is a hundred reports a second, and each of them here is a wait on
   // the realm's thread, which the engine cannot make cheaper without learning who is listening, which is
-  // precisely what it is not allowed to know. There is no `focus` or `blur`: the engine moves the focus
-  // ring and does not say so. An `onclick` attribute is not read either — a page whose handlers are all
-  // written into its tags has not been listened for yet. None of these are a silence a page has to guess
-  // at: the engine says in its own list of what it can do that it cannot.
+  // precisely what it is not allowed to know. An `onclick` attribute is not read either — a page whose
+  // handlers are all written into its tags has not been listened for yet. None of these are a silence a
+  // page has to guess at: the engine says in its own list of what it can do that it cannot.
+  //
+  // The keyboard also gets told when it changes hands, under the two names the DOM uses for it: the
+  // element that held it hears `blur` and the one that has it now hears `focus`, the first told before the
+  // second and each naming the other as its `relatedTarget`. These are the only tellings that arrive
+  // *after* the engine has done the thing rather than before it, and that is the whole of their shape: the
+  // press, the `Tab` or the `Escape` that moved the ring was already put to the page, and a second asking
+  // about the move itself would be a question the engine could no longer act on the answer to. So they come
+  // not cancelable, and they do not travel — `focusin` and `focusout`, the pair that does travel, are not
+  // dispatched, and a document that wants to watch the keyboard listens to these in the capture phase.
 
   var listeners = {};           // the window's and the document's, together as they have always been
   var on_element = new Map();   // node id -> the same shape, for the elements the engine points at
@@ -94,6 +102,12 @@
 
   var num = function (v) { return typeof v === 'number' ? v : 0; };
   var say = function (v) { return v === undefined || v === null ? '' : text(v); };
+  // The element on the other side of a keyboard move, or nothing when there was no other side. `NO_NODE`
+  // is the number the engine sends when nobody is on that side, and a page reads `relatedTarget` as an
+  // element or as `null` — never as the window, which is what `upon_target` answers a missing target with.
+  var beside = function (node) {
+    return typeof node === 'number' && node !== NO_NODE ? wrap(node) : null;
+  };
   var heard_by = function (node) {
     return node === NO_NODE ? listeners : on_element.get(node);
   };
@@ -137,6 +151,10 @@
     var type = text(row.type);
     var hit = typeof row.node === 'number' ? row.node : NO_NODE;
     var cancel = row.cancelable === undefined ? true : !!row.cancelable;
+    // Whether this event travels past the element it landed on. The engine says so per event rather than
+    // this being read off the name, because it is a fact about the kind of happening: `blur` and `focus`
+    // belong to the element the keyboard left and the one it came to, and to nobody written around them.
+    var travels = row.bubbles === undefined ? true : !!row.bubbles;
     // The element the event landed on and every element written around it, outermost first. The
     // document is not an element and has no row of its own, so the walk stops below it and the
     // document is told separately, last of all.
@@ -155,8 +173,8 @@
     // `undefined` for it, which is what a browser's event answers with too, while a zero would be a
     // pointer at the top-left corner of the window that nobody put there.
     var event = {
-      type: type, target: upon_target(hit), relatedTarget: null,
-      bubbles: true, cancelable: cancel, composed: false, isTrusted: true,
+      type: type, target: upon_target(hit), relatedTarget: beside(row.relatedTarget),
+      bubbles: travels, cancelable: cancel, composed: false, isTrusted: true,
       detail: num(row.detail), view: globalThis,
       get currentTarget() { return upon_target(upon); },
       get eventPhase() { return upon === hit ? 2 : (down ? 1 : 3); },
@@ -221,8 +239,16 @@
     for (var i = 0; i < path.length && going.carry; i++) tell(path[i], true);
     // Up again, and the document last of all: the stop a delegated page lives on, and the reason
     // `document.addEventListener('click', …)` hears a click on an element it was never asked to name.
-    for (var i = path.length - 1; i >= 0 && going.carry; i--) tell(path[i], false);
-    if (going.carry) tell(NO_NODE, false);
+    if (travels) {
+      for (var i = path.length - 1; i >= 0 && going.carry; i--) tell(path[i], false);
+      if (going.carry) tell(NO_NODE, false);
+    } else {
+      // An event that does not travel is no less the element's own event, so the element still has its
+      // listeners called and the elements around it do not — their only turn at one of these was on the
+      // way down, which is exactly why a document watching the keyboard has to listen in the capture
+      // phase. `stopPropagation()` asks for nothing here, there being nobody above left to keep silent.
+      tell(hit, false);
+    }
     return going.refused;
   };
 

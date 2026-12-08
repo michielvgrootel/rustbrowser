@@ -179,7 +179,8 @@ fn dispatch(context: &mut Context, event: &Event, page: &Page) -> Outcome {
         let refused = send(context, event)?;
         if refused {
             // Filed last: every listener had its turn before the verdict was handed over, and the engine
-            // reads it only once the whole run has come back.
+            // reads it only once the whole run has come back. An event the engine sent after it had
+            // already acted arrives not cancelable, so nothing a listener does can put one of these here.
             push(context, Effect::PreventDefault);
         }
         Ok(Outcome::default())
@@ -209,8 +210,15 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
     // What happened and to which element every event carries; only what a pointer can tell a keyboard
     // apart is settled below, so that a page reading `event.key` on a press reads `undefined` rather
     // than a zero, and one reading `clientX` on a key gets the same courtesy.
+    //
+    // `bubbles` and `cancelable` travel with every event the engine sends rather than being guessed at
+    // from its name, because they are facts about the kind of happening and the kind is settled here: an
+    // event the engine dispatches after it has already acted cannot be refused, and one that belongs to
+    // the element it landed on and nobody above it does not travel.
     row.property(js_string!("type"), js_string!(event.kind()), Attribute::all())
-        .property(js_string!("node"), event.target(), Attribute::all());
+        .property(js_string!("node"), event.target(), Attribute::all())
+        .property(js_string!("bubbles"), event.bubbles(), Attribute::all())
+        .property(js_string!("cancelable"), event.cancelable(), Attribute::all());
     match event {
         Event::Click { x, y, button, .. }
         | Event::MouseDown { x, y, button, .. }
@@ -226,6 +234,12 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
                 .property(js_string!("shiftKey"), mods.shift, Attribute::all())
                 .property(js_string!("altKey"), mods.alt, Attribute::all())
                 .property(js_string!("metaKey"), mods.meta, Attribute::all());
+        }
+        // The keyboard's two tellings each name the element on the other side of the move, as a number
+        // out of the same table `node` comes from — [`NO_NODE`] being the number for nobody, which the
+        // prelude turns back into the `null` a page reads `relatedTarget` as.
+        Event::Blur { related, .. } | Event::Focus { related, .. } => {
+            row.property(js_string!("relatedTarget"), *related, Attribute::all());
         }
     }
     row.build().into()
