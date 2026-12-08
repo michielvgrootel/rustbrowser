@@ -1056,21 +1056,86 @@ impl Engine {
         let line = prefix.matches('\n').count();
         let tail = prefix.rsplit('\n').next().unwrap_or("");
         let width = self.text.measure(tail, &style.font).w;
-        let height = heights
-            .get(line)
-            .or_else(|| heights.first())
-            .copied()
-            .filter(|h| *h > 0.0)
-            .unwrap_or_else(|| style.font.size.max(8.0));
+        let height = line_height(&heights, style.font.size, line);
         // A field does not scroll its words yet, so a value longer than the box runs on past it and is
         // cut there. The caret stops at the cut instead of standing in whatever element is next door.
         let right = content.x + content.w;
         let x = (content.x + width).clamp(content.x, right.max(content.x));
         Some(PaintItem::Fill {
-            rect: Rect::new(x, content.y + line as f32 * height, 1.0, height),
+            rect: Rect::new(
+                x,
+                content.y + line_top(&heights, style.font.size, line),
+                1.0,
+                height,
+            ),
             color: style.color,
             radii: Corners::default(),
         })
+    }
+
+    /// Where a pointer standing at the window's `(x, y)` puts the caret inside a field: the character
+    /// of what the field *shows* whose rule the pointer came nearest, on the line it is standing
+    /// over. A field's words are the one part of a page a reader points at to work on, and a click
+    /// that put the caret at the end of them instead would send every correction through the arrow
+    /// keys.
+    ///
+    /// This is [`Self::caret_item`] run backwards, and deliberately on the same arithmetic: the same
+    /// shown text, the same line heights, the same measurement. The two ends of it agreeing is the
+    /// whole of what makes a click trustworthy — a reader clicking the second time to fix a typo is
+    /// pointing at where the caret is drawn, not at a number. Half-way along a character is what
+    /// decides, so a click in the right-hand half of a letter means that letter, and a click past the
+    /// end of a line means the end of the line rather than nowhere at all.
+    ///
+    /// A node with no words of its own has no line to be over and no character to stand between, so
+    /// nothing happens for one.
+    fn place_caret(&mut self, node: NodeId, x: f32, y: f32) {
+        let Some(field) = orb_layout::control_of(&self.page.doc, node) else { return };
+        // What the box knows is taken out before the measurer is asked, the same pair of hands being
+        // borrowed from the engine for both.
+        let Some(field_box) = self.box_for(node) else { return };
+        let content = field_box.content();
+        let Some(style) = field_box.style.clone() else { return };
+        let heights: Vec<f32> = field_box.lines.iter().map(|line| line.rect.h).collect();
+        // A pointer arrives in the window's space and the boxes are in the layer's, which differ by
+        // the scroll; both are then told of the field's own content box, where its words begin.
+        let x = (x + self.page.scroll.x - content.x).max(0.0);
+        let y = y + self.page.scroll.y - content.y;
+
+        let shown: Vec<char> = field.shown.chars().collect();
+        let line = line_at(&heights, style.font.size, y);
+        let (start, end) = line_span(&shown, line);
+        let room = end - start;
+        // How wide the first `n` characters of this line are — the very number a caret standing after
+        // them is drawn from, and one that only grows as characters are added. So the character the
+        // pointer is nearest is found by cutting the line in half, rather than by walking it a letter
+        // at a time and measuring each of its prefixes.
+        let width = |engine: &mut Engine, n: usize| {
+            let run: String = shown[start..start + n].iter().collect();
+            engine.text.measure(&run, &style.font).w
+        };
+        let mut low = 0;
+        let mut high = room;
+        while low < high {
+            let mid = low + (high - low + 1).div_ceil(2);
+            if width(self, mid) <= x {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        // `low` is the last rule at or to the left of the pointer. The next one is worth asking about
+        // because a reader clicking in the right half of a letter means the letter, not the gap
+        // before it — and because a caret is drawn *after* the character it follows.
+        if low < room {
+            let here = width(self, low);
+            let further = width(self, low + 1);
+            if x - here > further - x {
+                low += 1;
+            }
+        }
+        self.caret = Some(start + low);
+        // Nothing about the words moved, so only where the rule stands needs saying again.
+        self.need_list = true;
     }
 }
 
@@ -2173,6 +2238,18 @@ impl Engine {
             let order = self.page.extracted.focusable.clone();
             let target = hit.nearest(&order);
             self.focus_node(target);
+            // The words a press lands inside are the words the reader means. A click in a field puts
+            // the caret under the pointer rather than at the end of what the field holds, which is
+            // what a person fixing a typo in the middle of a word is asking for — and it is one
+            // gesture for both jobs, since the press has just handed the field the keyboard.
+            //
+            // After the focus, because moving the keyboard is what clears the caret: placing it first
+            // would place it against the state the focus has just thrown away. A page that took the
+            // press keeps its own caret where it had it, the same way it keeps the keyboard where it
+            // had that.
+            if let Some(node) = self.focus {
+                self.place_caret(node, hit.x, hit.y);
+            }
         }
         InputOutcome::Consumed
     }
@@ -2506,6 +2583,58 @@ fn typed_char(key: &str, chars: Option<&str>) -> Option<char> {
     chars.and_then(one).or_else(|| one(key))
 }
 
+/// How tall one line of a field's words is, out of the lines its box was laid out with.
+///
+/// A field whose words have been laid out has one line apiece. One that has not been laid out, or
+/// whose words run past the lines its box reports, is answered with the height of the first line and
+/// then with the font's own size: a caret has to be drawn at some height, and `0` is not one.
+fn line_height(heights: &[f32], font_size: f32, line: usize) -> f32 {
+    heights
+        .get(line)
+        .or_else(|| heights.first())
+        .copied()
+        .filter(|h| *h > 0.0)
+        .unwrap_or_else(|| font_size.max(8.0))
+}
+
+/// How far below the top of a field's content box its given line begins, the lines stacked one under
+/// the other in the order the box reports them. One answer for both the rule that is drawn and the
+/// click that has to find it again.
+fn line_top(heights: &[f32], font_size: f32, line: usize) -> f32 {
+    (0..line).map(|i| line_height(heights, font_size, i)).sum()
+}
+
+/// Which line of a field the pointer standing `y` below the top of its content box is over.
+///
+/// Above the words is their first line and below them is their last: a reader clicking in the empty
+/// part of a note means the words nearest where they clicked, and a field with no lines laid out yet
+/// has one line for the click to mean. A pointer that is not a number at all — which a stray event
+/// can be — is answered as the top line is, rather than wandering.
+fn line_at(heights: &[f32], font_size: f32, y: f32) -> usize {
+    let mut line = 0;
+    let mut top = 0.0;
+    while y >= top + line_height(heights, font_size, line) {
+        top += line_height(heights, font_size, line);
+        line += 1;
+    }
+    line
+}
+
+/// The characters of the given line of a field's shown text, counted the way the caret is drawn: a
+/// newline ends the line before it and is nobody's character, and past the last line there is nothing
+/// to stand between, which answers as the end of the text.
+fn line_span(shown: &[char], line: usize) -> (usize, usize) {
+    let mut start = 0;
+    for _ in 0..line {
+        match shown[start..].iter().position(|c| *c == '\n') {
+            Some(where_) => start += where_ + 1,
+            None => return (shown.len(), shown.len()),
+        }
+    }
+    let rest = shown.len() - start;
+    (start, start + shown[start..].iter().position(|c| *c == '\n').unwrap_or(rest))
+}
+
 /// Where the line the caret stands on begins, counted in characters.
 fn line_start(text: &[char], at: usize) -> usize {
     text[..at.min(text.len())]
@@ -2577,10 +2706,11 @@ const NOTES: &[&str] = &[
     "Forms take focus and the focus ring; a field shows what it holds and takes what the reader types \
      — the characters, `Backspace` and `Delete`, and the arrows, `Home` and `End` that move the caret \
      about inside it, a newline included for a `<textarea>` — and the page is told with an `input` \
-     event whose target already holds the new words. What is not here is everything past putting one \
-     caret in one field: no selection, so nothing to copy, cut, paste or replace; no caret placed by \
-     clicking where the words are; no scrolling a long value to keep the caret in sight; and no form \
-     that submits.",
+     event whose target already holds the new words. A click in a field takes the keyboard in the same \
+     press and puts that caret under the pointer, on the line of the words it stood over, and a click \
+     past the end of them means the end. What is not here is everything past putting one caret in one \
+     field: no selection, so nothing to copy, cut, paste or replace, and no word taken by a double \
+     click; no scrolling a long value to keep the caret in sight; and no form that submits.",
 ];
 
 impl EngineBackend for Engine {
@@ -3659,6 +3789,299 @@ mod tests {
         assert!(
             caret_of(&mut engine).is_none(),
             "and there is still no caret on the page"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    // -- clicking ----------------------------------------------------------------------------
+    //
+    // A reader who has written a word and wants the middle of it fixed reaches for the mouse. Each of
+    // these takes the place to click from where the keyboard had already drawn the caret, which is the
+    // round trip worth testing: the engine measures a field's words forwards to draw a rule and
+    // backwards to place one, and a reader clicking cannot tell those two agreeing apart from the
+    // engine having two answers.
+
+    /// A click inside a field means the words at that spot, not the end of them — and it takes the
+    /// keyboard in the same gesture, which is what a reader arriving at a field from somewhere else
+    /// expects of one press.
+    #[test]
+    fn a_click_inside_a_field_puts_the_caret_where_the_pointer_stands() {
+        const FORM: &str = "\
+            <title>Click</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello\">";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+
+        // Where the keyboard's own arrows had left the caret: two letters into the word, and the rule
+        // the painter drew there is the place worth clicking at.
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        for _ in 0..3 {
+            key_press(&mut engine, "ArrowLeft");
+        }
+        assert_eq!(engine.caret, Some(2));
+        let after_two = caret_of(&mut engine).expect("the keyboard has drawn a caret").x;
+
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+        assert!(caret_of(&mut engine).is_none(), "the caret left with the keyboard");
+
+        engine.handle_input(&InputEvent::PointerDown {
+            x: after_two + 0.5,
+            y: content.y + content.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(
+            engine.focus,
+            Some(field),
+            "one press both took the keyboard and placed the caret in it"
+        );
+        assert_eq!(
+            engine.caret,
+            Some(2),
+            "and put the caret back where the arrow keys had left it"
+        );
+        let back = caret_of(&mut engine).expect("the click drew a caret of its own");
+        assert!(
+            (back.x - after_two).abs() <= 1.5,
+            "the rule is drawn under the pointer that asked for it: {back:?} against {after_two}"
+        );
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "heXllo", "the letter went into the middle of the word");
+
+        // Past the last letter of the line, where a reader reaching beyond the word they can see means
+        // the end of it rather than nowhere at all.
+        engine.handle_input(&InputEvent::PointerDown {
+            x: content.x + content.w - 1.0,
+            y: content.y + content.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(engine.caret, Some(6), "clicking past the words lands at the end of them");
+        key_char(&mut engine, '!');
+        assert_eq!(words_of(&engine, field), "heXllo!");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A note has more than one line to click in, and the pointer is what says which of them. The y of
+    /// the click is the y the caret was drawn at on that line, so the line the reader pointed at is the
+    /// line the engine is being asked to prove it found.
+    #[test]
+    fn a_click_in_a_note_lands_on_the_line_the_pointer_is_over() {
+        const FORM: &str = "\
+            <title>Note</title>\n\
+            <style>textarea { display: block; width: 240px; height: 90px }</style>\n\
+            <textarea id=\"n\">one\ntwo\nthree</textarea>";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let note = engine
+            .element_by_id("n")
+            .expect("the page's note is in its document");
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        let end = caret_of(&mut engine).expect("a focused note is given a caret at the end of it");
+        key_press(&mut engine, "ArrowUp");
+        assert_eq!(engine.caret, Some(7), "the same column, a line up");
+        let second = caret_of(&mut engine).expect("a caret on the second line");
+        assert!(second.y < end.y, "one line above the note's last: {second:?} against {end:?}");
+        key_press(&mut engine, "ArrowUp");
+        let first = caret_of(&mut engine).expect("…and one on the first");
+        assert!(first.y < second.y, "the two lines are drawn a line apart: {first:?} {second:?}");
+
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+        engine.handle_input(&InputEvent::PointerDown {
+            x: second.x - 1.0,
+            y: second.y + 1.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(engine.focus, Some(note), "the press handed the note the keyboard");
+        assert_eq!(
+            engine.caret,
+            Some(7),
+            "and put the caret on the line the pointer stood over, not at the note's end"
+        );
+        let back = caret_of(&mut engine).expect("the click drew a caret");
+        assert!(
+            (back.y - second.y).abs() <= 1.0,
+            "standing on that line rather than at the top of the box: {back:?} against {second:?}"
+        );
+        key_char(&mut engine, 'X');
+        assert_eq!(
+            words_of(&engine, note),
+            "one\ntwoX\nthree",
+            "the letter joined the line that was clicked and left the others alone"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A password is the field whose shown words are not the words it holds, so it is where measuring
+    /// a click against the wrong string would show: a click between two marks has to land between the
+    /// two letters those marks stand for.
+    #[test]
+    fn a_click_in_a_password_counts_the_letters_behind_the_marks() {
+        const FORM: &str = "\
+            <title>Password</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"pw\" type=\"password\" value=\"abc\">";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let pw = engine
+            .element_by_id("pw")
+            .expect("the page's password is in its document");
+        let content = engine.box_for(pw).expect("a field has a box").content();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "ArrowLeft");
+        assert_eq!(engine.caret, Some(2));
+        let after_two = caret_of(&mut engine).expect("a caret after two marks").x;
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+
+        engine.handle_input(&InputEvent::PointerDown {
+            x: after_two + 0.5,
+            y: content.y + content.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(
+            engine.caret,
+            Some(2),
+            "the marks were what got counted, and a mark is one apiece for the letters"
+        );
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, pw), "abXc", "the letter went between the two it was clicked");
+        assert_eq!(
+            orb_layout::control_text(&engine.page.doc, pw).as_deref(),
+            Some("••••"),
+            "and the page still shows marks rather than the word"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementById('pw').value")
+                .ok()
+                .as_deref(),
+            Some("abXc"),
+            "while a page reading the field is still given the letters"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `readonly` closes a field to writing and not to looking, which is what a click is: the reader
+    /// may want to know which of the words they are pointing at, and the caret says. What the field
+    /// keeps doing is refusing the letters, however carefully the caret was placed among them.
+    #[test]
+    fn a_click_on_a_readonly_field_moves_the_caret_and_refuses_the_letters() {
+        const FORM: &str = "\
+            <title>Readonly</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"r\" value=\"hello\" readonly>";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("r")
+            .expect("the page's closed field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        key_press(&mut engine, "ArrowLeft");
+        key_press(&mut engine, "ArrowLeft");
+        let at_three = caret_of(&mut engine).expect("the arrows walk about inside it").x;
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+
+        engine.handle_input(&InputEvent::PointerDown {
+            x: at_three + 0.5,
+            y: content.y + content.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(engine.focus, Some(field), "a closed field takes the keyboard like any other");
+        assert_eq!(engine.caret, Some(3), "and takes a caret placed among its words");
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed, "the key is still its own");
+        assert_eq!(words_of(&engine, field), "hello", "and the words are still the page's");
+        assert_eq!(engine.caret, Some(3), "which leaves the caret where the click put it");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A disabled field is nowhere the keyboard can reach, by key or by pointer both: a click that
+    /// handed it the keyboard would make a page's `disabled` mean one thing to `Tab` and another to
+    /// the mouse.
+    #[test]
+    fn a_click_on_a_disabled_field_takes_neither_the_keyboard_nor_the_caret() {
+        const FORM: &str = "\
+            <title>Disabled</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"d\" value=\"hello\" disabled>";
+        let dir = workspace(&[("one.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("d")
+            .expect("the page's disabled field is in its document");
+        let rect = engine
+            .box_for(field)
+            .expect("a disabled field is still on the page")
+            .rect;
+
+        engine.handle_input(&InputEvent::PointerDown {
+            x: rect.x + rect.w / 2.0,
+            y: rect.y + rect.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(engine.focus, None, "the press found no keyboard to hand over");
+        assert!(caret_of(&mut engine).is_none(), "and so no caret to draw");
+        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Ignored, "and nothing to type into");
+        assert_eq!(words_of(&engine, field), "hello", "the words the page wrote are as they were");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A page that takes the press — running a drag of its own, or keeping a pointer off a field it
+    /// manages — keeps the caret where it had it as well. Moving the reader's place inside a field the
+    /// page has just refused is the engine disagreeing with the page in front of the reader, which is
+    /// the same reason a refused press moves no keyboard.
+    #[test]
+    fn a_page_that_takes_the_press_keeps_the_caret_where_it_was() {
+        let page = "\
+            <title>Refused</title>\n\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" value=\"hello\">\n\
+            <script>\n\
+              document.getElementById('q').addEventListener('mousedown', function (e) {\n\
+                e.preventDefault();\n\
+                console.log('kept the press');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let content = engine.box_for(field).expect("a field has a box").content();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        for _ in 0..3 {
+            key_press(&mut engine, "ArrowLeft");
+        }
+        assert_eq!(engine.caret, Some(2));
+
+        // A press at the end of the field, which is where a click the page let through would have moved
+        // the caret to.
+        engine.handle_input(&InputEvent::PointerDown {
+            x: content.x + content.w - 1.0,
+            y: content.y + content.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        events.append(&mut engine.pump());
+        assert_eq!(engine.focus, Some(field), "the field had the keyboard before and keeps it");
+        assert_eq!(engine.caret, Some(2), "and the page kept the caret where it had left it");
+        assert!(
+            console_of(&events).contains(&"Log: kept the press".to_string()),
+            "and said so: {:?}",
+            console_of(&events)
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
