@@ -147,6 +147,7 @@
   // engine has to learn from a page: whether it refuses to let the engine do what the event was heading
   // for.
   globalThis.__orbDispatch = function (row) {
+    stale();
     read();
     var type = text(row.type);
     var hit = typeof row.node === 'number' ? row.node : NO_NODE;
@@ -188,7 +189,19 @@
       stopPropagation: function () { going.carry = false; },
       stopImmediatePropagation: function () { going.carry = false; going.here = false; }
     };
-    if (row.key === undefined) {
+    // The branch is the kind of happening and not whether one field happens to be missing: an `input`
+    // event, a `DOMContentLoaded` and a message the page sent itself have neither a pointer nor a key to
+    // report, and reading `undefined` through `num` would have handed every one of them a pointer in the
+    // window's top-left corner and a button in the reader's hand.
+    if (type === 'keydown' || type === 'keyup') {
+      event.key = text(row.key); event.code = say(row.code);
+      event.ctrlKey = !!row.ctrlKey; event.shiftKey = !!row.shiftKey;
+      event.altKey = !!row.altKey; event.metaKey = !!row.metaKey;
+      event.repeat = false; event.isComposing = false;
+      // `keyCode` and `charCode` are deliberately absent rather than answered with `0`: this engine is
+      // told a key's *name* and never a code, and `0` is itself the code for a key — a page reading it
+      // would act on a key that was not pressed. `undefined` at least sends the page looking.
+    } else if (type === 'click' || type === 'mousedown' || type === 'mouseup') {
       event.clientX = num(row.clientX); event.clientY = num(row.clientY);
       event.button = num(row.button);
       // `button` is which button this event is about; `buttons` is which ones are still held once it has
@@ -197,14 +210,6 @@
       // numbering a page compares against is not the numbering a shell arrives with: `0`, `1`, `2` are
       // left, middle and right, and the bits they stand for are `1`, `4` and `2`.
       event.buttons = type === 'mousedown' ? [1, 4, 2][num(row.button)] || 0 : 0;
-    } else {
-      event.key = text(row.key); event.code = say(row.code);
-      event.ctrlKey = !!row.ctrlKey; event.shiftKey = !!row.shiftKey;
-      event.altKey = !!row.altKey; event.metaKey = !!row.metaKey;
-      event.repeat = false; event.isComposing = false;
-      // `keyCode` and `charCode` are deliberately absent rather than answered with `0`: this engine is
-      // told a key's *name* and never a code, and `0` is itself the code for a key — a page reading it
-      // would act on a key that was not pressed. `undefined` at least sends the page looking.
     }
 
     var tell = function (node, capture) {
@@ -332,13 +337,21 @@
 
   var read = function () {
     if (rows) return;
-    rows = new Map(); given = new Map(); order = [];
+    rows = new Map(); order = [];
+    if (!given) given = new Map();
     var list = __orbDocument();
     for (var i = 0; i < list.length; i++) {
       rows.set(list[i].node, list[i]);
       order.push(list[i].node);
     }
   };
+  // The rows are the realm's copy of a document the engine owns, and the engine now writes into it:
+  // a character the reader typed is in the field before the page is told about it. So a telling
+  // starts by throwing the copy away, and whoever asks a question afterwards gets the document as it
+  // is now rather than as it was when the page first looked. What is *not* dropped is `given` — an
+  // element the page holds in a variable is one object for as long as the document lives, and two
+  // lookups of the same element still have to be `===` to each other.
+  var stale = function () { rows = null; };
   var row_of = function (node) { read(); return rows.get(node); };
 
   var cannot = function () {
@@ -514,6 +527,19 @@
       get: function () { var r = row_of(this.__node); return r ? r.text : ''; },
       set: cannot
     },
+    // What a field holds, in the shape a page reaches for in an `input` handler. Only the two things a
+    // reader writes into have one: on a paragraph, `value` is not a thing, and answering `''` there
+    // would tell a page it was looking at an empty field. A `<textarea>`'s words are its own text,
+    // which is where the reader's typing goes; an `<input>`'s are its `value`, which is where the
+    // engine puts it. A password answers with the characters, not the bullets — the bullets are what
+    // the page shows a person, and a script reading the field wants what the form would send.
+    value: { get: function () {
+      var r = row_of(this.__node);
+      if (!r) return undefined;
+      if (r.tag === 'textarea') return r.text;
+      if (r.tag !== 'input') return undefined;
+      return holds(r.attrs, 'value') ? r.attrs.value : '';
+    }, set: cannot },
     classList: { get: function () {
       var r = row_of(this.__node), list = r ? r.class : [];
       // What the class list can answer and not what it can become: `add` and `remove` are missing

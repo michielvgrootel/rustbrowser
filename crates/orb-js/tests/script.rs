@@ -1150,4 +1150,200 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
     );
 }
 
+// -- what a field holds -----------------------------------------------------------------------
+//
+// A field is the one part of a page a reader writes into, which makes its words the one part of the
+// document the engine changes underneath a running script. Both halves of that matter to a page: the
+// words have to be readable at all, and readable as they are *now* rather than as they were when the
+// page first looked.
+//
+// ```html
+// <input id="q" value="search">
+// <input id="blank">
+// <input id="pw" type="password" value=ab>
+// <textarea id="note">a note</textarea>
+// <p id="plain">not a field</p>
+// ```
+fn fields() -> Page {
+    Page {
+        elements: vec![
+            Element { node: 1, tag: "html".into(), parent: NO_NODE, children: vec![2], ..Default::default() },
+            Element {
+                node: 2,
+                tag: "body".into(),
+                parent: 1,
+                children: vec![3, 4, 5, 6, 7],
+                text: "searcha note not a field".into(),
+                ..Default::default()
+            },
+            Element {
+                node: 3,
+                tag: "input".into(),
+                parent: 2,
+                id: "q".into(),
+                attrs: vec![("id".into(), "q".into()), ("value".into(), "search".into())],
+                ..Default::default()
+            },
+            Element {
+                node: 4,
+                tag: "input".into(),
+                parent: 2,
+                id: "blank".into(),
+                attrs: vec![("id".into(), "blank".into())],
+                ..Default::default()
+            },
+            Element {
+                node: 5,
+                tag: "input".into(),
+                parent: 2,
+                id: "pw".into(),
+                attrs: vec![
+                    ("id".into(), "pw".into()),
+                    ("type".into(), "password".into()),
+                    ("value".into(), "ab".into()),
+                ],
+                ..Default::default()
+            },
+            Element {
+                node: 6,
+                tag: "textarea".into(),
+                parent: 2,
+                id: "note".into(),
+                attrs: vec![("id".into(), "note".into())],
+                text: "a note".into(),
+                ..Default::default()
+            },
+            Element {
+                node: 7,
+                tag: "p".into(),
+                parent: 2,
+                id: "plain".into(),
+                attrs: vec![("id".into(), "plain".into())],
+                text: "not a field".into(),
+                ..Default::default()
+            },
+        ],
+        ..page()
+    }
+}
+
+/// The same document with different words in the one field a reader types into — which is all the engine
+/// does between two tellings, and the reason the realm may not go on answering out of the rows it read
+/// the last time it was asked.
+fn field_holding(words: &str) -> Page {
+    let mut page = fields();
+    for element in page.elements.iter_mut() {
+        if element.node == 3 {
+            element.attrs = vec![("id".into(), "q".into()), ("value".into(), words.to_string())];
+        }
+    }
+    page
+}
+
+/// Ask the realm about its fields and get one joined string back.
+fn read_fields(runtime: &mut Runtime, source: &str) -> String {
+    let out = runtime.evaluate(source, &fields());
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+#[test]
+fn what_a_field_holds_is_read_as_value_and_a_paragraph_has_no_such_thing() {
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    assert_eq!(
+        read_fields(
+            &mut runtime,
+            r#"[document.getElementById('q').value,
+                document.getElementById('blank').value,
+                document.getElementById('pw').value,
+                document.getElementById('note').value].join('|')"#
+        ),
+        "search||ab|a note",
+        "an `<input>` answers with the words of its `value` and a `<textarea>` with the words written \
+         inside it, which is where a reader's typing goes; a field with no words answers empty rather \
+         than null, and a password answers with the characters rather than the marks shown for them"
+    );
+    // On a paragraph there is no such thing. Answering `''` there would tell a page it was looking at an
+    // empty field, which is a claim about the element rather than the truth about it.
+    assert_eq!(read_fields(&mut runtime, "String(document.getElementById('plain').value)"), "undefined");
+
+    // Writing one is refused the same way the three read-only properties are: the reader changes a field
+    // with a keyboard, and a script has no channel for it here.
+    let out = runtime.run("document.getElementById('q').value = 'typed'", &fields());
+    let error = out.error.unwrap_or_default();
+    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert_eq!(
+        read_fields(&mut runtime, "document.getElementById('q').value"),
+        "search",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+
+
+/// The engine writes a character into the document and only then tells the page, so a handler written
+/// against `input` — which is what a page validating as the reader types, or completing a search box
+/// from, waits for — reads the field to find out what it holds now. Everything the realm keeps of the
+/// document is a copy, and the copy has to go when a telling arrives; the element objects do not, since
+/// a page that held on to one holds on to the same element the engine just wrote into.
+#[test]
+fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    runtime.run(
+        "window.heard = []; var kept = null;\n\
+         document.getElementById('q').addEventListener('input', function (e) {\n\
+           heard.push(e.type + ' ' + e.target.value\n\
+                    + ' again ' + document.getElementById('q').value\n\
+                    + ' kept ' + (kept === e.target)\n\
+                    + ' bubbles=' + e.bubbles + ' cancelable=' + e.cancelable\n\
+                    + ' key=' + typeof e.key + ' x=' + typeof e.clientX + ' phase ' + e.eventPhase);\n\
+           kept = e.target;\n\
+           e.preventDefault();\n\
+         });\n\
+         document.addEventListener('input', function (e) {\n\
+           heard.push('delegated ' + e.target.value + ' phase ' + e.eventPhase);\n\
+         });",
+        &fields(),
+    );
+
+    // Two keystrokes, each written into the document before the page heard of it. The realm read the
+    // first document when it opened — before any typing — so the second line is the one that could only
+    // come from a copy thrown away and asked again.
+    runtime.dispatch(&Event::Input { target: 3 }, &field_holding("s"));
+    assert_eq!(
+        read_fields(&mut runtime, "heard.join(' | ')"),
+        "input s again s kept false bubbles=true cancelable=false key=undefined x=undefined phase 2 \
+         | delegated s phase 3",
+        "the field was read as the words it now holds, by the handler written on the field and by the one \
+         the page hung on the document"
+    );
+    runtime.dispatch(&Event::Input { target: 3 }, &field_holding("sx"));
+    assert_eq!(
+        read_fields(&mut runtime, "heard.join(' | ')"),
+        "input s again s kept false bubbles=true cancelable=false key=undefined x=undefined phase 2 \
+         | delegated s phase 3 \
+         | input sx again sx kept true bubbles=true cancelable=false key=undefined x=undefined phase 2 \
+         | delegated sx phase 3",
+        "again on the second keystroke, and `kept` says the element handed to this handler is the one \
+         object the page was given before any typing"
+    );
+    // A change that has already happened is not a thing a page can hold off, so the refusal above finds
+    // nothing to refuse — which the page can see for itself in `cancelable` being false.
+    let refused = runtime.dispatch(&Event::Input { target: 3 }, &field_holding("sx"));
+    assert!(
+        !refused.effects.contains(&Effect::PreventDefault),
+        "a field that has changed has nothing left to decline: {refused:?}"
+    );
+    // And handing the keyboard back is not an edit: a page listening for `input` is told one time the
+    // field's words change and nothing at all when the keyboard merely leaves the field.
+    runtime.run("heard = []", &fields());
+    let moved = runtime.dispatch(&Event::Blur { target: 3, related: NO_NODE }, &fields());
+    assert_eq!(
+        read_fields(&mut runtime, "heard.length"),
+        "0",
+        "`blur` is not `input`, and nothing on the way out of a field counts as writing in it: {moved:?}"
+    );
+}
 

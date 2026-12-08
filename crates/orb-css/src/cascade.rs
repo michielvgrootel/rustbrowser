@@ -92,6 +92,7 @@ a:active { color: #e00 }
 center { text-align: center }
 input, textarea, select, button { display: inline-block }
 input, textarea, select, button { border: 1px solid rgb(118, 118, 118); padding: 1px 2px; background: rgb(255, 255, 255) }
+input, textarea { overflow: hidden }
 button { padding: 1px 6px; background: rgb(239, 239, 239) }
 input:not([type=submit]):not([type=button]):not([type=reset]):not([type=checkbox]):not([type=radio]) { width: 18ch }
 input[type=checkbox], input[type=radio] { width: 1em; height: 1em; padding: 0 }

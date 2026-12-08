@@ -241,6 +241,11 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
         Event::Blur { related, .. } | Event::Focus { related, .. } => {
             row.property(js_string!("relatedTarget"), *related, Attribute::all());
         }
+        // An `input` telling carries nothing beyond which field changed and that it did. The words
+        // themselves are not in the row: they were written into the document before this was sent, and
+        // a page reads them off the element, which is the only place they can still be found when the
+        // listener is one the page hung on the document.
+        Event::Input { .. } => {}
     }
     row.build().into()
 }

@@ -67,9 +67,10 @@ use orb_core::engine::{
     FrameTarget, InputEvent, InputOutcome, LoadReason, LoadRequest, Modifiers, NavEvent, PageInfo,
     PixelVec, Result as EngineResult,
 };
-use orb_core::geometry::{Pt, Sz};
+use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::{LayoutBox, LayoutTree};
-use orb_core::paint::{Backgrounds, DisplayList, ImageBits};
+use orb_core::paint::{Backgrounds, DisplayList, ImageBits, PaintItem};
+use orb_core::style::Corners;
 use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
@@ -489,6 +490,12 @@ pub struct Engine {
     /// Whatever has happened since the shell last asked.
     events: Vec<NavEvent>,
     focus: Option<NodeId>,
+    /// Where the caret stands in the field that has the keyboard, counted in characters of what the
+    /// field *shows* — which is what a caret is measured against, and what a password shows as bullets.
+    /// Kept apart from [`Engine::focus`] on purpose: the keyboard sits on plenty of elements one cannot
+    /// write into, and a caret of its own would be a lie about those. `None` is that case, and the
+    /// reader entering a field is answered from the field's own length where the caret is read.
+    caret: Option<usize>,
     /// What the last `PointerDown` landed on: a release only becomes a click when it
     /// lands on the same element, which is why dragging off a link does not follow it.
     pressed: Option<NodeId>,
@@ -549,6 +556,7 @@ impl Engine {
             list: None,
             events: Vec::new(),
             focus: None,
+            caret: None,
             pressed: None,
             hover_link: None,
             gen: 0,
@@ -993,6 +1001,10 @@ impl Engine {
     /// font costs no rasterisation at all.
     fn relist(&mut self) {
         let started = Instant::now();
+        // Where the reader is writing is worked out first, while the engine can still be asked
+        // questions: the walk below borrows the tree and then holds the measurer for the whole of the
+        // list, and the caret needs a width out of that measurer.
+        let caret = self.caret_item();
         let Some(tree) = self.page.tree.as_ref() else {
             self.need_list = false;
             return;
@@ -1004,12 +1016,61 @@ impl Engine {
         // pass runs again.
         let backgrounds = self.background_pictures();
         let mut glyphs = self.text.glyphs();
-        let list = display_list_with_glyphs(tree, Some(&mut glyphs), &backgrounds);
+        let mut list = display_list_with_glyphs(tree, Some(&mut glyphs), &backgrounds);
+        if let Some(caret) = caret {
+            // Last in the list, because it stands over the words it is written between — and because
+            // the engine is the one that knows where the reader is, which the walk has no way of asking
+            // and no business guessing.
+            list.push(caret);
+        }
         let micro = elapsed_micro(started);
         self.list = Some(list);
         self.page.paint_ms = micro as f64 / 1000.0;
         self.need_list = false;
         self.emit(NavEvent::Stage { stage: "paint", micro });
+    }
+
+    /// The caret as the painter needs it: a rule one CSS pixel wide, standing where the reader is
+    /// writing, in the field's own text colour. `None` whenever the keyboard is not in something one
+    /// writes into, or that thing has no box to stand in.
+    ///
+    /// It stands still rather than blinking. A blink is the engine waking on a timer to repaint for no
+    /// other reason — a frame every half second on a page doing nothing — and the field's own `:focus`
+    /// ring already says where the keyboard is.
+    ///
+    /// The offset is measured against what the field *shows*, which is the only honest thing to measure
+    /// and the reason a password's bullets are made by the code that paints its box: bullets are what is
+    /// on the page, so bullets are what the caret stands after.
+    fn caret_item(&mut self) -> Option<PaintItem> {
+        let node = self.focus?;
+        let field = orb_layout::control_of(&self.page.doc, node)?;
+        let held = field.shown.chars().count();
+        let at = self.caret.unwrap_or(held).min(held);
+        // What the box knows is taken out before the measurer is asked, because the box is borrowed from
+        // the engine and measuring is a mutable call on it.
+        let field_box = self.box_for(node)?;
+        let content = field_box.content();
+        let style = field_box.style.clone()?;
+        let heights: Vec<f32> = field_box.lines.iter().map(|line| line.rect.h).collect();
+        let prefix: String = field.shown.chars().take(at).collect();
+        let line = prefix.matches('\n').count();
+        let tail = prefix.rsplit('\n').next().unwrap_or("");
+        let width = self.text.measure(tail, &style.font).w;
+        let height = heights
+            .get(line)
+            .or_else(|| heights.first())
+            .copied()
+            .filter(|h| *h > 0.0)
+            .unwrap_or_else(|| style.font.size.max(8.0));
+        // A field does not scroll its words yet, so a value longer than the box runs on past it and is
+        // cut there. The caret stops at the cut instead of standing in whatever element is next door.
+        let right = content.x + content.w;
+        let x = (content.x + width).clamp(content.x, right.max(content.x));
+        Some(PaintItem::Fill {
+            rect: Rect::new(x, content.y + line as f32 * height, 1.0, height),
+            color: style.color,
+            radii: Corners::default(),
+        })
     }
 }
 
@@ -1114,6 +1175,7 @@ impl Engine {
         self.list = None;
         self.page.scroll = Pt::ZERO;
         self.focus = None;
+        self.caret = None;
         self.pressed = None;
         self.hover_link = None;
         // The cascade's states are node ids too, and this document's ids are new numbers standing
@@ -1933,6 +1995,11 @@ impl Engine {
         // keys of its own is not a thing this engine could point at and call the focused one.
         let gone = out.map_or(NO_NODE, |node| node.0);
         let arrived = node.map_or(NO_NODE, |node| node.0);
+        // The caret goes with the element that had the keyboard rather than being carried across: a
+        // reader who comes back to a field starts at the end of what it holds now, which may not be what
+        // it held when they left it — a script may have written it, or the page may have navigated and
+        // given the same number to a different element.
+        self.caret = None;
         if let Some(out) = out {
             self.dispatch_event(JsEvent::Blur { target: out.0, related: arrived });
         }
@@ -2183,10 +2250,20 @@ impl Engine {
 
     /// A key press.
     ///
-    /// The page hears it before the engine gives its own answer — which is the focus ring and nothing
-    /// else, since nothing is typed here — and a page that refuses the key gets the ring left where it was.
-    /// The release that follows it is the page's to hear as well, and is told by [`Self::key_up`].
-    fn key(&mut self, key: &str, code: &str, mods: &Modifiers) -> InputOutcome {
+    /// The page hears it before the engine gives its own answer, and a page that refuses the key gets
+    /// whatever the engine would have done left undone: the ring where it was, and the field's words as
+    /// they were. What a key does next is small but real: `Tab` moves the ring, `Escape` hands the
+    /// keyboard back, and a key that produced a character writes it into the field that has the keyboard
+    /// — or, if the keyboard is nowhere one writes into, nothing at all happens and the key goes back to
+    /// the window. The release that follows is the page's to hear as well, and is told by
+    /// [`Self::key_up`].
+    fn key(
+        &mut self,
+        key: &str,
+        chars: Option<&str>,
+        code: &str,
+        mods: &Modifiers,
+    ) -> InputOutcome {
         if mods.ctrl || mods.meta {
             // The shell owns accelerators — reload, back, every address-bar gesture arrives as
             // a command rather than a key — so passing them through is what keeps them. The page is
@@ -2227,11 +2304,13 @@ impl Engine {
                 InputOutcome::Consumed
             }
             _ => {
-                // Nothing is typed and nothing submits: there is no form layer here. `Ignored` is
-                // the truth — the key reached the engine and the engine had no use for it — where
-                // `Consumed` would tell the shell a field had taken it. A page that refused the key
-                // has taken it, whatever it took it for.
-                if refused {
+                // Text, and the caret that moves through it — unless the page took the key, which is
+                // what a page running a widget of its own does, and then the character stays out of the
+                // field. Where the keyboard is nowhere one writes into the answer is still `Ignored`:
+                // the key reached the engine and the engine had no use for it, and `Consumed` would tell
+                // the shell a field had taken a key that no field was listening for.
+                let written = !refused && self.edit_field(key, chars);
+                if written || refused {
                     InputOutcome::Consumed
                 } else {
                     InputOutcome::Ignored
@@ -2272,6 +2351,207 @@ impl Engine {
             InputOutcome::Ignored
         }
     }
+
+    /// What a key does to the field holding the keyboard: the characters a reader writes, and the
+    /// caret they move while writing them. `false` when the key is not the engine's to use — the
+    /// keyboard is nowhere one writes into, or the key is one a field has no answer for — which is what
+    /// leaves it to the window, as it always did.
+    ///
+    /// A key reaches here only after the page was asked about it, so `preventDefault()` is what keeps a
+    /// character out of the field: the page took the key, and the engine has no text to write.
+    ///
+    /// The edit is written into the document and only then told to the page, because `input` says "look
+    /// at what the field holds now", and a page that looked would otherwise find what it wrote last time.
+    fn edit_field(&mut self, key: &str, chars: Option<&str>) -> bool {
+        let Some(node) = self.focus else { return false };
+        let Some(field) = orb_layout::control_of(&self.page.doc, node) else {
+            return false;
+        };
+        let mut text: Vec<char> = field.value.chars().collect();
+        // A reader entering a field from the keyboard is nearly always adding to what it holds, so the
+        // caret starts at the end rather than in front of the word they meant to finish. Counted in
+        // characters, which is what the field's shown text is counted in too — one bullet for one
+        // character — so the caret that is drawn and the one the edit moves cannot disagree.
+        let end = text.len();
+        let at = self.caret.unwrap_or(end).min(end);
+
+        // The caret keys first: they move the reader's place and change nothing, and a `readonly` field
+        // lets them through as gladly as an editable one — looking is not writing.
+        let moved = match key {
+            "ArrowLeft" => Some(at.saturating_sub(1)),
+            "ArrowRight" => Some((at + 1).min(end)),
+            // Up and down between lines, keeping how far along the line the caret was — the column a
+            // reader aiming at the line above is aiming at, and the one a two-line note would lose if
+            // the arrows only ever went to line starts. A field with one line has one line, so the
+            // arrow runs off the end of it, which is where Home and End would put a reader anyway.
+            "ArrowUp" => Some(if field.multiline {
+                up_a_line(&text, at)
+            } else {
+                0
+            }),
+            "ArrowDown" => Some(if field.multiline {
+                down_a_line(&text, at)
+            } else {
+                end
+            }),
+            "Home" => Some(if field.multiline {
+                line_start(&text, at)
+            } else {
+                0
+            }),
+            "End" => Some(if field.multiline {
+                line_end(&text, at)
+            } else {
+                end
+            }),
+            _ => None,
+        };
+        if let Some(at) = moved {
+            self.caret = Some(at);
+            // The boxes are still right; only where the caret stands is not.
+            self.need_list = true;
+            return true;
+        }
+
+        // Everything else is asked of the words, and asked in one shape: what to take out, what to put
+        // in, and where the caret ends up afterwards.
+        let edit = match key {
+            "Backspace" if at > 0 => Some((at - 1, at, Vec::new(), at - 1)),
+            "Delete" if at < end => Some((at, at + 1, Vec::new(), at)),
+            "Enter" if field.multiline => Some((at, at, vec!['\n'], at + 1)),
+            _ => typed_char(key, chars).map(|c| (at, at, vec![c], at + 1)),
+        };
+        let Some((from, to, insert, after)) = edit else {
+            return false;
+        };
+        if field.fixed {
+            // `readonly` is the page saying the words are not the reader's to change. The key is still
+            // the field's — the window has no use for a character a focused field swallowed — but the
+            // words, and the caret that belongs to them, stay where they were.
+            return true;
+        }
+        text.splice(from..to, insert);
+        let words: String = text.into_iter().collect();
+        self.set_field_words(node, &words);
+        self.caret = Some(after);
+        // The field's words are what sizes it and what is painted, so everything downstream of the
+        // document has to be done again.
+        self.need_layout = true;
+        self.need_list = true;
+        self.dispatch_event(JsEvent::Input { target: node.0 });
+        true
+    }
+
+    /// Write a field's words back where the document keeps them, so that the box the reader sees, what
+    /// a script reads of the element, and the next keystroke's starting point are all the same words.
+    ///
+    /// An `<input>` is a void tag and keeps them in its `value`; a `<textarea>` keeps them as its own
+    /// text, the way every element keeps text — which is where the page wrote them in the first place.
+    /// The attribute name is interned when the page never used it, because a field typed into for the
+    /// first time is often the first `value` anywhere on the page.
+    fn set_field_words(&mut self, node: NodeId, words: &str) {
+        let doc = &mut self.page.doc;
+        match doc.tag_of(node).map(|a| doc.atom(a)) {
+            Some("input") => {
+                let name = match doc.lookup("value") {
+                    Some(atom) => atom,
+                    None => doc.intern("value"),
+                };
+                doc.set_attr(node, name, words.to_string());
+            }
+            Some("textarea") => {
+                // All of it goes into one text node and any others go: two runs of text in a field would
+                // be two runs of letters measured against a single caret.
+                let mut kept = None;
+                for kid in doc.children(node) {
+                    if !doc.node(kid).is_some_and(|n| n.kind == NodeKind::Text) {
+                        continue;
+                    }
+                    match kept {
+                        None => kept = Some(kid),
+                        Some(_) => doc.detach(kid),
+                    }
+                }
+                match kept {
+                    Some(text) => {
+                        if let Some(n) = doc.node_mut(text) {
+                            n.data = words.to_string();
+                        }
+                    }
+                    None => {
+                        let text = doc.create_text(words.to_string());
+                        doc.append(node, text);
+                    }
+                }
+            }
+            // Nothing else is written into, and nothing else arrives here.
+            _ => {}
+        }
+    }
+}
+
+/// The character a key press wrote, when it wrote one.
+///
+/// A typed key arrives named by the character it produced — the shell names every other key a word —
+/// and `chars` is the same text from the shell's side, so either answers and the first one that does
+/// wins. Control characters are not text: a key that reports `\u{8}` rather than `Backspace` is the
+/// same key by another road, and writing it into a field would set a control code down among the
+/// reader's words.
+fn typed_char(key: &str, chars: Option<&str>) -> Option<char> {
+    let one = |text: &str| {
+        let mut letters = text.chars();
+        let c = letters.next()?;
+        (letters.next().is_none() && !c.is_control()).then_some(c)
+    };
+    chars.and_then(one).or_else(|| one(key))
+}
+
+/// Where the line the caret stands on begins, counted in characters.
+fn line_start(text: &[char], at: usize) -> usize {
+    text[..at.min(text.len())]
+        .iter()
+        .rposition(|c| *c == '\n')
+        .map_or(0, |i| i + 1)
+}
+
+/// Where the line the caret stands on ends — at the newline rather than past it, which is where a
+/// reader expects `End` to leave them and what keeps a following `Backspace` eating the line break
+/// instead of the last letter of the line.
+fn line_end(text: &[char], at: usize) -> usize {
+    let at = at.min(text.len());
+    text[at..]
+        .iter()
+        .position(|c| *c == '\n')
+        .map_or(text.len(), |i| at + i)
+}
+
+/// The caret's column on its own line, which is the one thing worth carrying from a line to the one
+/// above or below it.
+fn column(text: &[char], at: usize) -> usize {
+    at - line_start(text, at)
+}
+
+/// Where a caret standing on `text[line][column]` lands when it goes up one line — the line above's
+/// own length standing in for a line too short to hold the column, so the caret goes to its end
+/// rather than to its start.
+fn up_a_line(text: &[char], at: usize) -> usize {
+    let start = line_start(text, at);
+    if start == 0 {
+        return 0;
+    }
+    let line = line_start(text, start - 1);
+    line + column(text, at).min(line_end(text, line) - line)
+}
+
+/// …and the same going down, off the bottom of the last line leaving the caret where it was rather
+/// than jumping to the end of the text a paragraph on.
+fn down_a_line(text: &[char], at: usize) -> usize {
+    let end = line_end(text, at);
+    if end >= text.len() {
+        return end;
+    }
+    let line = end + 1;
+    line + column(text, at).min(line_end(text, line) - line)
 }
 
 // ---------------------------------------------------------------------------
@@ -2294,8 +2574,13 @@ const NOTES: &[&str] = &[
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
      for, and as far along each axis as `background-repeat` carries it.",
-    "Forms take focus and the focus ring, and a field shows what it holds; nothing is typed into \
-     them and no form submits.",
+    "Forms take focus and the focus ring; a field shows what it holds and takes what the reader types \
+     — the characters, `Backspace` and `Delete`, and the arrows, `Home` and `End` that move the caret \
+     about inside it, a newline included for a `<textarea>` — and the page is told with an `input` \
+     event whose target already holds the new words. What is not here is everything past putting one \
+     caret in one field: no selection, so nothing to copy, cut, paste or replace; no caret placed by \
+     clicking where the words are; no scrolling a long value to keep the caret in sight; and no form \
+     that submits.",
 ];
 
 impl EngineBackend for Engine {
@@ -2436,7 +2721,7 @@ impl EngineBackend for Engine {
             // The shell owns its accelerators, so `Meta` travels with `Ctrl`. The key's `chars` are
             // what a text field would have been given, and there is no text field to give them to;
             // `code` is the physical key, which a page listening for `W` on any layout asked for.
-            InputEvent::Key { key, code, mods, .. } => self.key(key, code, mods),
+            InputEvent::Key { key, chars, code, mods } => self.key(key, chars.as_deref(), code, mods),
             // The release of that press, told the same way and answering with less: nothing of the
             // engine's moves on a key coming up, so a `Consumed` here can only be the page having taken
             // the release rather than the engine having used it.
@@ -2912,6 +3197,469 @@ mod tests {
             .rgba;
         let inked = frame.chunks_exact(4).filter(|p| p[0] < 60 && p[1] < 60 && p[2] < 60).count();
         assert!(inked > 20, "the words inside the controls are inked, not merely in the tree");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    // -- typing ------------------------------------------------------------------------------
+    //
+    // A field is the one part of a page a reader writes into, and the one part that writes back:
+    // these drive a real engine with real key events and ask what the document, the picture and the
+    // page's own listeners each ended up with.
+
+    /// A character key, sent the way a shell sends one: named by the character it wrote, with the
+    /// same text in `chars` as well. A key with a name of its own — `Tab`, `Backspace` — comes through
+    /// [`key_press`] instead, which is how a shell whose keys are named rather than written reports one.
+    fn key_char(engine: &mut Engine, ch: char) -> InputOutcome {
+        let text = ch.to_string();
+        engine.handle_input(&InputEvent::Key {
+            key: text.clone(),
+            chars: Some(text),
+            code: String::new(),
+            mods: Modifiers::default(),
+        })
+    }
+
+    /// The words a field holds, read out of the document — which is where the painter, the layout and
+    /// the realm all read them from, so a test that reads them here reads what they read.
+    fn words_of(engine: &Engine, node: NodeId) -> String {
+        orb_layout::control_of(&engine.page.doc, node)
+            .map(|field| field.value)
+            .unwrap_or_default()
+    }
+
+    /// The caret as the painter was told about it: the rule a pixel wide at the end of the list, and
+    /// nothing at all when the keyboard is nowhere one writes into.
+    fn caret_of(engine: &mut Engine) -> Option<Rect> {
+        engine.pump();
+        let item = engine.list.as_ref()?.items.last()?;
+        match item {
+            PaintItem::Fill { rect, .. } if rect.w <= 1.0 && rect.h > 4.0 => Some(*rect),
+            _ => None,
+        }
+    }
+
+    /// What a reader types goes into the field, and the page is told *after* it is in — which is the
+    /// whole of what an `input` event is for: a page counting characters or completing a word looks at
+    /// the field to find out what it holds now, and would be told a lie by the words before the key.
+    #[test]
+    fn what_a_reader_types_lands_in_the_field_and_the_page_hears_it() {
+        const FORM: &str = "\
+            <title>Typed</title>\n\
+            <style>input { width: 200px }</style>\n\
+            <input id=\"q\">\n\
+            <script>\n\
+              var q = document.getElementById('q');\n\
+              q.addEventListener('input', function (e) {\n\
+                console.log('typed ' + e.target.value + ' read ' + q.value);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("form.html", FORM)]);
+        let (mut engine, mut events) = open(&address(&dir, "form.html"));
+        events.clear();
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's one field is in its document");
+        assert_eq!(
+            engine.stats().glyphs,
+            0,
+            "an empty field has no letters to paint"
+        );
+
+        assert_eq!(
+            key_press(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "the field is a tab stop"
+        );
+        assert_eq!(engine.focus, Some(field), "and it took the keyboard");
+        assert_eq!(
+            engine.caret, None,
+            "a field nobody has written in has nothing to stand after"
+        );
+
+        for ch in ['s', 'i'] {
+            assert_eq!(
+                key_char(&mut engine, ch),
+                InputOutcome::Consumed,
+                "a field takes a letter"
+            );
+        }
+        assert_eq!(
+            words_of(&engine, field),
+            "si",
+            "the letters are in the field"
+        );
+        assert_eq!(engine.caret, Some(2), "and the reader stands after them");
+
+        assert_eq!(
+            key_press(&mut engine, "ArrowLeft"),
+            InputOutcome::Consumed,
+            "and moves before them"
+        );
+        assert_eq!(engine.caret, Some(1));
+        assert_eq!(
+            words_of(&engine, field),
+            "si",
+            "moving a caret writes nothing"
+        );
+
+        key_char(&mut engine, 'x');
+        assert_eq!(
+            words_of(&engine, field),
+            "sxi",
+            "a letter lands where the caret stands, not at the end"
+        );
+        assert_eq!(engine.caret, Some(2));
+        key_press(&mut engine, "Delete");
+        assert_eq!(
+            words_of(&engine, field),
+            "sx",
+            "`Delete` eats forwards and leaves the caret where it was"
+        );
+        assert_eq!(engine.caret, Some(2));
+        key_press(&mut engine, "End");
+        assert_eq!(
+            engine.caret,
+            Some(2),
+            "on a one-line field `End` is the end of the text, where it stands"
+        );
+        key_press(&mut engine, "Backspace");
+        assert_eq!(
+            words_of(&engine, field),
+            "s",
+            "and `Backspace` eats the letter before the caret"
+        );
+        assert_eq!(engine.caret, Some(1));
+        assert_eq!(key_press(&mut engine, "Home"), InputOutcome::Consumed);
+        assert_eq!(engine.caret, Some(0), "and `Home` the start of it");
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Ignored,
+            "a field with one line has nowhere to put a newline, and hands the key back"
+        );
+        assert_eq!(
+            words_of(&engine, field),
+            "s",
+            "which is not the same as writing one"
+        );
+
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec![
+                "Log: typed s read s".to_string(),
+                "Log: typed si read si".to_string(),
+                "Log: typed sxi read sxi".to_string(),
+                "Log: typed sx read sx".to_string(),
+                "Log: typed s read s".to_string(),
+            ],
+            "one `input` per keystroke that wrote something, each finding the words as they now are — \
+             whether it asks the event or looks the field out again: {:?}",
+            console_of(&events)
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementById('q').value")
+                .ok()
+                .as_deref(),
+            Some("s"),
+            "and the field still holds them once the page has finished looking"
+        );
+        assert!(
+            engine.stats().glyphs > 0,
+            "the letter a field holds reaches the picture"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `readonly` is the page saying the words are not the reader's to change. The caret still walks
+    /// the field — looking is not writing — and the key is still the field's to swallow, the window
+    /// having no more use for a character a focused field ate than for one it wrote. A `disabled`
+    /// field is never asked: it is no tab stop, so the keyboard never arrives to be refused.
+    #[test]
+    fn a_field_the_page_has_closed_to_writing_still_lets_the_reader_look() {
+        const FORM: &str = "\
+            <title>Closed</title>\n\
+            <input id=\"carved\" value=\"engraved\" readonly>\n\
+            <input id=\"gone\" value=\"held\" disabled>\n\
+            <input id=\"open\">";
+        let dir = workspace(&[("form.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "form.html"));
+        let carved = engine
+            .element_by_id("carved")
+            .expect("the field written `readonly`");
+        let open_field = engine
+            .element_by_id("open")
+            .expect("and the ordinary one below it");
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.focus,
+            Some(carved),
+            "a closed field still takes the keyboard"
+        );
+        assert_eq!(
+            key_char(&mut engine, 'z'),
+            InputOutcome::Consumed,
+            "and still takes the letter off the window's hands"
+        );
+        assert_eq!(words_of(&engine, carved), "engraved", "without writing it");
+        assert_eq!(
+            engine.caret, None,
+            "nor moving the caret that letter would have pushed along"
+        );
+        assert_eq!(
+            key_press(&mut engine, "ArrowLeft"),
+            InputOutcome::Consumed,
+            "but the caret itself moves"
+        );
+        assert_eq!(
+            engine.caret,
+            Some(7),
+            "one character back from the end of the eight the page wrote"
+        );
+        assert_eq!(
+            words_of(&engine, carved),
+            "engraved",
+            "and the words are as the page left them"
+        );
+
+        key_press(&mut engine, "Escape");
+        assert_eq!(
+            engine.focus, None,
+            "which the reader hands back like any other field"
+        );
+        // Two stops, where the page wrote three fields: the disabled one is not one of them, so the
+        // keyboard walks past it and a reader never lands somewhere that answers nothing at all.
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.focus,
+            Some(carved),
+            "the first stop is the closed field again"
+        );
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.focus,
+            Some(open_field),
+            "the next is the ordinary one, the disabled field walked past"
+        );
+        assert_eq!(key_char(&mut engine, 'z'), InputOutcome::Consumed);
+        assert_eq!(
+            words_of(&engine, open_field),
+            "z",
+            "which takes what the closed field refused"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A `<textarea>` is the field that takes a newline, and the one whose arrows walk between lines
+    /// keeping the column the reader was aiming at — which is the only reason two lines of a note are
+    /// worth arrowing between rather than walking back over a whole paragraph to get to the next.
+    #[test]
+    fn a_note_takes_new_lines_and_its_arrows_walk_between_them() {
+        const FORM: &str = "<title>Note</title><textarea id=\"note\">one</textarea>";
+        let dir = workspace(&[("form.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "form.html"));
+        let note = engine
+            .element_by_id("note")
+            .expect("the page's one note is in its document");
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(engine.focus, Some(note));
+
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Consumed,
+            "a note has room for a newline"
+        );
+        assert_eq!(
+            words_of(&engine, note),
+            "one\n",
+            "and keeps it among the words"
+        );
+        assert_eq!(engine.caret, Some(4));
+        for ch in ['a', 'b'] {
+            key_char(&mut engine, ch);
+        }
+        assert_eq!(words_of(&engine, note), "one\nab");
+        assert_eq!(engine.caret, Some(6));
+
+        assert_eq!(key_press(&mut engine, "Home"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.caret,
+            Some(4),
+            "`Home` is the start of the line the reader is on, not of the note"
+        );
+        key_press(&mut engine, "ArrowRight");
+        assert_eq!(engine.caret, Some(5), "one letter along it");
+        assert_eq!(key_press(&mut engine, "ArrowUp"), InputOutcome::Consumed);
+        assert_eq!(engine.caret, Some(1), "the same column, on the line above");
+        assert_eq!(key_press(&mut engine, "ArrowDown"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.caret,
+            Some(5),
+            "and the same column coming back down"
+        );
+        assert_eq!(key_press(&mut engine, "End"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.caret,
+            Some(6),
+            "`End` stops at the end of its own line, not of the note"
+        );
+
+        key_press(&mut engine, "Home");
+        assert_eq!(
+            engine.caret,
+            Some(4),
+            "and `Home` brings it back to the start of that same line"
+        );
+        key_char(&mut engine, 'X');
+        assert_eq!(
+            words_of(&engine, note),
+            "one\nXab",
+            "a letter written at a line start lands there"
+        );
+        assert_eq!(engine.caret, Some(5));
+
+        // Where the reader is shown being shown is the one thing about a two-line field that the words
+        // alone cannot say: the caret has to stand on the line being written, not at the top of the box.
+        let content = engine.box_for(note).expect("a note has a box").content();
+        let second = caret_of(&mut engine).expect("a note being written in has a caret");
+        assert!(
+            second.x > content.x,
+            "standing after the letter just written on its line"
+        );
+        key_press(&mut engine, "ArrowUp");
+        let first = caret_of(&mut engine).expect("and one on the line above as well");
+        assert!(
+            first.y < second.y,
+            "the caret goes up a line with the reader rather than along it: {first:?} against {second:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A password keeps the characters the reader wrote and shows marks instead: what a page reads is
+    /// the word, and what the page paints is not. The caret is measured against the marks, because
+    /// the marks are what is on the page to be stood after.
+    #[test]
+    fn a_password_keeps_its_letters_and_shows_marks() {
+        const FORM: &str = "<title>Password</title><input id=\"pw\" type=password value=ab>";
+        let dir = workspace(&[("form.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "form.html"));
+        let pw = engine
+            .element_by_id("pw")
+            .expect("the page's one field is in its document");
+        assert_eq!(
+            words_of(&engine, pw),
+            "ab",
+            "what the field holds is the word, not the marks"
+        );
+        assert_eq!(
+            orb_layout::control_text(&engine.page.doc, pw).as_deref(),
+            Some("••"),
+            "what the field shows is the marks, not the word"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementById('pw').value")
+                .ok()
+                .as_deref(),
+            Some("ab"),
+            "and a page that asks is given the word rather than the marks it could nothing with"
+        );
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(engine.focus, Some(pw));
+        let content = engine.box_for(pw).expect("a field has a box").content();
+        let before = caret_of(&mut engine).expect("a focused password has a caret");
+        assert!(
+            before.x > content.x,
+            "standing after the two marks the field shows"
+        );
+
+        assert_eq!(key_char(&mut engine, 'c'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, pw), "abc", "the letter joined the word…");
+        assert_eq!(
+            orb_layout::control_text(&engine.page.doc, pw).as_deref(),
+            Some("•••"),
+            "…and one mark joins what the page paints, no more and no fewer"
+        );
+        let after = caret_of(&mut engine).expect("the caret is still there after the letter");
+        assert!(
+            after.x > before.x,
+            "and it stands after the third mark, not where two of them ended"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementById('pw').value")
+                .ok()
+                .as_deref(),
+            Some("abc"),
+            "the page still reads the whole word back"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A caret belongs to the keyboard: it is where a reader writing into a field stands, and it goes
+    /// when the keyboard does. Left behind it would stand in a page nobody is typing into, over
+    /// whatever took the keyboard next — the kind of thing a reader assumes is their own doing rather
+    /// than the engine's, which is what makes it worth a test of its own.
+    #[test]
+    fn a_caret_is_drawn_only_while_the_keyboard_is_somewhere_it_can_write() {
+        const FORM: &str = "\
+            <title>Caret</title>\n\
+            <style>a, input { display: block; width: 240px; height: 40px }</style>\n\
+            <input id=\"q\" value=\"one\">\n\
+            <a id=\"onward\" href=\"two.html\">to the second</a>";
+        let dir = workspace(&[("one.html", FORM), ("two.html", SECOND)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
+        let link = engine
+            .element_by_id("onward")
+            .expect("the link under it is in it too");
+
+        assert!(
+            caret_of(&mut engine).is_none(),
+            "nothing is focused, so nobody is writing"
+        );
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        let at_end = caret_of(&mut engine).expect("a focused field is given a caret");
+        let content = engine
+            .box_for(field)
+            .expect("the field has a box")
+            .content();
+        assert!(
+            at_end.x > content.x && at_end.x < content.x + content.w,
+            "standing inside the field, after the word the page wrote: {at_end:?} in {content:?}"
+        );
+
+        key_press(&mut engine, "ArrowLeft");
+        let moved = caret_of(&mut engine).expect("the caret follows the reader back");
+        assert!(
+            moved.x < at_end.x,
+            "one character earlier is one character further left"
+        );
+
+        assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
+        assert!(engine.focus.is_none());
+        assert!(
+            caret_of(&mut engine).is_none(),
+            "the keyboard went nowhere and the caret went with it"
+        );
+
+        // A link takes the keyboard and gives nothing to write into, so the caret stays away.
+        let rect = engine.box_for(link).expect("the link was given a box").rect;
+        engine.handle_input(&InputEvent::PointerDown {
+            x: rect.x + rect.w / 2.0,
+            y: rect.y + rect.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(engine.focus, Some(link), "the link has the keyboard now");
+        assert!(
+            caret_of(&mut engine).is_none(),
+            "and there is still no caret on the page"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

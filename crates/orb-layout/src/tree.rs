@@ -404,6 +404,61 @@ fn control_box(node: NodeId, style: &Arc<ComputedStyle>, text: String) -> FlowNo
     }
 }
 
+/// A control the reader writes into, and what it shows while they do.
+///
+/// `control_text` answers what a field shows; this answers the same question for the one kind of
+/// control whose words are the reader's own, together with the two facts an edit needs: the
+/// characters under whatever is displayed, and whether the page asked for them not to change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Control {
+    /// The characters the reader is writing — an `<input>`'s `value`, the text a `<textarea>`
+    /// holds. This is what an edit changes.
+    pub value: String,
+    /// What the page shows for those characters: the same words, except that a password shows one
+    /// bullet for each. A caret is measured against this, because this is what is on the page.
+    pub shown: String,
+    /// Written `readonly` or `disabled`: the caret moves through the words and nothing changes them.
+    pub fixed: bool,
+    /// A `<textarea>` takes a newline from `Enter` and wraps the words across lines; a one-line field
+    /// does neither, and `Home` and `End` mean its whole value rather than the line the caret is on.
+    pub multiline: bool,
+}
+
+/// The control `node` is, when it is one the reader writes into — a text-like `<input>` or a
+/// `<textarea>`. `None` for everything else, because a `<button>`'s label and a checkbox's `value`
+/// are words the page chose rather than words the reader is writing, and `None` is what tells the
+/// engine to leave the key alone.
+pub fn control_of(doc: &Document, node: NodeId) -> Option<Control> {
+    let tag = doc.tag_of(node).map(|a| doc.atom(a))?;
+    // A name this document never mentions is a name no element carries, which answers the same as
+    // the attribute being absent. `readonly` and `disabled` are flags: present is what means set,
+    // whatever they were written as.
+    let named = |what: &str| doc.lookup(what).and_then(|a| doc.attr(node, a)).unwrap_or("");
+    let flagged = |what: &str| doc.lookup(what).is_some_and(|a| doc.has_attr(node, a));
+    let fixed = flagged("readonly") || flagged("disabled");
+    match tag {
+        // A `<textarea>` keeps its words where every element keeps text, as its own content, so
+        // that is both what it holds and what it shows.
+        "textarea" => {
+            let value = doc.text_content(node);
+            Some(Control { shown: value.clone(), value, fixed, multiline: true })
+        }
+        "input" => {
+            let typ = named("type").trim();
+            if !TEXTUAL_TYPES.iter().any(|name| name.eq_ignore_ascii_case(typ)) {
+                return None;
+            }
+            Some(Control {
+                value: named("value").to_string(),
+                shown: control_text(doc, node).unwrap_or_default(),
+                fixed,
+                multiline: false,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// A leaf text box. Whitespace collapsing happens in the formatter, the only
 /// place that knows what preceded the run.
 fn text_node(doc: &Document, node: NodeId, inherited: Option<&Arc<ComputedStyle>>) -> FlowNode {

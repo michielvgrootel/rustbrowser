@@ -20,9 +20,10 @@
 //! ## What a page hears when something happens
 //!
 //! A button pressed, that button released, the click when the two land on one and the same element, a
-//! key pressed and let go while the document or one element inside it had the keyboard, and the keyboard
+//! key pressed and let go while the document or one element inside it had the keyboard, the keyboard
 //! itself moving from one element to another — which is two tellings, one to the element that lost it and
-//! one to the element that gained it: those are the things the engine can say have happened, and each
+//! one to the element that gained it — and what a field holds changing, told to the field once the words
+//! are in it: those are the things the engine can say have happened, and each
 //! arrives as an [`Event`] naming the element it happened to.
 //! Everything after that is the page's doing and happens inside the realm — who has a listener, in what
 //! order the element and the elements around it are told, what one of them throwing costs the rest —
@@ -192,6 +193,15 @@ pub enum Event {
         /// `Tab` into a page that had no focus.
         related: u32,
     },
+    /// What a field holds has changed, told to the field after the change is already in the document —
+    /// the third telling that arrives after the fact, and the reason it carries no new words: a page
+    /// reads them off the element, which is where they were written before this was sent. This is what
+    /// a page validating as the reader types, or completing a search box from, is waiting to hear; a
+    /// `keydown` is too early, being a key rather than a change.
+    Input {
+        /// The field whose words changed — a text field or a `<textarea>`, never a button.
+        target: u32,
+    },
 }
 
 impl Event {
@@ -206,6 +216,7 @@ impl Event {
             Event::KeyUp { .. } => "keyup",
             Event::Blur { .. } => "blur",
             Event::Focus { .. } => "focus",
+            Event::Input { .. } => "input",
         }
     }
 
@@ -218,7 +229,8 @@ impl Event {
             | Event::KeyDown { target, .. }
             | Event::KeyUp { target, .. }
             | Event::Blur { target, .. }
-            | Event::Focus { target, .. } => *target,
+            | Event::Focus { target, .. }
+            | Event::Input { target, .. } => *target,
         }
     }
 
@@ -234,13 +246,14 @@ impl Event {
 
     /// Whether a page can hold off what this event was heading for by refusing it.
     ///
-    /// Every other event here arrives *before* the engine's own answer to it, which is what makes a
-    /// refusal worth asking for. These two arrive after the ring has moved, the style redrawn and the new
-    /// element scrolled into view, so there is nothing left for a page to say no to — and a refusal that
-    /// changed nothing would be a worse answer than a page being told, by `cancelable` being false, that
-    /// it cannot try.
+    /// Every event that arrives *before* the engine's answer to it is worth a refusal, which is most
+    /// of them. The three that come after the fact have nothing left to decline: the keyboard's two
+    /// tellings, because the ring has already moved and the style is already redrawn, and `input`,
+    /// because the character is already in the field and the page can read it there. A DOM agrees on
+    /// all three, and a refusal that changed nothing would be a worse answer than a page being told,
+    /// by `cancelable` being false, that it cannot try.
     pub fn cancelable(&self) -> bool {
-        !matches!(self, Event::Blur { .. } | Event::Focus { .. })
+        !matches!(self, Event::Blur { .. } | Event::Focus { .. } | Event::Input { .. })
     }
 }
 
