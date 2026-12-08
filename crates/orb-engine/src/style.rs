@@ -202,6 +202,17 @@ impl StyleCache {
         self.sheets_dirty = true;
     }
 
+    /// Forgive a document whose attributes moved under the cascade — a box the reader settled, a control
+    /// the page closed — when neither the sheet list nor the interaction states have anything to report.
+    ///
+    /// The cascade answers `:checked` and `:disabled` out of the document, so an attribute changing is a
+    /// style change the comparing of sheets cannot see. The whole document is cascaded again rather than
+    /// the elements that moved, because the cascade keeps no record of which element matched which rule —
+    /// which makes this the same cost as a `:hover`, and a reader settling a box happens about as often.
+    pub fn invalidate_document(&mut self) {
+        self.doc_dirty = true;
+    }
+
     /// A document the cascade has never seen is in `Document`'s place now.
     ///
     /// This is dirt the other two kinds cannot report. A new page comes with an empty table of

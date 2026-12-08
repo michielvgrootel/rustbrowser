@@ -199,7 +199,21 @@ pub enum Event {
     /// a page validating as the reader types, or completing a search box from, is waiting to hear; a
     /// `keydown` is too early, being a key rather than a change.
     Input {
-        /// The field whose words changed — a text field or a `<textarea>`, never a button.
+        /// The control that changed: a text field or a `<textarea>` whose words are new, or a checkbox or a
+        /// radio whose state the reader just settled — in which case [`Event::Change`] follows it.
+        target: u32,
+    },
+    /// A choice the reader settles has been settled — a box ticked or un-ticked, one button of a group
+    /// chosen over the others — told after the change is in the document, like [`Event::Input`].
+    ///
+    /// A DOM sends both `input` and `change` for these two kinds of control, and sends them in that
+    /// order: the first says the state moved, this one says the reader has finished moving it. Both are
+    /// told here because pages listen for either — a form that redraws its totals on `input` and a form
+    /// that sends itself on `change` are the same page's work — and a page listening only for the second
+    /// would sit silent.
+    Change {
+        /// The control whose settled state moved: a checkbox or a radio, never a field one writes in,
+        /// which has [`Event::Input`] and no `change` of its own until it loses the keyboard.
         target: u32,
     },
     /// The reader asked a form to send its words: `Enter` in one of its fields or a press of its submit
@@ -230,6 +244,7 @@ impl Event {
             Event::Blur { .. } => "blur",
             Event::Focus { .. } => "focus",
             Event::Input { .. } => "input",
+            Event::Change { .. } => "change",
             Event::Submit { .. } => "submit",
         }
     }
@@ -245,6 +260,7 @@ impl Event {
             | Event::Blur { target, .. }
             | Event::Focus { target, .. }
             | Event::Input { target, .. }
+            | Event::Change { target, .. }
             | Event::Submit { target, .. } => *target,
         }
     }
@@ -262,13 +278,20 @@ impl Event {
     /// Whether a page can hold off what this event was heading for by refusing it.
     ///
     /// Every event that arrives *before* the engine's answer to it is worth a refusal, which is most
-    /// of them. The three that come after the fact have nothing left to decline: the keyboard's two
-    /// tellings, because the ring has already moved and the style is already redrawn, and `input`,
-    /// because the character is already in the field and the page can read it there. A DOM agrees on
-    /// all three, and a refusal that changed nothing would be a worse answer than a page being told,
-    /// by `cancelable` being false, that it cannot try.
+    /// of them. The ones that come after the fact have nothing left to decline: the keyboard's two
+    /// tellings, because the ring has already moved and the style is already redrawn, `input`, because
+    /// the character is already in the field and the page can read it there, and `change`, because the
+    /// reader has already settled the box and the tick is already on it. A DOM agrees on all four, and a
+    /// refusal that changed nothing would be a worse answer than a page being told, by `cancelable`
+    /// being false, that it cannot try.
     pub fn cancelable(&self) -> bool {
-        !matches!(self, Event::Blur { .. } | Event::Focus { .. } | Event::Input { .. })
+        !matches!(
+            self,
+            Event::Blur { .. }
+                | Event::Focus { .. }
+                | Event::Input { .. }
+                | Event::Change { .. }
+        )
     }
 }
 

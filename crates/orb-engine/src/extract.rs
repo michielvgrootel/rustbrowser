@@ -46,6 +46,10 @@ pub struct Extracted {
     pub images: Vec<String>,
     /// Tab stops, in document order.
     pub focusable: Vec<NodeId>,
+    /// The boxes a reader settles — `<input type=checkbox>` and `<input type=radio>` — in document order,
+    /// closed or not, settled or not. Kept because the painter asks which of them stand settled every time
+    /// the page is drawn again, and a walk of the whole document to find out is a walk per keystroke.
+    pub settles: Vec<NodeId>,
     /// `<a href>` count, for the devtools panel.
     pub links: usize,
     /// `<script>` in document order, interleaving the ones whose text came with the document and
@@ -320,6 +324,15 @@ pub fn extract(doc: &Document) -> Extracted {
         if stop && !hidden && !n.disabled.is_some_and(|d| doc.has_attr(id, d)) {
             out.focusable.push(id);
         }
+        // The two boxes a reader settles, kept for the painter. A closed one stays on the list: closing a
+        // control stops a reader settling it, and says nothing about the tick the page wrote for it.
+        if is(n.input)
+            && attr(doc, id, n.typ).is_some_and(|t| {
+                t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio")
+            })
+        {
+            out.settles.push(id);
+        }
     }
     out
 }
@@ -499,6 +512,24 @@ mod tests {
         assert_eq!(
             names, ["a", "c", "b"],
             "hidden is out in either case, and a checkbox — which has a box to wear a ring in — is not"
+        );
+    }
+
+    /// The boxes a reader settles are kept for the painter — closed ones among them, since a disabled box
+    /// still wears the tick the page wrote for it — and nothing else is on the list.
+    #[test]
+    fn the_boxes_a_reader_settles_are_kept_for_the_painter() {
+        let doc = orb_html::parse(
+            "<input name=a><input type=checkbox name=c><input type=RADIO name=r>\\\n             <input type=checkbox name=d disabled><input type=hidden name=h><button>b</button>",
+        )
+        .doc;
+        let x = extract(&doc);
+        let name = doc.lookup("name").unwrap();
+        let names: Vec<&str> =
+            x.settles.iter().map(|id| attr(&doc, *id, Some(name)).unwrap()).collect();
+        assert_eq!(
+            names, ["c", "r", "d"],
+            "the two kinds of box, either spelling of the type, and a closed one still painted"
         );
     }
 

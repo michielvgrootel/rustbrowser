@@ -11,6 +11,13 @@
 //! What the answers are used for is the engine's: when a form is being sent, and where the address it
 //! arrived with ends up. What they are asked about is HTML's, and where HTML's rule is finer than this
 //! engine is, the note says so rather than leaving a page to find out by being quietly ignored.
+//!
+//! The choices a reader makes — a box ticked, one button of a group chosen over the rest — arrive as the
+//! same question with one more part: which of them stands settled now, and what settling one does to the
+//! others written with the same name. That answer is kept where the words a reader types are kept, in the
+//! document itself, and so this module writes to the document once — see [`settle`] — because the rule
+//! that says which boxes a settling clears is the rule it would otherwise have to keep in step with
+//! somewhere else.
 
 use orb_core::dom::{Document, NodeId};
 use orb_layout::control_of;
@@ -112,6 +119,109 @@ pub fn enters(doc: &Document, form: NodeId) -> bool {
     boxes_ <= 1
 }
 
+/// The control a press is a press *of* where a reader settles a choice, out of a hit chain — frontmost
+/// first, as a hit reports it, which is the order that finds the box rather than the `<label>` or `<p>`
+/// written around it.
+pub fn settler_in(doc: &Document, chain: &[NodeId]) -> Option<NodeId> {
+    chain.iter().copied().find(|id| settles(doc, *id))
+}
+
+/// Whether pressing this control settles it: an `<input>` whose `type` is `checkbox` or `radio`, and which
+/// is not closed. These are the two controls a reader *chooses* rather than writes — a box either stands
+/// settled or it does not, and there is nothing in between to type.
+pub fn settles(doc: &Document, node: NodeId) -> bool {
+    if unusable(doc, node) || tag(doc, node) != Some("input") {
+        return false;
+    }
+    let typ = named(doc, node, "type");
+    typ.eq_ignore_ascii_case("checkbox") || typ.eq_ignore_ascii_case("radio")
+}
+
+/// Whether this control stands settled, which is where the reader's choice is kept: a checkbox's `checked`
+/// is written when they tick it and taken away when they un-tick it, in the same attribute a page can read
+/// back with `getAttribute` and the cascade answers `:checked` from.
+///
+/// A radio is settled by the same flag, and the group is what makes one of them stand settled — see
+/// [`settle`].
+pub fn is_settled(doc: &Document, node: NodeId) -> bool {
+    doc.lookup("checked").is_some_and(|a| doc.has_attr(node, a))
+}
+
+/// Settle `node` — tick a box, or choose one button of a group over the others — and report whether
+/// anything moved, which is what tells the engine whether the page has anything to be told about.
+///
+/// This is the one place the module writes to the document, and it is here rather than in the engine
+/// because the group rule below is the same rule [`group`] answers with: a checkbox flips on its own, but
+/// settling a radio takes the settled flag off every other button written with its name in its form, since
+/// a group with two of them settled is a page told two answers to one question. Clicking a button that is
+/// already settled moves nothing — a reader cannot un-settle a radio by pressing it again, only settle
+/// another one — and that is why this reports instead of always saying yes.
+///
+/// A box outside every form is settled just the same: ticking is the control's own happening, and it is
+/// the form around it that decides whether anybody hears about it. What a group is outside a form is
+/// answered by [`group`], which follows HTML in grouping by name among the radios of the whole document.
+pub fn settle(doc: &mut Document, node: NodeId) -> bool {
+    if !settles(doc, node) {
+        return false;
+    }
+    let checked = match doc.lookup("checked") {
+        Some(atom) => atom,
+        // A page that never wrote `checked` anywhere has never needed the name; the first reader to tick
+        // a box is the first one to ask for it.
+        None => doc.intern("checked"),
+    };
+    if is_settled(doc, node) {
+        // A checkbox pressed again is un-ticked. A radio already settled has no opposite to be pressed
+        // into — a reader takes the choice off it by settling another of its name — so its group stays
+        // exactly as it stands.
+        if is_radio(doc, node) {
+            return false;
+        }
+        doc.remove_attr(node, checked);
+        return true;
+    }
+    if is_radio(doc, node) {
+        for other in group(doc, node) {
+            doc.remove_attr(other, checked);
+        }
+    }
+    doc.set_attr(node, checked, String::new());
+    true
+}
+
+/// The other radios this one belongs to: the same `name`, in the same form, however the page spelled the
+/// name — names are the page's own words rather than keywords, so they are compared as written. A radio
+/// standing outside every form is grouped with the document, which is HTML's answer and the reason a page
+/// of loose radios still behaves as one question.
+fn group(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    if !is_radio(doc, node) {
+        return Vec::new();
+    }
+    let name = named(doc, node, "name");
+    let scope = form_of(doc, node).unwrap_or(NodeId::ROOT);
+    doc.descendants(scope)
+        .into_iter()
+        .filter(|id| *id != node && is_radio(doc, *id) && named(doc, *id, "name") == name)
+        .collect()
+}
+
+/// A radio, which is the one of the two choices whose settling reaches outside itself. A `type` the page
+/// left off is `text`, so an absent name answers `false` for both. The painter asks the same question to
+/// decide between a tick and a dot.
+pub fn is_radio(doc: &Document, node: NodeId) -> bool {
+    tag(doc, node) == Some("input") && named(doc, node, "type").eq_ignore_ascii_case("radio")
+}
+
+/// What a settled box sends: the `value` the page wrote, and HTML's own `on` where it wrote none. An empty
+/// `value` is written and stays empty — the page said what it wanted sent and said it as nothing — which is
+/// why this asks whether the attribute is there rather than whether it has words in it.
+fn settled_words(doc: &Document, node: NodeId) -> String {
+    match doc.lookup("value").and_then(|a| doc.attr(node, a)) {
+        Some(value) => value.to_string(),
+        None => "on".to_string(),
+    }
+}
+
 /// What the form sends: every named control it holds, in the order the page wrote them, and the control
 /// that was pressed after all of them if it has a name.
 ///
@@ -122,9 +232,10 @@ pub fn enters(doc: &Document, form: NodeId) -> bool {
 ///
 /// The words are the ones the field *holds*, which for a password means its letters rather than the marks
 /// it shows: the marks are a courtesy to whoever is standing behind the reader, and a form that sent them
-/// would be useless on arrival. A `<select>`, a checkbox and a radio are controls this engine does not
-/// model anywhere — nothing to check, nothing to choose — so their share of the answer is missing here
-/// too, and nothing below pretends otherwise.
+/// would be useless on arrival. A choice a reader settles goes the same way as words a reader writes —
+/// what the box stands at when the form is sent, not what it started at — and a box nobody settled is not
+/// sent as `off`, or as anything: it is simply not on the address. A `<select>` has no state a reader can
+/// move here, so nothing is sent for one, and nothing below pretends otherwise.
 pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for id in doc.descendants(form) {
@@ -136,6 +247,12 @@ pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(
         let Some(name) = said(doc, id, "name") else { continue };
         if let Some(field) = control_of(doc, id) {
             out.push((name.to_string(), field.value));
+        } else if settles(doc, id) {
+            // A box the reader settled carries its name and what it stands for; one nobody settled carries
+            // nothing, which is how a page knows the reader did not ask for it.
+            if is_settled(doc, id) {
+                out.push((name.to_string(), settled_words(doc, id)));
+            }
         } else if tag(doc, id) == Some("input")
             && named(doc, id, "type").eq_ignore_ascii_case("hidden")
         {
@@ -353,5 +470,106 @@ mod tests {
         assert!(!posts(&d, b), "and no method written at all means `get`");
         assert_eq!(action(&d, a), Some("/search"));
         assert_eq!(action(&d, b), None, "no action, which is this address again");
+    }
+
+    /// A box the reader settled goes with the words, with the value the page wrote for it or HTML's own
+    /// `on`; a box nobody settled goes nowhere at all, and a closed one neither.
+    #[test]
+    fn a_settled_box_goes_and_an_untouched_one_stays_home() {
+        let d = doc(
+            "<form id=f>                                        \
+               <input id=on type=checkbox name=agree checked>   \
+               <input id=off type=checkbox name=skip>           \
+               <input id=blank type=checkbox name=blank value=\"\" checked>  \
+               <input id=shut type=checkbox name=shut checked disabled>  \
+               <input id=red type=radio name=size value=red checked>  \
+               <input id=blu type=radio name=size value=blue>   \
+               <input id=anon type=radio value=nomime>          \
+             </form>",
+        );
+        assert_eq!(
+            entries(&d, by_id(&d, "f"), None),
+            vec![
+                ("agree".to_string(), "on".to_string()),
+                ("blank".to_string(), String::new()),
+                ("size".to_string(), "red".to_string()),
+            ],
+            "the settled ones, in the order the page wrote them, and a radio once to its name — while the \
+             unchecked box, the closed one, the radio its group chose against, and the radio with no name \
+             to be sent as have nothing to say"
+        );
+    }
+
+    /// A box is pressed, and pressed again: the tick comes and goes, and the document is the record of
+    /// which it is — the same place a page reads it back from and the cascade answers `:checked` from.
+    #[test]
+    fn a_box_pressed_twice_is_back_where_it_started() {
+        let mut d = doc("<input id=c type=checkbox name=c>");
+        let box_ = by_id(&d, "c");
+        assert!(!is_settled(&d, box_), "as the page wrote it");
+        assert!(settle(&mut d, box_), "the first press settles it");
+        assert!(is_settled(&d, box_), "and the document knows");
+        assert!(settle(&mut d, box_), "and the second press is somebody's business too");
+        assert!(!is_settled(&d, box_), "back where the page left it");
+    }
+
+    /// One button of a group, and only one: settling a radio takes the tick off every other one written
+    /// with the same name in the same form, and pressing the settled one again moves nothing.
+    #[test]
+    fn one_radio_of_a_name_is_settled_at_a_time() {
+        let mut d = doc(
+            "<form id=f>                                        \
+               <input id=red type=radio name=size value=red>     \
+               <input id=blu type=radio name=size value=blue>    \
+               <input id=say type=radio name=say value=yes checked>  \
+             </form>                                            \
+             <input id=elsewhere type=radio name=size value=other checked>",
+        );
+        let (red, blu, say, outside) =
+            (by_id(&d, "red"), by_id(&d, "blu"), by_id(&d, "say"), by_id(&d, "elsewhere"));
+        assert!(settle(&mut d, blu), "the reader chooses blue");
+        assert!(is_settled(&d, blu) && !is_settled(&d, red), "blue stands, red does not");
+        assert!(
+            is_settled(&d, say),
+            "another name in the same form is another question and keeps its answer"
+        );
+        assert!(is_settled(&d, outside), "and a radio outside the form is not this group at all");
+        assert!(
+            entries(&d, by_id(&d, "f"), None).contains(&("size".to_string(), "blue".to_string())),
+            "and the group sends the one that stands"
+        );
+        assert!(!settle(&mut d, blu), "pressing the settled one again is not a happening");
+        assert!(is_settled(&d, blu), "and the group is left as it stood");
+    }
+
+    /// Two radios with no form around them are still one question — HTML groups them by name among the
+    /// document — and a checkbox is in nobody's group.
+    #[test]
+    fn radios_loose_on_a_page_are_one_question_and_boxes_are_their_own() {
+        let mut d = doc(
+            "<input id=a type=radio name=colour value=a checked>  \
+             <input id=b type=radio name=colour value=b>          \
+             <input id=c type=checkbox name=c>",
+        );
+        let (a, b, c) = (by_id(&d, "a"), by_id(&d, "b"), by_id(&d, "c"));
+        assert!(settle(&mut d, b), "a box with no form is still a box a reader can choose");
+        assert!(is_settled(&d, b) && !is_settled(&d, a), "and it took the choice off its group");
+        assert!(settle(&mut d, c), "a loose checkbox settles on its own, nobody else being touched");
+        assert!(is_settled(&d, c));
+    }
+
+    /// A closed box answers to a press the way it answers to everything — not at all — and the chain of a
+    /// hit is asked frontmost first, so a press finds the box rather than the element holding it.
+    #[test]
+    fn a_closed_box_settles_nothing_and_a_press_finds_the_box() {
+        let mut d = doc(
+            "<label id=l><input id=shut type=checkbox name=s disabled></label>  \
+             <p id=p><input id=ok type=checkbox name=o></p>",
+        );
+        let (shut, ok, word) = (by_id(&d, "shut"), by_id(&d, "ok"), by_id(&d, "p"));
+        assert!(!settles(&d, shut), "a closed box presses nothing");
+        assert!(!settle(&mut d, shut), "nor is it settled by anything else");
+        assert_eq!(settler_in(&d, &[ok, word]), Some(ok), "the box, not the paragraph around it");
+        assert_eq!(settler_in(&d, &[word]), None, "a paragraph is nobody's choice");
     }
 }

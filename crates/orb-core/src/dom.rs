@@ -304,6 +304,47 @@ impl Document {
         }
     }
 
+    /// Take an attribute away, keeping the same derived fast-path fields [`Document::set_attr`] keeps.
+    ///
+    /// The flag attributes — `checked`, `disabled`, `selected` — mean *present*, so taking one away is
+    /// the only way to say the opposite of it, and a `remove` that left the pair of `id_attr` and
+    /// `id_index` behind would have `getElementById` answer for an element that no longer has an `id`.
+    pub fn remove_attr(&mut self, id: NodeId, name: Atom) {
+        let key = self.atom(name).to_string();
+        let kept_id = if let Some(n) = self.nodes.get_mut(id.0 as usize) {
+            n.attrs.retain(|(k, _)| *k != name);
+            n.id_attr
+        } else {
+            return;
+        };
+        match key.as_str() {
+            "id" => {
+                if let Some(old) = kept_id {
+                    // Only this element's own entry: a document that wrote the same `id` twice has the index
+                    // standing for whichever was set last, and taking that away would be a removal nobody
+                    // asked for.
+                    if self.id_index.get(&old) == Some(&id) {
+                        self.id_index.remove(&old);
+                    }
+                }
+                if let Some(n) = self.nodes.get_mut(id.0 as usize) {
+                    n.id_attr = None;
+                }
+            }
+            "class" => {
+                if let Some(n) = self.nodes.get_mut(id.0 as usize) {
+                    n.classes.clear();
+                }
+            }
+            "style" => {
+                if let Some(n) = self.nodes.get_mut(id.0 as usize) {
+                    n.inline_style = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn attr(&self, id: NodeId, name: Atom) -> Option<&str> {
         let n = self.node(id)?;
@@ -479,6 +520,37 @@ mod tests {
         assert!(d.has_class(e, cls));
         assert_eq!(d.attr(e, class), Some(" a  b "));
         assert_eq!(d.live_nodes(), 2);
+    }
+
+    /// Taking an attribute away is the only way to say the opposite of a flag — `checked` means *present* —
+    /// and it undoes the derived fields a setting keeps in step: an element left with no `id` is not the
+    /// one `getElementById` answers with, and one left with no `class` wears no classes.
+    #[test]
+    fn removing_an_attribute_undoes_what_setting_it_did() {
+        let mut d = Document::new();
+        let div = d.intern("div");
+        let id = d.intern("id");
+        let class = d.intern("class");
+        let style = d.intern("style");
+        let checked = d.intern("checked");
+        let e = d.create_element(div);
+        d.set_attr(e, id, "main".into());
+        d.set_attr(e, class, "a b".into());
+        d.set_attr(e, style, "color: red".into());
+        d.set_attr(e, checked, String::new());
+        assert!(d.has_attr(e, checked), "a flag is present, empty and all");
+        let key = d.intern("main");
+        assert_eq!(d.element_by_id(key), Some(e));
+
+        d.remove_attr(e, checked);
+        assert!(!d.has_attr(e, checked), "and taking it away is the only way to say it is not there");
+        d.remove_attr(e, style);
+        assert_eq!(d.node(e).unwrap().inline_style, None, "an inline style goes with its attribute");
+        d.remove_attr(e, class);
+        assert!(d.node(e).unwrap().classes.is_empty(), "and so do the classes it was split out of");
+        d.remove_attr(e, id);
+        assert_eq!(d.node(e).unwrap().id_attr, None);
+        assert_eq!(d.element_by_id(key), None, "and the index lets go of an element with no `id` now");
     }
 }
 

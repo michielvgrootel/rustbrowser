@@ -71,7 +71,7 @@ use orb_core::engine::{
 use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::layout::{LayoutBox, LayoutTree};
 use orb_core::paint::{Backgrounds, DisplayList, ImageBits, PaintItem};
-use orb_core::style::Corners;
+use orb_core::style::{Corners, DecoStyle};
 use orb_core::{EngineKind, DEFAULT_USER_AGENT};
 use orb_css::StyleStats;
 use orb_html::decode_html;
@@ -1028,6 +1028,9 @@ impl Engine {
         // highlight lies behind words rather than over them, which is the one thing the walk has no way
         // of knowing.
         let choice = self.selection_fills();
+        // A tick needs no measuring either — only the settled box's own rect and the colour the cascade
+        // gave it — so it is gathered in the same breath, while the engine can still be asked.
+        let marks = self.marks();
         let Some(tree) = self.page.tree.as_ref() else {
             self.need_list = false;
             return;
@@ -1040,6 +1043,11 @@ impl Engine {
         let backgrounds = self.background_pictures();
         let mut glyphs = self.text.glyphs();
         let mut list = display_list_with_glyphs(tree, Some(&mut glyphs), &backgrounds);
+        for mark in marks {
+            // Over the box they belong to, which the walk has already drawn with its border and its
+            // background: the reader's choice is the last word on the box it was written on.
+            list.push(mark);
+        }
         if let Some(caret) = caret {
             // Last in the list, because it stands over the words it is written between — and because
             // the engine is the one that knows where the reader is, which the walk has no way of asking
@@ -1149,6 +1157,68 @@ impl Engine {
             });
         }
         (!fills.is_empty()).then_some(Choice { area: content, fills })
+    }
+
+    /// The marks of the boxes a reader settles — a tick across a checkbox, a dot in the middle of a radio —
+    /// one box's worth per settled box, in the order the page wrote them.
+    ///
+    /// Both are drawn inside the box the layout gave the control and in the colour the cascade gave it,
+    /// which is how a page writing `color: rgb(200, 0, 0)` gets a red tick the same way it gets red letters
+    /// and why nothing here has to say anything about a control's own colours. A tick is the two straight
+    /// rules a list of rectangles can make — a short one going down, a long one coming up, which is a check
+    /// mark the way a stamped one is — and a dot is a square with its corners rounded out until it is a
+    /// circle.
+    ///
+    /// The boxes asked about are the ones the walk already found ([`Extracted::settles`]) rather than every
+    /// element on the page, because a keystroke brings the list through here and a whole document is not
+    /// worth walking to find the two kinds of box on it. A box the page closed is asked about like any
+    /// other: it wears the mark the page wrote for it.
+    fn marks(&self) -> Vec<PaintItem> {
+        let mut out = Vec::new();
+        for node in self.page.extracted.settles.iter().copied() {
+            if !form::is_settled(&self.page.doc, node) {
+                continue;
+            }
+            // What the box knows is taken out before the engine is asked anything else, the pair of hands
+            // being the same one the caret borrows.
+            let Some(box_) = self.box_for(node) else { continue };
+            let content = box_.content();
+            let Some(style) = box_.style.clone() else { continue };
+            let (w, h) = (content.w, content.h);
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let color = style.color;
+            if form::is_radio(&self.page.doc, node) {
+                let dot = (w.min(h) * 0.5).max(1.0);
+                let radius = dot / 2.0;
+                out.push(PaintItem::Fill {
+                    rect: Rect::new(
+                        content.x + (w - dot) / 2.0,
+                        content.y + (h - dot) / 2.0,
+                        dot,
+                        dot,
+                    ),
+                    color,
+                    radii: Corners { tl: radius, tr: radius, br: radius, bl: radius },
+                });
+            } else {
+                let (x, y) = (content.x, content.y);
+                let stroke = (w.min(h) * 0.16).max(1.0);
+                let bend = (x + w * 0.42, y + h * 0.72);
+                for (from, to) in [((x + w * 0.18, y + h * 0.5), bend), (bend, (x + w * 0.84, y + h * 0.24))]
+                {
+                    out.push(PaintItem::Line {
+                        from,
+                        to,
+                        width: stroke,
+                        color,
+                        style: DecoStyle::Solid,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Where a pointer standing at the window's `(x, y)` puts the caret inside a field: the character
@@ -2502,6 +2572,14 @@ impl Engine {
             // is, and a `target="_blank"` goes unopened. The click is still the engine's to have taken.
             return InputOutcome::Consumed;
         }
+        // A press of a box the reader settles is the settling of it: a checkbox takes its tick or loses it,
+        // and a radio takes it off every other button written with its name. This is the control's own
+        // happening rather than the form's, so a box loose on a page ticks just the same and only the
+        // sending is missing — and so a box inside a form is settled by this press and sent by a later one.
+        if let Some(box_) = form::settler_in(&self.page.doc, &hit.chain) {
+            self.settle_box(box_);
+            return InputOutcome::Consumed;
+        }
         // A press of the control that sends a form is that: the words the reader wrote go to the address
         // the form names. The chain is asked rather than the node, frontmost first, because a reader
         // presses a button and not the letter inside it — and a submit control standing outside every
@@ -2606,6 +2684,22 @@ impl Engine {
                 InputOutcome::Consumed
             }
             _ => {
+                // A box the reader settles has one key rather than a field's worth of them: `Space` settles
+                // it, which is the same answer a press gets, and nothing else is a box's key — a checkbox
+                // has no caret to move and no words to take. The space belongs to the box whether or not
+                // anything moves (a radio already settled has nowhere further to go, and a window that
+                // answers with a scroll has eaten a keystroke the reader aimed at the box), and a page that
+                // took the key leaves the box where it stands.
+                let box_ = self.focus.filter(|node| form::settles(&self.page.doc, *node));
+                if let Some(node) = box_ {
+                    if key != " " {
+                        return InputOutcome::Ignored;
+                    }
+                    if !refused {
+                        self.settle_box(node);
+                    }
+                    return InputOutcome::Consumed;
+                }
                 // Text, and the caret that moves through it — unless the page took the key, which is
                 // what a page running a widget of its own does, and then the character stays out of the
                 // field. Where the keyboard is nowhere one writes into the answer is still `Ignored`:
@@ -2824,6 +2918,31 @@ impl Engine {
             // Nothing else is written into, and nothing else arrives here.
             _ => {}
         }
+    }
+
+    /// Settle a box — tick it, or choose it over the others written with its name — and tell the page what
+    /// moved. `false` is the box having already stood where the reader pressed it, which is the radio
+    /// pressed again and nothing else.
+    ///
+    /// The document is written first, for the reason a typed character is: `input` and `change` both mean
+    /// "look at what the box stands at now", and a box keeps its state in the document exactly as a field
+    /// keeps its words. Keeping it there is also what puts the tick where the painter looks and `:checked`
+    /// where the cascade answers from, so the mark on the page, the style a page wrote for a ticked box and
+    /// the words a form sends are four readings of one answer rather than four answers to keep in step.
+    ///
+    /// The cascade is told the document moved because it has no other way of finding out: it compares
+    /// sheets and pointer states, and neither mentions an attribute. That is a hover's cost spent on a
+    /// click, which is roughly how often each happens.
+    fn settle_box(&mut self, node: NodeId) -> bool {
+        if !form::settle(&mut self.page.doc, node) {
+            return false;
+        }
+        self.style.invalidate_document();
+        self.need_style = true;
+        self.need_list = true;
+        self.dispatch_event(JsEvent::Input { target: node.0 });
+        self.dispatch_event(JsEvent::Change { target: node.0 });
+        true
     }
 
     /// Send a form's words to the address it names, and go there.
@@ -3100,9 +3219,15 @@ const NOTES: &[&str] = &[
      gathers the named controls of the form, writes them as the whole query of the address its `action` \
      names, and goes there — the old query replaced rather than amended, the fragment dropped, `Enter` \
      standing for the form's own first button so a page telling buttons apart by name is told them, and a \
-     page that refuses the `submit` event keeps the reader where it was. What is not here is the rest of \
-     a form: a `post` is declined rather than sent with its words left behind, a `<select>`, a checkbox \
-     and a radio add nothing to what is sent, `form=` does not reach the form a control stands outside, \
+     page that refuses the `submit` event keeps the reader where it was. The two controls a reader settles \
+     rather than writes — a checkbox and a radio — take a press or the space bar, keep their state in the \
+     document the way a field keeps its words, show a tick or a dot, obey `:checked`, take the choice off \
+     the rest of a radio's group when one of it is chosen, and go with the form's words as `name=value`, \
+     or `name=on` where the page wrote no value; a box nobody settled is not sent as anything, and the page \
+     is told with an `input` and then a `change`. What is not here is the rest of \
+     a form: a `post` is declined rather than sent with its words left behind, a `<select>` offers nothing \
+     to open and adds nothing to what is sent, the word written beside a box in a `<label>` is not a second \
+     way to tick it, `form=` does not reach the form a control stands outside, \
      and past choosing there is nothing to copy, cut or paste — no `selectionStart` a page could read the \
      choice from, and no scrolling a long value to keep the caret in sight.",
 ];
@@ -3128,9 +3253,10 @@ impl EngineBackend for Engine {
             // the *choosing* of a picture (`srcset`, `<picture>`) and the drawing of a
             // CSS `url()`, both of which the first note spells out.
             images: true,
-            // A control takes the keyboard, holds what the reader writes and chooses words in it, and the
-            // form around it sends those words as the query of the address its `action` names. What is not
-            // here — a `post` body, a `<select>`, a checkbox, a radio, a `form=` attribute — is spelled
+            // A control takes the keyboard, holds what the reader writes and chooses words in it; a checkbox
+            // and a radio take a press or the space bar and go with the words they were settled to. The
+            // form around them sends those words as the query of the address its `action` names. What is not
+            // here — a `post` body, a `<select>`, a `<label>`, a `form=` attribute — is spelled
             // out by the third of [`NOTES`], which is also why a page that needs them is left where it was
             // rather than sent off with its words missing.
             forms: true,
@@ -5136,6 +5262,225 @@ mod tests {
         assert!(!matches!(outcome, InputOutcome::Navigate(_)), "no form, no address: {outcome:?}");
         settle(&mut engine, &mut events);
         assert_eq!(engine.page_info().title, "Loose", "and the reader is still on the page they pressed on");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Whether a box stands settled, read out of the document — the one place the painter, the cascade and
+    /// the form all read it from, so a test that reads it here reads what they read.
+    fn settled(engine: &Engine, node: NodeId) -> bool {
+        form::is_settled(&engine.page.doc, node)
+    }
+
+    /// The page as pixels, with whatever the last press did to it already run through the passes.
+    fn frame_of(engine: &mut Engine) -> Vec<u8> {
+        engine.pump();
+        engine
+            .snapshot(FrameTarget::Cpu(PixelVec::blank(200, 120, 1.0)))
+            .expect("a CPU frame is what this engine can paint")
+            .pixels
+            .expect("the buffer this target asks for")
+            .rgba
+    }
+
+    /// A box a reader settles is an answer the page gets: the ticked box goes with the words of its form,
+    /// and the one nobody touched is not on the address at all — not `off`, not empty, just not asked about.
+    #[test]
+    fn a_ticked_box_goes_with_the_words_of_the_form() {
+        const ASK: &str = "\
+            <title>Choose</title>\n\
+            <style>input, button { display: block; height: 24px }</style>\n\
+            <form action=\"results.html\">\
+              <input id=\"q\" name=\"q\" value=\"cat\">\
+              <input id=\"a\" type=\"checkbox\" name=\"a\">\
+              <input id=\"b\" type=\"checkbox\" name=\"b\">\
+              <button id=\"go\">Go on</button>\
+            </form>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let agree = engine.element_by_id("a").expect("the page's first box is in its document");
+        let button = engine.element_by_id("go").expect("and so is its button");
+
+        assert_eq!(click_at(&mut engine, agree), InputOutcome::Consumed, "the press settled the box");
+        assert!(settled(&engine, agree), "and the document knows it");
+        let outcome = click_at(&mut engine, button);
+        let InputOutcome::Navigate(gone) = outcome else {
+            panic!("a button under a ticked box still sends its form, not {outcome:?}");
+        };
+        assert!(
+            gone.ends_with("results.html?q=cat&a=on"),
+            "the words the page wrote, then the box the reader ticked, and nothing for the one they \
+             passed by: {gone}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The tick is drawn, which is the whole of what a reader has to go by: a box that settles without
+    /// changing its face is a box nobody can check before sending. The two frames compared are both wearing
+    /// the ring the press left on the box, so what is between them is the mark and nothing else.
+    #[test]
+    fn a_settled_box_looks_settled() {
+        const PAGE: &str = "\
+            <title>Box</title>\n\
+            <style>input { display: block; width: 24px; height: 24px }</style>\n\
+            <input id=\"c\" type=\"checkbox\" name=\"c\">";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+
+        click_at(&mut engine, box_);
+        let ticked = frame_of(&mut engine);
+        click_at(&mut engine, box_);
+        let empty = frame_of(&mut engine);
+        assert_ne!(ticked, empty, "a ticked box is not the same picture as an empty one");
+        click_at(&mut engine, box_);
+        assert_eq!(ticked, frame_of(&mut engine), "and the tick that comes back is the same tick");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A radio group is one question rather than three, and the sending says so: whichever button the
+    /// reader settled last is the one the page is told about, the others having lost their marks when it
+    /// took its own.
+    #[test]
+    fn one_radio_of_a_group_is_sent_and_the_rest_are_not() {
+        const ASK: &str = "\
+            <title>Size</title>\n\
+            <style>input, button { display: block; height: 24px }</style>\n\
+            <form action=\"results.html\">\
+              <input id=\"s\" type=\"radio\" name=\"size\" value=\"s\">\
+              <input id=\"m\" type=\"radio\" name=\"size\" value=\"m\" checked>\
+              <button id=\"go\">Go on</button>\
+            </form>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let small = engine.element_by_id("s").expect("the page's first answer is in its document");
+        let middle = engine.element_by_id("m").expect("and so is the one the page chose");
+        let button = engine.element_by_id("go").expect("and so is its button");
+
+        assert!(settled(&engine, middle), "the page came with an answer already chosen");
+        assert_eq!(click_at(&mut engine, small), InputOutcome::Consumed);
+        assert!(settled(&engine, small), "the reader chose another");
+        assert!(!settled(&engine, middle), "and the first choice went away with it");
+        let outcome = click_at(&mut engine, button);
+        let InputOutcome::Navigate(gone) = outcome else {
+            panic!("the group is still a form's control, not {outcome:?}");
+        };
+        assert!(gone.ends_with("results.html?size=s"), "one answer to one question: {gone}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A box tells the page twice, in HTML's own order: `input` that the state moved, then `change` that
+    /// the reader has done moving it. A page validating on the one and a page sending itself on the other
+    /// are the same page's work, and both have to be told.
+    #[test]
+    fn a_settled_box_is_told_twice_and_in_order() {
+        let page = "\
+            <title>Told</title>\n\
+            <style>input { display: block; height: 24px }</style>\n\
+            <script>\n\
+              var box_ = document.querySelector('input');\n\
+              box_.addEventListener('input', function () { console.log('input'); });\n\
+              box_.addEventListener('change', function () { console.log('change'); });\n\
+            </script>\n\
+            <input id=\"c\" type=\"checkbox\" name=\"c\">";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+
+        click_at(&mut engine, box_);
+        settle(&mut engine, &mut events);
+        let lines = console_of(&events);
+        let at = lines
+            .iter()
+            .position(|line| line == "Log: input")
+            .unwrap_or_else(|| panic!("the page was not told the box moved: {lines:?}"));
+        assert_eq!(
+            lines.get(at + 1),
+            Some(&"Log: change".to_string()),
+            "and then told the reader had finished: {lines:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A page that takes the press keeps the box exactly as it was: refusing a click is refusing what the
+    /// engine was about to do about that click, and settling the box is precisely that.
+    #[test]
+    fn a_page_that_refuses_the_press_keeps_the_box_as_it_was() {
+        let page = "\
+            <title>Held</title>\n\
+            <style>input { display: block; height: 24px }</style>\n\
+            <script>\n\
+              document.querySelector('input').addEventListener('click', function (e) {\n\
+                e.preventDefault();\n\
+                console.log('the page will settle this itself');\n\
+              });\n\
+            </script>\n\
+            <input id=\"c\" type=\"checkbox\" name=\"c\">";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+
+        assert_eq!(click_at(&mut engine, box_), InputOutcome::Consumed, "the page took the press");
+        settle(&mut engine, &mut events);
+        assert!(!settled(&engine, box_), "and the box is where the page left it");
+        assert!(
+            console_of(&events).contains(&"Log: the page will settle this itself".to_string()),
+            "so it is the page that has to say so: {:?}",
+            console_of(&events)
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `Tab` to a box and `Space` on it is how a reader with no pointer settles one — the single key a box
+    /// takes, a checkbox having no words to write and no caret to move.
+    #[test]
+    fn the_keyboard_settles_the_box_it_is_on() {
+        const PAGE: &str = "\
+            <title>Keyboard</title>\n\
+            <style>input { display: block; height: 24px }</style>\n\
+            <input id=\"c\" type=\"checkbox\" name=\"c\">";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "the ring comes to the box");
+        assert_eq!(key_press(&mut engine, " "), InputOutcome::Consumed, "the space is the box's");
+        assert!(settled(&engine, box_), "and it settled the box");
+        assert_eq!(key_press(&mut engine, " "), InputOutcome::Consumed, "so is the next space");
+        assert!(!settled(&engine, box_), "which un-ticked it");
+        assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "a box takes no characters");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A tick is a change to the document and not only a mark on it: the cascade answers `:checked` out of
+    /// the document, and a page that wrote a rule for a ticked box has to find it wearing that style the
+    /// moment the reader ticks it — which happens only because settling a box tells the cascade that the
+    /// document it compares has moved.
+    #[test]
+    fn a_page_that_styled_a_ticked_box_finds_it_ticked() {
+        let page = "\
+            <title>Styled</title>\n\
+            <style>input { display: block; width: 24px; height: 24px }\n\
+                    input:checked { background-color: rgb(200, 0, 0) }</style>\n\
+            <input id=\"c\" type=\"checkbox\" name=\"c\">";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let ground = |engine: &mut Engine| {
+            engine.pump();
+            engine.box_for(box_).and_then(|b| b.style.clone()).map(|s| s.background_color)
+        };
+
+        assert_ne!(
+            ground(&mut engine),
+            Some(Color::rgb(200, 0, 0)),
+            "untouched, the page's own rule is not answering"
+        );
+        click_at(&mut engine, box_);
+        assert_eq!(ground(&mut engine), Some(Color::rgb(200, 0, 0)), "ticked, it is");
+        click_at(&mut engine, box_);
+        assert_ne!(ground(&mut engine), Some(Color::rgb(200, 0, 0)), "and un-ticked, it stops answering");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
