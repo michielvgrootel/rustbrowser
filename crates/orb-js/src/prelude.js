@@ -345,13 +345,19 @@
       order.push(list[i].node);
     }
   };
-  // The rows are the realm's copy of a document the engine owns, and the engine now writes into it:
-  // a character the reader typed is in the field before the page is told about it. So a telling
-  // starts by throwing the copy away, and whoever asks a question afterwards gets the document as it
-  // is now rather than as it was when the page first looked. What is *not* dropped is `given` — an
-  // element the page holds in a variable is one object for as long as the document lives, and two
-  // lookups of the same element still have to be `===` to each other.
+  // The rows are the realm's copy of a document the engine owns, and the engine writes into it: a
+  // character the reader typed is in the field before the page is told about it, and the reader's place
+  // inside a field moves with an arrow key that tells the page nothing at all. So every request starts by
+  // throwing the copy away — which is what `__orbForget` below is for — and whoever asks a question
+  // afterwards gets the document as it is now rather than as it was when the page first looked. What is
+  // *not* dropped is `given` — an element the page holds in a variable is one object for as long as the
+  // document lives, and two lookups of the same element still have to be `===` to each other.
   var stale = function () { rows = null; };
+  // The engine's way of saying *look again*. Everything comes in through here — a script, a timer's
+  // callback, an event — because the engine may have written into the document since the last of them, and
+  // a telling is not the only thing it does. A dispatch goes through it twice over, which costs nothing:
+  // the rows are read again at the first element asked for, out of the same page either way.
+  globalThis.__orbForget = function () { stale(); };
   var row_of = function (node) { read(); return rows.get(node); };
 
   var cannot = function () {
@@ -570,6 +576,37 @@
     var list = its_options(select);
     return list[stood_at(list)] === node;
   };
+  // The words the reader writes into a control: a `<textarea>`'s are its own text, which is where the
+  // engine puts their typing, and an `<input>`'s are its `value`, which is where the engine puts those.
+  // One telling of it, because both what a page reads as `value` and where it thinks the reader's place
+  // is standing have to be counted out of the very same words.
+  var held_words = function (row) {
+    if (row.tag === 'textarea') return String(row.text);
+    return holds(row.attrs, 'value') ? String(row.attrs.value) : '';
+  };
+  // Which controls the reader writes words into, and so have a place among those words for a caret to
+  // stand in: a `<textarea>`, and an `<input>` whose `type` is one of the names this engine takes text
+  // for — nothing written being the first of them, as it is in the engine. `orb-layout`'s
+  // `TEXTUAL_TYPES` told a second time, being the same list that decides where the engine will let a
+  // caret go at all: a page is not given a place in a field no reader can put one in.
+  var WRITTEN_INTO = ['', 'text', 'search', 'email', 'tel', 'url', 'password', 'number'];
+  var written_into = function (row) {
+    if (row.tag === 'textarea') return true;
+    if (row.tag !== 'input') return false;
+    var typ = String(holds(row.attrs, 'type') ? row.attrs.type : '').trim().toLowerCase();
+    return WRITTEN_INTO.indexOf(typ) >= 0;
+  };
+  // Where the reader's place stands in a field's words, as the two ends of a choice and equal when the
+  // reader stands somewhere choosing nothing. The engine sends the pair for the one field the keyboard
+  // is in, measured the way its caret is; for every other field the answer is the engine's own answer
+  // for a field nobody has written in — the place at the end of what it holds, where a reader is put
+  // the moment they enter one. Counted in characters rather than in the pairs a screen spells an emoji
+  // with, because characters are what the engine counts the words it paints in.
+  var the_place = function (row) {
+    if (row.selection) return row.selection;
+    var at = Array.from(held_words(row)).length;
+    return [at, at];
+  };
   // What one element will tell a script. Every one of these is read out of the row the engine sent
   // rather than stored, so there is nowhere for the two to disagree; and the ones a page would normally
   // write say what cannot be done instead of doing nothing.
@@ -599,14 +636,31 @@
     value: { get: function () {
       var r = row_of(this.__node);
       if (!r) return undefined;
-      if (r.tag === 'textarea') return r.text;
+      if (r.tag === 'textarea') return held_words(r);
       if (r.tag === 'select') {
         var stood = stood_upon(this.__node);
         return stood ? word_of(stood) : '';
       }
       if (r.tag === 'option') return word_of(r);
       if (r.tag !== 'input') return undefined;
-      return holds(r.attrs, 'value') ? r.attrs.value : '';
+      return held_words(r);
+    }, set: cannot },
+    // Where the reader's place stands among a field's words, which is the one thing about a choice a
+    // page could not otherwise see: `value.slice(selectionStart, selectionEnd)` are the words the reader
+    // means. The two ends, the lower first, counted in characters of the very words `value` answers, and
+    // equal when the reader stands somewhere choosing nothing — which is likewise the answer of a field
+    // nobody has written in, whose place stands at the end of its words. A checkbox, a `<select>` and a
+    // paragraph have no words a reader is writing, so have no place to stand and answer nothing, as they
+    // do for `value`. Read and not written, like the rest of the document — the reader puts their own
+    // place, with the pointer or the keys — and there is no `setSelectionRange` here for a page to
+    // pretend otherwise with.
+    selectionStart: { get: function () {
+      var r = row_of(this.__node);
+      return r && written_into(r) ? the_place(r)[0] : undefined;
+    }, set: cannot },
+    selectionEnd: { get: function () {
+      var r = row_of(this.__node);
+      return r && written_into(r) ? the_place(r)[1] : undefined;
     }, set: cannot },
     // The list itself, for the page that wants more of it than the answer: `options` being the options in
     // the order the page wrote them, `length` how many there are, and `selectedIndex` where the select

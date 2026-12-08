@@ -34,6 +34,7 @@ fn document() -> Vec<Element> {
             classes: vec!["page".into()],
             attrs: vec![("id".into(), "top".into()), ("class".into(), "page".into())],
             text: "Hello world one two two".into(),
+            ..Default::default()
         },
         Element {
             node: 4,
@@ -44,6 +45,7 @@ fn document() -> Vec<Element> {
             classes: vec!["big".into(), "lead".into()],
             attrs: vec![("id".into(), "headline".into()), ("class".into(), "big lead".into())],
             text: "Hello world".into(),
+            ..Default::default()
         },
         Element { node: 5, tag: "em".into(), parent: 4, text: "world".into(), ..Default::default() },
         Element {
@@ -1163,6 +1165,7 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
 // <input id="pw" type="password" value=ab>
 // <textarea id="note">a note</textarea>
 // <p id="plain">not a field</p>
+// <input id="box" type="checkbox" value="on">
 // ```
 fn fields() -> Page {
     Page {
@@ -1172,7 +1175,7 @@ fn fields() -> Page {
                 node: 2,
                 tag: "body".into(),
                 parent: 1,
-                children: vec![3, 4, 5, 6, 7],
+                children: vec![3, 4, 5, 6, 7, 8],
                 text: "searcha note not a field".into(),
                 ..Default::default()
             },
@@ -1220,6 +1223,16 @@ fn fields() -> Page {
                 id: "plain".into(),
                 attrs: vec![("id".into(), "plain".into())],
                 text: "not a field".into(),
+                ..Default::default()
+            },
+            // A box a reader settles rather than writes into: it has words of a sort — the `value` the form
+            // sends — but nowhere among them for a caret to stand.
+            Element {
+                node: 8,
+                tag: "input".into(),
+                parent: 2,
+                id: "box".into(),
+                attrs: vec![("id".into(), "box".into()), ("type".into(), "checkbox".into()), ("value".into(), "on".into())],
                 ..Default::default()
             },
         ],
@@ -1751,6 +1764,200 @@ fn the_list_a_page_reads_moves_with_the_choice_the_reader_made() {
         }],
         "the place, the answer and the mark all moved before the page heard of the choice, and they moved \
          together: {told:?}"
+    );
+}
+
+
+// -- where the reader stands in a field -----------------------------------------------------------
+//
+// A choice is the engine's: a place a reader stands at, an end they measured from, and the one field that
+// has the keyboard they were made in. Up to now a page could read a field's words and no more than that —
+// it could not see which of them the reader meant. The two ends come across as the pair the engine
+// measured, low first, counted in characters of the very words `value` answers, and the fields the engine
+// holds no place in are answered the way the engine answers them: at the end of what they hold, which is
+// where a reader is put the moment they walk into one.
+//
+// ```html
+// <input id="q" value="search">              <input id="blank">
+// <input id="pw" type="password" value=ab>   <input id="box" type="checkbox" value="on">
+// <textarea id="note">a note</textarea>      <p id="plain">not a field</p>
+// ```
+
+/// The fields with the engine holding a reader's place in one of them: the two ends as the engine measured
+/// them, the lower first. That pair is the whole of what crosses the boundary — the realm is not told which
+/// end moved, and has no need of it.
+fn field_with_place(node: u32, ends: [u32; 2]) -> Page {
+    let mut page = fields();
+    for element in page.elements.iter_mut() {
+        if element.node == node {
+            element.selection = Some(ends);
+        }
+    }
+    page
+}
+
+/// A realm that has just been handed this document, asked one question about it. A document arrives whole
+/// rather than in pieces, so what a fresh realm answers is what the engine sent with it — the pairs below
+/// are read once, the way a page's first script reads them.
+fn ask(page: &Page, source: &str) -> String {
+    let mut runtime = Runtime::new();
+    runtime.open(page);
+    let out = runtime.evaluate(source, page);
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+/// Ask a fresh realm about some fields and get one joined string back, `undefined` and all.
+fn read_places(page: &Page, what: &[&str]) -> String {
+    let each: Vec<String> = what
+        .iter()
+        .map(|one| {
+            let (id, property) = one.split_once('.').expect("a field and what to ask it");
+            format!("String(document.getElementById('{id}').{property})")
+        })
+        .collect();
+    ask(page, &format!("[{}].join('|')", each.join(", ")))
+}
+
+#[test]
+fn a_page_reads_where_the_reader_stands_in_a_field() {
+    // Nobody has written in any of them, so the engine holds no place anywhere and each field is answered
+    // from its own length — the place at the end of its words, choosing nothing.
+    assert_eq!(
+        read_places(
+            &fields(),
+            &[
+                "q.selectionStart",
+                "q.selectionEnd",
+                "blank.selectionStart",
+                "blank.selectionEnd",
+                "pw.selectionStart",
+                "pw.selectionEnd",
+                "note.selectionStart",
+                "note.selectionEnd",
+            ]
+        ),
+        "6|6|0|0|2|2|6|6",
+        "a field the reader has not entered has their place at the end of what it holds, and a field with \
+         no words at all has it at nought"
+    );
+
+    // A place is one number and a choice is two, and the pair the engine sends arrives low end first no
+    // matter which way the reader pulled it — so a page can hand the pair to `slice` and get the words the
+    // reader is pointing at.
+    let chosen = ask(
+        &field_with_place(3, [3, 6]),
+        "var q = document.getElementById('q');\n\
+         var s = q.selectionStart, e = q.selectionEnd;\n\
+         [s, e, q.value.slice(s, e)].join('|')",
+    );
+    assert_eq!(chosen, "3|6|rch", "the words between the two ends are the ones chosen");
+
+    // The two ends standing on one place is the engine's own way of saying nothing is chosen, and the
+    // engine narrows a choice back to that the moment the reader moves without shift held.
+    let standing = ask(
+        &field_with_place(3, [2, 2]),
+        "var q = document.getElementById('q');\n\
+         [q.selectionStart, q.selectionEnd,\n\
+          q.value.slice(q.selectionStart, q.selectionEnd) === ''].join('|')",
+    );
+    assert_eq!(standing, "2|2|true", "standing somewhere is not choosing anything");
+
+    // A place is read and not written, like the rest of the document: the reader puts their own, with the
+    // pointer or the keys, and a page that reaches for the writer's side of it is told so out loud.
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    let out = runtime.run("document.getElementById('q').selectionStart = 0", &fields());
+    let error = out.error.unwrap_or_default();
+    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+}
+
+
+/// …and holding those words into the bargain, which is what a keystroke does: the words change and the
+/// reader's place moves with them, both of them before the page hears a word about it.
+fn field_holding_place(words: &str, ends: [u32; 2]) -> Page {
+    let mut page = field_holding(words);
+    for element in page.elements.iter_mut() {
+        if element.node == 3 {
+            element.selection = Some(ends);
+        }
+    }
+    page
+}
+
+#[test]
+fn the_two_ends_are_counted_out_of_the_verysame_words_a_page_reads() {
+    // Which words a field holds and where among them the reader stands have to be counted out of one
+    // string, or a page slicing the first with the second gets at nothing.
+    assert_eq!(
+        read_places(&field_with_place(6, [2, 5]), &["note.selectionStart", "note.selectionEnd"]),
+        "2|5",
+        "a `<textarea>`'s words are the text written inside it, and the pair counts among those"
+    );
+    assert_eq!(
+        read_places(&field_with_place(5, [1, 2]), &["pw.selectionStart", "pw.selectionEnd"]),
+        "1|2",
+        "a password is measured in the bullets a reader is shown, which is one to each of the characters a \
+         page reads back as its value — so the two number the words the page can see"
+    );
+
+    // A box is settled rather than written into and a paragraph holds nothing a reader is writing, so
+    // neither has a place among words at all — the same nothing they answer for `value`.
+    assert_eq!(
+        read_places(
+            &field_with_place(8, [0, 2]),
+            &["box.selectionStart", "box.selectionEnd", "plain.selectionStart"]
+        ),
+        "undefined|undefined|undefined",
+        "a checkbox has words the form will send and nowhere among them for a reader to stand"
+    );
+
+    // Counted in characters, which is how the engine counts the words it paints, rather than in the pairs
+    // a screen spells one emoji with — those would put the place a step along from where it is drawn.
+    assert_eq!(
+        read_places(&field_holding("a\u{1F600}b"), &["q.selectionStart", "q.selectionEnd"]),
+        "3|3",
+        "three characters, whichever way the bytes of them are counted"
+    );
+}
+
+/// A field's words and the reader's place in them both change before a page is told about either, so the
+/// copy of the document the realm read when the page opened has to go — including the pair, which is the
+/// newest thing the engine sends and the one a page validating as the reader types waits to hear.
+#[test]
+fn a_page_reads_the_place_the_reader_moved_to_rather_than_the_one_they_left() {
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    runtime.run(
+        "document.getElementById('q').addEventListener('input', function (e) {\n\
+           var t = e.target;\n\
+           console.log('at ' + t.selectionStart + '-' + t.selectionEnd\n\
+                    + ' chose [' + t.value.slice(t.selectionStart, t.selectionEnd) + ']'\n\
+                    + ' again ' + document.getElementById('q').selectionEnd);\n\
+         });",
+        &fields(),
+    );
+
+    let chose = runtime.dispatch(&Event::Input { target: 3 }, &field_holding_place("search terms", [0, 3]));
+    assert_eq!(
+        chose.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "at 0-3 chose [sea] again 3".to_string()
+        }],
+        "the handler written on the field finds the choice already made, both through the event and \
+         through the element it looks the field out again: {chose:?}"
+    );
+
+    let moved = runtime.dispatch(&Event::Input { target: 3 }, &field_holding_place("search terms", [7, 10]));
+    assert_eq!(
+        moved.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "at 7-10 chose [ter] again 10".to_string()
+        }],
+        "and the next telling is read from the document as it is now, not from the one the realm kept \
+         when the page first looked: {moved:?}"
     );
 }
 

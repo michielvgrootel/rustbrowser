@@ -115,7 +115,8 @@ const PANIC: &str = "the script engine panicked; the next page gets a new one";
 /// One trip into the realm: the document it runs against, the work, and what came of it.
 ///
 /// Everything that reaches the realm comes through here — a `<script>`, a timer's callback, a
-/// dispatched event — so that none of them can behave differently from the others: the same settling of
+/// dispatched event — so that none of them can behave differently from the others: the same throwing-away
+/// of the copy of the document the last of them left behind (see [`forget`]), the same settling of
 /// the microtasks a run starts, the same caught panic, and the effects taken whatever the run left
 /// behind, so that half of a page's requests are not lost because the other half threw.
 ///
@@ -129,7 +130,7 @@ fn attempt(
 ) -> Outcome {
     set_page(context, page);
     take_effects(context);
-    let ran = catch_unwind(AssertUnwindSafe(|| match work(context) {
+    let ran = catch_unwind(AssertUnwindSafe(|| match forget(context).and_then(|()| work(context)) {
         Ok(outcome) => {
             // A promise's `.then` body is where a lot of pages do their work, and it only runs
             // when the microtask queue is drained. What it throws comes back as an effect.
@@ -150,6 +151,26 @@ fn attempt(
         }
         Err(_) => Outcome { effects, value: String::new(), error: Some(PANIC.to_string()) },
     }
+}
+
+/// Tell the prelude that the document it keeps a copy of may have moved, and to look again the next time
+/// a script asks for an element.
+///
+/// This happens on every request rather than only on a dispatched event because the engine writes into the
+/// document between them, and not every writing is something a page is told about: a character the reader
+/// typed arrives with an `input` event, while an arrow key that moves their place about inside a field
+/// arrives with nothing. A realm that went on answering out of the rows it read at the first of those
+/// would report where the reader had *been*.
+fn forget(context: &mut Context) -> Result<(), JsError> {
+    let forget = context.global_object().get(js_string!("__orbForget"), context)?;
+    if !forget.is_callable() {
+        // The prelude writes this, and a page cannot reach it to take it away — its being missing is a bug
+        // in this crate rather than anything a document did.
+        return Err(JsError::from_opaque(js_string!("the prelude's forgetter is missing").into()));
+    }
+    let function = forget.as_object().expect("a callable value is an object");
+    function.call(&JsValue::undefined(), &[], context)?;
+    Ok(())
 }
 
 /// Run one script: parse, evaluate, settle the promises it started, and report.
@@ -484,6 +505,15 @@ fn document_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Resul
             }
             attrs.build()
         };
+        // The reader's place, where the engine keeps one for this element. Absent is `undefined`
+        // rather than an empty pair, so that the realm can tell "there is no place here" from
+        // "the reader stands at nought".
+        let place: JsValue = match element.selection {
+            Some([lo, hi]) => {
+                JsArray::from_iter([JsValue::from(lo), JsValue::from(hi)], context).into()
+            }
+            None => JsValue::undefined(),
+        };
         let row = {
             let mut row = ObjectInitializer::new(context);
             row.property(js_string!("node"), element.node, Attribute::all())
@@ -493,7 +523,8 @@ fn document_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Resul
                 .property(js_string!("id"), js_string!(element.id.clone()), Attribute::all())
                 .property(js_string!("class"), classes, Attribute::all())
                 .property(js_string!("attrs"), attributes, Attribute::all())
-                .property(js_string!("text"), js_string!(element.text.clone()), Attribute::all());
+                .property(js_string!("text"), js_string!(element.text.clone()), Attribute::all())
+                .property(js_string!("selection"), place, Attribute::all());
             row.build()
         };
         rows.push(row, context)?;

@@ -12,7 +12,10 @@
 //! [`Page::elements`] carries the whole document in data — one [`Element`] per element, in document
 //! order, with its tag, `id`, classes, attributes, text and place in the tree — and the prelude
 //! arranges that table into `document.getElementById`, `querySelector` and element objects with
-//! `textContent` on them. It is a snapshot rather than a handle, and that is not a shortcut: a
+//! `textContent` on them. The one part of it that is not the page as written is where the reader stands
+//! among a field's words, [`Element::selection`], which comes and goes with the keyboard — and is the
+//! reason the realm is handed the document afresh with every request rather than reading it once. It is a
+//! snapshot rather than a handle, and that is not a shortcut: a
 //! script has no way to change the tree — no `createElement`, no `innerHTML`, no attribute to set,
 //! no event of its own to dispatch — so a snapshot and a live view have exactly the same things to
 //! read, and the snapshot is the one that can cross a thread.
@@ -325,6 +328,17 @@ pub struct Element {
     /// The text of the whole subtree — `textContent` — with the whitespace and line breaks the
     /// parser left in it, which is what makes `textContent.trim()` worth its keep.
     pub text: String,
+    /// Where the reader's place stands among the words of the field that has the keyboard: the two
+    /// ends of a choice, the lower first, counted in characters of the very words a page reads back as
+    /// `value` — the two numbers it knows as `selectionStart` and `selectionEnd`, and equal when the
+    /// reader is standing somewhere without choosing anything.
+    ///
+    /// The engine keeps a place for one element at a time, the field the keyboard is in, and gives
+    /// this to no other row: a checkbox, a `<select>` and a paragraph have no place a caret could
+    /// stand in. A field the keyboard is *not* in is answered by the realm rather than here, from
+    /// the length of what it holds — which is the engine's own answer for a field nobody has
+    /// written in, and where it puts a reader the moment they enter one.
+    pub selection: Option<[u32; 2]>,
 }
 
 /// The parent no element has: the document node, which has no row because it is not an element.
@@ -351,8 +365,10 @@ pub struct Page {
     /// that has no document — `about:blank` has no elements either — and, like everything else
     /// here, read-only: the realm is told what the document holds, never asked to change it.
     ///
-    /// The realm walks it once per document, the first time a script asks for an element, and
-    /// nothing in a script can make it a moment out of date.
+    /// The realm walks it once per request — the prelude is told to forget the document it was handed last
+    /// time before every script, event and timer — so that a page reading a field mid-event gets the words
+    /// and the reader's place as they are now. Nothing in a script can make it a moment out of date, and
+    /// the engine may still have moved the document along between two of these.
     pub elements: Vec<Element>,
 }
 

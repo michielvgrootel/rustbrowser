@@ -2077,6 +2077,19 @@ impl Engine {
     /// runs its scripts, so there is no half-parsed moment for a script to look around in.
     fn js_elements(&self) -> Vec<JsElement> {
         let doc = &self.page.doc;
+        // The engine keeps a place for one element — the field that has the keyboard — and working
+        // out where in that field's words it stands is this side's business rather than the realm's:
+        // the place is measured against what the field *shows*, which is what the caret is drawn
+        // against and what a password shows as one bullet to a character. Clamped to what the field
+        // holds *now*, the way the caret is when it is painted, because words written out from under
+        // the reader can leave their place past the end of them; and the two ends given low first,
+        // so what crosses is a place and a choice rather than two numbers to be made sense of.
+        let place = self.focus.and_then(|focused| {
+            let held = orb_layout::control_of(doc, focused)?.shown.chars().count();
+            let at = self.caret.map_or(held, |at| at.min(held));
+            let anchor = self.anchor.map_or(at, |anchor| anchor.min(held));
+            Some([at.min(anchor) as u32, at.max(anchor) as u32])
+        });
         let found = doc.descendants(NodeId::ROOT);
         let mut out = Vec::with_capacity(found.len());
         for id in found {
@@ -2103,6 +2116,10 @@ impl Engine {
                 classes: node.classes.iter().map(|c| doc.atom(*c).to_string()).collect(),
                 attrs: node.attrs.iter().map(|(k, v)| (doc.atom(*k).to_string(), v.clone())).collect(),
                 text: doc.text_content(id),
+                // Only the field the keyboard is in has a place to report; every other row says so
+                // by saying nothing, and the realm answers a field nobody is writing in from the
+                // length of its own words.
+                selection: if self.focus == Some(id) { place } else { None },
             });
         }
         out
@@ -3302,7 +3319,13 @@ const NOTES: &[&str] = &[
      the words chooses as it goes, and a second press in one place takes the whole word it landed on. What \
      is chosen is painted — under the letters rather than over them, in one colour, since `::selection` is \
      not here — and a letter written, `Backspace` or `Delete` takes the whole of it rather than one letter \
-     beside the caret. A form sends: `Enter` in a field with one line, or a press of a submit button, \
+     beside the caret. Where the reader stands among those words, and which of them they mean, come to a \
+     page as well: `selectionStart` and `selectionEnd` on the field that has the keyboard are the two ends \
+     of it, counted in characters of the very words that field's `value` answers, and equal when the reader \
+     is standing somewhere choosing nothing — which is likewise the answer of a field nobody has written in, \
+     whose place stands at the end of its words because that is where the engine puts a reader entering it. \
+     A place is read and not written: there is no `setSelectionRange` here for a page to put a reader \
+     anywhere. A form sends: `Enter` in a field with one line, or a press of a submit button, \
      gathers the named controls of the form, writes them as the whole query of the address its `action` \
      names, and goes there — the old query replaced rather than amended, the fragment dropped, `Enter` \
      standing for the form's own first button so a page telling buttons apart by name is told them, and a \
@@ -3330,8 +3353,9 @@ const NOTES: &[&str] = &[
      and a form's words are gathered in the order the document holds them, whichever side of the `<form>` \
      tag each control was written on. What is not here is the rest of a \
      form: a `post` is declined rather than sent with its words left behind, a button's `formaction` sends \
-     nowhere of its own, and past choosing there is nothing to copy, cut or paste — no `selectionStart` a \
-     page could read the choice from, and no scrolling a long value to keep the caret in sight.",
+     nowhere of its own, and past choosing there is nothing to copy, cut or paste — a page can read the \
+     words a reader chose but not take them anywhere — and no scrolling a long value to keep the caret in \
+     sight.",
 ];
 
 impl EngineBackend for Engine {
@@ -3360,11 +3384,13 @@ impl EngineBackend for Engine {
             // and go with the words they were settled to. A `<select>` lists the options the page wrote and
             // sends the one it stands at, which a press or the arrows move — that same standing being what a
             // page reads back as the select's `value` and `selectedIndex`, and down the list as an option's
-            // `selected`. The form a control belongs to is
+            // `selected`. Where a reader stands in a field, and which of its words they made a choice of, a
+            // page reads as `selectionStart` and `selectionEnd`. The form a control belongs to is
             // the one it stands in or the one its `form=` names, and that form sends its words as the query
-            // of the address its `action` names. What is not here — a `post` body, a `formaction`, clipboard
-            // and `selectionStart` — is spelled out by the third of [`NOTES`], which is also why a page that
-            // needs them is left where it was rather than sent off with its words missing.
+            // of the address its `action` names. What is not here — a `post` body, a `formaction`, a
+            // clipboard, a place a page could move a reader to — is spelled out by the third of [`NOTES`],
+            // which is also why a page that needs them is left where it was rather than sent off with its
+            // words missing.
             forms: true,
             gpu_raster: false,
             notes: NOTES,
@@ -6007,6 +6033,127 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
+
+    /// A field keeps more than the words it holds: a reader stands somewhere among them, and with shift held
+    /// or the pointer dragged they mean a stretch of them. The engine has known both of those all along — it
+    /// draws the caret and lays the choice behind the letters — but a page could read the words and no more
+    /// than that, so a search box could not tell a whole word from three letters of one. The two ends of the
+    /// reader's place now cross with the words, and a page watching a field sees what they are pointing at.
+    #[test]
+    fn a_page_reads_where_the_reader_stands_and_what_they_chose() {
+        const PAGE: &str = "\
+            <title>Fields</title>\n\
+            <style>input, textarea { display: block; width: 300px }</style>\n\
+            <input id=\"q\" name=\"q\" value=\"search terms\">\n\
+            <textarea id=\"note\" name=\"note\">a note</textarea>\n\
+            <input id=\"box\" name=\"box\" type=\"checkbox\" value=\"on\">\n\
+            <p id=\"plain\">not a field</p>\n\
+            <script>\n\
+              document.getElementById('q').addEventListener('input', function (e) {\n\
+                var t = e.target;\n\
+                console.log('at ' + t.selectionStart + '-' + t.selectionEnd + ' ['\n\
+                          + t.value.slice(t.selectionStart, t.selectionEnd) + ']');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        // The two ends as a page reads them, joined into one string an assertion can read whole.
+        let place = |id: &str| {
+            format!(
+                "[String(document.getElementById('{id}').selectionStart), \
+                 String(document.getElementById('{id}').selectionEnd)].join('|')"
+            )
+        };
+
+        // Nobody has entered either field, so the engine holds no place in either — and the answer for that
+        // is the engine's own: the place at the end of what the field holds, which is where a reader is put
+        // the moment they click into it.
+        assert_eq!(
+            engine.evaluate(&place("q")).ok().as_deref(),
+            Some("12|12"),
+            "a field nobody has written in has the reader's place at the end of its words, and nothing \
+             chosen"
+        );
+        assert_eq!(
+            engine.evaluate(&place("note")).ok().as_deref(),
+            Some("6|6"),
+            "a `<textarea>` has it at the end of the text written inside it, that text being its words"
+        );
+        // Two things with no words a reader is writing have no place among them either — the same nothing
+        // they answer for `value`, rather than a place at the end of nothing.
+        assert_eq!(
+            engine
+                .evaluate(
+                    "[String(document.getElementById('box').selectionStart), \
+                     String(document.getElementById('plain').selectionEnd)].join('|')"
+                )
+                .ok()
+                .as_deref(),
+            Some("undefined|undefined"),
+            "a checkbox is settled rather than written into, and a paragraph is nothing a reader writes"
+        );
+
+        // The keyboard comes into the field and the reader goes to the start of its words.
+        let q = engine.element_by_id("q").expect("the page's field is in its document");
+        click_at(&mut engine, q);
+        events.append(&mut engine.pump());
+        assert_eq!(key_press(&mut engine, "Home"), InputOutcome::Consumed);
+        assert_eq!(
+            engine.evaluate(&place("q")).ok().as_deref(),
+            Some("0|0"),
+            "standing at the start of the words, and standing is not choosing"
+        );
+
+        // Shift held from there reaches a choice out, which is the engine's pair rather than one number.
+        for _ in 0..3 {
+            shift_press(&mut engine, "ArrowRight");
+        }
+        assert_eq!(
+            engine
+                .evaluate(
+                    "var q = document.getElementById('q');\n\
+                     [q.selectionStart, q.selectionEnd,\n\
+                      q.value.slice(q.selectionStart, q.selectionEnd)].join('|')"
+                )
+                .ok()
+                .as_deref(),
+            Some("0|3|sea"),
+            "the first three of them, and the words themselves come back by running the two ends through \
+             `slice` — the pair is counted out of the very words a page reads as `value`"
+        );
+
+        // A letter written over a choice takes the whole of it, and the page is told afterwards: what an
+        // `input` handler reads is where the reader got to rather than where they left off.
+        key_char(&mut engine, 'x');
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: at 1-1 []".to_string()],
+            "the chosen words are gone, the field holds what the reader wrote instead, and the place \
+             stands alone after the letter"
+        );
+
+        // The place goes with the keyboard rather than being carried: the field that gave it up is answered
+        // from its own words again, and the one that took the keyboard has a place of its own from here.
+        let note = engine.element_by_id("note").expect("the page's note is in its document");
+        click_at(&mut engine, note);
+        events.append(&mut engine.pump());
+        assert_eq!(
+            engine.evaluate(&place("q")).ok().as_deref(),
+            Some("10|10"),
+            "the field that gave the keyboard up has the reader's place at the end of what it holds now"
+        );
+        key_press(&mut engine, "Home");
+        shift_press(&mut engine, "End");
+        assert_eq!(
+            engine.evaluate(&place("note")).ok().as_deref(),
+            Some("0|6"),
+            "and the pair moved to the field that has the keyboard, choosing the whole of its one line"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
 
     #[test]
     fn a_frame_is_the_pixels_of_the_page() {
