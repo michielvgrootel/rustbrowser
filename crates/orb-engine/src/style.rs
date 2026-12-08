@@ -2,13 +2,22 @@
 //!
 //! [`orb_css`] already answers "what colour is this element"; what it cannot
 //! answer is "did anything change since you last asked", which is the question an
-//! engine lives or dies by. [`StyleCache`] owns a [`StyleEngine`] and the two
+//! engine lives or dies by. [`StyleCache`] owns a [`StyleEngine`] and the three
 //! kinds of dirt that feed it: the **sheet set** — which stylesheets the page is
-//! asking for, and whether they have arrived — and the **interaction state** —
-//! what is hovered, focused, active or visited. Keeping them apart is the point:
-//! a hover repaints a couple of boxes, while a stylesheet arrival recomputes the
-//! tree. Merged into one "styles are dirty" flag, they would both cost the same,
-//! and moving the mouse over a link would restyle the page as often as loading it.
+//! asking for, and whether they have arrived — the **interaction state** — what is
+//! hovered, focused, active or visited — and **which document** the cascade last
+//! wrote. Keeping them apart is the point: a hover repaints a couple of boxes,
+//! while a stylesheet arrival or a new document recomputes the tree. Merged into
+//! one "styles are dirty" flag, they would both cost the same, and moving the mouse
+//! over a link would restyle the page as often as loading it.
+//!
+//! The third kind is the one that cannot be inferred from the other two. A new
+//! document arrives with an empty table of computed styles and, very often, with the
+//! very sheet set the page before it had — the same stylesheet, or none at all twice
+//! running. Compared on sheets and states alone that is nothing having changed, and
+//! the answer the cache gives is a page that has never been cascaded: no computed
+//! styles, no boxes, a blank frame. [`StyleCache::open_document`] is how the engine
+//! says otherwise.
 //!
 //! Sheets are passed in as text on each call rather than stored here: the page
 //! decides which sheets exist and in what order ([`crate::extract`] reads them,
@@ -20,6 +29,8 @@
 //!   restyle()  --sheet set changed-->  clear_sheets + add_sheet..  -> rebuild
 //!       |                                                            (rules)
 //!       +--state changed------------>  set_states ----------------------|
+//!       |                                                               |
+//!       +--new document------------->  drop the old page's states --------|
 //!                                                                       v
 //!                                                            cascade -> doc.computed
 //! ```
@@ -60,6 +71,10 @@ pub struct StyleCache {
     held: Vec<SheetKey>,
     sheets_dirty: bool,
     states_dirty: bool,
+    /// A document the cascade has not written yet. The sheet set and the states can both be
+    /// unchanged across a navigation and the styles still be wrong, because what they describe
+    /// is a document that is no longer here — see [`StyleCache::open_document`].
+    doc_dirty: bool,
     pub stats: StyleStats,
 }
 
@@ -74,6 +89,7 @@ impl StyleCache {
             held: Vec::new(),
             sheets_dirty: true,
             states_dirty: false,
+            doc_dirty: true,
             stats: StyleStats::default(),
         }
     }
@@ -186,12 +202,37 @@ impl StyleCache {
         self.sheets_dirty = true;
     }
 
-    /// True when neither an interaction state nor the media context is asking for a
-    /// restyle. The sheet list is not part of this: `restyle` compares the list it is
-    /// handed against the one the engine holds, because a sheet turning up late is
-    /// news the caller learns from the network, not from anything in here.
+    /// A document the cascade has never seen is in `Document`'s place now.
+    ///
+    /// This is dirt the other two kinds cannot report. A new page comes with an empty table of
+    /// computed styles and can easily come with the sheet set the last page had — the same
+    /// stylesheet fetched again, or no stylesheet at all twice running — so comparing sheets and
+    /// states alone answers "nothing has changed" about a document that has never been cascaded.
+    ///
+    /// What the old page earned goes with it. `:hover`, `:active` and `:focus` are node ids, and
+    /// the ids of a document that has been replaced are new numbers standing for new elements:
+    /// an element that happens to land on the number the pointer was last over would wear
+    /// `:hover` it was never given. The pointer has not moved, but what is under it is being
+    /// found out again by whoever hit-tests next, and a press belongs to a document that is gone.
+    pub fn open_document(&mut self) {
+        self.doc_dirty = true;
+        let stale = !self.states.hover.is_empty() || self.states.active.is_some();
+        self.states.hover.clear();
+        self.states.active = None;
+        // The cascade keeps its own copy of the states, so dropping them here only reaches it
+        // when it is told to read them again.
+        if stale {
+            self.states_dirty = true;
+        }
+    }
+
+    /// True when nothing this cache can see is asking for a restyle: no interaction state, no
+    /// media change, no document it has not cascaded yet. The sheet list is not part of this:
+    /// `restyle` compares the list it is handed against the one the engine holds, because a
+    /// sheet turning up late is news the caller learns from the network, not from anything in
+    /// here.
     pub fn is_clean(&self) -> bool {
-        !self.sheets_dirty && !self.states_dirty
+        !self.sheets_dirty && !self.states_dirty && !self.doc_dirty
     }
 
     pub fn rule_count(&self) -> usize {
@@ -206,6 +247,10 @@ impl StyleCache {
     /// what notices — the caller does not have to report it separately. Re-adding
     /// costs a CSS parse, so it happens only when that list or the at-rule filtering
     /// changed. A hover costs a cascade and nothing else.
+    ///
+    /// What the comparison cannot see is a different document wearing the same sheet set, so a
+    /// document the cache has not written yet answers on its own terms — see
+    /// [`StyleCache::open_document`].
     pub fn restyle(&mut self, doc: &mut Document, sheets: &[SheetRef]) -> Option<StyleStats> {
         let keys: Vec<SheetKey> = sheets
             .iter()
@@ -233,6 +278,7 @@ impl StyleCache {
             self.engine.set_states(self.states.clone());
             self.states_dirty = false;
         }
+        self.doc_dirty = false;
         self.stats = self.engine.restyle(doc);
         Some(self.stats)
     }
@@ -342,6 +388,61 @@ mod tests {
         assert!(cache.restyle(&mut doc, &[]).is_some());
         assert!(cache.is_clean(), "and the restyle took it");
         assert!(cache.stats.elements > 1, "the whole subtree got a computed style");
+    }
+
+    /// The dirt a sheet comparison cannot see: a document the cascade has never written, arriving
+    /// with the sheet set the page before it had. Twice with no stylesheet is the common case —
+    /// every page that ships no CSS, and every navigation from one of those to another — and what
+    /// came out of comparing sheets and states alone was "nothing has changed": a document left
+    /// with the empty table of computed styles it arrived with, so no boxes, and a blank frame.
+    #[test]
+    fn a_new_document_is_cascaded_even_with_the_sheets_it_already_saw() {
+        let mut first = doc();
+        let mut cache = StyleCache::new(MediaCtx::default());
+        assert!(cache.restyle(&mut first, &[]).is_some(), "the document that arrives is written");
+        assert!(cache.restyle(&mut first, &[]).is_none(), "the same document asked again is not");
+
+        // A second document. Nothing is dirty and the sheet list is the one already held, which
+        // is exactly the state a navigation lands in.
+        let mut second = orb_html::parse("<p>another page <a href=y>link</a></p>").doc;
+        cache.open_document();
+        assert!(!cache.is_clean(), "a document the cascade has not written is dirt of its own");
+        assert!(cache.restyle(&mut second, &[]).is_some(), "…and it is not answered with `None`");
+        assert_eq!(
+            color(&second, link(&second)),
+            Color::rgb(0x00, 0x00, 0xEE),
+            "the new document got a cascade, not the empty table it came with"
+        );
+        assert!(cache.restyle(&mut second, &[]).is_none(), "one cascade per document is enough");
+    }
+
+    /// The other half of the same moment: the states are node ids, and a parse reissues them. A
+    /// pointer that has not moved since the last page was on screen was over a number, not over
+    /// whatever wears that number now.
+    #[test]
+    fn the_hover_of_one_document_is_not_the_hover_of_the_next() {
+        let sheets = [SheetRef { url: "https://o.test/a.css", text: CSS }];
+        let mut cache = StyleCache::new(MediaCtx::default());
+        let mut first = doc();
+        cache.restyle(&mut first, &sheets);
+        let a = link(&first);
+        assert!(cache.set_hover(&first, Some(a)));
+        assert!(cache.set_active(Some(a)));
+        assert!(cache.restyle(&mut first, &sheets).is_some());
+        assert_eq!(color(&first, a), Color::rgb(4, 5, 6), "the pointer and the button are on it");
+
+        let mut second = doc();
+        cache.open_document();
+        assert!(cache.states.hover.is_empty() && cache.states.active.is_none());
+        assert!(
+            cache.restyle(&mut second, &sheets).is_some(),
+            "dropping them is news the cascade has to be told, not just a field cleared"
+        );
+        assert_eq!(
+            color(&second, link(&second)),
+            Color::rgb(1, 2, 3),
+            "the same number in a new document is an element nobody has touched"
+        );
     }
 }
 

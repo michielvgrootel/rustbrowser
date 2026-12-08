@@ -202,6 +202,23 @@ fn render_writes_a_picture_with_the_words_in_it() {
     assert_eq!(picture.get_pixel(0, 0).0, [240, 240, 240, 255], "the page's own background");
 }
 
+/// A page that ships no CSS at all: the user-agent sheet is the only stylesheet it has, and the
+/// cascade has to run for it the same way. These pages used to come out the canvas colour,
+/// because a document arriving with the same sheet set as the one before it — empty, both times —
+/// was reported to the engine as nothing having changed.
+#[test]
+fn a_page_with_no_stylesheet_still_paints() {
+    const BARE: &str = "<!doctype html><title>Bare fixture</title><h1>Heading one</h1>\\\n    \
+                        <p>A paragraph of text that has to reach the picture as ink.</p>\\\n    \
+                        <ul><li>first</li><li>second</li></ul>";
+    let dir = workspace(&[("bare.html", BARE)]);
+    let page = orb(&dir, &["render", &address(&dir, "bare.html"), "-o", "bare.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("bare.png")).expect("a PNG").to_rgba8();
+    assert!(inked(&picture) > 800, "a page of text with no stylesheet is not a blank rectangle");
+    assert_eq!(picture.get_pixel(0, 0).0, [255, 255, 255, 255], "on a canvas nobody coloured");
+}
+
 /// The one background that is not a box: `background-clip: text` puts the colour on the ink and
 /// leaves nothing in the room between the letters — which is the trick pages write the property for,
 /// and the reason it cannot be answered by painting the box and hoping. Three paragraphs of the same

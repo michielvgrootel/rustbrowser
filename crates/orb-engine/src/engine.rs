@@ -1116,6 +1116,12 @@ impl Engine {
         self.focus = None;
         self.pressed = None;
         self.hover_link = None;
+        // The cascade's states are node ids too, and this document's ids are new numbers standing
+        // for new elements, so what the old page earned goes here — along with the answer that
+        // nothing has changed. A page that writes no CSS arrives wearing the same sheet set as the
+        // last page that wrote none, and without this the cache would report that as nothing to do
+        // and leave the new document with no computed styles, no boxes, and nothing in the frame.
+        self.style.open_document();
         self.page.requests = 1;
         self.page.bytes = done.bytes;
         self.page.network_ms = done.ms;
@@ -2774,6 +2780,87 @@ mod tests {
         // measurer filled them from is for.
         assert!(stats.glyphs > 0, "a page with sentences in it paints sentences");
         assert_eq!(stats.images, 0, "this page names no image");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A page that ships no CSS of its own is still a page: the user-agent sheet is a stylesheet,
+    /// and the cascade has to run whatever the page itself brought. What made this invisible for so
+    /// long is that such a page looks, to a cache that compares sheet sets and interaction states,
+    /// exactly like the page before it — the same empty list of sheets — so the answer came back
+    /// "nothing has changed", the document kept the empty table of computed styles it arrived
+    /// with, and the frame was the canvas colour from edge to edge.
+    #[test]
+    fn a_page_that_writes_no_css_is_still_a_page() {
+        let bare = String::from(
+            "<!doctype html><title>Bare</title>\\\n        <h1>Heading</h1>\\\n        \
+             <p>a paragraph that has to reach the picture as ink</p>\\\n        \
+             <ul><li>first</li><li>second</li></ul>",
+        );
+        let dir = workspace(&[("bare.html", bare.as_str()), ("again.html", bare.as_str())]);
+        let (mut engine, _) = open(&address(&dir, "bare.html"));
+
+        let stats = engine.stats();
+        assert!(stats.matched_rules > 0, "the user-agent sheet matched, and it is a sheet");
+        assert!(stats.layout_boxes > 0, "a heading, a paragraph and a list are boxes");
+        assert!(stats.glyphs > 0, "and the words in them are letters, not nothing");
+        let frame = engine
+            .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
+            .expect("a frame")
+            .pixels
+            .expect("a CPU buffer")
+            .rgba;
+        let canvas = &frame[0..4];
+        assert!(
+            frame.chunks_exact(4).any(|pixel| pixel != canvas),
+            "a page of text is not a blank rectangle"
+        );
+
+        // And once more, this time arriving after a document that *was* cascaded — the case the
+        // sheet comparison read as nothing having happened, since neither page brought a sheet.
+        let again = Url::parse(&address(&dir, "again.html")).expect("a file address");
+        engine.navigate(again, LoadReason::UrlBar, None);
+        settle(&mut engine, &mut Vec::new());
+        let stats = engine.stats();
+        assert!(stats.matched_rules > 0 && stats.glyphs > 0, "the second page is cascaded too");
+        let moved = engine
+            .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
+            .expect("a second frame")
+            .pixels
+            .expect("a CPU buffer")
+            .rgba;
+        assert!(moved.chunks_exact(4).any(|pixel| pixel != canvas), "and it paints");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The same moment with a stylesheet in it, which is what browsing a site actually looks
+    /// like: every page links the same `screen.css`, so the second page arrives with a sheet set
+    /// the cache already holds — the bytes are even still in hand, so nothing about the sheets
+    /// changed at all — and the new document was told there was nothing to do.
+    #[test]
+    fn a_second_page_sharing_the_stylesheet_is_cascaded_too() {
+        const ONE: &str =
+            "<!doctype html><title>One</title><link rel=stylesheet href=sheet.css><p>first page</p>";
+        const TWO: &str =
+            "<!doctype html><title>Two</title><link rel=stylesheet href=sheet.css><p>second page</p>";
+        const SHEET_BG: &str = "body { background: rgb(10, 20, 30) }\n";
+        let dir =
+            workspace(&[("one.html", ONE), ("two.html", TWO), ("sheet.css", SHEET_BG)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let next = Url::parse(&address(&dir, "two.html")).expect("a file address");
+        engine.navigate(next, LoadReason::Link, None);
+        settle(&mut engine, &mut Vec::new());
+
+        assert!(engine.stats().glyphs > 0, "the second page has letters on it");
+        let frame = engine
+            .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
+            .expect("a frame")
+            .pixels
+            .expect("a CPU buffer")
+            .rgba;
+        assert!(
+            frame.chunks_exact(4).any(|pixel| pixel == [10, 20, 30, 255]),
+            "the sheet the two pages share was applied to the one that just arrived"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
