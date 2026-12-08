@@ -43,10 +43,11 @@ use orb_core::style::{ComputedStyle, Display, Float as CssFloat, WhiteSpace};
 /// Form controls are deliberately not in this list. A field's words are not content from
 /// outside: they are the document's own, held in the element's text or in its `value`, and a box
 /// that refused children would show a `<button>` with no label on it and a field with nothing in
-/// it however much the reader has typed.
+/// it however much the reader has typed. A `<select>` belongs with them for the same reason: its
+/// answers are `<option>` elements the page wrote, and a select that refused children would have
+/// nothing to choose from.
 const REPLACED_TAGS: &[&str] = &[
-    "img", "canvas", "video", "audio", "iframe", "embed", "object", "select", "progress", "meter",
-    "svg",
+    "img", "canvas", "video", "audio", "iframe", "embed", "object", "progress", "meter", "svg",
 ];
 
 /// The `<input>` types whose `value` is words the reader sees: the fields a person writes into.

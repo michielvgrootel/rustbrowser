@@ -1443,7 +1443,12 @@ impl Engine {
         };
 
         let parsed = Instant::now();
-        let doc = orb_html::parse(&text).doc;
+        let mut doc = orb_html::parse(&text).doc;
+        // A `<select>`'s starting answer is its first option wherever the page did not say otherwise, and
+        // this engine keeps where a select stands in the attribute a page would have written — so the rule
+        // is said once, here, before anything reads the document, rather than three ways over by the
+        // painter, the form and a page that asks. See [`form::mark_default_options`].
+        form::mark_default_options(&mut doc);
         let extracted = extract(&doc);
         let parse_ms = elapsed_ms(parsed);
 
@@ -2580,6 +2585,14 @@ impl Engine {
             self.settle_box(box_);
             return InputOutcome::Consumed;
         }
+        // A press of one of a `<select>`'s options is the choosing of it: the option takes the mark off
+        // the others written with it, and the select takes the keyboard along so the arrows reach it from
+        // wherever the reader's pointer left them. The press landed on an option rather than on the
+        // select, which is why the select is asked for rather than the node.
+        if let Some(option) = form::option_in(&self.page.doc, &hit.chain) {
+            self.choose_option(option);
+            return InputOutcome::Consumed;
+        }
         // A press of the control that sends a form is that: the words the reader wrote go to the address
         // the form names. The chain is asked rather than the node, frontmost first, because a reader
         // presses a button and not the letter inside it — and a submit control standing outside every
@@ -2697,6 +2710,31 @@ impl Engine {
                     }
                     if !refused {
                         self.settle_box(node);
+                    }
+                    return InputOutcome::Consumed;
+                }
+                // A `<select>` with the keyboard answers the arrows and `Home`/`End` by moving the option it
+                // stands at, which is the whole of what a select does with a key: it has no caret to move
+                // and no words to take. The keys it owns are taken off the window whether or not the choice
+                // moved — a reader at the end of a list who presses on again has aimed the key at the
+                // select, and a window that answered by scrolling would have moved the page out from under
+                // the list they were reading.
+                let picker = self.focus.filter(|node| form::is_select(&self.page.doc, *node));
+                if let Some(node) = picker {
+                    let hop = match key {
+                        "ArrowDown" | "ArrowRight" => Some(form::Hop::Onward),
+                        "ArrowUp" | "ArrowLeft" => Some(form::Hop::Backward),
+                        "Home" => Some(form::Hop::First),
+                        "End" => Some(form::Hop::Last),
+                        _ => None,
+                    };
+                    let Some(hop) = hop else {
+                        // Nothing else is a select's key, and the page is no worse off for the try: the
+                        // select holds no words for a character to enter themselves into.
+                        return InputOutcome::Ignored;
+                    };
+                    if !refused {
+                        self.move_choice(node, hop);
                     }
                     return InputOutcome::Consumed;
                 }
@@ -2948,6 +2986,48 @@ impl Engine {
         self.need_list = true;
         self.dispatch_event(JsEvent::Input { target: node.0 });
         self.dispatch_event(JsEvent::Change { target: node.0 });
+        true
+    }
+
+    /// Choose one option of a `<select>` over the others written with it, and tell the page what moved.
+    /// `false` is the option having already stood where the reader pressed it — the first option of a page
+    /// that marked nothing, or any option pressed twice.
+    ///
+    /// The document is written first, for the reason a typed character is: the page's `input` and `change`
+    /// both mean "look at where the select stands now", and where it stands is an attribute on one of its
+    /// options by the time either is said. The mark belongs to the option and the telling belongs to the
+    /// select, which are not the same element: a page listens on the control it wrote, the way it listens
+    /// on a field rather than on the letters lying inside it.
+    ///
+    /// The select takes the keyboard along with the choice, as a box does. Pressed on an option the press
+    /// has generally brought the keyboard here already, an option being inside the select and the select
+    /// being the thing `Tab` stops at; said again here, it is just as true of a choice made any other way.
+    fn choose_option(&mut self, option: NodeId) -> bool {
+        let Some(select) = form::select_of(&self.page.doc, option) else { return false };
+        self.focus_node(Some(select));
+        if !form::choose(&mut self.page.doc, option) {
+            return false;
+        }
+        self.style.invalidate_document();
+        self.need_style = true;
+        self.need_list = true;
+        self.dispatch_event(JsEvent::Input { target: select.0 });
+        self.dispatch_event(JsEvent::Change { target: select.0 });
+        true
+    }
+
+    /// Move a `<select>`'s choice with the keyboard and tell the page what moved. `false` is the choice
+    /// having already been against the wall, which the caller has taken off the window either way — the key
+    /// belonged to the select the moment the select had the keyboard.
+    fn move_choice(&mut self, select: NodeId, hop: form::Hop) -> bool {
+        if !form::hop(&mut self.page.doc, select, hop) {
+            return false;
+        }
+        self.style.invalidate_document();
+        self.need_style = true;
+        self.need_list = true;
+        self.dispatch_event(JsEvent::Input { target: select.0 });
+        self.dispatch_event(JsEvent::Change { target: select.0 });
         true
     }
 
@@ -3233,13 +3313,20 @@ const NOTES: &[&str] = &[
      or `name=on` where the page wrote no value; a box nobody settled is not sent as anything, and the page \
      is told with an `input` and then a `change`. The word written beside a box — its `<label>`, whether it \
      names the box with a `for` or holds it — is the same press aimed at the box, and carries the keyboard \
-     to it with the mark. A control belongs to the form it stands in, or to the one its `form=` names from \
-     wherever in the page it stands, and a form's words are gathered in the order the document holds them, \
-     whichever side of the `<form>` tag each control was written on. What is not here is the rest of a \
-     form: a `post` is declined rather than sent with its words left behind, a `<select>` offers nothing to \
-     open and adds nothing to what is sent, a button's `formaction` sends nowhere of its own, and past \
-     choosing there is nothing to copy, cut or paste — no `selectionStart` a page could read the choice \
-     from, and no scrolling a long value to keep the caret in sight.",
+     to it with the mark. A `<select>` shows the options the page wrote as a list on the page — there is \
+     nothing to open, this engine painting no overlay for one to open on — and stands at one of them: the \
+     last option written `selected`, or the first where the page marked none. A press of an option, or the \
+     arrows, `Home` and `End` while the select holds the keyboard, moves which one it stands at; the mark \
+     moves with it, the select takes the keyboard a press brings, an `input` and a `change` follow, and what \
+     it stands at goes with the form's words as that option's `value`, or as its own words where the page \
+     wrote none. An option the page closed is not one a reader can choose and a closed select sends nothing, \
+     and `multiple` asks for nothing extra: a select here has one answer, the one it stands at. A control \
+     belongs to the form it stands in, or to the one its `form=` names from wherever in the page it stands, \
+     and a form's words are gathered in the order the document holds them, whichever side of the `<form>` \
+     tag each control was written on. What is not here is the rest of a \
+     form: a `post` is declined rather than sent with its words left behind, a button's `formaction` sends \
+     nowhere of its own, and past choosing there is nothing to copy, cut or paste — no `selectionStart` a \
+     page could read the choice from, and no scrolling a long value to keep the caret in sight.",
 ];
 
 impl EngineBackend for Engine {
@@ -3265,11 +3352,12 @@ impl EngineBackend for Engine {
             images: true,
             // A control takes the keyboard, holds what the reader writes and chooses words in it; a checkbox
             // and a radio take a press or the space bar — or a press of the `<label>` written beside them —
-            // and go with the words they were settled to. The form a control belongs to is the one it
-            // stands in or the one its `form=` names, and that form sends its words as the query of the
-            // address its `action` names. What is not here — a `post` body, a `<select>`, a `formaction` —
-            // is spelled out by the third of [`NOTES`], which is also why a page that needs them is left
-            // where it was rather than sent off with its words missing.
+            // and go with the words they were settled to. A `<select>` lists the options the page wrote and
+            // sends the one it stands at, which a press or the arrows move. The form a control belongs to is
+            // the one it stands in or the one its `form=` names, and that form sends its words as the query
+            // of the address its `action` names. What is not here — a `post` body, a `formaction`, clipboard
+            // and `selectionStart` — is spelled out by the third of [`NOTES`], which is also why a page that
+            // needs them is left where it was rather than sent off with its words missing.
             forms: true,
             gpu_raster: false,
             notes: NOTES,
@@ -5649,6 +5737,142 @@ mod tests {
         assert_eq!(ground(&mut engine), Some(Color::rgb(200, 0, 0)), "ticked, it is");
         click_at(&mut engine, box_);
         assert_ne!(ground(&mut engine), Some(Color::rgb(200, 0, 0)), "and un-ticked, it stops answering");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Where a `<select>` stands, read out of the document — the one place the cascade, the painter and the
+    /// form all read it from, so a test that reads it here reads what they read.
+    fn stands_at(engine: &Engine, select: NodeId) -> Option<NodeId> {
+        form::chosen(&engine.page.doc, select)
+    }
+
+    /// A `<select>` is a list on the page, and a press of one of its options is the choosing of it: the
+    /// option takes the mark the others wore, the select takes the keyboard, and the value of the option it
+    /// stands at is what the form sends.
+    #[test]
+    fn a_press_of_an_option_chooses_it_and_sends_it() {
+        const ASK: &str = "\
+            <title>Choose</title>\n\
+            <style>select, button { display: block }\n\
+                    option { height: 20px }</style>\n\
+            <form action=\"results.html\">\
+              <select id=\"size\" name=\"size\">\
+                <option id=\"s\" value=\"s\">Small</option>\
+                <option id=\"m\" value=\"m\">Medium</option>\
+              </select>\
+              <button id=\"go\">Go on</button>\
+            </form>";
+        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let select = engine.element_by_id("size").expect("the page's select is in its document");
+        let first = engine.element_by_id("s").expect("the page's first option is in its document");
+        let middle = engine.element_by_id("m").expect("and so is its second");
+        let button = engine.element_by_id("go").expect("and so is its button");
+
+        assert_eq!(
+            stands_at(&engine, select),
+            Some(first),
+            "nothing written `selected`, so the select came standing at its first option"
+        );
+        assert_eq!(click_at(&mut engine, middle), InputOutcome::Consumed, "the press chose the option");
+        assert_eq!(stands_at(&engine, select), Some(middle), "and the select stands there now");
+        assert_eq!(engine.focus, Some(select), "the keyboard came with the choice");
+        let outcome = click_at(&mut engine, button);
+        let InputOutcome::Navigate(gone) = outcome else {
+            panic!("a select with an answer in it sends its form, not {outcome:?}");
+        };
+        assert!(gone.ends_with("results.html?size=m"), "the option's value, not its word: {gone}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A select with the keyboard answers the arrows and `Home`/`End` by moving the option it stands at —
+    /// stepping over the options the page closed, stopping at the ends of the list, and taking the key off
+    /// the window even where it cannot move. What it does is told to the select, the control the page wrote
+    /// its listener on, and not to the option that wore the mark.
+    #[test]
+    fn the_keyboard_walks_a_select_that_has_it() {
+        let page = "\
+            <title>Keyboard</title>\n\
+            <style>select { display: block }\n\
+                    option { height: 20px }</style>\n\
+            <select id=\"n\" name=\"n\">\
+              <option id=\"a\" value=\"a\">One</option>\
+              <option id=\"b\" value=\"b\" disabled>Two</option>\
+              <option id=\"c\" value=\"c\">Three</option>\
+            </select>\n\
+            <script>\n\
+              document.getElementById('n').addEventListener('change', function () {\n\
+                console.log('the reader chose');\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let select = engine.element_by_id("n").expect("the page's select is in its document");
+        let first = engine.element_by_id("a").expect("the page's first option is in its document");
+        let shut = engine.element_by_id("b").expect("and the one the page closed");
+        let last = engine.element_by_id("c").expect("and its last");
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "the ring comes to the select");
+        assert_eq!(key_press(&mut engine, "ArrowDown"), InputOutcome::Consumed, "the arrow is the select's");
+        assert_eq!(stands_at(&engine, select), Some(last), "the closed option was stepped over");
+        assert_eq!(
+            key_press(&mut engine, "ArrowDown"),
+            InputOutcome::Consumed,
+            "pressing on at the end of the list is still the select's key, not the window's scroll"
+        );
+        assert_eq!(stands_at(&engine, select), Some(last), "the end of a list is a wall, not a loop");
+        assert_ne!(stands_at(&engine, select), Some(shut), "an option the page closed is not on offer");
+        assert_eq!(key_press(&mut engine, "Home"), InputOutcome::Consumed);
+        assert_eq!(stands_at(&engine, select), Some(first), "`Home` is the beginning of the list");
+        assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "a select takes no characters");
+        events.append(&mut engine.pump());
+        let told = console_of(&events);
+        assert_eq!(
+            told.iter().filter(|line| line.as_str() == "Log: the reader chose").count(),
+            2,
+            "twice the choice moved and twice the select was told: {told:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// The option a select stands at is drawn as the one it stands at: the user-agent sheet marks it, and a
+    /// press moves the mark along with the choice and leaves nothing behind. Where the list stands is the
+    /// reader's own check before they send it, and a list that shows nothing has nothing to check.
+    #[test]
+    fn the_option_a_select_stands_at_is_the_one_that_wears_the_mark() {
+        const PAGE: &str = "\
+            <title>Mark</title>\n\
+            <style>select { display: block }\n\
+                    option { height: 20px }</style>\n\
+            <select id=\"n\" name=\"n\">\
+              <option id=\"a\" value=\"a\">One</option>\
+              <option id=\"b\" value=\"b\">Two</option>\
+            </select>";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, _) = open(&address(&dir, "one.html"));
+        let first = engine.element_by_id("a").expect("the page's first option is in its document");
+        let second = engine.element_by_id("b").expect("and so is its second");
+        let chosen = Color::rgb(173, 214, 245);
+
+        let wears_it = |engine: &mut Engine, option: NodeId| {
+            engine.pump();
+            let row = engine.box_for(option).expect("the option was given a box").content();
+            engine
+                .list
+                .as_ref()
+                .expect("the page was listed")
+                .items
+                .iter()
+                .any(|it| matches!(it, PaintItem::Fill { rect, color, .. }
+                    if *color == chosen && rect.intersect(&row).is_some()))
+        };
+
+        assert!(wears_it(&mut engine, first), "the select came standing at its first option");
+        assert!(!wears_it(&mut engine, second), "and its other option wears nothing");
+        click_at(&mut engine, second);
+        assert!(wears_it(&mut engine, second), "a press carries the mark along with the choice");
+        assert!(!wears_it(&mut engine, first), "and takes it off the option it was left on");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

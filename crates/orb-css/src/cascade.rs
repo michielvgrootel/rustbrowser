@@ -51,7 +51,7 @@ const INITIAL_FONT_SIZE: f32 = 16.0;
 pub const UA_SHEET: &str = r#"
 html { display: block }
 head, style, script, template, link, meta, title, base, basefont, param, source,
-track, area, noscript, [hidden] { display: none }
+track, area, noscript, datalist, [hidden] { display: none }
 body { display: block; margin: 8px }
 div, address, article, aside, blockquote, details, dialog, dd, dl, dt, fieldset,
 figcaption, figure, footer, form, header, hgroup, hr, main, menu, nav, ol, ul, p,
@@ -98,8 +98,10 @@ input:not([type=submit]):not([type=button]):not([type=reset]):not([type=checkbox
 input[type=checkbox], input[type=radio] { width: 1em; height: 1em; padding: 0 }
 input[type=hidden] { display: none }
 textarea { width: 30ch; height: 4em }
-select { width: 12ch; height: 1.6em }
-button, a, label, summary { cursor: pointer }
+select { min-width: 6ch }
+option, optgroup { display: block; padding: 0 2px }
+option[selected] { background: rgb(173, 214, 245) }
+button, a, label, summary, select { cursor: pointer }
 "#;
 
 /// What a [`StyleEngine::restyle`] pass did — the numbers `EngineStats` shows.

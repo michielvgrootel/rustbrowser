@@ -12,12 +12,12 @@
 //! arrived with ends up. What they are asked about is HTML's, and where HTML's rule is finer than this
 //! engine is, the note says so rather than leaving a page to find out by being quietly ignored.
 //!
-//! The choices a reader makes — a box ticked, one button of a group chosen over the rest — arrive as the
-//! same question with one more part: which of them stands settled now, and what settling one does to the
-//! others written with the same name. That answer is kept where the words a reader types are kept, in the
-//! document itself, and so this module writes to the document once — see [`settle`] — because the rule
-//! that says which boxes a settling clears is the rule it would otherwise have to keep in step with
-//! somewhere else.
+//! The choices a reader makes — a box ticked, one button of a group chosen over the rest, one option of a
+//! list taken over the others written beside it — arrive as the same question with one more part: which of
+//! them stands chosen now, and what choosing one does to the others written with the same name or inside the
+//! same select. That answer is kept where the words a reader types are kept, in the document itself, and so
+//! this module writes to the document — see [`settle`] and [`choose`] — because the rule that says which
+//! choices one choosing clears is the rule it would otherwise have to keep in step with somewhere else.
 
 use orb_core::dom::{Document, NodeId};
 use orb_layout::control_of;
@@ -302,6 +302,165 @@ fn settled_words(doc: &Document, node: NodeId) -> String {
     }
 }
 
+/// Whether this control is a `<select>`: the one whose answer is one of the answers the page wrote,
+/// rather than words a reader writes or a box a reader settles. Its state is kept where a box's is kept
+/// — in the document, on the elements themselves — which is what lets the cascade mark the chosen option,
+/// the form read it back and a page ask for it, all off one answer. See [`choose`].
+pub fn is_select(doc: &Document, node: NodeId) -> bool {
+    tag(doc, node) == Some("select")
+}
+
+/// The `<select>` an option belongs to: the nearest element above it that is one. An `<optgroup>` is
+/// walked through rather than answered, its options belonging to the select the group stands in.
+pub fn select_of(doc: &Document, option: NodeId) -> Option<NodeId> {
+    doc.ancestors(option).into_iter().find(|a| is_select(doc, *a))
+}
+
+/// The options written inside a `<select>`, in the order the page wrote them — which is the order a
+/// reader reads down the list and the order the keyboard steps through.
+fn options(doc: &Document, select: NodeId) -> Vec<NodeId> {
+    let Some(option) = doc.lookup("option") else { return Vec::new() };
+    doc.descendants(select).into_iter().filter(|id| doc.tag_of(*id) == Some(option)).collect()
+}
+
+/// Whether a press of this node chooses one of a `<select>`'s answers: an option, of a select the page
+/// has not closed, that has not closed itself. A closed option is the page saying it is not on offer,
+/// which is the same answer the keyboard gives it — see [`hop`].
+fn pickable(doc: &Document, node: NodeId) -> bool {
+    tag(doc, node) == Some("option")
+        && !unusable(doc, node)
+        && select_of(doc, node).is_some_and(|select| !unusable(doc, select))
+}
+
+/// The option a press is a press *of*, out of a hit chain — frontmost first, as a hit reports it, which
+/// is the order that finds the option rather than the words written inside it.
+pub fn option_in(doc: &Document, chain: &[NodeId]) -> Option<NodeId> {
+    chain.iter().copied().find(|id| pickable(doc, *id))
+}
+
+/// The option a `<select>` stands at: the last one written `selected`, and none being written the first
+/// of them. That is HTML's rule and the reason a page that marked nothing still sends an answer, and it
+/// is why a reader pressing the first option of such a page has changed nothing. Where a page marks two —
+/// which no page means — the last of them stands chosen, being the one a reader would have moved to last.
+pub fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
+    let list = options(doc, select);
+    let marked = |id: NodeId| doc.lookup("selected").is_some_and(|a| doc.has_attr(id, a));
+    list.iter().rev().copied().find(|id| marked(*id)).or_else(|| list.first().copied())
+}
+
+/// What the option a select stands at sends: the `value` the page wrote, and where it wrote none the
+/// words it shows the reader with the ends trimmed away — the indentation a page writes its options on
+/// being nothing anybody meant to send. An empty `value` stays empty, as a settled box's does.
+fn chosen_words(doc: &Document, option: NodeId) -> String {
+    match doc.lookup("value").and_then(|a| doc.attr(option, a)) {
+        Some(value) => value.to_string(),
+        None => doc.text_content(option).trim().to_string(),
+    }
+}
+
+/// Choose `option` over the others written with it, and report whether anything moved — which is what
+/// tells the engine whether the page has anything to be told. Pressing the option a select already
+/// stands at moves nothing and tells nobody: a reader at the bottom of a list who presses the bottom
+/// again has the same bargain as one who presses a settled radio again.
+///
+/// The mark is the `selected` attribute, written and taken away exactly as [`settle`] does with
+/// `checked`, so one write is what the cascade marks the option from, what a page reads back with
+/// `getAttribute`, and what the form sends. Keeping the reader's choice in the attribute rather than
+/// beside it is the same trade this engine already makes with `checked` — the attribute is HTML's
+/// *starting* answer rather than the live one — and it is made openly: what a page wrote and what a
+/// reader chose are the same question here, asked of the same element.
+pub fn choose(doc: &mut Document, option: NodeId) -> bool {
+    let Some(select) = select_of(doc, option) else { return false };
+    if !pickable(doc, option) || chosen(doc, select) == Some(option) {
+        return false;
+    }
+    let selected = match doc.lookup("selected") {
+        Some(atom) => atom,
+        // A page that never wrote `selected` anywhere has never needed the name; the first reader to
+        // choose an option is the first one to ask for it.
+        None => doc.intern("selected"),
+    };
+    for other in options(doc, select) {
+        doc.remove_attr(other, selected);
+    }
+    doc.set_attr(option, selected, String::new());
+    true
+}
+
+/// Which way a reader moves a `<select>`'s choice with the keyboard: one option along the list either
+/// way, or to its first or last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hop {
+    Onward,
+    Backward,
+    First,
+    Last,
+}
+
+/// Move a `<select>`'s choice, and report whether anything moved. The ends of a list are walls rather
+/// than a loop, which is what every listbox a reader has used does; options the page closed are stepped
+/// over, a closed select moves for nobody, and a select with no options has nowhere to go.
+pub fn hop(doc: &mut Document, select: NodeId, hop: Hop) -> bool {
+    if unusable(doc, select) {
+        return false;
+    }
+    let open: Vec<NodeId> =
+        options(doc, select).into_iter().filter(|id| !unusable(doc, *id)).collect();
+    if open.is_empty() {
+        return false;
+    }
+    let at =
+        chosen(doc, select).and_then(|was| open.iter().position(|id| *id == was)).unwrap_or(0);
+    let last = open.len() - 1;
+    let next = match hop {
+        Hop::Onward => (at + 1).min(last),
+        Hop::Backward => at.saturating_sub(1),
+        Hop::First => 0,
+        Hop::Last => last,
+    };
+    choose(doc, open[next])
+}
+
+/// Write the starting answer of every `<select>` into the document: HTML says a select with no option
+/// written `selected` stands at its first one — a page is never obliged to say which of its answers is the
+/// current one, the first being that — and this engine keeps where a select stands in the same attribute a
+/// page would have written (see [`choose`]). So the rule is said once, here, before anything reads the
+/// document, rather than answered three ways by the painter, the form and a page that asks. A page that did
+/// mark an option is left exactly as it wrote it, and a page with no options in it has nothing to mark.
+pub fn mark_default_options(doc: &mut Document) {
+    let Some(select_tag) = doc.lookup("select") else { return };
+    let mut named = doc.lookup("selected");
+    for id in doc.descendants(NodeId::ROOT) {
+        if doc.tag_of(id) != Some(select_tag) {
+            continue;
+        }
+        let list = options(doc, id);
+        if list.is_empty() {
+            continue;
+        }
+        // A page that marked an option stands exactly as it wrote it, and the name it marked it with is
+        // the name every select after it is written with too.
+        if let Some(atom) = named {
+            if list.iter().any(|id| doc.has_attr(*id, atom)) {
+                continue;
+            }
+        }
+        let selected = match named {
+            Some(atom) => atom,
+            // A page that never wrote `selected` anywhere has never needed the name; the first select
+            // without a marked option is the first to ask for it.
+            None => {
+                let atom = doc.intern("selected");
+                named = Some(atom);
+                atom
+            }
+        };
+        if let Some(&first) = list.first() {
+            doc.set_attr(first, selected, String::new());
+        }
+    }
+}
+
 /// What the form sends: every named control whose form this is, in the order the document holds them, and
 /// the control that was pressed after all of them if it has a name.
 ///
@@ -314,8 +473,8 @@ fn settled_words(doc: &Document, node: NodeId) -> String {
 /// it shows: the marks are a courtesy to whoever is standing behind the reader, and a form that sent them
 /// would be useless on arrival. A choice a reader settles goes the same way as words a reader writes —
 /// what the box stands at when the form is sent, not what it started at — and a box nobody settled is not
-/// sent as `off`, or as anything: it is simply not on the address. A `<select>` has no state a reader can
-/// move here, so nothing is sent for one, and nothing below pretends otherwise.
+/// sent as `off`, or as anything: it is simply not on the address. A `<select>` sends the one option it
+/// stands at, which is a choice the reader may have moved — see [`chosen`].
 pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for id in members(doc, form) {
@@ -332,6 +491,12 @@ pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(
             // nothing, which is how a page knows the reader did not ask for it.
             if is_settled(doc, id) {
                 out.push((name.to_string(), settled_words(doc, id)));
+            }
+        } else if is_select(doc, id) {
+            // The option the select stands at, its words where the page wrote it no `value`. A select with
+            // no options has nothing to say and sends nothing, name or no name.
+            if let Some(option) = chosen(doc, id) {
+                out.push((name.to_string(), chosen_words(doc, option)));
             }
         } else if tag(doc, id) == Some("input")
             && named(doc, id, "type").eq_ignore_ascii_case("hidden")
@@ -750,5 +915,97 @@ mod tests {
         let pressed = settler_in(&d, &[word]).expect("the word speaks for a box");
         assert!(settle(&mut d, pressed), "and a press of the word settles the box it was written for");
         assert!(is_settled(&d, terms), "the mark is on the box, where the painter and the form look");
+    }
+
+    /// Whether an option wears the mark — read off the attribute, which is where the painter, the cascade and
+    /// the form all read it from.
+    fn marked(doc: &Document, option: NodeId) -> bool {
+        doc.lookup("selected").is_some_and(|a| doc.has_attr(option, a))
+    }
+
+    /// A `<select>` sends the option it stands at: the one the page marked, or — none being marked — its
+    /// first. An option with no `value` of its own sends the words it shows, and a select with nothing in it,
+    /// or with the page's hand still on it, says nothing at all.
+    #[test]
+    fn a_select_sends_the_option_it_stands_at() {
+        let d = doc(
+            "<form id=f>                                                                      \
+               <select name=size><option value=s>Small</option><option value=l selected>Large</option></select> \
+               <select name=plain><option>  first one  </option><option>second</option></select> \
+               <select name=empty></select>                                                  \
+               <select name=closed disabled><option value=x>Off</option></select>             \
+             </form>",
+        );
+        assert_eq!(
+            entries(&d, by_id(&d, "f"), None),
+            vec![
+                ("size".to_string(), "l".to_string()),
+                ("plain".to_string(), "first one".to_string()),
+            ],
+            "the marked option, then the first of a select that marked none — its words with the ends \
+             trimmed away, a page writing them as a sentence rather than as luggage"
+        );
+    }
+
+    /// Choosing an option is the mark moving: one option wears it and the rest stop wearing it, the option
+    /// the page closed is not on offer, and a select pressed back onto where it stands has moved nothing.
+    #[test]
+    fn choosing_an_option_moves_the_mark_and_leaves_the_rest() {
+        let mut d = doc(
+            "<select id=s>                                         \
+               <option id=a>One</option>                          \
+               <option id=b selected>Two</option>                 \
+               <option id=c disabled>Three</option>               \
+             </select>",
+        );
+        let (s, a, b, c) = (by_id(&d, "s"), by_id(&d, "a"), by_id(&d, "b"), by_id(&d, "c"));
+        assert_eq!(chosen(&d, s), Some(b), "the option the page marked is where the select stands");
+        assert!(!choose(&mut d, b), "pressing where it already stands moves nothing");
+        assert!(choose(&mut d, a), "pressing another moves it");
+        assert_eq!(chosen(&d, s), Some(a));
+        assert!(!marked(&d, b), "and the option the mark came off wears nothing now");
+        assert!(!choose(&mut d, c), "an option the page closed is not one a reader can choose");
+        assert_eq!(chosen(&d, s), Some(a), "the select stands where the reader left it");
+    }
+
+    /// The keyboard walks a select's list and stops at its ends, stepping over the options the page closed —
+    /// the ends being walls rather than a loop, which is what a reader pressing on at the bottom expects.
+    #[test]
+    fn the_keyboard_walks_a_select_and_stops_at_its_ends() {
+        let mut d = doc(
+            "<select id=s>                                         \
+               <option id=a>One</option>                          \
+               <option id=b disabled>Two</option>                 \
+               <option id=c>Three</option>                        \
+             </select>",
+        );
+        let (s, a, c) = (by_id(&d, "s"), by_id(&d, "a"), by_id(&d, "c"));
+        assert_eq!(chosen(&d, s), Some(a), "the first option, none having been marked");
+        assert!(hop(&mut d, s, Hop::Onward), "the closed option is stepped over");
+        assert_eq!(chosen(&d, s), Some(c));
+        assert!(!hop(&mut d, s, Hop::Onward), "the end of a list is a wall, not a loop");
+        assert!(hop(&mut d, s, Hop::First), "`First` reaches the top of the list from the bottom");
+        assert_eq!(chosen(&d, s), Some(a));
+        assert!(!hop(&mut d, s, Hop::First), "and is a wall the other way");
+        assert!(hop(&mut d, s, Hop::Last), "`Last` reaches the bottom from the top");
+        assert_eq!(chosen(&d, s), Some(c));
+    }
+
+    /// A page that marked no option still has an answer for its select, and this engine says so once, when
+    /// the document arrives, rather than leaving the painter, the form and a page asking each to remember
+    /// HTML's rule on their own.
+    #[test]
+    fn a_page_that_marked_no_option_is_marked_for() {
+        let mut d = doc(
+            "<select id=one><option id=a>A</option><option id=b>B</option></select>          \
+             <select id=two><option id=c>C</option><option id=d selected>D</option></select>",
+        );
+        mark_default_options(&mut d);
+        let (a, b, c, dd) = (by_id(&d, "a"), by_id(&d, "b"), by_id(&d, "c"), by_id(&d, "d"));
+        assert!(marked(&d, a), "the first option of a select that marked nothing wears the mark");
+        assert!(!marked(&d, b), "and its other options wear nothing");
+        assert!(!marked(&d, c), "a select that marked an option is left exactly as it was written");
+        assert!(marked(&d, dd));
+        assert_eq!(chosen(&d, by_id(&d, "one")), Some(a), "the answer the form reads is the marked one");
     }
 }
