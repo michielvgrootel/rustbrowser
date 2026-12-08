@@ -199,21 +199,24 @@ pub enum Event {
     /// a page validating as the reader types, or completing a search box from, is waiting to hear; a
     /// `keydown` is too early, being a key rather than a change.
     Input {
-        /// The control that changed: a text field or a `<textarea>` whose words are new, or a checkbox or a
-        /// radio whose state the reader just settled — in which case [`Event::Change`] follows it.
+        /// The control that changed: a text field or a `<textarea>` whose words are new, or a checkbox, a
+        /// radio or a `<select>` whose state the reader just settled — in which case [`Event::Change`]
+        /// follows it.
         target: u32,
     },
     /// A choice the reader settles has been settled — a box ticked or un-ticked, one button of a group
-    /// chosen over the others — told after the change is in the document, like [`Event::Input`].
+    /// chosen over the others, one option of a list standing where another wore the mark — told after the
+    /// change is in the document, like [`Event::Input`].
     ///
-    /// A DOM sends both `input` and `change` for these two kinds of control, and sends them in that
-    /// order: the first says the state moved, this one says the reader has finished moving it. Both are
+    /// A DOM sends both `input` and `change` for these controls, and sends them in that order: the first
+    /// says the state moved, this one says the reader has finished moving it. Both are
     /// told here because pages listen for either — a form that redraws its totals on `input` and a form
     /// that sends itself on `change` are the same page's work — and a page listening only for the second
     /// would sit silent.
     Change {
-        /// The control whose settled state moved: a checkbox or a radio, never a field one writes in,
-        /// which has [`Event::Input`] and no `change` of its own until it loses the keyboard.
+        /// The control whose settled state moved: a checkbox, a radio, or the `<select>` whose option the
+        /// reader left the mark on — never a field one writes in, which has [`Event::Input`] and no
+        /// `change` of its own until it loses the keyboard.
         target: u32,
     },
     /// The reader asked a form to send its words: `Enter` in one of its fields or a press of its submit

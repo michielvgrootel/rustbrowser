@@ -1347,3 +1347,245 @@ fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
     );
 }
 
+// -- what a select stands at -------------------------------------------------------------------
+//
+// A `<select>` keeps no words of its own: what it holds is which of its options it stands at, which is a
+// mark on one of its children rather than an attribute of its own. A page reaches for it under the same
+// name it reaches for a field's words, so the realm reads it out of the options — the same answer the
+// cascade paints the mark from, the painter draws, and the form sends.
+//
+// ```html
+// <select id="marked"><option id="m-a" value="a">Alpha</option>
+//                     <option id="m-b" value="b" selected>Beta</option>
+//                     <option id="m-c" value="c">Gamma</option></select>
+// <select id="unmarked"><option id="u-a">  First  </option>
+//                       <option id="u-b">Second</option></select>
+// <select id="grouped"><optgroup label="G"><option id="g-a" value="ga">G alpha</option></optgroup>
+//                      <option id="g-b" value="gb" selected>G beta</option></select>
+// <select id="twice"><option id="t-a" value="ta" selected>One</option>
+//                    <option id="t-b" value="tb" selected>Two</option></select>
+// <select id="bare"></select>
+// <p id="nothing">not a control</p>
+// ```
+
+/// One `<option>` row: its `id`, its `value` where the page wrote one, its words, and the `selected` mark
+/// where this document leaves the select standing.
+fn option(node: u32, parent: u32, id: &str, value: Option<&str>, words: &str, marked: bool) -> Element {
+    let mut attrs = vec![("id".to_string(), id.to_string())];
+    if let Some(value) = value {
+        attrs.push(("value".to_string(), value.to_string()));
+    }
+    if marked {
+        attrs.push(("selected".to_string(), String::new()));
+    }
+    Element { node, tag: "option".into(), parent, id: id.into(), attrs, text: words.into(), ..Default::default() }
+}
+
+fn selects() -> Page {
+    Page {
+        elements: vec![
+            Element { node: 1, tag: "html".into(), parent: NO_NODE, children: vec![2], ..Default::default() },
+            Element {
+                node: 2,
+                tag: "body".into(),
+                parent: 1,
+                children: vec![3, 8, 12, 16, 19, 20],
+                ..Default::default()
+            },
+            Element {
+                node: 3,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![4, 5, 6],
+                id: "marked".into(),
+                attrs: vec![("id".into(), "marked".into()), ("name".into(), "size".into())],
+                text: "AlphaBetaGamma".into(),
+                ..Default::default()
+            },
+            option(4, 3, "m-a", Some("a"), "Alpha", false),
+            option(5, 3, "m-b", Some("b"), "Beta", true),
+            option(6, 3, "m-c", Some("c"), "Gamma", false),
+            // Two options written with nothing but their words, the first indented the way a page written
+            // by hand indents it — the trimming a page sees is the same one the form applies.
+            Element {
+                node: 8,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![9, 10],
+                id: "unmarked".into(),
+                attrs: vec![("id".into(), "unmarked".into())],
+                text: "FirstSecond".into(),
+                ..Default::default()
+            },
+            option(9, 8, "u-a", None, "  First  ", false),
+            option(10, 8, "u-b", None, "Second", false),
+
+            // The options of an `<optgroup>` are the select's own as much as the ones written beside it.
+            Element {
+                node: 12,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![13, 15],
+                id: "grouped".into(),
+                attrs: vec![("id".into(), "grouped".into())],
+                text: "G alphaG beta".into(),
+                ..Default::default()
+            },
+            Element {
+                node: 13,
+                tag: "optgroup".into(),
+                parent: 12,
+                children: vec![14],
+                attrs: vec![("label".into(), "G".into())],
+                text: "G alpha".into(),
+                ..Default::default()
+            },
+            option(14, 13, "g-a", Some("ga"), "G alpha", false),
+            option(15, 12, "g-b", Some("gb"), "G beta", true),
+            // A page that marked two of them left the engine one answer to pick, and it picks the last.
+            Element {
+                node: 16,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![17, 18],
+                id: "twice".into(),
+                attrs: vec![("id".into(), "twice".into())],
+                text: "OneTwo".into(),
+                ..Default::default()
+            },
+            option(17, 16, "t-a", Some("ta"), "One", true),
+            option(18, 16, "t-b", Some("tb"), "Two", true),
+            Element {
+                node: 19,
+                tag: "select".into(),
+                parent: 2,
+                id: "bare".into(),
+                attrs: vec![("id".into(), "bare".into())],
+                ..Default::default()
+            },
+            Element {
+                node: 20,
+                tag: "p".into(),
+                parent: 2,
+                id: "nothing".into(),
+                attrs: vec![("id".into(), "nothing".into())],
+                text: "not a control".into(),
+                ..Default::default()
+            },
+        ],
+        ..page()
+    }
+}
+
+/// The same document with the reader's mark on one option and off every other — which is all the engine
+/// does between one telling of a choice and the next.
+fn selects_with_mark_on(chosen: u32) -> Page {
+    let mut page = selects();
+    for element in page.elements.iter_mut() {
+        if element.tag != "option" {
+            continue;
+        }
+        element.attrs.retain(|(name, _)| name != "selected");
+        if element.node == chosen {
+            element.attrs.push(("selected".to_string(), String::new()));
+        }
+    }
+    page
+}
+
+/// Ask the realm about its selects and get one joined string back.
+fn read_selects(runtime: &mut Runtime, source: &str) -> String {
+    let out = runtime.evaluate(source, &selects());
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+#[test]
+fn a_select_tells_a_script_the_option_it_stands_at() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('marked').value,
+                document.getElementById('unmarked').value,
+                document.getElementById('grouped').value,
+                document.getElementById('twice').value,
+                document.getElementById('bare').value].join('|')"#
+        ),
+        "b|First|gb|tb|",
+        "a select answers with the `value` of the option it stands at rather than that option's word; \
+         where the page marked none it stands at its first option, whose words it answers with once the \
+         source's indentation is dropped; an option under an `<optgroup>` is one of its own; where the \
+         page marked two it stands at the last of them, which is the answer the form sends; and a select \
+         with no options has no answer, so it answers empty rather than nothing"
+    );
+
+    // On an element that holds no choice there is no such thing, the same answer a paragraph gives.
+    assert_eq!(
+        read_selects(&mut runtime, "String(document.getElementById('nothing').value)"),
+        "undefined",
+        "a select is a control and a paragraph is not; answering `''` on the paragraph would tell a page \
+         it was looking at an empty one"
+    );
+
+    // Choosing from a script is refused out loud, like every other way a page might try to change the
+    // document it is only allowed to read: the reader chooses with a pointer or the keyboard.
+    let out = runtime.run("document.getElementById('marked').value = 'c'", &selects());
+    let error = out.error.unwrap_or_default();
+    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert_eq!(
+        read_selects(&mut runtime, "document.getElementById('marked').value"),
+        "b",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+#[test]
+fn an_option_answers_with_its_value_and_otherwise_with_its_own_words() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('m-b').value,
+                document.getElementById('u-a').value,
+                document.getElementById('g-a').value].join('|')"#
+        ),
+        "b|First|ga",
+        "a page walking the list of options lays hands on the same words the form will send, whether the \
+         page wrote them as a `value` or as the option's own text"
+    );
+}
+
+/// A choice the reader makes is a change to the document told after it has happened, exactly as a
+/// character written is, and it lands on the same copy of the document the realm read when the page
+/// opened. A select that went on answering with the option the page was written with would tell a page
+/// the reader had chosen nothing.
+#[test]
+fn a_choice_made_between_events_is_read_as_the_choice_it_now_is() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    runtime.run(
+        "document.getElementById('marked').addEventListener('change', function (e) {\n\
+           console.log('stood at ' + e.target.value\n\
+                    + ' read ' + document.getElementById('marked').value\n\
+                    + ' mark moved off ' + !document.getElementById('m-b').hasAttribute('selected')\n\
+                    + ' bubbles=' + e.bubbles + ' cancelable=' + e.cancelable);\n\
+         });",
+        &selects(),
+    );
+
+    // The reader pressed the third option, so by the time the page hears of it the mark is on that one
+    // and off the one it was on.
+    let told = runtime.dispatch(&Event::Change { target: 3 }, &selects_with_mark_on(6));
+    assert_eq!(
+        told.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "stood at c read c mark moved off true bubbles=true cancelable=false".to_string()
+        }],
+        "the handler finds the choice the document holds now, both through the element the event names \
+         and through the one the page looks out again: {told:?}"
+    );
+}

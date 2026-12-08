@@ -510,6 +510,30 @@
     for (var i = 0; i < order.length; i++) if (rows.get(order[i]).tag === tag) return wrap(order[i]);
     return null;
   };
+  // What one `<option>` answers with: the `value` the page wrote it, or its own words where the page wrote
+  // none, the source's indentation dropped. These are the words the form sends, so a page reading them and
+  // a form sending them cannot be told apart.
+  var word_of = function (option) {
+    return holds(option.attrs, 'value') ? option.attrs.value : String(option.text).trim();
+  };
+  // What a `<select>` stands at: the option of its own wearing the `selected` mark, or the first of them
+  // where the page marked none. The engine has written that mark into the document before a script is
+  // asked anything, the first-option rule included, so the fallback here is a second telling of one rule
+  // rather than a rule of the realm's own. Where two options wear the mark the last of them is the one the
+  // select stands at, which is the answer the form sends and so the answer a page has to be given. An
+  // option under an `<optgroup>` is one of its own like any other, `below` not asking what it walks
+  // through; a select with no options in it has no answer, and answers the empty string rather than
+  // nothing, so that a page comparing it to what the reader left there still compares to something.
+  var stood_at = function (node) {
+    var under = below(node), first = null, marked = null;
+    for (var i = 0; i < under.length; i++) {
+      var option = rows.get(under[i]);
+      if (!option || option.tag !== 'option') continue;
+      if (first === null) first = option;
+      if (holds(option.attrs, 'selected')) marked = option;
+    }
+    return marked ? word_of(marked) : (first ? word_of(first) : '');
+  };
   // What one element will tell a script. Every one of these is read out of the row the engine sent
   // rather than stored, so there is nowhere for the two to disagree; and the three a page would
   // normally write say what cannot be done instead of doing nothing.
@@ -527,16 +551,21 @@
       get: function () { var r = row_of(this.__node); return r ? r.text : ''; },
       set: cannot
     },
-    // What a field holds, in the shape a page reaches for in an `input` handler. Only the two things a
-    // reader writes into have one: on a paragraph, `value` is not a thing, and answering `''` there
-    // would tell a page it was looking at an empty field. A `<textarea>`'s words are its own text,
-    // which is where the reader's typing goes; an `<input>`'s are its `value`, which is where the
-    // engine puts it. A password answers with the characters, not the bullets — the bullets are what
-    // the page shows a person, and a script reading the field wants what the form would send.
+    // What a control holds, in the shape a page reaches for in an `input` or `change` handler. Only the
+    // things a reader writes into or settles have one: on a paragraph, `value` is not a thing, and
+    // answering `''` there would tell a page it was looking at an empty field. A `<textarea>`'s words are
+    // its own text, which is where the reader's typing goes; an `<input>`'s are its `value`, which is
+    // where the engine puts it. A password answers with the characters, not the bullets — the bullets are
+    // what the page shows a person, and a script reading the field wants what the form would send. A
+    // `<select>` holds no words of its own but the answer of the option it stands at, so it reads that
+    // out of its options; an `<option>` answers with its own words the same way, so that a page walking
+    // the list lays hands on what the form will send rather than on a row of `undefined`.
     value: { get: function () {
       var r = row_of(this.__node);
       if (!r) return undefined;
       if (r.tag === 'textarea') return r.text;
+      if (r.tag === 'select') return stood_at(this.__node);
+      if (r.tag === 'option') return word_of(r);
       if (r.tag !== 'input') return undefined;
       return holds(r.attrs, 'value') ? r.attrs.value : '';
     }, set: cannot },

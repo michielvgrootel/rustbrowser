@@ -3319,9 +3319,11 @@ const NOTES: &[&str] = &[
      arrows, `Home` and `End` while the select holds the keyboard, moves which one it stands at; the mark \
      moves with it, the select takes the keyboard a press brings, an `input` and a `change` follow, and what \
      it stands at goes with the form's words as that option's `value`, or as its own words where the page \
-     wrote none. An option the page closed is not one a reader can choose and a closed select sends nothing, \
-     and `multiple` asks for nothing extra: a select here has one answer, the one it stands at. A control \
-     belongs to the form it stands in, or to the one its `form=` names from wherever in the page it stands, \
+     wrote none — those same words being what a page reads back as the select's `value`, or as an option's \
+     when it asks one. An option the page closed is not one a reader can choose and a closed select sends \
+     nothing, and `multiple` asks for nothing extra: a select here has one answer, the one it stands at. \
+     A control belongs to the form it stands in, or to the one its `form=` names from wherever in the page \
+     it stands, \
      and a form's words are gathered in the order the document holds them, whichever side of the `<form>` \
      tag each control was written on. What is not here is the rest of a \
      form: a `post` is declined rather than sent with its words left behind, a button's `formaction` sends \
@@ -5873,6 +5875,52 @@ mod tests {
         click_at(&mut engine, second);
         assert!(wears_it(&mut engine, second), "a press carries the mark along with the choice");
         assert!(!wears_it(&mut engine, first), "and takes it off the option it was left on");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// What a page reads of a `<select>` is the answer the form would send, and it is read after the reader
+    /// has moved it rather than as the page was written: the `change` finds the new option's words on the
+    /// element the event names, and a second look finds the same. A select that kept answering with the
+    /// option the page was written with would tell a page its reader had chosen nothing.
+    #[test]
+    fn a_page_reads_the_option_its_select_now_stands_at() {
+        const PAGE: &str = "\
+            <title>Read</title>\n\
+            <style>select { display: block }\n\
+                    option { height: 20px }</style>\n\
+            <select id=\"size\" name=\"size\">\
+              <option id=\"s\" value=\"s\">Small</option>\
+              <option id=\"m\" value=\"m\">Medium</option>\
+            </select>\n\
+            <script>\n\
+              document.getElementById('size').addEventListener('change', function (e) {\n\
+                var s = document.getElementById('size');\n\
+                console.log('stands at ' + e.target.value + ' read ' + s.value);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let middle = engine.element_by_id("m").expect("the page's second option is in its document");
+
+        assert_eq!(
+            engine.evaluate("document.getElementById('size').value").ok().as_deref(),
+            Some("s"),
+            "before the reader touches it, a select answers with the option it came standing at"
+        );
+        click_at(&mut engine, middle);
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: stands at m read m".to_string()],
+            "the handler written on the select finds the choice the document holds by then, both through \
+             the event and through the element it looks out again"
+        );
+        assert_eq!(
+            engine.evaluate("document.getElementById('size').value").ok().as_deref(),
+            Some("m"),
+            "and it is still what the page reads once the telling is over"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
