@@ -48,18 +48,30 @@ const INITIAL_FONT_SIZE: f32 = 16.0;
 /// [`properties`] refuses would be noise. `ComputedStyle`'s defaults already *are*
 /// the CSS initial values, so this sheet is mostly the `display` types HTML
 /// elements need plus the typographic defaults.
+///
+/// The `display` list is worth keeping whole, and not for tidiness: an element this sheet says nothing
+/// about computes `display: inline`, which is the initial value but almost never what an HTML element
+/// wants. A block written inside an inline is nothing the box tree can lay out — no formatting context
+/// takes it — so the words of that whole subtree go missing. `<tbody>` was the case that showed it:
+/// the parser puts one around the rows of every table it is handed, the sheet had no rule for it, and a
+/// table-built page came out an empty rectangle. So every block-level element HTML has is named here,
+/// and an element missing from the sheet is a bug in the sheet.
 pub const UA_SHEET: &str = r#"
 html { display: block }
 head, style, script, template, link, meta, title, base, basefont, param, source,
 track, area, noscript, datalist, [hidden] { display: none }
 body { display: block; margin: 8px }
-div, address, article, aside, blockquote, details, dialog, dd, dl, dt, fieldset,
-figcaption, figure, footer, form, header, hgroup, hr, main, menu, nav, ol, ul, p,
-pre, section, summary { display: block }
+div, address, article, aside, blockquote, center, details, dialog, dd, dl, dt, fieldset,
+figcaption, figure, footer, form, header, hgroup, hr, h1, h2, h3, h4, h5, h6, legend,
+listing, main, menu, nav, ol, ul, p, pre, section, search, summary { display: block }
 li { display: list-item }
 table { display: table }
+thead { display: table-header-group }
+tbody { display: table-row-group }
+tfoot { display: table-footer-group }
 tr { display: table-row }
 td, th { display: table-cell }
+colgroup, col { display: none }
 caption { display: block; text-align: center }
 h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold }
 h2 { font-size: 1.5em; margin: 0.83em 0; font-weight: bold }
@@ -1293,6 +1305,35 @@ mod tests {
         doc.set_attr(inner, style_attr, "color: #0000ff".into());
         let (changed, _) = eng.style_element(&doc, inner, &outer, &outer_vars);
         assert_eq!(changed.color, Color::rgb(0, 0, 255), "`style=` outranks the rule");
+    }
+
+    /// The row group of a table is written by the parser rather than by the page, and an element the
+    /// sheet says nothing about computes the initial `display: inline` — under which no formatting
+    /// context takes the blocks inside it, so a table used to contribute nothing to a page at all. The
+    /// same goes for the handful of elements whose only reason to be named here is the display they are
+    /// owed: nothing about them is styled, they simply have to be boxes.
+    #[test]
+    fn the_sheet_owes_a_display_to_every_element_the_parser_can_write() {
+        let doc = styled("<table><colgroup><col><thead><tr><th>h</th></tr></thead><tr><td>c</td></tr><tfoot><tr><td>f</td></tr></tfoot></table><center>x</center><h1>h</h1><search>s</search>", &[]);
+        assert_eq!(of(&doc, "table").display, Display::Table);
+        assert_eq!(
+            of(&doc, "tbody").display,
+            Display::TableRowGroup,
+            "the row group between a table and its rows, which the page never wrote"
+        );
+        assert_eq!(of(&doc, "thead").display, Display::TableRowGroup);
+        assert_eq!(
+            of(&doc, "tfoot").display,
+            Display::TableRowGroup,
+            "one variant covers the three groups; which of them it is shows in which slot it paints"
+        );
+        assert_eq!(of(&doc, "tr").display, Display::TableRow);
+        assert_eq!(of(&doc, "th").display, Display::TableCell);
+        assert_eq!(of(&doc, "td").display, Display::TableCell);
+        assert_eq!(of(&doc, "colgroup").display, Display::None, "a column is a sizing hint, not content");
+        assert_eq!(of(&doc, "center").display, Display::Block);
+        assert_eq!(of(&doc, "h1").display, Display::Block);
+        assert_eq!(of(&doc, "search").display, Display::Block);
     }
 }
 

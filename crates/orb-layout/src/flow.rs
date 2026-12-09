@@ -4612,4 +4612,34 @@ mod tests {
         );
     }
 
+    /// Everything inside a table used to reach this engine as nothing at all. The rows of a table are
+    /// wrapped in a `<tbody>` the parser writes rather than one the page wrote, and the user-agent sheet
+    /// had no rule for it, so it computed the initial `display: inline` — and a block inside an inline is
+    /// something no formatting context takes, which cost the subtree under it every word it had. There is
+    /// still no table layout: a row group, a row and a cell are each laid out as a block, so the cells of
+    /// one row come out under each other. What this holds onto is the part that matters — the words are
+    /// on the page, and where they are stacked is a thing a later engine can change.
+    #[test]
+    fn a_table_lays_its_cells_out_as_the_stack_it_falls_back_to() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>first</td><td id=b>second</td></tr><tr><td id=c>below</td></tr></table>",
+            "",
+            200.0,
+        );
+        assert_eq!(shown(&root, &doc, "a"), "first");
+        assert_eq!(shown(&root, &doc, "b"), "second");
+        assert_eq!(shown(&root, &doc, "c"), "below");
+
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        assert!(b.y >= a.y + a.h, "the cells of one row stack, nothing having measured the columns: {a:?} {b:?}");
+        assert!(c.y >= b.y + b.h, "the next row is under the first: {b:?} {c:?}");
+        assert_eq!((a.x, a.w), (0.0, 200.0), "a cell with no column to fit is as wide as the table");
+        assert!(
+            by_id(&root, &doc, "t").rect.h >= a.h + b.h + c.h,
+            "and the table is as tall as the stack it holds"
+        );
+    }
+
 }

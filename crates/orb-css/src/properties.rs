@@ -675,6 +675,11 @@ const DISPLAY: &[(&str, Display)] = &[
     // `list-item` and the table family each generate their own box kind.
     ("list-item", Display::ListItem),
     ("table", Display::Table),
+    // The three group displays differ from each other only in where their rows end up within the table,
+    // which is a thing table layout decides and there is none here yet.
+    ("table-row-group", Display::TableRowGroup),
+    ("table-header-group", Display::TableRowGroup),
+    ("table-footer-group", Display::TableRowGroup),
     ("table-row", Display::TableRow),
     ("table-cell", Display::TableCell),
 ];

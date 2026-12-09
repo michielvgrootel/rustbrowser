@@ -219,6 +219,32 @@ fn a_page_with_no_stylesheet_still_paints() {
     assert_eq!(picture.get_pixel(0, 0).0, [255, 255, 255, 255], "on a canvas nobody coloured");
 }
 
+/// A page whose words all live inside a table, which is how a large part of the web is still built —
+/// the front page of Hacker News among them, wrapped in a `<center>` since 2007. The row group the
+/// parser writes around the rows of every table had no `display` in the user-agent sheet to be computed
+/// from, so it came out `inline` and the box tree swallowed the table whole: this fixture used to paint
+/// the white of a canvas nobody coloured, and a whole real site came out blank.
+#[test]
+fn a_page_built_out_of_tables_still_paints_its_words() {
+    const TABLED: &str = "<!doctype html><title>Tabled fixture</title><center><table><tr><td>first cell</td><td>second cell</td></tr><tr><td>third cell</td></tr></table></center>";
+    let dir = workspace(&[("tabled.html", TABLED)]);
+    let page = orb(&dir, &["render", &address(&dir, "tabled.html"), "-o", "tabled.png"]);
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("tabled.png")).expect("a PNG").to_rgba8();
+    assert!(
+        inked(&picture) > 400,
+        "three table cells are not a blank rectangle: {} px of ink",
+        inked(&picture)
+    );
+    // And the words are readable off the box tree they were laid into, not only visible in it.
+    let words = orb(&dir, &["text", &address(&dir, "tabled.html")]);
+    let said = out(&words);
+    assert!(
+        said.contains("first cell") && said.contains("second cell") && said.contains("third cell"),
+        "{said}"
+    );
+}
+
 /// A control shows what it holds. A page whose only words are inside a field used to render as an
 /// empty rectangle, because a form control counted as a box whose content came from outside the
 /// document and so laid out nothing at all — no value in the field, no label on the button.
