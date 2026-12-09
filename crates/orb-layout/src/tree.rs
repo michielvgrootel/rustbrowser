@@ -103,6 +103,45 @@ pub fn control_text(doc: &Document, node: NodeId) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// The furthest across a table a single cell may reach: §HTML4.9.11 stops counting `colspan` at a
+/// thousand columns, however big the number a page wrote is.
+const MAX_COL_SPAN: u32 = 1000;
+
+/// How many columns a cell crosses — its `colspan` attribute (§HTML4.9.11).
+///
+/// This is the one fact the table formatter needs that does not come out of the cascade, and the
+/// reason is that there is nothing for it to come out of: `colspan` says where a cell sits in a
+/// grid rather than how it is painted, so it is not a presentational hint standing in for a
+/// property — no property is standing in for it. The box tree therefore reads it the way it reads
+/// the tag a box came from and the `value` an `<input>` shows, and the formatter asks the box.
+///
+/// What HTML says about the value is kept: it is a run of ASCII digits after any leading
+/// whitespace, so `colspan=two`, a written sign and no attribute at all all answer the one column
+/// the element was written in. So does `colspan=0`, which is what §HTML4.9.11 asks for ("a value
+/// less than 1 ... spans 1 column") rather than the "across to the last column" a page writing it
+/// may have meant; and a thousand columns is where it stops, because that is where HTML stops.
+fn col_span(doc: &Document, node: NodeId) -> u32 {
+    // A name this document never mentions is a name no element carries, which answers the same as
+    // the attribute being absent.
+    let Some(name) = doc.lookup("colspan") else {
+        return 1;
+    };
+    col_span_of(doc.attr(node, name).unwrap_or(""))
+}
+
+/// The number a written `colspan` says, which is what [`col_span`] reads off the element and HTML's
+/// own reading of the value is kept in.
+fn col_span_of(value: &str) -> u32 {
+    value
+        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0u32, |n, d| {
+            n.saturating_mul(10).saturating_add((d - b'0') as u32)
+        })
+        .clamp(1, MAX_COL_SPAN)
+}
+
 /// One box of the arena.
 #[derive(Debug)]
 pub struct FlowNode {
@@ -120,6 +159,11 @@ pub struct FlowNode {
     pub floats: bool,
     /// Content comes from outside the document, so it is sized, not laid out.
     pub replaced: bool,
+    /// How many columns a cell of a table crosses: its `colspan` attribute (§HTML4.9.11), which is
+    /// the one fact a table's formatter needs that no style carries. 1 for every box that is not a
+    /// cell, for the anonymous cell built around words written between them, and for a cell the
+    /// page left alone.
+    pub col_span: u32,
     /// Laying its children out builds a new block formatting context.
     pub bfc_root: bool,
     /// Delegated to taffy.
@@ -232,6 +276,13 @@ impl BoxTree {
     fn build_element(&mut self, doc: &Document, node: NodeId, style: &Arc<ComputedStyle>) -> usize {
         let tag = doc.node(node).map(|n| doc.atom(n.tag)).unwrap_or("");
         let replaced = REPLACED_TAGS.contains(&tag);
+        // How many columns a cell crosses is a fact about the element rather than its style — see
+        // [`col_span`]. Only a cell is asked, so the attribute of a `<div>` is never looked for.
+        let col_span = if style.display == Display::TableCell {
+            col_span(doc, node)
+        } else {
+            1
+        };
         // `Display::is_inline` counts `list-item` as inline, which it is not;
         // inline-level here means exactly the two inline outer displays.
         let inline_level = matches!(style.display, Display::Inline | Display::InlineBlock);
@@ -263,6 +314,7 @@ impl BoxTree {
             out_of_flow: style.position.is_out_of_flow(),
             floats: style.float != CssFloat::None,
             replaced,
+            col_span,
             // A block formatting context root stops margins escaping it and
             // contains its floats. Of the boxes that stay in the line only
             // `inline-block` qualifies — it is an atomic block box riding on a
@@ -414,6 +466,8 @@ impl BoxTree {
             out_of_flow: false,
             floats: false,
             replaced: false,
+            // Neither a control's words, a run of text nor an anonymous wrapper crosses a column.
+            col_span: 1,
             bfc_root: false,
             delegated: false,
             children: kids,
@@ -455,6 +509,7 @@ fn control_box(node: NodeId, style: &Arc<ComputedStyle>, text: String) -> FlowNo
         out_of_flow: false,
         floats: false,
         replaced: false,
+        col_span: 1,
         bfc_root: false,
         delegated: false,
         children: Vec::new(),
@@ -544,8 +599,38 @@ fn text_node(doc: &Document, node: NodeId, inherited: Option<&Arc<ComputedStyle>
         out_of_flow: false,
         floats: false,
         replaced: false,
+        col_span: 1,
         bfc_root: false,
         delegated: false,
         children: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::col_span_of;
+
+    /// `colspan` is a run of ASCII digits, and everything else about it is what HTML does with a
+    /// value that is not one: a page writing `colspan=0` is answered with the one column §HTML4.9.11
+    /// gives a value below one, not with the "across to the last column" it may have meant, and a
+    /// thousand columns is where the counting stops however many digits were written.
+    #[test]
+    fn a_colspan_says_its_number_in_ascii_digits() {
+        for (written, spans) in [
+            ("2", 2),
+            (" 3 ", 3),
+            ("7x", 7),
+            ("", 1),
+            ("0", 1),
+            ("-2", 1),
+            ("+4", 1),
+            ("two", 1),
+            ("1000", 1000),
+            ("1001", 1000),
+            ("2000", 1000),
+            ("99999999999999999999999", 1000),
+        ] {
+            assert_eq!(col_span_of(written), spans, "colspan={written:?}");
+        }
     }
 }

@@ -2431,11 +2431,34 @@ struct TableGrid {
     /// already said all it has to say about its width, so the room a wider table has to
     /// spare goes to the columns that were left to their content.
     told: Vec<bool>,
+    /// The cells that cross more than one column, held aside until every column has heard
+    /// what the cells written in it had to say ([`Span`](Span)).
+    spans: Vec<Span>,
     /// The narrowest and widest of the parts of the table that are not rows — a
     /// caption, words written between the rows — which stretch across every column
     /// and so set a floor and a ceiling of their own on the table's width.
     stray_min: f32,
     stray_max: f32,
+}
+
+/// What one cell that crosses columns asks of them.
+///
+/// A cell of two columns is not measured against either of them on its own: its words need the two
+/// columns *and* the gap CSS leaves between them (§17.6.1), so what it asks for is a constraint on a
+/// run of columns rather than on a column. It is therefore set aside while the cells written in
+/// single columns have their say, which is also the order §17.5.2.1's own column algorithm works
+/// in: a column is widened for a spanning cell only when the columns it crosses are not already
+/// enough between them.
+struct Span {
+    /// The first of the columns the cell crosses.
+    col: usize,
+    /// How many columns it crosses — its `colspan`, clamped as §HTML4.9.11 asks when the box was
+    /// built, and always more than one here, a cell of one column having said its piece directly.
+    len: usize,
+    /// The narrowest and widest box the cell needs, its own padding and border included: the width
+    /// of the *cell*, which is what the run of columns plus the gaps across it has to reach.
+    min: f32,
+    max: f32,
 }
 
 impl TableGrid {
@@ -2458,6 +2481,55 @@ impl TableGrid {
             0.0
         } else {
             (self.min.len() as f32 + 1.0) * h
+        }
+    }
+
+    /// §17.5.2.1: give the columns a spanning cell crosses room enough between them for it.
+    ///
+    /// A cell of two columns is not measured against either one, so every column can be as wide as
+    /// each cell written in it asked and the cell that crosses them both still has no room for its
+    /// words. What each crossed column then gets is an equal share of what the run lacks — the
+    /// spread §17.5.2.1's own column algorithm asks a user agent to make, and the one a browser
+    /// makes with it — the gap between the columns counting towards the room they already have,
+    /// since the cell's box reaches across it. A span narrower than the room the columns ask for
+    /// between them claims nothing and moves nothing.
+    ///
+    /// A span's floor is written into a column's ceiling along with its floor. A column may not come
+    /// out narrower than its floor whatever else happens, so a ceiling left under the new floor
+    /// would be a ceiling `distribute` cannot reach, and its reading of "every column has what it
+    /// asked for" would start short.
+    ///
+    /// The spans are settled in order of how many columns they cross, so a cell of three sees the
+    /// room a cell of two already asked for rather than dividing it out again.
+    fn widen_spans(&mut self, gap: f32) {
+        let mut spans = std::mem::take(&mut self.spans);
+        spans.sort_by_key(|s| s.len);
+        for s in spans.iter() {
+            let Some(end) = s.col.checked_add(s.len) else {
+                continue;
+            };
+            // The grid grew for every cell of every row, so a span always finds its columns here;
+            // a grid that does not have them is a grid this pass should not move.
+            if end > self.min.len() {
+                continue;
+            }
+            let crossed = gap * (s.len as f32 - 1.0) + self.min[s.col..end].iter().sum::<f32>();
+            if s.min > crossed {
+                let share = (s.min - crossed) / s.len as f32;
+                for w in &mut self.min[s.col..end] {
+                    *w += share;
+                }
+                for w in &mut self.max[s.col..end] {
+                    *w += share;
+                }
+            }
+            let crossed = gap * (s.len as f32 - 1.0) + self.max[s.col..end].iter().sum::<f32>();
+            if s.max > crossed {
+                let share = (s.max - crossed) / s.len as f32;
+                for w in &mut self.max[s.col..end] {
+                    *w += share;
+                }
+            }
         }
     }
 
@@ -2525,6 +2597,10 @@ impl TableGrid {
 struct TablePlace<'a> {
     /// For each column: where its cells start, and how wide they are.
     columns: &'a [(f32, f32)],
+    /// The gap between one column of the table and the next (§17.6.1). A cell that crosses columns
+    /// is laid out over the gaps between them as well as over the columns, so a row needs the figure
+    /// to work out how wide the run it hands a cell is.
+    h: f32,
     /// The gap between one row of the table and the next (§17.6.1).
     v: f32,
 }
@@ -2649,11 +2725,19 @@ impl Flow<'_> {
     /// A row with fewer cells than its neighbour is not padded out: a column exists only
     /// where a cell was written in it, so a short row leaves its columns to the rows
     /// that have them, which is what a table with a short last row looks like.
+    ///
+    /// A cell crosses `colspan` columns and the gaps between them (§HTML4.9.11), so the columns it
+    /// walks over are the columns after it as much as the one it was written in: the row's cells
+    /// take the grid in order from its left edge, and the table is as wide as the widest row came
+    /// out, whatever the number of cells that took was. What a spanning cell asks for is kept aside
+    /// and settled once every column has been told ([`widen_spans`](TableGrid::widen_spans)), since
+    /// it is a claim on a run of columns and not on one.
     fn table_grid(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> TableGrid {
         let mut grid = TableGrid {
             min: Vec::new(),
             max: Vec::new(),
             told: Vec::new(),
+            spans: Vec::new(),
             stray_min: 0.0,
             stray_max: 0.0,
         };
@@ -2683,21 +2767,44 @@ impl Flow<'_> {
                 }
             };
             for row in rows {
-                for (i, cell) in self.table_cells(*row).iter().enumerate() {
-                    let (mn, mx, told) = self.cell_widths(text, *cell, avail);
-                    if grid.min.len() <= i {
+                // The row's cells take the grid in order from its left edge, each one stepping over
+                // as many columns as it crosses — which is why a row of two cells and a row of three
+                // can belong to the same table without either one's cells moving.
+                let mut col = 0usize;
+                for cell in self.table_cells(*row) {
+                    let span = self.tree.node(cell).col_span.max(1) as usize;
+                    let (mn, mx, told) = self.cell_widths(text, cell, avail);
+                    while grid.min.len() < col + span {
                         grid.min.push(0.0);
                         grid.max.push(0.0);
                         grid.told.push(false);
                     }
-                    grid.min[i] = grid.min[i].max(mn);
-                    grid.max[i] = grid.max[i].max(mx);
-                    // One cell in the column being told its width is enough: the column
-                    // has been told, whatever the rest of it was left to work out.
-                    grid.told[i] |= told;
+                    if span == 1 {
+                        grid.min[col] = grid.min[col].max(mn);
+                        grid.max[col] = grid.max[col].max(mx);
+                        // One cell in the column being told its width is enough: the column
+                        // has been told, whatever the rest of it was left to work out.
+                        grid.told[col] |= told;
+                    } else {
+                        // A cell over more than one column is a claim on the run of them, and is
+                        // settled against the whole run once every column has heard the cells
+                        // written in it. Its `width` is no one column's either, so it marks none of
+                        // them as told: the room the run was given is its own business, and what a
+                        // wider table has to spare still goes to the columns left to their content.
+                        grid.spans.push(Span {
+                            col,
+                            len: span,
+                            min: mn,
+                            max: mx,
+                        });
+                    }
+                    col += span;
                 }
             }
         }
+        // The gaps belong to the room a spanning cell has to work with, since its box reaches
+        // across them; they are the table's own §17.6.1 gap, which is what it was measured at.
+        grid.widen_spans(border_spacing(&self.tree.node(id).style).0);
         grid
     }
 }
@@ -2741,6 +2848,7 @@ impl Flow<'_> {
         }
         let place = TablePlace {
             columns: &columns,
+            h: sx,
             v: sy,
         };
         // A box out of flow straight out of the table — an absolutely positioned
@@ -2904,11 +3012,36 @@ impl Flow<'_> {
         let mut contents: Vec<Rect> = Vec::with_capacity(cells.len());
         let mut cols: Vec<f32> = Vec::with_capacity(cells.len());
         let (mut max_bottom, mut max_right) = (y, cb.x);
-        for (i, cell) in cells.iter().enumerate() {
-            // A cell written past the last column the table has rides on the end of the
-            // row at zero width, where a browser would have found a column for it.
-            let col = i.min(place.columns.len().saturating_sub(1));
-            let (x, w) = place.columns.get(col).copied().unwrap_or((cb.x, 0.0));
+        // The row's cells take the columns in order from its left edge, each over the number of
+        // columns it crosses (§HTML4.9.11) — the same walk the grid was measured with, so a cell of
+        // two columns sits on the same pair in every row of the table.
+        let mut col = 0usize;
+        for cell in cells.iter() {
+            let span = (self.tree.node(*cell).col_span.max(1) as usize)
+                .min(place.columns.len().saturating_sub(col))
+                .max(1);
+            // A cell is laid out in the run of columns it stands on, gaps included: §17.6.1 parts
+            // the columns it crosses by a gap its own box reaches across, which is why a cell of two
+            // columns is that gap wider than the two columns added together. Measured against one
+            // column instead, a spanning cell would break its lines as though it had been given half
+            // the room it paints in.
+            //
+            // A cell past the last column the grid has takes no width at all, where a browser would
+            // have found a column for it — the grid measured a column for every cell of every row,
+            // so none should need one.
+            let (x, w) = match place.columns.get(col) {
+                Some((x, w)) => (
+                    *x,
+                    w + place
+                        .columns
+                        .get(col + 1..col + span)
+                        .map(|run| run.iter().map(|(_, w)| w).sum::<f32>())
+                        .unwrap_or(0.0)
+                        + place.h * (span - 1) as f32,
+                ),
+                None => (cb.x, 0.0),
+            };
+            col += span;
             cols.push(w);
             // A cell is a formatting context of its own (§9.4.1), so the floats inside
             // it stay inside it — and the row learns the height one of them asked for.
@@ -6353,6 +6486,325 @@ mod tests {
         assert!(
             (t.h - rows).abs() < 0.01,
             "the gaps of a two-row table are part of its height: {t:?} {rows}"
+        );
+    }
+
+    // --- colspan --------------------------------------------------------------
+
+    /// §HTML4.9.11: a cell of `colspan=2` is laid out over two columns and the gap between them, so
+    /// its box begins with the first column it crosses and ends with the last however many cells the
+    /// rows around it were written with. What it asks of those columns is a claim on the run rather
+    /// than on either one, which is why the words of a spanning cell are not squeezed into the first
+    /// column they stand on and break their line as though they had been.
+    #[test]
+    fn a_cell_that_spans_two_columns_takes_both_of_them() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=s colspan=2>spanning both columns</td></tr>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "",
+            600.0,
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "s"),
+            ["spanning", "both", "columns"],
+            "every word of the spanning cell is on the page"
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        // The gap of the table's own separated border model, read off the row that shows it rather
+        // than supposed: the harness takes the two pixels the user-agent sheet owes a `<table>` back
+        // out, so there is nothing between these columns, and a page that asked for a gap would
+        // have its own counted here instead.
+        let gap = b.x - (a.x + a.w);
+        assert_eq!(
+            s.x, a.x,
+            "a span begins at the first column it crosses: {s:?} {a:?}"
+        );
+        assert!(
+            (s.right() - b.right()).abs() < 0.01,
+            "and ends with the last one: {s:?} {b:?}"
+        );
+        assert!(
+            (s.w - (a.w + b.w + gap)).abs() < 0.01,
+            "its width is both columns and the gap between them: {s:?} {a:?} {b:?} {gap}"
+        );
+        assert_eq!(
+            s.h, b.h,
+            "and its words stood on one line, as the two cells below them did: {s:?} {b:?}"
+        );
+    }
+
+    /// A spanning cell is not measured against either of the columns it crosses, so both can be as
+    /// wide as every cell written in them asked and the spanner still has no room for its words.
+    /// §17.5.2.1 gives the run what it lacks as an equal share to each column it crosses — here two
+    /// columns holding the same word apiece, which therefore start alike and come out the same width
+    /// whatever the phrase written across them asked for.
+    #[test]
+    fn a_spanning_cell_widens_the_columns_it_crosses() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a>word</td><td id=b>word</td></tr>\
+             <tr><td id=s colspan=2>a phrase too wide for either column alone</td></tr></table>",
+            "",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let gap = b.x - (a.x + a.w);
+        assert!(
+            (s.w - (a.w + b.w + gap)).abs() < 0.01,
+            "the spanner fills the run it was written over: {s:?} {a:?} {b:?}"
+        );
+        assert_eq!(
+            s.h, a.h,
+            "which took its words on one line rather than several: {s:?} {a:?}"
+        );
+        assert!(
+            a.w > 20.0,
+            "a column of one word grew for the phrase across it: {a:?}"
+        );
+        assert_eq!(
+            a.w, b.w,
+            "and grew by the same share as its neighbour, which is how the run was divided: {a:?} {b:?}"
+        );
+    }
+
+    /// The gap of §17.6.1 stands between the columns rather than inside them, but a spanning cell's
+    /// box reaches over the ones that fall inside the run it crosses: a cell of two in a table with
+    /// room between its columns is those two columns *and* the room between them, which is that much
+    /// less than the same table written gapless asks of the columns themselves — and the reason the
+    /// spread of §17.5.2.1 is worked out against the run rather than against the columns alone.
+    #[test]
+    fn a_spanning_cell_reaches_over_the_gap_between_its_columns() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a>word</td><td id=b>word</td></tr>\
+             <tr><td id=s colspan=2>a phrase too wide for either column alone</td></tr></table>",
+            "table{border-spacing:10px}",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            (b.x - (a.x + a.w) - 10.0).abs() < 0.01,
+            "the table's own gap stands between its two columns: {a:?} {b:?}"
+        );
+        assert_eq!(
+            s.x, a.x,
+            "the span begins with the first column it crosses: {s:?} {a:?}"
+        );
+        assert!(
+            (s.w - (a.w + b.w + 10.0)).abs() < 0.01,
+            "and is the two columns and the gap between them: {s:?} {a:?} {b:?}"
+        );
+        assert_eq!(
+            s.h, a.h,
+            "room enough for its words on one line: {s:?} {a:?}"
+        );
+    }
+
+    /// What a spanning cell is told its width is a claim on the run of columns rather than a promise
+    /// about the table: the two columns it crosses are grown between them to hold the width written
+    /// across them, and a table with room to spare still spreads that room over the same two columns,
+    /// because a `width` written on a cell of two is no one column's width to keep.
+    #[test]
+    fn a_spanning_cell_told_its_width_is_told_across_its_columns() {
+        let page = "<table><tr><td id=a>word</td><td id=b>word</td></tr>\
+                    <tr><td id=s colspan=2>eight</td></tr></table>";
+        let (doc, root, _) = layout(page, "#s{width:300px}", 600.0);
+        let s = by_id(&root, &doc, "s").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let gap = b.x - (a.x + a.w);
+        assert!(
+            s.w > 290.0,
+            "the run of two columns was grown to the width written across it: {s:?}"
+        );
+        assert_eq!(
+            a.w, b.w,
+            "each crossed column took half of it, the two being written the same: {a:?} {b:?}"
+        );
+        assert!(
+            (s.w - (a.w + b.w + gap)).abs() < 0.01,
+            "and the cell is the run it stands on: {s:?} {a:?} {b:?}"
+        );
+
+        // The same table with a width of its own: the room over what the span asked for is divided
+        // between the columns all the same, so the told cell is not the two columns' ceiling.
+        let (doc, roomy, _) = layout(page, "table{width:600px}#s{width:300px}", 800.0);
+        let s = by_id(&roomy, &doc, "s").rect;
+        let a = by_id(&roomy, &doc, "a").rect;
+        let b = by_id(&roomy, &doc, "b").rect;
+        assert!(
+            a.w > 150.0 && b.w > 150.0,
+            "the table's spare room went over the span's columns too: {a:?} {b:?}"
+        );
+        assert!(
+            s.w > 590.0,
+            "which the spanning cell fills, its own width being no ceiling on them: {s:?}"
+        );
+    }
+
+    /// HTML stops counting `colspan` at a thousand columns, and a page cannot tell the clamp from the
+    /// number it wrote: the columns a span crosses are grown between them to the width of the phrase
+    /// over them, whether that is divided between two columns or a thousand, so the table comes out
+    /// the width of its words and not of the columns counted.
+    #[test]
+    fn a_colspan_past_the_thousandth_column_stops_counting_there() {
+        let page = |span: &str| {
+            format!(
+                "<table id=t><tr><td id=s colspan={span}>across a very many columns</td></tr>\
+                 <tr><td id=a>one</td><td id=b>two</td></tr></table>"
+            )
+        };
+        let (doc, written, _) = layout(&page("9000"), "", 600.0);
+        let (doc2, honest, _) = layout(&page("2"), "", 600.0);
+        for (root, doc, cell) in [(&written, &doc, "written"), (&honest, &doc2, "honest")] {
+            let t = by_id(root, doc, "t").rect;
+            let s = by_id(root, doc, "s").rect;
+            let a = by_id(root, doc, "a").rect;
+            assert_eq!(s.x, a.x, "the {cell} span starts in the first column");
+            assert!(
+                (s.right() - t.right()).abs() < 0.01,
+                "the span crosses every column the table has, {cell}: {s:?} {t:?}"
+            );
+            assert_eq!(
+                s.h, a.h,
+                "and its words stood on one line, {cell}: {s:?} {a:?}"
+            );
+        }
+        assert!(
+            (by_id(&written, &doc, "t").rect.w - by_id(&honest, &doc2, "t").rect.w).abs() < 0.05,
+            "nine thousand columns and two come out the same table width, the columns of the row of \
+             two cells having grown to half the phrase either way"
+        );
+    }
+
+    /// A cell crosses columns rather than taking the next one after it, so the cells written on
+    /// either side of a spanner stand in the columns they were written in: the fourth cell of a row
+    /// of four columns rides the fourth column whether it was reached by three cells or by one cell
+    /// and a span of two.
+    #[test]
+    fn a_spanning_cell_leaves_the_cells_written_after_it_in_their_columns() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a>one</td><td id=s colspan=2>two and three</td>\
+             <td id=d>four</td></tr>\
+             <tr><td id=a2>1</td><td id=b2>2</td><td id=c2>3</td><td id=d2>4</td></tr></table>",
+            "",
+            600.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let s = by_id(&root, &doc, "s").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        let a2 = by_id(&root, &doc, "a2").rect;
+        let b2 = by_id(&root, &doc, "b2").rect;
+        let c2 = by_id(&root, &doc, "c2").rect;
+        let d2 = by_id(&root, &doc, "d2").rect;
+        let gap = b2.x - (a2.x + a2.w);
+        assert_eq!(
+            a.x, a2.x,
+            "the row of four cells and the row with a span in it share their first column"
+        );
+        assert_eq!(
+            s.x, b2.x,
+            "and a span begins where the cell it stands in would have: {s:?} {b2:?}"
+        );
+        assert!(
+            (s.w - (b2.w + c2.w + gap)).abs() < 0.01,
+            "over both the columns it crosses and the gap between them: {s:?} {b2:?} {c2:?}"
+        );
+        assert!(
+            (d.x - d2.x).abs() < 0.01,
+            "the cell written after the spanner is in the fourth column, not the third: {d:?} {d2:?}"
+        );
+        assert!(
+            (d.right() - d2.right()).abs() < 0.01,
+            "and fills it, as the row of four cells fills it: {d:?} {d2:?}"
+        );
+    }
+
+    /// A `colspan` that is not a number of ASCII digits is no number at all, and §HTML4.9.11 leaves
+    /// such a cell the one column it was written in — `colspan=0` included, which asks for one column
+    /// here rather than reaching to the last of them. A page whose table is full of them therefore
+    /// still lays out as the grid of columns its cells were written into.
+    #[test]
+    fn a_colspan_that_is_not_a_number_spans_one_column() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a colspan=0>one</td><td id=b>two</td></tr>\
+             <tr><td id=c colspan=two>three</td><td id=d>four</td></tr>\
+             <tr><td id=e colspan=-1>five</td><td id=f>six</td></tr>\
+             <tr><td id=g>seven</td><td id=h colspan=2>eight</td></tr></table>",
+            "",
+            600.0,
+        );
+        for (cell, column) in [("c", "a"), ("e", "a")] {
+            assert_eq!(
+                by_id(&root, &doc, cell).rect.x,
+                by_id(&root, &doc, column).rect.x,
+                "`{cell}` is a column to itself, not a span"
+            );
+        }
+        for (cell, column) in [("b", "d"), ("d", "f")] {
+            assert_eq!(
+                by_id(&root, &doc, cell).rect.x,
+                by_id(&root, &doc, column).rect.x,
+                "and the cell written after it holds the second column, in every row"
+            );
+        }
+        // The one real span of the last row is the row of three columns: nothing written above it
+        // widened the table, and the cell that crosses two starts in the second of them and reaches
+        // the third, one gap short of the table's own edge.
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        let g = by_id(&root, &doc, "g").rect;
+        let e = by_id(&root, &doc, "e").rect;
+        let h = by_id(&root, &doc, "h").rect;
+        let gap = b.x - (a.x + a.w);
+        assert_eq!(g.x, e.x, "the last row starts in the first column");
+        assert!(
+            (h.x - (g.x + g.w + gap)).abs() < 0.01,
+            "and its spanner is in the second, not the first: {g:?} {h:?}"
+        );
+        assert!(
+            (t.right() - (h.right() + gap)).abs() < 0.01,
+            "and fills the last of the three columns it crosses: {h:?} {t:?}"
+        );
+    }
+
+    /// The columns a span crosses are counted rather than assumed: a row of nothing but a cell of
+    /// four makes a table of four columns, which the row of two cells written after it takes the
+    /// first two of and leaves the rest to a spanner it has no cell to reach.
+    #[test]
+    fn a_row_of_spanning_cells_makes_the_columns_it_needs() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=s colspan=4>across the whole of it</td></tr>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "",
+            600.0,
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "s"),
+            ["across", "the", "whole", "of", "it"],
+            "every word of the spanning cell is on the page"
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(s.x, a.x, "the span and the short row start together");
+        assert!(
+            b.right() < s.right(),
+            "and the short row stops short of it, having no cell for the columns beyond: {s:?} {b:?}"
+        );
+        assert!(
+            (s.right() - t.right()).abs() < 0.01,
+            "the span crosses every column the table has, and fills the last of them: {s:?} {t:?}"
+        );
+        assert!(
+            t.right() - b.right() > 20.0,
+            "the two columns written above it took their share of its width: {s:?} {b:?} {t:?}"
         );
     }
 }
