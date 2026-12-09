@@ -3295,8 +3295,9 @@ fn down_a_line(text: &[char], at: usize) -> usize {
 /// What this build does and does not do, in the words a shell prints in its engine menu.
 /// [`EngineCapabilities::native`] is the ambition; this is the part that exists.
 const NOTES: &[&str] = &[
-    "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all \
-     reach the engine — a script can read its own document, and a page is told when something \
+    "Scripts run — `console`, `document.cookie`, `location`, `setTimeout` and `setInterval` all reach \
+     the engine, and `URL` and `URLSearchParams` take an address apart and build one without reaching it \
+     at all — a script can read its own document, and a page is told when something \
      happens to it: a press, a release, and the click when the two land on one element reach the \
      element they landed on and travel out to the document, a key press and the release after it \
      reach whatever has the keyboard, and the keyboard changing hands is told to the element that \

@@ -315,6 +315,519 @@
     enumerable: true
   });
 
+  // --- An address a page can hold in its hand ---------------------------------------------------
+  //
+  // `location` is the address the document was reached by and the only one a script can leave by. A
+  // `URL` is an address a page picks up, takes apart or repairs without going anywhere: no request, no
+  // navigation, nothing reaching the engine at all. The two are cut out of the same pieces below,
+  // because an address that meant one thing to `location.href` and another to `new URL(href)` would be
+  // two addresses wearing one string.
+  //
+  // What parses is what a browser parses: an absolute address of any scheme — a `mailto:` or a `data:`
+  // with no host to speak of included — and, with a base named, the relative forms a page really
+  // writes: `//host/p`, `/p`, `?q`, `#h`, `p`, and `./p` with the dots walked out of the path. A
+  // relative address with no base named is a failure rather than a guess, as it is in a browser: the
+  // document's own address would be the obvious stand-in, and would leave a page that forgot to name
+  // one reading a working answer built out of the wrong place.
+  //
+  // The shape of an address and the rule for joining one to a base are therefore told twice in this
+  // browser: once here, and once in `orb-net`, whose parser decides what a request is actually sent to.
+  // That is deliberate rather than an oversight — the realm may not reach into the network stage, and a
+  // page's `URL` only ever answers with a string, which the engine then resolves for itself. It is why
+  // the addresses in `tests/script.rs` are the ones `orb-net`'s own tests turn on, so that the two
+  // tellings drifting apart shows up on one of them rather than on a site.
+  var SPACE_EDGES = /^[\x00-\x20]+|[\x00-\x20]+$/g;  // an address's edges are nothing
+  var LINE_BREAKS = /[\t\n\r]/g;                     // and its line breaks were never part of it
+  var SCHEME_FIRST = /^([A-Za-z][A-Za-z0-9+\-.]*:)([\s\S]*)$/;
+  var FIGURES = /^\d+$/;
+  var DEFAULTS = { http: '80', https: '443', ws: '80', wss: '443', ftp: '21' };
+  var SPECIAL = ['http', 'https', 'ws', 'wss', 'ftp', 'file'];
+  // The characters no part of an address may hold plain. `#` and `?` are not among them, because where
+  // they stand is what decides which piece they belong to, and a `%` is left as it was written so that
+  // an address that arrived already encoded is not encoded a second time on top of itself.
+  var UNTIDY = /[\x00-\x20"<>\x7f`{}^|]/g;
+
+  var tidy = function (input) {
+    return text(input).replace(LINE_BREAKS, '').replace(SPACE_EDGES, '');
+  };
+  var percent = function (ch) {
+    var code = ch.charCodeAt(0).toString(16);
+    return ('%' + (code.length < 2 ? '0' : '') + code).toUpperCase();
+  };
+  var made_safe = function (part) {
+    return String(part === undefined || part === null ? '' : part).replace(UNTIDY, percent);
+  };
+  // The two characters that are structure where a page is writing them as content: an address with a
+  // query has no room for a second `?` inside its path, and none for a `#` ahead of its fragment.
+  var in_path = function (part) { return made_safe(part).replace(/\?/g, '%3F').replace(/#/g, '%23'); };
+  var in_query = function (part) { return made_safe(part).replace(/#/g, '%23'); };
+
+  // RFC 3986 §5.2.4: the `.` and `..` a path is written with are walked out of it, which is the whole
+  // of what makes `a/../b` and `b` one place on a server rather than two.
+  var unravel = function (path) {
+    var bits = path.split('/'), out = [], last = bits.length - 1;
+    // The empty first bit of a rooted path is not a directory to leave, and a `..` that would walk out
+    // of the root simply stays where it was.
+    var floor = path.charAt(0) === '/' ? 1 : 0;
+    for (var i = 0; i <= last; i++) {
+      var bit = bits[i];
+      if (bit === '.') {
+        if (i === last) out.push('');
+        continue;
+      }
+      if (bit === '..') {
+        if (out.length > floor) out.pop();
+        if (i === last) out.push('');
+        continue;
+      }
+      out.push(bit);
+    }
+    return out.join('/');
+  };
+
+  // An address cut into the pieces every one of its properties is read from. `null` is the answer for
+  // an address that is not one at all: there is no half-parsed remainder to hand back, because a page
+  // reading `host` out of `https://` would be reading a fact nobody ever wrote.
+  var break_apart = function (input) {
+    var m = SCHEME_FIRST.exec(input);
+    if (!m) return null;
+    var scheme = m[1].slice(0, -1).toLowerCase();
+    var rest = m[2], authority = '', path = '', query = '', fragment = '', rooted = false;
+    if (rest.slice(0, 2) === '//') {
+      rooted = true;
+      var body = rest.slice(2), end = body.length;
+      for (var i = 0; i < body.length; i++) {
+        var ch = body.charAt(i);
+        if (ch === '/' || ch === '?' || ch === '#') { end = i; break; }
+      }
+      authority = body.slice(0, end);
+      rest = body.slice(end);
+    }
+    var hash_at = rest.indexOf('#');
+    if (hash_at >= 0) { fragment = rest.slice(hash_at); rest = rest.slice(0, hash_at); }
+    var query_at = rest.indexOf('?');
+    if (query_at >= 0) { query = rest.slice(query_at); rest = rest.slice(0, query_at); }
+    path = rest;
+
+    var user = '', pass = '', host = '', port = '';
+    if (rooted) {
+      var at = authority.lastIndexOf('@');
+      if (at >= 0) {
+        var creds = authority.slice(0, at);
+        authority = authority.slice(at + 1);
+        var colon = creds.indexOf(':');
+        if (colon < 0) user = creds;
+        else { user = creds.slice(0, colon); pass = creds.slice(colon + 1); }
+      }
+      // A bracketed address keeps the colons inside its brackets to itself; only a colon written after
+      // the closing bracket introduces a port.
+      var after = authority.indexOf(']') + 1;
+      var split = authority.indexOf(':', after);
+      if (split < 0) host = authority;
+      else { host = authority.slice(0, split); port = authority.slice(split + 1); }
+      host = host.toLowerCase();
+      if (port !== '') {
+        if (!FIGURES.test(port)) return null;
+        if (Number(port) > 65535) return null;
+        // A port the scheme would use anyway is not written down, so that two ways of naming one server
+        // are one address: `https://example.com:443/a` is `https://example.com/a`.
+        if (DEFAULTS[scheme] === port) port = '';
+      }
+      path = unravel(path);
+      if (path === '' && SPECIAL.indexOf(scheme) >= 0) path = '/';
+    }
+    return {
+      scheme: scheme, user: user, pass: pass, host: host, port: port,
+      path: made_safe(path), query: made_safe(query), fragment: made_safe(fragment), rooted: rooted
+    };
+  };
+  // The pieces back into an address — the port only when it is not the scheme's own, the credentials
+  // only when there are any, and the path exactly as it stands.
+  var stitch = function (p) {
+    var out = p.scheme + ':';
+    if (p.rooted) {
+      out += '//';
+      if (p.user !== '' || p.pass !== '') {
+        out += made_safe(p.user) + (p.pass !== '' ? ':' + made_safe(p.pass) : '') + '@';
+      }
+      out += p.host + (p.port !== '' ? ':' + p.port : '');
+    }
+    return out + p.path + p.query + p.fragment;
+  };
+  // Only an address with a host of its own has an origin. Everything else — a `mailto:`, a `data:`, a
+  // `file:` — answers the string `'null'`, which is what a browser answers and what a page comparing
+  // two of them then reads as *not the same place*, rather than as the same nowhere.
+  var where_from = function (p) {
+    if (!p.rooted || SPECIAL.indexOf(p.scheme) < 0 || p.scheme === 'file') return 'null';
+    return p.scheme + '://' + p.host + (p.port !== '' ? ':' + p.port : '');
+  };
+  var its_directory = function (path) {
+    var at = path.lastIndexOf('/');
+    return at < 0 ? '' : path.slice(0, at + 1);
+  };
+
+  // A relative address read against a base. How much of the base survives is decided by the first
+  // character or two of what was written: a `//` takes the scheme and nothing else, a `/` takes the
+  // host and drops the path, a `?` or a `#` takes everything up to the piece the page rewrote, and
+  // anything else replaces the last piece of the base's path with what was written. Every shape ends up
+  // back through `break_apart`, so that there is one parser rather than one per shape.
+  var onto = function (relative, base) {
+    if (!base) return null;
+    // An address with no authority — `about:blank`, a `mailto:` — has no directory for a relative one
+    // to sit in, and a page that tries is told so rather than sent somewhere invented.
+    if (!base.rooted && base.scheme !== 'file') return null;
+    var head = base.scheme + '://' + base.host + (base.port !== '' ? ':' + base.port : '');
+    if (!base.rooted) head = base.scheme + ':';
+    if (relative === '') return break_apart(head + base.path + base.query);
+    var lead = relative.charAt(0);
+    if (lead === '/' && relative.charAt(1) === '/') return break_apart(base.scheme + ':' + relative);
+    if (lead === '/') return break_apart(head + relative);
+    if (lead === '?') return break_apart(head + base.path + relative);
+    if (lead === '#') return break_apart(head + base.path + base.query + relative);
+    return break_apart(head + its_directory(base.path) + relative);
+  };
+
+  var an_address = function (input, base) {
+    var written = tidy(input);
+    var parsed = break_apart(written);
+    if (parsed) return parsed;
+    // A base is read as an address itself, which is what lets a page hand over another `URL` rather
+    // than the string of one — and makes a base that is not an address fail here, rather than
+    // half-way along a join onto pieces that were never parsed.
+    return onto(written, base === undefined || base === null ? null : an_address(base, null));
+  };
+
+  function URL(input, base) {
+    if (!(this instanceof URL)) throw new TypeError('URL must be constructed with new');
+    var pieces = an_address(input, base);
+    if (!pieces) throw new TypeError('invalid URL: ' + text(input));
+    this.__url = pieces;
+  }
+  // Where a page may not write its way into: a path, a query or a fragment belongs to an address that
+  // has somewhere for one, and an address whose whole rest is one opaque path — `mailto:`, `data:` —
+  // has nowhere to put a piece of it.
+  var has_a_path = function (p) { return p.rooted || p.scheme === 'file'; };
+
+  // Every piece reads out of the one table of pieces the constructor parsed, and every piece writes
+  // back into it, so that `url.href` is always the address the pieces make rather than a string that
+  // was remembered and has since fallen behind them. A write that is not an address — a port of `x`, a
+  // host of `a b` — leaves the address as it stood, which is what a browser does and what keeps a page
+  // from navigating to a half-written one.
+  Object.defineProperties(URL.prototype, {
+    href: {
+      get: function () { return stitch(this.__url); },
+      set: function (v) {
+        var pieces = break_apart(tidy(v));
+        if (pieces) this.__url = pieces;
+      }
+    },
+    origin: { get: function () { return where_from(this.__url); } },
+    protocol: {
+      get: function () { return this.__url.scheme + ':'; },
+      set: function (v) {
+        var p = this.__url, written = tidy(v).toLowerCase().replace(/:+$/, '');
+        // One scheme may be swapped for another only where the two are interchangeable — the address
+        // keeps its host and path — which is the short list the specification keeps, and the reason a
+        // page cannot turn an `https:` address into a `javascript:` one by writing its `protocol`.
+        if (SPECIAL.indexOf(p.scheme) < 0 || SPECIAL.indexOf(written) < 0 || written === '') return;
+        p.scheme = written;
+        if (DEFAULTS[written] === p.port) p.port = '';
+      }
+    },
+    username: {
+      get: function () { return this.__url.user; },
+      set: function (v) { if (this.__url.rooted) this.__url.user = made_safe(v); }
+    },
+    password: {
+      get: function () { return this.__url.pass; },
+      set: function (v) { if (this.__url.rooted) this.__url.pass = made_safe(v); }
+    },
+    host: {
+      get: function () {
+        var p = this.__url;
+        return p.port !== '' ? p.host + ':' + p.port : p.host;
+      },
+      set: function (v) {
+        var p = this.__url, written = tidy(v);
+        // `host` is the host and its port together, and nothing else: a path, a credential or a space
+        // in what was written is not a host, and the address stands as it was. An international name is
+        // kept as it was written rather than punycoded — there is no IDNA here to do it with.
+        if (!p.rooted || written === '' || /[\s@/?#]/.test(written)) return;
+        var other = break_apart(p.scheme + '://' + written);
+        if (!other) return;
+        p.host = other.host;
+        p.port = other.port;
+      }
+    },
+    hostname: {
+      get: function () { return this.__url.host; },
+      set: function (v) {
+        var p = this.__url, written = tidy(v).toLowerCase();
+        if (!p.rooted || written === '' || /[\s@/?#:]/.test(written)) return;
+        p.host = written;
+      }
+    },
+    port: {
+      get: function () { return this.__url.port; },
+      set: function (v) {
+        var p = this.__url, written = tidy(v);
+        if (!p.rooted) return;
+        if (written === '') { p.port = ''; return; }
+        if (!FIGURES.test(written) || Number(written) > 65535) return;
+        p.port = DEFAULTS[p.scheme] === written ? '' : written;
+      }
+    },
+    pathname: {
+      get: function () { return this.__url.path; },
+      set: function (v) {
+        var p = this.__url;
+        if (!has_a_path(p)) return;
+        var written = tidy(v);
+        if (written === '') { p.path = SPECIAL.indexOf(p.scheme) >= 0 ? '/' : ''; return; }
+        // A path is written `/x` or `/x/y`; a page that leaves the slash off meant the same thing.
+        if (written.charAt(0) !== '/') written = '/' + written;
+        p.path = in_path(unravel(written));
+      }
+    },
+    search: {
+      get: function () { return this.__url.query; },
+      set: function (v) {
+        var written = tidy(v);
+        if (written === '') { this.__url.query = ''; return; }
+        if (written.charAt(0) === '?') written = written.slice(1);
+        this.__url.query = '?' + in_query(written);
+      }
+    },
+    hash: {
+      get: function () { return this.__url.fragment; },
+      set: function (v) {
+        var written = tidy(v);
+        if (written === '') { this.__url.fragment = ''; return; }
+        if (written.charAt(0) === '#') written = written.slice(1);
+        this.__url.fragment = '#' + made_safe(written);
+      }
+    },
+    // The query's pairs, and the same object every time it is asked for: a page holding
+    // `var q = url.searchParams` and setting a pair on it has rewritten the address, which is the
+    // liveness the specification asks for and the reason a `URL` and its parameters cannot be two
+    // things kept in step.
+    searchParams: { get: function () {
+      var self = this;
+      if (!this.__params) this.__params = a_view_of(
+        function () { var q = self.__url.query; return q.charAt(0) === '?' ? q.slice(1) : q; },
+        function (written) { self.__url.query = written === '' ? '' : '?' + written; }
+      );
+      return this.__params;
+    } }
+  });
+  URL.prototype.toString = function () { return stitch(this.__url); };
+  URL.prototype.toJSON = function () { return stitch(this.__url); };
+  URL.canParse = function (input, base) {
+    // The same question the constructor asks, answered with a `true` rather than with a throw — which
+    // is what a page that is sniffing for a usable address was writing a `try` for.
+    return an_address(input, base) !== null;
+  };
+
+  // --- A query's pairs -------------------------------------------------------------------------
+  //
+  // `URLSearchParams` is what a query string is when a page would rather hold its pairs than keep
+  // cutting the string open itself: a list of names and values that reads a query in and writes one
+  // out. It is also what a `URL`'s `searchParams` answers with, except that there the list is not a
+  // copy of the query but the query itself, which is the whole of why a page can set one pair and read
+  // a new `href` on the line after it.
+  //
+  // The codings are `application/x-www-form-urlencoded`, which is what a form has been sending from the
+  // beginning and what an address's query is written with: `+` for a space, `%XX` for the rest, and a
+  // stray `%` kept for the character it is rather than treated as a broken escape — a page that wrote
+  // `?note=100%` is answered `100%`, not an error about its own address.
+  var UNFORM = /[!'()~]/g;
+  var said = function (v) { return v === undefined || v === null ? '' : text(v); };
+  var spelled = function (ch) { return '%' + ch.charCodeAt(0).toString(16).toUpperCase(); };
+  // `encodeURIComponent` and the form serializer differ only in spelling: a space goes to `+` rather
+  // than `%20`, and five characters that `encodeURIComponent` lets through unreserved are written out.
+  var wrote_pair = function (v) {
+    return encodeURIComponent(said(v)).replace(/%20/g, '+').replace(UNFORM, spelled);
+  };
+  var read_pair = function (v) {
+    var written = String(v).replace(/\+/g, ' ');
+    try { return decodeURIComponent(written); }
+    catch (e) { return written; }
+  };
+  var its_pairs = function (query) {
+    var list = [];
+    var parts = String(query === undefined || query === null ? '' : query).split('&');
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === '') continue;
+      var at = parts[i].indexOf('=');
+      if (at < 0) list.push([read_pair(parts[i]), '']);
+      else list.push([read_pair(parts[i].slice(0, at)), read_pair(parts[i].slice(at + 1))]);
+    }
+    return list;
+  };
+  var wrote_query = function (list) {
+    var out = [];
+    for (var i = 0; i < list.length; i++) out.push(wrote_pair(list[i][0]) + '=' + wrote_pair(list[i][1]));
+    return out.join('&');
+  };
+  // What a page may hand a `URLSearchParams`: a query as it stands, another of these, a `URL` (whose
+  // query this becomes), a list of pairs, or an object whose properties are the pairs.
+  var a_query_of = function (init) {
+    if (init === undefined || init === null) return '';
+    if (init instanceof URLSearchParams) return init.toString();
+    if (init instanceof URL) return init.search.replace(/^\?/, '');
+    if (Object.prototype.toString.call(init) === '[object Array]' || Array.isArray(init)) {
+      var out = [];
+      for (var i = 0; i < init.length; i++) {
+        var pair = init[i];
+        if (!pair || pair.length === undefined) {
+          throw new TypeError('a list of parameters wants a name and a value in each of its items');
+        }
+        out.push(wrote_pair(pair[0]) + '=' + wrote_pair(pair[1]));
+      }
+      return out.join('&');
+    }
+    if (typeof init === 'object') {
+      var names = Object.keys(init), pairs = [];
+      for (var k = 0; k < names.length; k++) {
+        pairs.push(wrote_pair(names[k]) + '=' + wrote_pair(init[names[k]]));
+      }
+      return pairs.join('&');
+    }
+    return said(init).replace(/^\?/, '');
+  };
+
+  function URLSearchParams(init) {
+    if (!(this instanceof URLSearchParams)) {
+      throw new TypeError('URLSearchParams must be constructed with new');
+    }
+    var kept = a_query_of(init);
+    // The one place a query is kept. A standalone object holds it in the line above; the view a `URL`
+    // hands out puts the address's own query here instead, which is the whole of the difference between
+    // the two — everything below reads and writes through this and cannot tell them apart.
+    this.__held = function (written) {
+      if (written === undefined) return kept;
+      kept = written;
+      return kept;
+    };
+    this.__seen = null;
+    this.__pairs = null;
+  }
+  var a_view_of = function (read, write) {
+    var view = new URLSearchParams();
+    view.__held = function (written) {
+      if (written === undefined) return read();
+      write(written);
+      return written;
+    };
+    return view;
+  };
+  // The pairs behind one of these: taken out of the query the first time they are asked for, and again
+  // whenever the query has moved underneath them — which is what a `URL` writing its own `search` does
+  // to a `searchParams` a page is still holding.
+  var the_pairs = function (self) {
+    var now = self.__held();
+    if (self.__pairs === null || now !== self.__seen) {
+      self.__seen = now;
+      self.__pairs = its_pairs(now);
+    }
+    return self.__pairs;
+  };
+  // Every change is written straight back rather than kept up on the object, so that the address and
+  // its parameters are one query that happens to have two ways of being read.
+  var settle_the_pairs = function (self, list) {
+    self.__pairs = list;
+    self.__seen = self.__held(wrote_query(list));
+    return list;
+  };
+  var pair_up = function (name, value) { return [said(name), said(value)]; };
+  var walked = function (list) {
+    var at = 0;
+    var walker = { next: function () {
+      if (at >= list.length) return { value: undefined, done: true };
+      var bit = list[at];
+      at += 1;
+      return { value: bit, done: false };
+    } };
+    // An iterator that is iterable itself, which is what lets `Array.from(params)`, `[...params]` and a
+    // `for (const pair of params)` all work off the one list.
+    walker[Symbol.iterator] = function () { return walker; };
+    return walker;
+  };
+
+  Object.defineProperties(URLSearchParams.prototype, {
+    size: { get: function () { return the_pairs(this).length; } }
+  });
+  URLSearchParams.prototype.append = function (name, value) {
+    settle_the_pairs(this, the_pairs(this).concat([pair_up(name, value)]));
+  };
+  // Both shapes of it: `delete(name)` takes every pair of that name off, and `delete(name, value)` —
+  // the second argument newer pages write — only the ones still holding that value.
+  var left_after = function (list, name, value) {
+    var exact = value === undefined || value === null ? null : said(value);
+    return list.filter(function (pair) {
+      return pair[0] !== name || (exact !== null && pair[1] !== exact);
+    });
+  };
+  URLSearchParams.prototype.delete = function (name, value) {
+    settle_the_pairs(this, left_after(the_pairs(this), said(name), value));
+  };
+  URLSearchParams.prototype.get = function (name) {
+    var wanted = said(name), list = the_pairs(this);
+    for (var i = 0; i < list.length; i++) if (list[i][0] === wanted) return list[i][1];
+    return null;
+  };
+  URLSearchParams.prototype.getAll = function (name) {
+    var wanted = said(name);
+    return the_pairs(this).filter(function (p) { return p[0] === wanted; })
+      .map(function (p) { return p[1]; });
+  };
+  URLSearchParams.prototype.has = function (name, value) {
+    var wanted = said(name), exact = value === undefined || value === null ? null : said(value);
+    var list = the_pairs(this);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i][0] === wanted && (exact === null || list[i][1] === exact)) return true;
+    }
+    return false;
+  };
+  URLSearchParams.prototype.set = function (name, value) {
+    var wanted = said(name), wrote = said(value), out = [], once = false;
+    var list = the_pairs(this);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i][0] !== wanted) { out.push(list[i]); continue; }
+      // The first of them takes the new value where the rest are dropped: a name that stood for three
+      // values standing for one is a different query, not the same one amended.
+      if (!once) { out.push([wanted, wrote]); once = true; }
+    }
+    if (!once) out.push([wanted, wrote]);
+    settle_the_pairs(this, out);
+  };
+  URLSearchParams.prototype.sort = function () {
+    // By name and, among one name's pairs, in the order the page wrote them — which is what a *stable*
+    // sort is, and what a page comparing two sorted lists is relying on.
+    var list = the_pairs(this), ruled = [], out = [];
+    for (var i = 0; i < list.length; i++) ruled.push([list[i], i]);
+    ruled.sort(function (a, b) { return a[0][0] < b[0][0] ? -1 : a[0][0] > b[0][0] ? 1 : a[1] - b[1]; });
+    for (var j = 0; j < ruled.length; j++) out.push(ruled[j][0]);
+    settle_the_pairs(this, out);
+  };
+  URLSearchParams.prototype.forEach = function (fn, who) {
+    var list = the_pairs(this).slice();
+    for (var i = 0; i < list.length; i++) fn.call(who, list[i][1], list[i][0], this);
+  };
+  URLSearchParams.prototype.keys = function () {
+    var list = the_pairs(this), only = [];
+    for (var i = 0; i < list.length; i++) only.push(list[i][0]);
+    return walked(only);
+  };
+  URLSearchParams.prototype.values = function () {
+    var list = the_pairs(this), only = [];
+    for (var i = 0; i < list.length; i++) only.push(list[i][1]);
+    return walked(only);
+  };
+  URLSearchParams.prototype.entries = function () { return walked(the_pairs(this).slice()); };
+  URLSearchParams.prototype[Symbol.iterator] = function () { return this.entries(); };
+  URLSearchParams.prototype.toString = function () { return wrote_query(the_pairs(this)); };
+
   // --- The document, as far as a script can read it -------------------------------------------
   //
   // The engine sends one row per element — tag, `id`, classes, attributes, text, and where the
@@ -792,6 +1305,10 @@
     set cookie(v) { __orbSetCookie(text(v)); },
     get URL() { return __orbUrl(); },
     get documentURI() { return __orbUrl(); },
+    // The address a relative one is read against. There is no `<base>` handling here — the engine
+    // resolves a document's own addresses against the document's own address, and this is the same
+    // answer rather than a second one a page could be misled by.
+    get baseURI() { return __orbUrl(); },
     get title() { return __orbTitle(); },
     set title(v) { __orbSetTitle(text(v)); },
     get readyState() { return state; },
@@ -864,5 +1381,9 @@
   globalThis.frames = globalThis;
   globalThis.frameElement = null;
   globalThis.length = 0;
+  // Two kinds of address are worth telling apart at the window: `location`, which is the one this
+  // document was reached by and can be left, and `URL`, which is an address a page is only holding.
+  globalThis.URL = URL;
+  globalThis.URLSearchParams = URLSearchParams;
 })();
 

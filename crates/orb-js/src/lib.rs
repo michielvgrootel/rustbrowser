@@ -1,9 +1,9 @@
 //! Script: a realm the engine answers for.
 //!
 //! A page's `<script>` runs here, in a [Boa](boa_engine) realm with the objects a script reaches
-//! for first — `console`, `location`, `document.cookie`, `setTimeout`, and the document's own
-//! elements to read — and nothing else. What is not here answers for itself: a script that calls
-//! `document.createElement` gets a `TypeError` back as a console line rather than a broken page,
+//! for first — `console`, `location`, `URL`, `URLSearchParams`, `document.cookie`, `setTimeout`, and the
+//! document's own elements to read — and nothing else. What is not here answers for itself: a script that
+//! calls `document.createElement` gets a `TypeError` back as a console line rather than a broken page,
 //! because *this page wanted something this engine does not have* is a fact worth reporting, and
 //! silently doing nothing is how a page ends up blank with no explanation anywhere.
 //!

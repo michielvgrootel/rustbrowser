@@ -2131,3 +2131,370 @@ fn a_page_reads_the_place_the_reader_moved_to_rather_than_the_one_they_left() {
     );
 }
 
+
+// ---------------------------------------------------------------------------
+// An address a page can hold in its hand: `URL` and `URLSearchParams`
+// ---------------------------------------------------------------------------
+
+/// The addresses every test below reads are asked of a page whose own address is the fixture's — with a
+/// port, a query and a fragment on it, since those are the pieces a page is most often reaching for.
+#[test]
+fn a_page_breaks_an_address_into_its_pieces() {
+    let parts = ask(
+        &page(),
+        "var u = new URL('https://example.test:8443/a/b?q=1#frag');\n\
+         [u.href, u.origin, u.protocol, u.host, u.hostname, u.port,\n\
+          u.pathname, u.search, u.hash].join('|')",
+    );
+    assert_eq!(
+        parts,
+        "https://example.test:8443/a/b?q=1#frag|https://example.test:8443|https:|example.test:8443|\
+         example.test|8443|/a/b|?q=1|#frag",
+        "every piece answers what the address wrote, and `origin` is the three pieces a place is made of"
+    );
+
+    // The object is a string too, which is most of how a page uses one: written into an address, a
+    // link's `href`, or a log.
+    assert_eq!(
+        ask(
+            &page(),
+            "String(new URL('https://example.test/a')) + '|' + new URL('https://example.test/a').toString()"
+        ),
+        "https://example.test/a|https://example.test/a",
+        "`String(u)` and `u.toString()` are the one address"
+    );
+
+    // A port the scheme would use anyway is not part of an address's name for anything, so that a page
+    // comparing the address it was given with the one it built is comparing one address and not two
+    // spellings of it.
+    assert_eq!(
+        ask(
+            &page(),
+            "[new URL('https://example.com:443/x').href, new URL('https://example.com/x').href,\n\
+             new URL('https://example.com:443/x').origin].join('|')"
+        ),
+        "https://example.com/x|https://example.com/x|https://example.com",
+        "https://example.com:443/x and https://example.com/x are one address, named one way"
+    );
+
+    // The scheme and the host are written down lower and the path is left exactly as it was: the first
+    // two are names, and the third is a question to a server, which may well be case-sensitive.
+    assert_eq!(
+        ask(&page(), "new URL('HTTPS://Example.COM/Reviews').href"),
+        "https://example.com/Reviews",
+        "the name is normalised and the path is not"
+    );
+
+    // An address with nothing after the host still has a path — the root — because that is the address a
+    // request is sent to, and the dots a path is written with are walked out of it.
+    assert_eq!(
+        ask(
+            &page(),
+            "[new URL('https://example.com').pathname,\n\
+             new URL('https://example.com/a/../b/./c').pathname,\n\
+             new URL('https://example.com/a/../../b').pathname].join('|')"
+        ),
+        "/|/b/c|/b",
+        "the root is written, and a `..` at the top of a path stays where it was rather than climbing out"
+    );
+
+    // The two ends of an address with credentials on it.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://user:pw@example.com/x');\n\
+             [u.username, u.password, u.host, u.href].join('|')"
+        ),
+        "user|pw|example.com|https://user:pw@example.com/x",
+        "the credentials belong to the address and are read back out of it"
+    );
+
+    // And what is not an address, refused by name rather than answered with an object missing pieces.
+    let mut runtime = Runtime::new();
+    runtime.open(&page());
+    for bad in ["'not an address'", "'https://example.com:99999/'", "''"] {
+        let out = runtime.run(&format!("new URL({bad});"), &page());
+        let error = out.error.unwrap_or_default();
+        assert!(error.contains("invalid URL"), "{bad} is not an address and has to be refused: {error}");
+    }
+}
+
+
+/// The relative forms are what a page actually writes, and they are also what a consent gate, a search
+/// box and a `?callbackUrl=` are built out of. Each is read against a base the page names — as it is in
+/// a browser, where the document's own address is *not* the stand-in and a page that forgot to name one
+/// is told so rather than sent off relative to wherever it happens to be.
+#[test]
+fn a_relative_address_is_read_against_the_base_a_page_names() {
+    let joined = ask(
+        &page(),
+        "var b = 'https://example.test:8443/a/b?q=1#frag';\n\
+         [new URL('c/d', b).href, new URL('../up', b).href, new URL('/x?y=1#z', b).href,\n\
+          new URL('?q=2', b).href, new URL('#here', b).href, new URL('//other.test/p', b).href,\n\
+          new URL('', b).href].join('|')",
+    );
+    assert_eq!(
+        joined,
+        "https://example.test:8443/a/c/d|https://example.test:8443/up|\
+         https://example.test:8443/x?y=1#z|https://example.test:8443/a/b?q=2|\
+         https://example.test:8443/a/b?q=1#here|https://other.test/p|\
+         https://example.test:8443/a/b?q=1",
+        "the pieces of the base survive in the order the relative address stops naming its own"
+    );
+
+    // A `URL` is a base just as the string of one is, which is what lets a page build an address out of
+    // another page's address without string surgery.
+    assert_eq!(
+        ask(&page(), "new URL('callback', new URL('https://policies.test/consent/')).href"),
+        "https://policies.test/consent/callback",
+        "a `URL` stands in for its own string where a base is wanted"
+    );
+
+    // What cannot be resolved is refused: nothing written against an address with no path of its own to
+    // sit in, and nothing relative with no base named at all.
+    let mut runtime = Runtime::new();
+    runtime.open(&page());
+    for (what, why) in [
+        ("new URL('x/y')", "a relative address with no base named"),
+        ("new URL('x', 'about:blank')", "an address with no path of its own is no base"),
+        ("new URL('x', 'mailto:someone@example.com')", "nor is an address that is one opaque path"),
+    ] {
+        let out = runtime.run(&format!("{what};"), &page());
+        let error = out.error.unwrap_or_default();
+        assert!(error.contains("invalid URL"), "{why} has to be said out loud, not answered: {error}");
+    }
+
+    // And the question of a page that is only sniffing for a usable address: the constructor's rule,
+    // answered without the throw.
+    assert_eq!(
+        ask(
+            &page(),
+            "[URL.canParse('https://example.test'), URL.canParse('nope'),\n\
+             URL.canParse('/x', 'https://example.test')].join('|')"
+        ),
+        "true|false|true",
+        "`canParse` answers `false` where the constructor throws"
+    );
+}
+
+
+/// A page writes one piece of an address and reads the whole of it back. Every piece is read out of the
+/// one table of pieces the address was parsed into, so there is nowhere for an `href` to fall behind the
+/// `pathname` it is made of — and a write that is not a piece of an address changes nothing at all,
+/// rather than leaving a half of one to be navigated to.
+#[test]
+fn a_page_writes_one_piece_of_an_address_and_reads_the_whole() {
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test:8443/a/b?q=1#frag');\n\
+             u.search = 'q=2'; u.hash = 'top'; u.pathname = '/reviews'; u.hostname = 'other.test';\n\
+             u.href"
+        ),
+        "https://other.test:8443/reviews?q=2#top",
+        "the pieces are one address, rewritten piece by piece — and a `hostname` is the host alone, so \
+         the port the address was written with goes with it to the new name"
+    );
+
+    // The two shorthands a page writes most, and the two that are written with or without their marker.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/a');\n\
+             u.search = '?a=1'; u.hash = '#b'; u.port = '9000'; u.href"
+        ),
+        "https://example.test:9000/a?a=1#b",
+        "a `?` or a `#` already written on the front of it is not written twice"
+    );
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test:8443/a?q=1#frag');\n\
+             u.hash = ''; u.search = ''; u.href"
+        ),
+        "https://example.test:8443/a",
+        "and emptying one takes it away rather than leaving the mark of it behind"
+    );
+
+    // A port written as the scheme's own is not a port the address carries, and a piece that is not a
+    // piece — a port of `x`, a host with a space in it, an `href` that is not an address — leaves the
+    // address exactly as it stood.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test:8443/a');\n\
+             u.port = '443';\n\
+             var with_default = u.href;\n\
+             u.port = 'x'; u.hostname = 'two words'; u.href = 'nowhere at all';\n\
+             [with_default, u.href].join('|')"
+        ),
+        "https://example.test/a|https://example.test/a",
+        "a piece that cannot be a piece changes nothing, and the address is not left half-written"
+    );
+
+    // The characters a path or a query cannot hold plain are written out, which is what turns an address
+    // built out of the words of a page into one a request can be sent to.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/a b');\n\
+             u.search = 'q=two words'; u.hash = 'a b'; u.href"
+        ),
+        "https://example.test/a%20b?q=two%20words#a%20b",
+        "a space in an address is written as the three characters that mean it"
+    );
+
+    // An address that is not a hierarchical one keeps its own shape: where the whole remainder is one
+    // opaque path, there is no host for a page to read and nowhere for a piece of one to go.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('mailto:post@example.com');\n\
+             [u.host, u.pathname, u.origin, u.href].join('|')"
+        ),
+        "|post@example.com|null|mailto:post@example.com",
+        "a `mailto:` has no host and no origin, and everything after its scheme is one path"
+    );
+    assert_eq!(
+        ask(&page(), "var u = new URL('mailto:post@example.com'); u.pathname = '/nope'; u.href"),
+        "mailto:post@example.com",
+        "and writing a piece of an address that has no pieces changes nothing at all"
+    );
+}
+
+
+/// `URLSearchParams` is a query read as pairs rather than as a string, which is how a page gets one
+/// value out of an address and how it writes one back. The codings are the form's own: `+` for a space,
+/// `%XX` for the rest, and a stray `%` left for the character it is rather than a broken escape a page
+/// is punished for in its own address.
+#[test]
+fn a_page_reads_a_query_as_pairs_and_writes_it_back() {
+    let read = ask(
+        &page(),
+        "var q = new URLSearchParams('a=1&a=2&b=hello%20world&c=&nothing&note=100%');\n\
+         [q.get('a'), q.getAll('a').join(','), q.get('b'), q.get('c'), q.get('nothing'),\n\
+          String(q.get('missing')), String(q.has('nothing')), String(q.has('missing')), q.size].join('|')",
+    );
+    assert_eq!(
+        read,
+        "1|1,2|hello world|||null|true|false|6",
+        "the first of a name's values answers `get` and all of them answer `getAll`; a name with nothing \
+         after the `=`, or with no `=` at all, is still a name the page wrote"
+    );
+
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('keep=1&a=1&a=2');\n\
+             q.append('new', 'x y&z'); q.set('a', 'only'); q.delete('a');\n\
+             q.toString()"
+        ),
+        "keep=1&new=x+y%26z",
+        "`set` replaces every pair of that name, `delete` takes them all off, and the query that comes \
+         back out is coded the way a form sends one"
+    );
+
+    // The second argument of the newer `delete` and `has` is a whole pair rather than a name.
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('a=1&b=2&b=3');\n\
+             q.delete('b', 'nope');\n\
+             var untouched = q.toString();\n\
+             q.delete('b', '2');\n\
+             [untouched, q.toString(), String(q.has('a')), String(q.has('a', '2'))].join('|')"
+        ),
+        "a=1&b=2&b=3|a=1&b=3|true|false",
+        "a pair named with a value it does not hold is left where it was"
+    );
+
+    // Sorted by name, and stable within one name: the order a page wrote two values in is the order it
+    // reads them back in.
+    assert_eq!(
+        ask(&page(), "var q = new URLSearchParams('b=1&a=2&b=3&a=4'); q.sort(); q.toString()"),
+        "a=2&a=4&b=1&b=3",
+        "the sort is by name, and one name's pairs keep the order they were written in"
+    );
+
+    // The ways out of a list of pairs, which is what a page walks when it wants all of them rather than
+    // one, and the shapes a page may hand the constructor.
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('x=1&y=2'), seen = [];\n\
+             q.forEach(function (v, k) { seen.push(k + '=' + v); });\n\
+             [Array.from(q).map(function (p) { return p.join(':'); }).join(','),\n\
+              Array.from(q.keys()).join(','), Array.from(q.values()).join(','), seen.join(',')].join('|')"
+        ),
+        "x:1,y:2|x,y|1,2|x=1,y=2",
+        "a page can walk the pairs, the names, the values, or be handed each pair one at a time"
+    );
+    assert_eq!(
+        ask(
+            &page(),
+            "[new URLSearchParams('?a=1').toString(),\n\
+             new URLSearchParams({ a: 1, b: 'x y' }).toString(),\n\
+             new URLSearchParams([['k', 'v'], ['n', 3]]).toString(),\n\
+             new URLSearchParams(new URL('https://example.test/?a=1')).toString(),\n\
+             new URLSearchParams(new URL('https://example.test/?a=1').searchParams).toString(),\n\
+             new URLSearchParams('').size].join('|')"
+        ),
+        "a=1|a=1&b=x+y|k=v&n=3|a=1|a=1|0",
+        "a query, an object, a list of pairs, an address and another list all make one of these, and \
+         nothing written makes none"
+    );
+}
+
+
+/// The pairs a `URL` hands out are not a copy of its query. That is the whole reason a page can hold
+/// `url.searchParams` in a variable, set one pair, and navigate to a new `url.href` on the line after —
+/// and the reason a page writing the query itself is heard by the list it was already holding.
+#[test]
+fn an_addresses_pairs_are_its_query_and_not_a_copy_of_it() {
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/p?a=1');\n\
+             u.searchParams.set('b', '2');\n\
+             [u.href, String(u.searchParams === u.searchParams)].join('|')"
+        ),
+        "https://example.test/p?a=1&b=2|true",
+        "one list per address, and setting a pair on it has rewritten the address"
+    );
+
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/p?a=1'), q = u.searchParams;\n\
+             u.search = '?c=3';\n\
+             [String(q.get('a')), String(q.get('c')), u.href].join('|')"
+        ),
+        "null|3|https://example.test/p?c=3",
+        "and the list a page was already holding reads the address as it is now, the way the document's \
+         rows do, rather than the query as it was when the list was first taken"
+    );
+
+    // The consent gate's own question, which is the reason this object exists in this browser: the
+    // address a page was sent to is broken open for the address it is meant to come back to.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://policies.test/consent/?callbackUrl=https%3A%2F%2Ftweakers.net%2F&lang=nl');\n\
+             [u.searchParams.get('callbackUrl'), u.searchParams.get('lang')].join('|')"
+        ),
+        "https://tweakers.net/|nl",
+        "a callback address comes back as the address it was written from"
+    );
+
+    // And building an address is nothing to the engine: no request, no navigation, no effect at all. A
+    // page can take every link on its own document to pieces and the tab does not move.
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var u = new URL('https://elsewhere.test/away'), q = new URLSearchParams('a=1');\n\
+         q.set('back', u.href); u.search = q.toString(); u.href;",
+        &page(),
+    );
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    assert!(out.effects.is_empty(), "an address a page is only holding asks the engine for nothing: {out:?}");
+    assert_eq!(out.value, "https://elsewhere.test/away?a=1&back=https%3A%2F%2Felsewhere.test%2Faway");
+}
