@@ -67,7 +67,7 @@ use orb_core::layout::{BoxKind, LayoutBox, LineBox};
 use orb_core::paint::ImageBits;
 use orb_core::style::{
     Clear, ComputedStyle, Display, Float as CssFloat, FontSpec, Length, OverflowWrap, Position,
-    ResolveCtx, TableLayout, TextAlign, VerticalAlign, WhiteSpace,
+    ResolveCtx, TableLayout, TextAlign, VerticalAlign, Visibility, WhiteSpace,
 };
 use rustc_hash::FxHashMap;
 
@@ -2841,15 +2841,34 @@ fn run_of(place: &TablePlace, col: usize, span: usize, fallback_x: f32) -> (f32,
 /// content height out to its cells and each regains its own padding and border on top of it, so a
 /// run summed in content leaves every padded cell's decoration out and a reaching cell stops a
 /// little short of the last row it covers.
-fn run_space(height: &[f32], deco: &[f32], gap: f32, row: usize, span: usize) -> f32 {
+///
+/// `hidden` marks the rows §17.5.5 has collapsed, and they are in the run as it was written and not
+/// in the room it takes: a row that is laid down nowhere lends a cell neither its height nor a gap,
+/// which is how "the contents of spanned rows ... that intersect the collapsed row are clipped"
+/// reaches a cell — the box is cut to the rows that are stacked rather than to the rows it was
+/// written across.
+fn run_space(
+    height: &[f32],
+    deco: &[f32],
+    gap: f32,
+    hidden: &[bool],
+    row: usize,
+    span: usize,
+) -> f32 {
     let rows = height.len().min(row.saturating_add(span));
     if rows <= row {
         return 0.0;
     }
-    let crossed = rows - row;
-    let mut space = gap * (crossed - 1) as f32;
-    for (h, d) in height.iter().zip(deco).take(rows).skip(row) {
-        space += h + d;
+    let (mut space, mut stacked) = (0.0, 0usize);
+    for r in row..rows {
+        if hidden[r] {
+            continue;
+        }
+        if stacked > 0 {
+            space += gap;
+        }
+        stacked += 1;
+        space += height[r] + deco[r];
     }
     space
 }
@@ -2876,6 +2895,61 @@ impl Flow<'_> {
     fn is_cell(&self, id: usize) -> bool {
         let n = self.tree.node(id);
         !n.is_text() && !n.out_of_flow && n.style.display == Display::TableCell
+    }
+
+    /// True for a row or a row group §17.5.5 takes out of the display.
+    ///
+    /// `collapse` is the one value of `visibility` a table has to read for itself. Every other
+    /// value, and this value on anything the section does not name, is a painting question that
+    /// [`orb-paint`] already answers: the section's list is "row, row group, column, and column
+    /// group elements", a cell being notable for its absence from it, so `collapse` written on a
+    /// cell, a table or a `<div>` hides its words and costs it no room — which is what `hidden`
+    /// already does and what the painter does with any style that is not `visible`.
+    ///
+    /// What is left for layout is the row's room: the value "causes the entire row or column to be
+    /// removed from the display, and the space normally taken up by the row or column to be made
+    /// available for other content". Only its own room, and only out of the display — the next
+    /// method says what the section refuses to take away along with it.
+    fn is_collapsed_row(&self, id: usize) -> bool {
+        let n = self.tree.node(id);
+        matches!(
+            n.style.display,
+            Display::TableRow
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+        ) && n.style.visibility == Visibility::Collapse
+    }
+
+    /// Whether this part of a table asks for nothing down the page: every row it holds has been
+    /// collapsed, there being at least one of them to collapse ([`is_collapsed_row`]).
+    ///
+    /// The row group is written into the section's list beside the row, and asks for the same
+    /// thing: a `<tbody>` is no more than the rows it holds, so hiding all of them is hiding it.
+    /// A group that holds no row at all is not one of them — a `<tbody></tbody>` was written
+    /// empty rather than hidden, and keeps the part of the table's box it always kept.
+    ///
+    /// The grid is not asked. §17.5.5 is deliberate that "the suppression of the row or column,
+    /// however, does not otherwise affect the layout of the table", and says why: the value exists
+    /// so that rows can be removed "without forcing a re-layout of the table in order to account
+    /// for the potential change in column constraints". A collapsed row is therefore measured as
+    /// though it stood, its cells telling the columns what they always told them and its `rowspan`
+    /// holding the columns it always held; the rows under it stay in the columns the grid gave
+    /// them. Only the height it took and the gap §17.6.1 left around it are given back.
+    ///
+    /// What the section asks for besides is clipping — "contents of spanned rows and columns that
+    /// intersect the collapsed column or row are clipped" — and a cell that reaches down through a
+    /// row that is no longer there is cut to the rows that are still stacked: [`run_space`] lends it
+    /// neither the height of a collapsed row nor the gap that would have stood under it, so its
+    /// background and border stop with the last row laid down rather than reaching over the next one
+    /// written beneath it. A cell whose words no longer fit the room that leaves it overflows as a
+    /// cell too tall for the rows it stands in already does (§17.5.2.1's overflow is read the same
+    /// way). The columns half of the section is not here either: a collapsed `<col>` is a column the
+    /// grid would have to give up, which is the re-layout the section spends its second half
+    /// arguing against.
+    fn part_is_collapsed(&self, part: &TablePart) -> bool {
+        let rows = part.rows();
+        !rows.is_empty() && rows.iter().all(|r| self.is_collapsed_row(*r))
     }
 
     /// The rows of a table and the groups they were written in, plus the parts of the
@@ -3133,6 +3207,11 @@ impl Flow<'_> {
         if rows.iter().flat_map(|r| r.slots.iter()).all(Slot::stays) {
             return rows.iter().map(|_| RowTally::default()).collect();
         }
+        // Which of these rows §17.5.5 has collapsed. A row that is laid down nowhere lends a cell
+        // reaching down neither its height nor the gap that would have parted it from the rows about
+        // it, and it takes no share of the height such a cell is short of — the room it would be
+        // grown into being room nobody sees.
+        let hidden: Vec<bool> = rows.iter().map(|r| self.is_collapsed_row(r.row)).collect();
         // One pass over the cells gathers the rows' own heights, and keeps what each cell reaching
         // down asked for. A row has to have heard what its own cells want before the shortage of a
         // cell crossing it can be worked out, which is what the second pass is for.
@@ -3154,21 +3233,25 @@ impl Flow<'_> {
         }
         reaching.sort_by_key(|(_, len, _)| *len);
         for (row, len, need) in reaching.iter() {
-            let have = run_space(&height, &deco, place.v, *row, *len);
+            let have = run_space(&height, &deco, place.v, &hidden, *row, *len);
             if *need <= have {
                 continue;
             }
             // An equal share to each row the cell crosses, which is how §17.5.2.1 spreads what a
             // run lacks over the columns it runs over, turned to face down the page. What each row
             // gains is room its cells will be stretched into, so the share goes on the content
-            // height and the decoration rides along with it.
-            let share = (*need - have) / *len as f32;
-            for h in height
-                .iter_mut()
-                .skip(*row)
-                .take(row.saturating_add(*len).saturating_sub(*row))
-            {
-                *h += share;
+            // height and the decoration rides along with it. A collapsed row is passed over, and
+            // the share is cut up only among the rows that will be stacked to hold the cell.
+            let end = height.len().min(*row + *len);
+            let crossed = (*row..end).filter(|r| !hidden[*r]).count();
+            if crossed == 0 {
+                continue;
+            }
+            let share = (*need - have) / crossed as f32;
+            for r in *row..end {
+                if !hidden[r] {
+                    height[r] += share;
+                }
             }
         }
         // What each cell has to work with down the page: its own row's height for one that stays,
@@ -3184,7 +3267,7 @@ impl Flow<'_> {
                         if s.stays() {
                             height[r]
                         } else {
-                            run_space(&height, &deco, place.v, r, s.h)
+                            run_space(&height, &deco, place.v, &hidden, r, s.h)
                         }
                     })
                     .collect(),
@@ -3643,13 +3726,28 @@ impl Flow<'_> {
         let mut boxes: Vec<LayoutBox> = Vec::new();
         // The parts of a table are parted from each other, and from the table's own top
         // and bottom edge, by the same gap's vertical half (§17.6.1). A table with nothing
-        // in it has nothing to part, and takes no gap at all.
-        let gap_y = if parts.is_empty() { 0.0 } else { sy };
+        // in it has nothing to part, and takes no gap at all — which is what a table whose every
+        // row §17.5.5 has hidden takes too: the gap is what parts *cells*, and rows that are not
+        // laid down have none to part.
+        let gap_y = if parts.iter().all(|p| self.part_is_collapsed(p)) {
+            0.0
+        } else {
+            sy
+        };
         let (mut cursor, mut max_bottom, mut max_right) = (cb.y + gap_y, cb.y, cb.x);
         // The grid's slots are one entry per row of the table in the order the parts hold them, so
         // each part takes the rows it holds off the front of what is left; a caption takes none.
         let mut next = 0usize;
         for part in &parts {
+            // Every row of this part has been collapsed (§17.5.5), so the part is not laid down at
+            // all: no box for it, none for its cells, no height and none of the gap that would
+            // have parted it from its neighbours. Its rows are still in the grid the columns were
+            // measured on, so they are walked past rather than left for the next part to read as
+            // its own.
+            if self.part_is_collapsed(part) {
+                next += part.rows().len();
+                continue;
+            }
             let (node, h, mb, mr) = match part {
                 TablePart::Block(id) => {
                     // A caption, or words written between the rows: the whole width of the
@@ -3740,14 +3838,27 @@ impl Flow<'_> {
         let mut kids: Vec<LayoutBox> = Vec::with_capacity(slots.len());
         let (mut cursor, mut max_bottom, mut max_right) = (top, top, cb.x);
         let tally = self.tally_rows(text, place, slots, pending);
+        // Whether a row of this group has been laid down yet: the gap parts the rows that have, and
+        // the first of them takes none at the group's top edge — so a row §17.5.5 hid above the
+        // first one left is nothing the row below it pays for.
+        let mut parted = false;
         for (i, room) in tally.into_iter().enumerate() {
-            if i > 0 {
+            // A collapsed row asks for no room and generates no box, and takes the gap that would
+            // have stood above it with it. A cell reaching down through one is cut to the rows that
+            // are still laid down, which [`tally_rows`] works out through [`run_space`]; what the
+            // clipping §17.5.5 asks for leaves outside the box is written up on
+            // [`part_is_collapsed`].
+            if self.is_collapsed_row(slots[i].row) {
+                continue;
+            }
+            if parted {
                 // The rows of a group are parted from each other like the rows of the
                 // table itself. The gap at the group's own ends is the table's business,
                 // which counts it once — a `<tbody>` takes no room of its own beyond the
                 // rows and the gaps between them (§17.6.1).
                 cursor += place.v;
             }
+            parted = true;
             let (node, h, mb, mr) = self.place_row(
                 text,
                 &slots[i],
@@ -8649,6 +8760,326 @@ mod tests {
         assert!(
             a.w + b.w > t.w,
             "and the floor holds past the table's width: {a:?} {b:?} {t:?}"
+        );
+    }
+
+    //
+    // §17.5.5 — "Dynamic row and column effects", the one place `visibility` reaches into the table
+    // model instead of leaving for the painter. The value is written for the script that hides a row
+    // of a sheet of figures, and it asks for two things at once: the row and the room it took both
+    // go, and the table is not measured again on the strength of it.
+
+    /// "This value causes the entire row ... to be removed from the display, and the space normally
+    /// taken up by the row ... to be made available for other content": no box for the row, none for
+    /// a cell of it, and the row under it riding up against the one above.
+    ///
+    /// The other half is what a simple hiding gets wrong. "The suppression of the row or column,
+    /// however, does not otherwise affect the layout of the table", the value existing so that rows
+    /// may go "without forcing a re-layout of the table in order to account for the potential change
+    /// in column constraints" — and the widest words of this table are in the row that went. Every
+    /// column of it keeps the width those words asked for, which is what taking the same row out of
+    /// the box tree instead refuses to do.
+    #[test]
+    fn a_collapsed_row_leaves_its_room_and_keeps_its_columns() {
+        let html = "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr>\
+             <tr id=r><td id=c>a word much wider than the rest</td><td id=d>three</td></tr>\
+             <tr><td id=e>five</td><td id=f>six</td></tr></table>";
+        let (doc, root, _) = layout(html, "#r{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(html, "", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "r")).is_none(),
+            "the row is off the page"
+        );
+        assert!(
+            find(&root, node_of(&doc, "c")).is_none(),
+            "and so is everything written in it"
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let e = by_id(&root, &doc, "e").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(
+            e.y,
+            a.bottom(),
+            "the rows below close up over the room that was given back"
+        );
+        assert_eq!(
+            t.h,
+            e.bottom() - t.y,
+            "and the table is two rows tall and not three"
+        );
+        assert_eq!(
+            a.w,
+            by_id(&root2, &doc2, "a").rect.w,
+            "the column keeps the width the hidden cell asked for"
+        );
+        assert_eq!(
+            t.w,
+            by_id(&root2, &doc2, "t").rect.w,
+            "and the table is no narrower for the row being gone"
+        );
+        // The comparison the section's wording is written against: the same row taken out of the
+        // grid as well as out of the display leaves its column to the cells left standing in it.
+        let (doc3, root3, _) = layout(html, "#r{display:none}", 900.0);
+        assert!(
+            by_id(&root3, &doc3, "a").rect.w < a.w,
+            "a row that is no part of the table gives its column back: {:?}",
+            by_id(&root3, &doc3, "a").rect
+        );
+    }
+
+    /// The room handed back is the whole of the row's, §17.6.1's gap included: that gap is what
+    /// parts a table's *cells*, and a row that is never laid down has none to part. Such a table
+    /// comes out the height of one the row was never written in at all.
+    #[test]
+    fn a_collapsed_row_costs_its_border_spacing_too() {
+        let html = "<table id=t><tr><td id=a>one</td></tr>\
+             <tr id=r><td id=b>two</td></tr>\
+             <tr><td id=c>three</td></tr></table>";
+        let (doc, root, _) = layout(html, "#t{border-spacing:6px}#r{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(
+            "<table id=t><tr><td id=a>one</td></tr><tr><td id=c>three</td></tr></table>",
+            "#t{border-spacing:6px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        assert!(
+            (c.y - a.bottom() - 6.0).abs() < 0.01,
+            "one gap between the two rows that are, and none for the one between them: {a:?} {c:?}"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.h,
+            by_id(&root2, &doc2, "t").rect.h,
+            "and the table pays no gap at its ends for the row that is not there"
+        );
+    }
+
+    /// "does not otherwise affect the layout of the table", taken at its word down the grid as well
+    /// as across it: the hidden row's cell reached into the row below, and the column it claimed is
+    /// claimed still. The cell that survives keeps the second column rather than sliding into the
+    /// empty first one, at the width the pair of them were measured at.
+    #[test]
+    fn a_collapsed_row_leaves_the_columns_its_cells_claimed() {
+        let html = "<table id=t><tr id=r><td id=a rowspan=2>wide</td><td id=b>one</td></tr>\
+             <tr><td id=c>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "#r{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(html, "", 900.0);
+        assert_eq!(
+            by_id(&root, &doc, "c").rect.x,
+            by_id(&root2, &doc2, "c").rect.x,
+            "the row under it keeps the column the grid gave it"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "c").rect.x,
+            by_id(&root2, &doc2, "b").rect.x,
+            "which is the one the hidden row's second cell stood in"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "c").rect.w,
+            by_id(&root2, &doc2, "c").rect.w,
+            "and not a column's width the table no longer has to find"
+        );
+    }
+
+    /// A cell of several rows is measured against the run of rows it was written across
+    /// (§17.5.2.1), but only the rows that are laid down make that run: the row §17.5.5 has hidden
+    /// is not down the page to be reached into, and a cell grown to it would paint over the row
+    /// written under it. The section's word for this is clipping; here the box comes back to the
+    /// size of the rows left.
+    #[test]
+    fn a_collapsed_row_stops_a_cell_reaching_down_with_it() {
+        let html = "<table id=t><tr><td id=a rowspan=2>one</td><td id=b>two</td></tr>\
+             <tr id=r><td id=c>three</td></tr> \
+             <tr><td id=d>four</td></tr></table>";
+        let (doc, root, _) = layout(html, "", 900.0);
+        // Left standing, the cell fills both of the rows it was written across.
+        assert_eq!(
+            by_id(&root, &doc, "a").rect.bottom(),
+            by_id(&root, &doc, "c").rect.bottom(),
+            "a cell of two rows fills the row under its own"
+        );
+        let (doc2, root2, _) = layout(html, "#r{visibility:collapse}", 900.0);
+        assert!(
+            find(&root2, node_of(&doc2, "c")).is_none(),
+            "the row it reached through generates no box at all"
+        );
+        let (cell, row, under) = (
+            by_id(&root2, &doc2, "a").rect,
+            by_id(&root2, &doc2, "b").rect,
+            by_id(&root2, &doc2, "d").rect,
+        );
+        assert_eq!(
+            cell.bottom(),
+            row.bottom(),
+            "the cell is cut to the row of its own, the hidden one lending it nothing: {cell:?} {row:?}"
+        );
+        assert_eq!(
+            cell.bottom(),
+            under.y,
+            "and the row under the hidden one takes the room the hidden one gave back: {cell:?} {under:?}"
+        );
+    }
+
+    /// What a reaching cell is short of its rows is shared out among them (§17.5.2.1) — among the
+    /// rows that will be stacked, that is. A collapsed row takes no share, the room it would be
+    /// grown into being room nobody sees, and the cell's box stops with the last row left standing
+    /// on.
+    #[test]
+    fn a_tall_cell_shares_its_height_with_the_rows_left_of_its_run() {
+        let html = "<table id=t><tr><td id=a rowspan=3>words enough that this cell wants several lines to be laid out in</td></tr> \
+             <tr id=r><td id=b>one</td></tr> \
+             <tr><td id=c>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "b")).is_some(),
+            "the row in the middle of the cell's run is there for the cell to reach into"
+        );
+        let (doc2, root2, _) = layout(html, "#r{visibility:collapse}td{width:60px}", 900.0);
+        assert!(
+            find(&root2, node_of(&doc2, "b")).is_none(),
+            "and it is gone, box and all, once it is collapsed"
+        );
+        let (cell, last, table) = (
+            by_id(&root2, &doc2, "a").rect,
+            by_id(&root2, &doc2, "c").rect,
+            by_id(&root2, &doc2, "t").rect,
+        );
+        assert!(
+            cell.h > last.h,
+            "the cell outgrows the row it stands at the top of: {cell:?} over {last:?}"
+        );
+        assert!(
+            (cell.bottom() - last.bottom()).abs() < 0.01,
+            "and stops with the last row stacked under it rather than past it: {cell:?} over {last:?}"
+        );
+        assert!(
+            (table.bottom() - cell.bottom()).abs() < 0.01,
+            "the table closing with the cell, the hidden row having left no room under it: {table:?}"
+        );
+    }
+
+    /// The row group stands in the section's list beside the row, and a `<tbody>` is no more than
+    /// the rows it holds: hide every one of them and the group's box goes with them, leaving the
+    /// head the whole of the table — with the hidden body's wider words still what its column is
+    /// measured in.
+    #[test]
+    fn a_collapsed_row_group_goes_with_its_rows() {
+        let html = "<table id=t><thead><tr><td id=a>head</td></tr></thead>\
+             <tbody id=b><tr><td id=c>a word much wider than head</td></tr>\
+             <tr><td id=d>more</td></tr></tbody></table>";
+        let (doc, root, _) = layout(html, "#b{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(html, "", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "b")).is_none(),
+            "the group is gone along with its rows"
+        );
+        assert!(find(&root, node_of(&doc, "d")).is_none());
+        let a = by_id(&root, &doc, "a").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(
+            (t.h - a.h).abs() < 0.01,
+            "the head is all the table has left: {t:?} {a:?}"
+        );
+        assert_eq!(
+            a.w,
+            by_id(&root2, &doc2, "a").rect.w,
+            "and the hidden body still owns the column"
+        );
+    }
+
+    /// "row, row group, column, and column group elements": a cell is notable for being absent from
+    /// the list, so the value written on one asks nothing of the table. It is the `hidden` the
+    /// painter already obeys, and the row keeps the room it had.
+    #[test]
+    fn a_collapsed_cell_is_only_a_hidden_one() {
+        let html = "<table id=t><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "#a{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(html, "", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "a")).is_some(),
+            "the cell is still laid out"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "b").rect.y,
+            by_id(&root2, &doc2, "b").rect.y,
+            "and its row is as tall as it ever was"
+        );
+    }
+
+    /// And on an element §17.5.5 has no part for, the value costs a box no room whatever: the row's
+    /// privilege stops at the edge of the table model.
+    #[test]
+    fn collapsed_is_only_hidden_outside_a_table() {
+        let (doc, root, _) = layout(
+            "<div id=a>x</div><div id=b>below it</div>",
+            "#a{visibility:collapse;height:30px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        assert_eq!(a.h, 30.0, "the box keeps the height it was told");
+        assert_eq!(
+            by_id(&root, &doc, "b").rect.y,
+            a.bottom(),
+            "and the box under it is exactly where it was"
+        );
+    }
+
+    /// The seams a row group is parted from the rest of the table with are rooms of the same lease:
+    /// the group goes, and its part of every gap goes with it. The head and the foot keep the one
+    /// seam §17.6.1 parts cells with, rather than the two a group standing between them would have
+    /// had to part.
+    #[test]
+    fn a_collapsed_group_goes_out_of_the_seams_as_well_as_the_rows() {
+        let html = "<table id=t><thead><tr><td id=h>head</td></tr></thead>\
+             <tbody id=b><tr><td>a word much wider than either</td></tr></tbody>\
+             <tfoot><tr><td id=f>foot</td></tr></tfoot></table>";
+        let (doc, root, _) = layout(html, "#t{border-spacing:6px}#b{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(
+            "<table id=t><thead><tr><td id=h>head</td></tr></thead>\
+             <tfoot><tr><td id=f>foot</td></tr></tfoot></table>",
+            "#t{border-spacing:6px}",
+            900.0,
+        );
+        let h = by_id(&root, &doc, "h").rect;
+        let f = by_id(&root, &doc, "f").rect;
+        assert!(
+            (f.y - h.bottom() - 6.0).abs() < 0.01,
+            "one seam between the parts that are, and not the two the part that is not had: {h:?} {f:?}"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.h,
+            by_id(&root2, &doc2, "t").rect.h,
+            "and the table is the height of one the group was never written in"
+        );
+        assert!(
+            by_id(&root, &doc, "h").rect.w > by_id(&root2, &doc2, "h").rect.w,
+            "while the gone group's wider word is still what the column was measured in: {:?}",
+            by_id(&root, &doc, "h").rect
+        );
+    }
+
+    /// The value inherits, which is why it is the row that is asked rather than the group the page
+    /// wrote it on: a `<tbody>` collapsed by the page asks every row of itself, and a row that
+    /// answers `visible` back is laid down with the rest. A group is only gone when every row of it
+    /// has gone.
+    #[test]
+    fn a_row_that_asks_to_be_seen_is_seen_inside_a_collapsed_group() {
+        let html = "<table id=t><tbody id=b><tr><td id=a>one</td></tr>\
+             <tr id=r><td id=c>two</td></tr><tr><td id=d>three</td></tr></tbody></table>";
+        let (doc, root, _) = layout(html, "#b{visibility:collapse}#r{visibility:visible}", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "b")).is_some(),
+            "the group stands while a row of it stands"
+        );
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none() && find(&root, node_of(&doc, "d")).is_none(),
+            "the rows that only inherited the value are off the page"
+        );
+        let c = by_id(&root, &doc, "c").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(
+            (t.h - c.h).abs() < 0.01,
+            "and the one row left to it is the whole of the table: {t:?} {c:?}"
         );
     }
 }

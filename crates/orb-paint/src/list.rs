@@ -3581,6 +3581,38 @@ mod tests {
         assert_eq!(fills(&dl), vec![GREEN]);
     }
 
+    /// §17.5.5's list of what `collapse` reaches into the layout of is "row, row group, column, and
+    /// column group elements", a cell being notable for its absence from it. Written on a cell the
+    /// value is therefore the plain hiding the painter already obeys: the cell's own paint comes off
+    /// the list, and the room it stands in stays the table's own business.
+    #[test]
+    fn a_collapsed_cell_paints_as_a_hidden_one() {
+        let html = "<table><tr><td id=a>words</td><td>others</td></tr></table>";
+        let shown = fills(&display_list(&tree(html, "#a{background:#010000}", 400.0)));
+        let hidden = fills(&display_list(&tree(
+            html,
+            "#a{visibility:hidden;background:#010000}",
+            400.0,
+        )));
+        let collapsed = fills(&display_list(&tree(
+            html,
+            "#a{visibility:collapse;background:#010000}",
+            400.0,
+        )));
+        assert!(
+            shown.contains(&RED),
+            "the cell's own colour is on the list while the cell is visible: {shown:?}"
+        );
+        assert!(
+            !collapsed.contains(&RED),
+            "and off the list when the cell is collapsed: {collapsed:?}"
+        );
+        assert_eq!(
+            collapsed, hidden,
+            "collapse on a cell is the hiding the painter already knows"
+        );
+    }
+
     #[test]
     fn the_layer_covers_the_whole_page() {
         let t = tree("<div></div>", "div{width:20px;height:2000px}", 400.0);
