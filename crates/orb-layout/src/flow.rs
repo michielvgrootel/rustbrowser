@@ -61,7 +61,7 @@
 
 use std::sync::Arc;
 
-use orb_core::dom::{Document, NodeId};
+use orb_core::dom::{Document, NodeId, NodeKind};
 use orb_core::geometry::{Edges, Pt, Rect, Sz};
 use orb_core::layout::{BoxKind, LayoutBox, LineBox};
 use orb_core::paint::ImageBits;
@@ -72,7 +72,7 @@ use orb_core::style::{
 use rustc_hash::FxHashMap;
 
 use crate::text::{FragMetrics, TextMeasurer};
-use crate::tree::{BoxTree, FlowNode};
+use crate::tree::{col_span_of, BoxTree, FlowNode};
 
 /// The pictures the page's replaced boxes asked for, keyed by the `src` exactly as
 /// the page wrote it.
@@ -2374,8 +2374,18 @@ impl Flow<'_> {
 // That is the only difference between the three grouping displays, and the reason they are three
 // displays rather than one.
 //
-// Not here, and each said so where it would be missed: `<col>` and `<colgroup>` widths (a
-// column is measured, never told), `table-layout: fixed`, the collapsed border model (§17.6.2 —
+// A table's columns are measured, and sometimes told: §HTML4.9.12.1 reads a table's `<colgroup>`
+// and `<col>` elements before it reads a single row, and §17.5.2.2 lets a width written on one of
+// them stand as its column's. That reading is [`table_cols`](Flow::table_cols), and it is the one
+// place here that walks the element tree rather than the box tree: §17.2 says a column and a column
+// group "are not rendered (exactly as if they had 'display: none'), but they are useful, because
+// they may have attributes which induce a certain style for the columns they represent", so the one
+// box tree here has nothing to read, and `span` — like `colspan` and `rowspan` — is a fact about
+// where the grid is rather than about how anything is painted.
+//
+// Not here, and each said so where it would be missed: `table-layout: fixed` (every table is laid
+// out by §17.5.2.2's automatic algorithm, which is what the column layer above feeds), the collapsed
+// border model (§17.6.2 —
 // every cell paints its own border and the table paints its own, `border-spacing` and the gap it
 // asks for between them, which is §17.6.1's separated model, the only one here), and two readings of
 // a cell's `vertical-align` that come out as the `baseline` it is written with by default:
@@ -2538,6 +2548,29 @@ struct Span {
     max: f32,
 }
 
+/// What a table's `<colgroup>` and `<col>` elements say about its columns — §HTML4.9.12.1's column
+/// layer, which the HTML algorithm reads before it reads a single row.
+///
+/// The layer is the reason a table can have a column nothing was ever written in: `<col>` elements
+/// grow the table's width in columns, and only then do rows grow it further. It is also where a
+/// column gets told how wide to be, §17.3's "the 'width' property gives the minimum width for the
+/// column" being the one property §17.3 lets a column have any say with.
+///
+/// Nothing of it comes from the box tree, since a column generates no box (§17.2); it is read off
+/// the elements, as [`col_span`](crate::tree::col_span_of) is.
+#[derive(Default)]
+struct ColLayer {
+    /// One entry per column the layer declares, in the order it declares them: the width the
+    /// `<col>` standing in that column was told, or `None` for a column left to its cells. A
+    /// `<col span=3>` stands for three of these, all told the same width, HTML's column being the
+    /// width of the `<col>` rather than a share of it.
+    widths: Vec<Option<f32>>,
+    /// Every `<colgroup>` that was told a width: the columns it spans (as HTML works out — its
+    /// `<col>` children, or its own `span`) and the width it was told, which is a floor under the
+    /// run of them rather than under any one of them (§17.5.2.2).
+    groups: Vec<(usize, usize, f32)>,
+}
+
 impl TableGrid {
     /// §17.5's minimum table width: every column at its narrowest at once.
     fn min_width(&self) -> f32 {
@@ -2558,6 +2591,27 @@ impl TableGrid {
             0.0
         } else {
             (self.min.len() as f32 + 1.0) * h
+        }
+    }
+
+    /// Grow the grid to `n` columns, each new one starting at the width the column layer told it
+    /// and at nothing at all where the layer said nothing.
+    ///
+    /// The layer knows only the columns it declares, so a row that reaches past it — more cells
+    /// than the page wrote `<col>` elements for — adds columns as empty as any column is before its
+    /// cells have had their say.
+    fn grow_to(&mut self, n: usize, layer: &ColLayer) {
+        while self.min.len() < n {
+            let told = layer.widths.get(self.min.len()).copied().flatten();
+            self.min.push(told.unwrap_or(0.0));
+            self.max.push(told.unwrap_or(0.0));
+            // A column that was told a width has said all it has to say about its width, which is
+            // what `told` means: the room a wider table has to spare then goes to the columns left
+            // to their content, as a told cell's does. §17.3 calls a column's `width` its
+            // *minimum* and §17.5.2.2 raises its ceiling to that figure along with its floor; what
+            // neither asks is that the column grow with the table, which is the reading a browser
+            // works to as well.
+            self.told.push(told.is_some());
         }
     }
 
@@ -2605,6 +2659,41 @@ impl TableGrid {
                 let share = (s.max - crossed) / s.len as f32;
                 for w in &mut self.max[s.col..end] {
                     *w += share;
+                }
+            }
+        }
+    }
+
+    /// §17.5.2.2's last rule: a column group told a width is a floor under the *sum* of the columns
+    /// it spans, the shortage being spread between them as evenly as a spanning cell's is
+    /// ([`widen_spans`]).
+    ///
+    /// Unlike a spanning cell's claim, a group's is on its columns alone: the spec asks that they
+    /// "together ... are at least as wide as the column group's width", the gaps of §17.6.1 being
+    /// the table's rather than the group's. A group whose columns already fill it claims nothing,
+    /// and one that reaches past the columns the grid has is left alone — which the layer cannot
+    /// ask for, since it is what sized those columns, so the guard is only for a grid that did not
+    /// grow as far as it was told to.
+    ///
+    /// Only the floors are raised, a group's width being what §17.5.2.2 asks of a group rather than
+    /// the width any one column was told; the ceilings come up with them for the reason
+    /// [`widen_spans`](Self::widen_spans) gives, that a floor has to be one `distribute` can reach.
+    fn widen_groups(&mut self, groups: &[(usize, usize, f32)]) {
+        for &(start, len, w) in groups.iter() {
+            let Some(end) = start.checked_add(len) else {
+                continue;
+            };
+            if len == 0 || end > self.min.len() {
+                continue;
+            }
+            let crossed = self.min[start..end].iter().sum::<f32>();
+            if w > crossed {
+                let share = (w - crossed) / len as f32;
+                for x in &mut self.min[start..end] {
+                    *x += share;
+                }
+                for x in &mut self.max[start..end] {
+                    *x += share;
                 }
             }
         }
@@ -3120,6 +3209,135 @@ impl Flow<'_> {
         ((mn + deco).max(0.0), (mx + deco).max(0.0))
     }
 
+    /// The width one `<col>` or `<colgroup>` element was told, in the figure a column is measured
+    /// in — the column's own, so a cell's pixel of padding is not added to it the way it is to a
+    /// cell's own `width` ([`cell_widths`](Self::cell_widths)): a column of `100px` is a column a
+    /// cell fills, padding and all (§17.3, §17.5.2.2).
+    ///
+    /// The element has no box (§17.2), but the cascade styled it anyway, which is the only reason
+    /// this can ask — and `<col width=100>` arrives here as the property §HTML15.3.8's hint made of
+    /// it, so the attribute is read in the one place attributes are ever read.
+    fn col_width(&self, node: NodeId, avail: f32) -> Option<f32> {
+        let st = self.doc.computed.get(node.0 as usize)?.as_ref()?;
+        // A percentage is "relative to the table width" (§17.5.2.2), which for a table left to
+        // `width: auto` is no figure anyone has yet; the section's own reading of such a percentage
+        // is "a constraint on the column's width, which a UA should try to satisfy", and the width
+        // the table is being measured against is the nearest thing to it — the same base a cell's
+        // percentage is resolved against.
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: avail,
+            h: None,
+        };
+        st.width.resolve(&self.ctx(st, cb))
+    }
+
+    /// §HTML4.9.12.1: read a table's column layer off its `<colgroup>` and `<col>` elements.
+    ///
+    /// The algorithm walks the table's children looking for column groups *before* it reads a single
+    /// row, and stops the moment it reaches one: a `<colgroup>` written below the rows is one the
+    /// algorithm never saw, which is the width it gets. Anything else written among them — a
+    /// `<caption>`, a word in the wrong place — is walked past on the way, as it is there.
+    fn table_cols(&self, table: usize, avail: f32) -> ColLayer {
+        let mut layer = ColLayer::default();
+        // An anonymous table box has no element to read, and only an element has a `<col>` in it.
+        let Some(el) = self.tree.node(table).node else {
+            return layer;
+        };
+        // A name this document never interned is a name no element carries, which answers the same
+        // as every element having written no `span`: one column apiece.
+        let attr_span = self.doc.lookup("span");
+        let Some(el) = self.doc.node(el) else {
+            return layer;
+        };
+        let mut cur = el.first;
+        while !cur.is_null() {
+            let Some(n) = self.doc.node(cur) else { break };
+            let next = n.next;
+            if n.kind == NodeKind::Element {
+                match self.doc.atom(n.tag) {
+                    // The column layer ends where the rows begin.
+                    "thead" | "tbody" | "tfoot" | "tr" => break,
+                    "colgroup" => self.col_group(cur, attr_span, avail, &mut layer),
+                    // A `<col>` written straight into the table declares its columns as much as one
+                    // written inside a group: HTML's parser wraps such a column in a `<colgroup>`
+                    // that no page wrote, and §17.2.1 calls a column box correctly parented under a
+                    // table either way. It is no one's group, so it asks for nothing as a group.
+                    "col" => {
+                        let (span, w) = self.col_decl(cur, attr_span, avail);
+                        layer.widths.resize(layer.widths.len() + span, w);
+                    }
+                    _ => {}
+                }
+            }
+            cur = next;
+        }
+        layer
+    }
+
+    /// The columns one `<colgroup>` declares and what it told them, added to the end of `layer`.
+    ///
+    /// §HTML4.9.12.1 takes a group's columns from its `<col>` children when it has any and from its
+    /// own `span` only when it has none — the two are not added together, so a `<colgroup span=4>`
+    /// holding two `<col>` elements declares two columns rather than six. A `<template>` written
+    /// among the children holds no column: what is inside one is not a child of the table.
+    fn col_group(
+        &self,
+        group: NodeId,
+        attr_span: Option<orb_core::Atom>,
+        avail: f32,
+        layer: &mut ColLayer,
+    ) {
+        let start = layer.widths.len();
+        let mut cols = 0usize;
+        let Some(el) = self.doc.node(group) else {
+            return;
+        };
+        let mut cur = el.first;
+        while !cur.is_null() {
+            let Some(n) = self.doc.node(cur) else { break };
+            let next = n.next;
+            if n.kind == NodeKind::Element && self.doc.atom(n.tag) == "col" {
+                let (span, w) = self.col_decl(cur, attr_span, avail);
+                layer.widths.resize(start + cols + span, w);
+                cols += span;
+            }
+            cur = next;
+        }
+        if cols == 0 {
+            let span = col_span_of(self.col_span_text(group, attr_span)) as usize;
+            layer.widths.resize(start + span, None);
+            cols = span;
+        }
+        // A `<colgroup>` told a width is a floor under the whole run of them rather than under any
+        // one of them, which is why it is kept apart from the widths above (§17.5.2.2).
+        if let Some(w) = self.col_width(group, avail) {
+            layer.groups.push((start, cols, w));
+        }
+    }
+
+    /// The `span` written on a column element, or nothing at all for a document that never interned
+    /// the name — both of which [`col_span_of`] reads as the one column the element stands for.
+    fn col_span_text(&self, node: NodeId, attr_span: Option<orb_core::Atom>) -> &str {
+        attr_span.and_then(|a| self.doc.attr(node, a)).unwrap_or("")
+    }
+
+    /// What one `<col>` declares: the columns it stands for, and the width it told every one of
+    /// them. `<col span=3>` is three columns each as wide as the element says — the width belongs to
+    /// the `<col>`, and nothing asks it to share what it was told between them.
+    fn col_decl(
+        &self,
+        col: NodeId,
+        attr_span: Option<orb_core::Atom>,
+        avail: f32,
+    ) -> (usize, Option<f32>) {
+        (
+            col_span_of(self.col_span_text(col, attr_span)) as usize,
+            self.col_width(col, avail),
+        )
+    }
+
     /// Measure the columns of a table against every cell of every row it holds.
     ///
     /// A row with fewer cells than its neighbour is not padded out: a column exists only
@@ -3137,6 +3355,12 @@ impl Flow<'_> {
     /// out, whatever the number of cells that took was. What a spanning cell asks for is kept aside
     /// and settled once every column has been told ([`widen_spans`](TableGrid::widen_spans)), since
     /// it is a claim on a run of columns and not on one.
+    ///
+    /// The column layer has its say first, and two sayings: §HTML4.9.12.1 counts a table's columns
+    /// from its `<col>` elements before it reads a single row, and §17.3 lets a `<col>` tell its
+    /// column how wide to be. A declared column is therefore a column the table has even where no
+    /// cell stands in it, and a declared width is a floor the cells' own measure is only ever added
+    /// to ([`table_cols`](Self::table_cols)).
     fn table_grid(
         &self,
         text: &mut TextMeasurer,
@@ -3175,6 +3399,9 @@ impl Flow<'_> {
             grid.stray_min = grid.stray_min.max(mn + m);
             grid.stray_max = grid.stray_max.max(mx + m);
         }
+        // The column layer, read where HTML reads it — before every cell. It tells some columns how
+        // wide to be and says how many columns the table has, and the grid grows for both.
+        let layer = self.table_cols(id, avail);
         // Every cell of every row, at the column the grid put it — which is not necessarily the one
         // counting the cells from the left of its own row would give it, a cell above having reached
         // down into this row's. A cell that reaches down asks for its width once, from the row it was
@@ -3183,11 +3410,10 @@ impl Flow<'_> {
         for row in slots {
             for slot in row.slots.iter() {
                 let (mn, mx, told) = self.cell_widths(text, slot.cell, avail);
-                while grid.min.len() < slot.col + slot.w {
-                    grid.min.push(0.0);
-                    grid.max.push(0.0);
-                    grid.told.push(false);
-                }
+                // The grid grows to whatever this cell reaches, each new column starting at the width
+                // the layer told it; the cell's own measure then makes of the column what §17.5.2.2
+                // asks — the larger of the two, floor and ceiling alike.
+                grid.grow_to(slot.col + slot.w, &layer);
                 if slot.w == 1 {
                     grid.min[slot.col] = grid.min[slot.col].max(mn);
                     grid.max[slot.col] = grid.max[slot.col].max(mx);
@@ -3209,9 +3435,17 @@ impl Flow<'_> {
                 }
             }
         }
+        // The columns the layer declared and no cell ever reached. §HTML4.9.12.1 has already grown
+        // the table's width in columns for the `<col>` elements by the time it reads a row, so they
+        // are columns of this table whatever its rows say, and a width written on one of them is
+        // room the table has to find with nothing standing in it.
+        grid.grow_to(layer.widths.len(), &layer);
         // The gaps belong to the room a spanning cell has to work with, since its box reaches
         // across them; they are the table's own §17.6.1 gap, which is what it was measured at.
         grid.widen_spans(border_spacing(&self.tree.node(id).style).0);
+        // §17.5.2.2's last step, and deliberately last: a column group told a width fills in only
+        // what the cells and the spans written in its columns left short of it.
+        grid.widen_groups(&layer.groups);
         grid
     }
 }
@@ -7693,6 +7927,260 @@ mod tests {
         assert!(
             b.y < f.y,
             "and a body so told rides to the bottom of the table: {b:?} {f:?}"
+        );
+    }
+
+    // --- the column layer: <col> and <colgroup> ---------------------------------
+
+    /// §HTML4.9.12.1 reads a table's column layer before its rows, and §17.3 lets a `<col>` tell its
+    /// column how wide to be. A column so told is that wide whatever its words would have made of it
+    /// — the table is wider than its content because a page asked it to be, which is the whole reason
+    /// the element exists.
+    #[test]
+    fn a_col_tells_its_column_the_width_it_was_given() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#c{width:120px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(
+            a.w, 120.0,
+            "the column is as wide as the `<col>` said: {a:?}"
+        );
+        assert_eq!(
+            b.x,
+            a.x + a.w,
+            "and the next column begins where it was told to"
+        );
+        assert!(
+            (t.w - (a.w + b.w)).abs() < 0.01,
+            "the table is its columns, the told one included: {t:?} {a:?} {b:?}"
+        );
+        assert!(
+            t.w > 140.0,
+            "wider than its two short words need, because a page said so: {t:?}"
+        );
+    }
+
+    /// The layer counts columns rather than cells: the `<col>` written second is the width of the
+    /// column written second, whatever the number or order of the cells has to say about it.
+    #[test]
+    fn the_col_it_is_written_on_is_the_column_it_tells() {
+        let (doc, root, _) = layout(
+            "<table><colgroup><col><col id=c></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#c{width:120px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            a.w < 60.0,
+            "the column nothing was told is still its words' own: {a:?}"
+        );
+        assert_eq!(b.w, 120.0, "and the one that was keeps it: {b:?}");
+    }
+
+    /// §17.5.2.2: a column's width is the larger of what it was told and what its cells need, so a
+    /// column told ten pixels of a phrase it cannot fit is as wide as the phrase and not a pixel
+    /// narrower. A width written on a column is a floor and never a pair of scissors.
+    #[test]
+    fn a_col_narrower_than_its_words_leaves_them_whole() {
+        let (doc, root, _) = layout(
+            "<table><colgroup><col id=c></colgroup>\
+             <tr><td id=a>a phrase of several words</td></tr></table>",
+            "#c{width:10px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            shown_words(&root, &doc, "a"),
+            ["a", "phrase", "of", "several", "words"],
+            "every word of the too-narrow column is on the page"
+        );
+        assert_eq!(
+            a.lines.len(),
+            1,
+            "on the one line the column's width allowed"
+        );
+    }
+
+    /// §HTML4.9.12.1: `<col span=3>` is three columns, and the table has them whether or not a row was
+    /// ever written with three cells in it, HTML having counted the columns before it read a row. The
+    /// third of them is empty and takes its fifty pixels all the same.
+    #[test]
+    fn a_col_span_declares_the_columns_it_stands_for() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c span=3></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#c{width:50px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(a.w, 50.0, "one `<col>`, three columns, each as wide: {a:?}");
+        assert_eq!(b.w, 50.0, "the second as much as the first: {b:?}");
+        assert_eq!(t.w, 150.0, "and the table has the third of them too: {t:?}");
+        assert!(
+            (t.right() - b.right() - 50.0).abs() < 0.01,
+            "the empty column standing at the end of the row: {t:?} {b:?}"
+        );
+    }
+
+    /// What HTML's counting of `span` refuses to do is add: a group that holds `<col>` elements takes
+    /// its columns from them, and a `span` of four written beside them says nothing.
+    #[test]
+    fn the_cols_a_colgroup_holds_outweigh_its_own_span() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup id=g span=4><col><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#g{width:300px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(
+            (t.w - 300.0).abs() < 0.01,
+            "two columns sharing the group's three hundred: {t:?}"
+        );
+        assert!(a.w > 100.0, "rather than four of seventy-five: {a:?}");
+    }
+
+    /// §17.5.2.2's last rule: a column group told a width is a floor under the *sum* of the columns it
+    /// spans, the shortage spread between them as evenly as a spanning cell's. Each column ends up at
+    /// what it asked for plus the same share of what the group lacked, so the two differ by no more
+    /// than they differed by before anything was told.
+    #[test]
+    fn a_colgroup_told_a_width_fills_its_columns_together() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup id=g><col><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#g{width:300px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(
+            (t.w - 300.0).abs() < 0.01,
+            "the group's three hundred is the table's width: {t:?}"
+        );
+        assert!(
+            a.w > 100.0 && b.w > 100.0,
+            "neither column left to its one word: {a:?} {b:?}"
+        );
+        assert!(
+            (a.w - b.w).abs() < 1.0,
+            "each one an equal share of what the group lacked: {a:?} {b:?}"
+        );
+    }
+
+    /// A `<colgroup>` that holds nothing declares its columns by its own `span` instead and is told a
+    /// width the same way — the shape of the one-liner `<colgroup span=2 width=…>` that pages have
+    /// been writing since HTML had attributes for widths.
+    #[test]
+    fn a_colgroup_span_without_cols_declares_the_columns_it_tells() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup id=g span=2></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#g{width:300px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(
+            (t.w - 300.0).abs() < 0.01,
+            "two columns declared by the group alone: {t:?}"
+        );
+        assert!(
+            (a.w + b.w - t.w).abs() < 0.01,
+            "and both of them filled to it: {a:?} {b:?} {t:?}"
+        );
+    }
+
+    /// A column that has been told how wide to be has said all it has to say about its width: the room
+    /// a wider table has to spare goes to the columns left to their content, which is how a told cell
+    /// already behaves and what §17.3's "minimum width" leaves the spare to be divided over.
+    #[test]
+    fn a_col_told_its_width_keeps_it_in_a_wider_table() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#t{width:400px}#c{width:80px}",
+            900.0,
+        );
+        assert_eq!(by_id(&root, &doc, "t").rect.w, 400.0);
+        assert_eq!(
+            by_id(&root, &doc, "a").rect.w,
+            80.0,
+            "the told column keeps what it was told"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "b").rect.w,
+            320.0,
+            "and the rest goes where nothing was said"
+        );
+    }
+
+    /// A percentage on a column is "relative to the table width" (§17.5.2.2), which is a figure the
+    /// table has whenever the page told it one.
+    #[test]
+    fn a_col_told_a_share_of_the_table() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#t{width:400px}#c{width:25%}",
+            900.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "a").rect.w,
+            100.0,
+            "a quarter of a table of four hundred"
+        );
+        assert_eq!(by_id(&root, &doc, "b").rect.w, 300.0);
+    }
+
+    /// The column layer is what HTML's algorithm reads before it reads a row, and stops reading when
+    /// it reaches one: a `<colgroup>` written under the rows — which the parser leaves exactly where
+    /// the page wrote it — declares nothing, and the table comes out the width of its words.
+    #[test]
+    fn a_colgroup_written_below_the_rows_is_never_read() {
+        let (doc, root, _) = layout(
+            "<table id=t><tbody><tr><td id=a>one</td><td id=b>two</td></tr></tbody>\
+             <colgroup><col id=c></colgroup></table>",
+            "#c{width:300px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(a.w < 60.0, "the column was never told anything: {a:?}");
+        assert!(t.w < 100.0, "and the table is its words' width: {t:?}");
+    }
+
+    /// `span` is written the way `colspan` is — a run of digits, and one column for anything else —
+    /// because §HTML4.9.12.1 gives the two attributes the same rules and the same thousand-column stop,
+    /// and this engine reads them both in the one place.
+    #[test]
+    fn a_col_span_that_is_not_a_number_stands_for_one_column() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c span=two></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#c{width:50px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(a.w, 50.0, "one column, and it was told: {a:?}");
+        assert!(
+            (t.w - (a.w + b.w)).abs() < 0.01,
+            "and no second column written by a word: {t:?} {a:?} {b:?}"
         );
     }
 }

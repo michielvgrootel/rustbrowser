@@ -131,7 +131,12 @@ fn col_span(doc: &Document, node: NodeId) -> u32 {
 
 /// The number a written `colspan` says, which is what [`col_span`] reads off the element and HTML's
 /// own reading of the value is kept in.
-fn col_span_of(value: &str) -> u32 {
+///
+/// The same reading is what `<col>`'s and `<colgroup>`'s `span` asks for: §HTML4.9.12.1 parses that
+/// attribute by the rules for non-negative integers, makes an error or a zero one column, and stops
+/// counting at the same thousand. The table formatter therefore asks for this rather than writing
+/// the rules out a second time.
+pub(crate) fn col_span_of(value: &str) -> u32 {
     value
         .trim_start_matches(|c: char| c.is_ascii_whitespace())
         .bytes()
