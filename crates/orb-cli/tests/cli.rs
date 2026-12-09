@@ -2096,3 +2096,108 @@ fn caps_says_what_this_build_cannot_do() {
         "and has to say which part of the DOM a script is missing: {text}"
     );
 }
+
+/// A page that reports what it was asked for with: the name on the request and the cookies the tab
+/// holds. Both are answers a fixture cannot invent for itself, which is the point — they come from the
+/// reader's side of the exchange, which is what the three identity flags are for.
+const STANDING: &str = "<!doctype html><title>untouched</title><p>read me</p>\n\
+<script>document.title = navigator.userAgent + ' | ' + (document.cookie || '(no cookies)');</script>\n";
+
+/// A page that leaves something behind: a cookie with an expiry on it, which is the shape a consent
+/// decision takes and the only kind a jar file survives.
+const AGREED: &str = "<!doctype html><title>untouched</title><p>read me</p>\n\
+<script>document.cookie = 'consent=yes; Path=/; Max-Age=600';\ndocument.title = 'agreed';</script>\n";
+
+/// The title `load` prints, which is where these three answers surface: a script writes what the tab
+/// was handed into the tab's own name.
+fn title_of(output: &Output) -> String {
+    out(output).lines().next().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_page_can_be_asked_for_under_another_name() {
+    let dir = workspace(&[("standing.html", STANDING)]);
+    let plain = orb(&dir, &["load", &address(&dir, "standing.html")]);
+    assert!(plain.status.success(), "{}", err(&plain));
+    // The honest name is the one this build reports, and it reports it to the page as well as to the
+    // site — a script that branches on the user agent sees the string that went on the wire.
+    assert!(title_of(&plain).starts_with("Mozilla/5.0 (Macintosh"), "{}", title_of(&plain));
+    assert!(title_of(&plain).contains("Orb/0.1"), "the build names itself: {}", title_of(&plain));
+
+    let disguised = orb(&dir, &["load", &address(&dir, "standing.html"), "--user-agent", "Reader/2.0 (test)"]);
+    assert!(disguised.status.success(), "{}", err(&disguised));
+    assert!(
+        title_of(&disguised).starts_with("Reader/2.0 (test)"),
+        "the name asked for is the name the page is answered with: {}",
+        title_of(&disguised)
+    );
+    assert!(!title_of(&disguised).contains("Orb/0.1"), "and the true one is not in it: {}", title_of(&disguised));
+}
+
+#[test]
+fn a_cookie_planted_before_the_load_is_one_the_page_can_read() {
+    let dir = workspace(&[("standing.html", STANDING)]);
+    let planted = orb(
+        &dir,
+        &["load", &address(&dir, "standing.html"), "--cookie", "sid=planted; Path=/", "--cookie", "theme=dark; Path=/"],
+    );
+    assert!(planted.status.success(), "{}", err(&planted));
+    let title = title_of(&planted);
+    assert!(title.contains("sid=planted") && title.contains("theme=dark"), "both cookies are the page's to read: {title}");
+    assert!(!title.contains("(no cookies)"), "{title}");
+
+    // A cookie belongs to a site, and this one does not: the jar refuses it for the same reason it would
+    // refuse it arriving over the wire, and says so rather than loading the page as a stranger.
+    let strangers = orb(
+        &dir,
+        &["load", &address(&dir, "standing.html"), "--cookie", "stolen=1; domain=example.com; Path=/"],
+    );
+    assert!(strangers.status.success(), "a page still arrives: {}", err(&strangers));
+    assert!(!title_of(&strangers).contains("stolen"), "but not with somebody else's cookie: {}", title_of(&strangers));
+    assert!(err(&strangers).contains("the jar took 0 of the 1 cookie"), "{}", err(&strangers));
+}
+
+/// A profile a person keeps across sites, read by a run pointed at one of them. The lines that belong
+/// to the other sites are refused — that is what makes the file a profile rather than a costume — and
+/// the run has to say plainly how many of what it read it took, rather than counting every cookie in the
+/// jar against every line in the file and calling the difference a refusal.
+#[test]
+fn a_jar_written_for_several_sites_says_which_of_its_lines_it_took() {
+    let dir = workspace(&[("standing.html", STANDING)]);
+    std::fs::write(dir.join("many.txt"), "consent=yes; Path=/\nelsewhere=1; domain=other.test; Path=/\n")
+        .expect("a jar of two sites");
+    let run = orb(&dir, &["load", &address(&dir, "standing.html"), "--cookie-jar", "many.txt"]);
+    assert!(run.status.success(), "{}", err(&run));
+    let title = title_of(&run);
+    assert!(title.contains("consent=yes"), "the line that belongs to this site is planted: {title}");
+    assert!(!title.contains("elsewhere"), "and the one that does not is refused: {title}");
+    let said = err(&run);
+    assert!(said.contains("the jar took 1 of the 2 cookies"), "the count is of the lines read: {said}");
+    assert!(said.contains("another site"), "and why the other was left out is said: {said}");
+}
+
+#[test]
+fn a_cookie_jar_carries_a_page_from_one_run_to_the_next() {
+    let dir = workspace(&[("agreed.html", AGREED), ("standing.html", STANDING)]);
+    let jar = dir.join("jar.txt");
+    let first = orb(&dir, &["load", &address(&dir, "agreed.html"), "--cookie-jar", "jar.txt"]);
+    assert!(first.status.success(), "{}", err(&first));
+    assert!(title_of(&first).contains("agreed"), "{}", title_of(&first));
+    assert!(err(&first).contains("1 cookie kept in"), "the run says what it kept: {}", err(&first));
+    let saved = std::fs::read_to_string(&jar).expect("the jar the run promised to write");
+    assert!(saved.contains("consent=yes"), "the page's own cookie is in it: {saved}");
+    // Written as a `Set-Cookie` line, which is the shape the flag reads and a person can edit.
+    assert!(saved.contains("Path=/"), "{saved}");
+
+    let second = orb(&dir, &["load", &address(&dir, "standing.html"), "--cookie-jar", "jar.txt"]);
+    assert!(second.status.success(), "{}", err(&second));
+    assert!(title_of(&second).contains("consent=yes"), "the next run starts where this one ended: {}", title_of(&second));
+
+    // A jar that has never been written is a first run rather than a failure, and the file it did not
+    // read is written at the end of it.
+    let fresh = dir.join("nothing-here-yet.txt");
+    let first_of_all = orb(&dir, &["load", &address(&dir, "standing.html"), "--cookie-jar", "nothing-here-yet.txt"]);
+    assert!(first_of_all.status.success(), "an unread jar does not stop the page: {}", err(&first_of_all));
+    assert!(title_of(&first_of_all).contains("(no cookies)"), "{}", title_of(&first_of_all));
+    assert!(fresh.exists(), "and the jar is there for the next one");
+}

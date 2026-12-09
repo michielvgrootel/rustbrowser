@@ -533,6 +533,18 @@ impl Engine {
         }
     }
 
+    /// The tab's browsing context: the cookie jar and HTTP cache every exchange this page makes shares
+    /// with every other one.
+    ///
+    /// Nothing in the pipeline asks for it — the fetcher reaches the jar itself, and a page reaches it
+    /// through `document.cookie`. A shell does, at the two moments that are outside a load: planting the
+    /// cookies a profile already holds before an address is first asked for, and writing the persistent
+    /// ones back out when the tab is done. [`Engine::with_client`] is the same door from the other side,
+    /// for a shell that owns one client for several tabs at once.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
     /// An engine sharing `client` — and so its cookie jar and HTTP cache — with the rest
     /// of the profile. Cloning a [`Client`] shares those deliberately: a page and its
     /// subresources are one browsing context.

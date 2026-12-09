@@ -26,6 +26,13 @@
 //!   orb-cli render https://example.com -o p.png --scroll 400
 //!   orb-cli caps                                 what this build claims it can do
 //! ```
+//!
+//! A page is asked for with an identity as well as a viewport, and the CLI lets a person choose that
+//! identity where a window would have built it up over weeks: `--user-agent` is the string put on the
+//! wire, `--cookie` plants one cookie in the tab's jar before anything is fetched, and `--cookie-jar`
+//! reads a file of them before the load and writes the persistent ones back afterwards. That last one
+//! is what a consent gate turns a command line into: the first run of a command is stopped by the gate,
+//! the second arrives with whatever the reader agreed to, and the two prints are comparable.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -67,6 +74,29 @@ struct Cli {
     /// How many pumps to allow before giving up on a page that will not come to rest.
     #[arg(long, default_value_t = 3000, global = true, value_name = "N")]
     pumps: u32,
+    /// Ask for the page with this `User-Agent` instead of the one this build reports.
+    ///
+    /// A site that answers Orb honestly and a site that answers it nothing are two different facts, and
+    /// this is how they get told apart: what comes back under somebody else's name is the page the site
+    /// is choosing not to show.
+    #[arg(long, global = true, value_name = "STRING")]
+    user_agent: Option<String>,
+    /// Plant one cookie in the tab's jar before the page is asked for, written as the `Set-Cookie`
+    /// header a server would have sent it — `name=value; domain=.example.com; path=/; max-age=31536000`
+    /// — and repeatable.
+    ///
+    /// The address on the command line is the site the cookie is checked against, so a cookie written
+    /// for another site is refused here for the reason a browser would refuse it. A cookie with no
+    /// `domain=` belongs to the host of that address alone.
+    #[arg(long = "cookie", global = true, value_name = "SET-COOKIE")]
+    cookies: Vec<String>,
+    /// A file of `Set-Cookie` lines — the shape `caps`' own jar writes — to start the tab from, and to
+    /// write the tab's persistent cookies back to when it has come to rest.
+    ///
+    /// Session cookies are not survived, which is the jar's rule and not this flag's: a browser that
+    /// forgot them on quit forgets them here too.
+    #[arg(long, global = true, value_name = "FILE")]
+    cookie_jar: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -90,14 +120,18 @@ enum Command {
     Caps,
 }
 
-/// The viewport, the scale and the patience a page gets: the three things every subcommand has
-/// to hand an engine before it can ask anything of it.
+/// The viewport, the scale, the patience and the standing a page is asked for with: the things every
+/// subcommand has to hand an engine before it can ask anything of it. The first three are what a window
+/// would have set; the last two are what a profile would have accumulated.
 struct View {
     width: f32,
     height: f32,
     scale: f32,
     scroll: f32,
     pumps: u32,
+    user_agent: Option<String>,
+    cookies: Vec<String>,
+    jar: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -108,6 +142,9 @@ fn main() -> ExitCode {
         scale: cli.scale,
         scroll: cli.scroll,
         pumps: cli.pumps,
+        user_agent: cli.user_agent,
+        cookies: cli.cookies,
+        jar: cli.cookie_jar,
     };
     match run(&cli.command, &view) {
         Ok(()) => ExitCode::SUCCESS,
@@ -124,20 +161,26 @@ fn run(command: &Command, view: &View) -> Result<(), String> {
         Command::Load { url } => {
             let page = Tab::open(url, view)?;
             page.report();
+            // Kept before the verdict is handed back: a page that ended at a gate still learned whatever
+            // it managed to set on the way there, and that is the next run's starting point.
+            keep_cookies(&page.engine, view)?;
             page.refuse()
         }
         Command::Text { url } => {
             let page = Tab::open(url, view)?;
+            keep_cookies(&page.engine, view)?;
             page.refuse()?;
             write_stdout(&text(&page))
         }
         Command::Links { url } => {
             let page = Tab::open(url, view)?;
+            keep_cookies(&page.engine, view)?;
             page.refuse()?;
             write_stdout(&links(&page))
         }
         Command::Render { url, out } => {
             let mut page = Tab::open(url, view)?;
+            keep_cookies(&page.engine, view)?;
             page.refuse()?;
             render(&mut page, out.as_deref(), view)
         }
@@ -181,6 +224,13 @@ impl Tab {
         let mut engine = Engine::new();
         let mut request = LoadRequest::new(url, view.width, view.height);
         request.scale = view.scale;
+        if let Some(agent) = &view.user_agent {
+            request.user_agent = agent.clone();
+        }
+        // Whatever standing the reader asked for is in place before anything is fetched, because a
+        // cookie planted afterwards is a cookie the first request never carried — and the first request
+        // is exactly the one a consent gate or a metered article is judged by.
+        plant_cookies(&engine, url, view)?;
         // `load` answers for the address only: a scheme that is not a page at all — `mailto:`,
         // a `javascript:` bookmarklet — is refused here, while an address that is a page and
         // merely fails is a `Failed` event further down.
@@ -344,6 +394,87 @@ impl Tab {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// The standing a page is asked for with
+// ---------------------------------------------------------------------------
+
+/// The clock the jar reads: whole seconds since cookies began being dated, which is what every
+/// `Expires` and `Max-Age` in a `Set-Cookie` is a number against.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Put the cookies `--cookie` and `--cookie-jar` named into the tab's jar, before anything is fetched.
+///
+/// They are checked against the address that was typed, which is what makes this a profile rather than a
+/// spoof: a cookie whose `domain=` is not the site being visited is refused here for the same reason the
+/// jar refuses one that arrived over the wire, and one that names no domain belongs to that host alone.
+/// A jar file that cannot be read stops the command, because being quietly anonymous when somebody asked
+/// not to be is the one failure worth being loud about. What the jar did refuse is said, since a profile
+/// that does not apply to this site and a profile that was never read look the same from here.
+fn plant_cookies(engine: &Engine, url: &str, view: &View) -> Result<(), String> {
+    if view.cookies.is_empty() && view.jar.is_none() {
+        return Ok(());
+    }
+    // The address the engine is about to be asked for, parsed the same way it will be: a cookie needs a
+    // site to belong to, and an address that is not one is the load's to complain about, not this one's.
+    let site = Url::parse(url.trim()).map_err(|e| format!("{url}: {e}"))?;
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(path) = &view.jar {
+        match std::fs::read_to_string(path) {
+            Ok(read) => {
+                lines.extend(read.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+            }
+            // A jar that has never been written is the first run of a command rather than a failure of
+            // this one: there is nothing to start from, and the file is written back at the end. A file
+            // that is there and cannot be read is the other thing — a profile the reader asked for and
+            // did not get, which is not something to load a page as if nothing had happened.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    lines.extend(view.cookies.iter().cloned());
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let asked = lines.len();
+    let mut jar = engine.client().jar();
+    let kept = jar.load(&site, &lines, now_secs());
+    if kept < asked {
+        eprintln!(
+            "orb-cli: the jar took {kept} of the {asked} cookie{} planted for {}; the rest belong to \
+             another site, have expired, or were not written as a `Set-Cookie` line",
+            if asked == 1 { "" } else { "s" },
+            site.serialize()
+        );
+    }
+    Ok(())
+}
+
+/// Write the tab's persistent cookies back to the jar it was started from, so that the next run of the
+/// same command does not start out a stranger.
+///
+/// Only the cookies with an expiry in them come back, which is the jar's own rule for what a profile
+/// holds: a decision a reader made is worth carrying to the next visit, a token for one visit usually
+/// is not. Written as `Set-Cookie` lines — the shape the jar reads back with `Jar::load` — so the
+/// file stays something a person can open, edit, and argue with.
+fn keep_cookies(engine: &Engine, view: &View) -> Result<(), String> {
+    let Some(path) = &view.jar else { return Ok(()) };
+    let saved = engine.client().jar().export(now_secs());
+    let body = if saved.is_empty() { String::new() } else { format!("{}\n", saved.join("\n")) };
+    std::fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    eprintln!(
+        "orb-cli: {} cookie{} kept in {}",
+        saved.len(),
+        if saved.len() == 1 { "" } else { "s" },
+        path.display()
+    );
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Reading the document

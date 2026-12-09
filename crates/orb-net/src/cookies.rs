@@ -196,11 +196,18 @@ impl Cookie {
     }
 
     /// Render as a `Set-Cookie` header, for importing and exporting profiles.
+    ///
+    /// A host-only cookie is written with no `Domain=` at all, because that absence is exactly how a
+    /// server says *this host only* and the parser reads the mark from nothing else. Writing the host
+    /// there instead would widen the cookie to every subdomain of itself on the way back in, and writing
+    /// an empty one — which is what an address with no host has — would come back refused as a
+    /// malformed attribute rather than read as the cookie it is.
     pub fn to_set_cookie(&self, now: u64) -> String {
-        let mut s = format!(
-            "{}={}; Domain={}; Path={}",
-            self.name, self.value, self.domain, self.path
-        );
+        let mut s = format!("{}={}", self.name, self.value);
+        if !self.host_only && !self.domain.is_empty() {
+            s.push_str(&format!("; Domain={}", self.domain));
+        }
+        s.push_str(&format!("; Path={}", self.path));
         if let Some(t) = self.expires {
             s.push_str(&format!(
                 "; Expires={}; Max-Age={}",
@@ -452,11 +459,13 @@ impl Jar {
             .collect()
     }
 
-    /// Inverse of [`Jar::export`], replaying lines as if they had just arrived.
-    pub fn load(&mut self, url: &Url, lines: &[String], now: u64) {
-        for line in lines {
-            self.set_from_response(url, line, true, now);
-        }
+    /// Inverse of [`Jar::export`], replaying lines as if they had just arrived. How many of them came
+    /// in is the answer: a profile written across several sites is read whole by a run pointed at one
+    /// of them, and the lines that belong elsewhere are refused for that reason rather than being
+    /// broken — a difference worth having when the reader is trying to tell "this profile is not for
+    /// this site" from "this profile was written wrong".
+    pub fn load(&mut self, url: &Url, lines: &[String], now: u64) -> usize {
+        lines.iter().filter(|line| self.set_from_response(url, line, true, now).is_some()).count()
     }
 }
 
@@ -653,15 +662,20 @@ mod tests {
         let saved = jar.export(NOW);
         assert_eq!(saved.len(), 3, "session cookies are not persisted");
 
+        // A host-only cookie is exported without naming its site, so which line belongs to which origin
+        // is what the caller knows and the file does not say: `z` came from `other.test`.
+        let ours: Vec<String> = saved.iter().filter(|l| !l.starts_with("z=")).cloned().collect();
+        let theirs: Vec<String> = saved.iter().filter(|l| l.starts_with("z=")).cloned().collect();
         let mut restored = Jar::new();
-        for line in saved.iter().filter(|l| l.contains("example.com")) {
-            restored.load(&url, std::slice::from_ref(line), NOW);
-        }
-        for line in saved.iter().filter(|l| l.contains("other.test")) {
-            restored.load(&u("https://other.test/"), std::slice::from_ref(line), NOW);
-        }
+        assert_eq!(restored.load(&url, &ours, NOW), ours.len(), "every line written for this site came back");
+        assert_eq!(restored.load(&u("https://other.test/"), &theirs, NOW), 1, "and so did the one written for the other");
         assert_eq!(restored.len(), 3);
         assert_eq!(restored.get(&url, "a", NOW).unwrap().value, "1");
+        // The two shapes of cookie come back as the two shapes they went out as: the absence of a
+        // `Domain=` is the whole of what "this host only" means, and a profile that wrote the host in
+        // its place would hand the cookie to every subdomain of it on the way back.
+        assert!(restored.get(&url, "a", NOW).unwrap().host_only);
+        assert!(!restored.get(&url, "b", NOW).unwrap().host_only);
         assert_eq!(
             restored
                 .get(&u("https://cdn.example.com/"), "b", NOW)
@@ -669,6 +683,23 @@ mod tests {
                 .value,
             "2"
         );
+
+        // An address with no host at all — a page read off the disk — round-trips too, there being no
+        // `Domain=` for it to write and none for it to be refused by.
+        let file = u("file:///home/reader/page.html");
+        let mut local = Jar::new();
+        local.set_from_response(&file, "seen=1; Path=/; Max-Age=600", true, NOW);
+        let mut again = Jar::new();
+        assert_eq!(again.load(&file, &local.export(NOW), NOW), 1, "a line off a disk page is taken as any other");
+        assert_eq!(again.get(&file, "seen", NOW).map(|c| c.value.clone()), Some("1".to_string()));
+
+        // A profile kept across several sites is read whole by a run at one of them: the count says which
+        // lines landed and which were refused for belonging elsewhere, which is the difference between a
+        // profile that does not apply here and a profile that was written wrong.
+        let mixed = vec!["x=1; Domain=other.test; Path=/".to_string(), "y=2; Path=/".to_string()];
+        let mut partial = Jar::new();
+        assert_eq!(partial.load(&url, &mixed, NOW), 1, "one of the two lines is for this site");
+        assert_eq!(partial.len(), 1);
 
         // Site-wide clearing takes host-only, domain-wide and session cookies.
         assert_eq!(jar.clear_site("example.com"), 3);
