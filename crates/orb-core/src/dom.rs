@@ -200,7 +200,9 @@ impl Document {
 
     #[inline]
     pub fn tag_of(&self, id: NodeId) -> Option<Atom> {
-        self.node(id).filter(|n| n.kind == NodeKind::Element).map(|n| n.tag)
+        self.node(id)
+            .filter(|n| n.kind == NodeKind::Element)
+            .map(|n| n.tag)
     }
 
     /// Link `child` as the last child of `parent` (detaching it first).
@@ -348,12 +350,16 @@ impl Document {
     #[inline]
     pub fn attr(&self, id: NodeId, name: Atom) -> Option<&str> {
         let n = self.node(id)?;
-        n.attrs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
+        n.attrs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
     }
 
     #[inline]
     pub fn has_attr(&self, id: NodeId, name: Atom) -> bool {
-        self.node(id).is_some_and(|n| n.attrs.iter().any(|(k, _)| *k == name))
+        self.node(id)
+            .is_some_and(|n| n.attrs.iter().any(|(k, _)| *k == name))
     }
 
     /// Direct children of `id`, in document order.
@@ -543,15 +549,27 @@ mod tests {
         assert_eq!(d.element_by_id(key), Some(e));
 
         d.remove_attr(e, checked);
-        assert!(!d.has_attr(e, checked), "and taking it away is the only way to say it is not there");
+        assert!(
+            !d.has_attr(e, checked),
+            "and taking it away is the only way to say it is not there"
+        );
         d.remove_attr(e, style);
-        assert_eq!(d.node(e).unwrap().inline_style, None, "an inline style goes with its attribute");
+        assert_eq!(
+            d.node(e).unwrap().inline_style,
+            None,
+            "an inline style goes with its attribute"
+        );
         d.remove_attr(e, class);
-        assert!(d.node(e).unwrap().classes.is_empty(), "and so do the classes it was split out of");
+        assert!(
+            d.node(e).unwrap().classes.is_empty(),
+            "and so do the classes it was split out of"
+        );
         d.remove_attr(e, id);
         assert_eq!(d.node(e).unwrap().id_attr, None);
-        assert_eq!(d.element_by_id(key), None, "and the index lets go of an element with no `id` now");
+        assert_eq!(
+            d.element_by_id(key),
+            None,
+            "and the index lets go of an element with no `id` now"
+        );
     }
 }
-
-

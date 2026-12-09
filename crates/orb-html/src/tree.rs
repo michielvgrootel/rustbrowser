@@ -68,11 +68,16 @@ impl ParseResult {
     /// The `<body>`, which is where the interesting part of a page starts.
     pub fn body(&self) -> Option<NodeId> {
         let html = self.html()?;
-        self.doc.children(html).into_iter().find(|id| self.is_body(*id))
+        self.doc
+            .children(html)
+            .into_iter()
+            .find(|id| self.is_body(*id))
     }
 
     fn is_body(&self, id: NodeId) -> bool {
-        self.doc.tag_of(id).is_some_and(|a| self.doc.atom(a) == "body")
+        self.doc
+            .tag_of(id)
+            .is_some_and(|a| self.doc.atom(a) == "body")
     }
 }
 
@@ -122,8 +127,7 @@ enum Afe {
 
 /// Elements `<b>`, `<i>` and friends: the ones the adoption agency clones.
 const FORMATTING: &[&str] = &[
-    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt",
-    "u",
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
 ];
 
 /// Elements that cannot have children and never go on the open stack. Shared
@@ -135,22 +139,118 @@ pub(crate) const VOID: &[&str] = &[
 
 /// Blocks that end an open `<p>` implicitly.
 const CLOSES_P: &[&str] = &[
-    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
-    "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav",
-    "ol", "p", "search", "section", "summary", "ul",
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "center",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "header",
+    "hgroup",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "search",
+    "section",
+    "summary",
+    "ul",
 ];
 
 /// Elements the spec calls "special" — the adoption agency's furthest-block
 /// hunt stops at these.
 const SPECIAL: &[&str] = &[
-    "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote",
-    "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div",
-    "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame",
-    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe",
-    "img", "input", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed",
-    "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script", "search",
-    "section", "select", "source", "style", "summary", "table", "tbody", "td", "template",
-    "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp",
+    "address",
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "bgsound",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "iframe",
+    "img",
+    "input",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "marquee",
+    "menu",
+    "meta",
+    "nav",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "p",
+    "param",
+    "plaintext",
+    "pre",
+    "script",
+    "search",
+    "section",
+    "select",
+    "source",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+    "wbr",
+    "xmp",
 ];
 
 /// The elements that may stay standing when a table's own tags clear the stack:
@@ -241,10 +341,16 @@ impl<'a> Parser<'a> {
         self.doc.quirks = self.quirks;
         let mut errors = self.errors;
         errors.extend(
-            self.tok.errors().iter().map(|(off, msg)| ParseError { offset: *off, msg }),
+            self.tok
+                .errors()
+                .iter()
+                .map(|(off, msg)| ParseError { offset: *off, msg }),
         );
         errors.sort_by_key(|e| e.offset);
-        ParseResult { doc: self.doc, errors }
+        ParseResult {
+            doc: self.doc,
+            errors,
+        }
     }
 
     fn error(&mut self, offset: usize, msg: &'static str) {
@@ -261,7 +367,11 @@ impl<'a> Parser<'a> {
                 self.on_comment(&t);
             }
             Token::Doctype(d) => self.on_doctype(&d),
-            Token::StartTag { name, attrs, self_closing } => {
+            Token::StartTag {
+                name,
+                attrs,
+                self_closing,
+            } => {
                 self.flush_table_text();
                 self.on_start(&name, &attrs, self_closing);
             }
@@ -289,7 +399,9 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn tag_is(&self, id: NodeId, name: &str) -> bool {
-        self.doc.tag_of(id).is_some_and(|a| self.doc.atom(a) == name)
+        self.doc
+            .tag_of(id)
+            .is_some_and(|a| self.doc.atom(a) == name)
     }
 
     #[inline]
@@ -306,7 +418,9 @@ impl<'a> Parser<'a> {
         if self.in_foreign() {
             return true;
         }
-        self.doc.tag_of(id).is_some_and(|a| SPECIAL.contains(&self.doc.atom(a)))
+        self.doc
+            .tag_of(id)
+            .is_some_and(|a| SPECIAL.contains(&self.doc.atom(a)))
     }
 
     #[inline]
@@ -326,7 +440,12 @@ impl<'a> Parser<'a> {
     fn append_text_to(&mut self, parent: NodeId, text: &str) {
         use orb_core::dom::NULL;
         let last = self.doc.node(parent).map(|n| n.last).unwrap_or(NULL);
-        if !last.is_null() && self.doc.node(last).is_some_and(|n| n.kind == NodeKind::Text) {
+        if !last.is_null()
+            && self
+                .doc
+                .node(last)
+                .is_some_and(|n| n.kind == NodeKind::Text)
+        {
             if let Some(n) = self.doc.node_mut(last) {
                 n.data.push_str(text);
             }
@@ -341,7 +460,12 @@ impl<'a> Parser<'a> {
     /// between `<table>` and `<tr>`, a stray `<b>`, a `<div>` — ends up there,
     /// and *before* the table rather than after it.
     fn foster_place(&self) -> Option<(NodeId, NodeId)> {
-        let table = self.open.iter().rev().find(|id| self.tag_is(**id, "table")).copied()?;
+        let table = self
+            .open
+            .iter()
+            .rev()
+            .find(|id| self.tag_is(**id, "table"))
+            .copied()?;
         let parent = self.doc.node(table)?.parent;
         if parent.is_null() {
             return None;
@@ -383,7 +507,12 @@ impl<'a> Parser<'a> {
             return;
         }
         let prev = self.doc.node(before).map(|n| n.prev).unwrap_or(NULL);
-        if !prev.is_null() && self.doc.node(prev).is_some_and(|n| n.kind == NodeKind::Text) {
+        if !prev.is_null()
+            && self
+                .doc
+                .node(prev)
+                .is_some_and(|n| n.kind == NodeKind::Text)
+        {
             if let Some(n) = self.doc.node_mut(prev) {
                 n.data.push_str(text);
             }
@@ -438,9 +567,16 @@ impl<'a> Parser<'a> {
     /// not attached to anything yet. The adoption agency builds its replacement
     /// elements this way.
     fn clone_detached(&mut self, src: NodeId) -> NodeId {
-        let tag = self.doc.tag_of(src).map(|a| self.doc.atom(a).to_string()).unwrap_or_default();
-        let attrs: Vec<(Atom, String)> =
-            self.doc.node(src).map(|n| n.attrs.clone()).unwrap_or_default();
+        let tag = self
+            .doc
+            .tag_of(src)
+            .map(|a| self.doc.atom(a).to_string())
+            .unwrap_or_default();
+        let attrs: Vec<(Atom, String)> = self
+            .doc
+            .node(src)
+            .map(|n| n.attrs.clone())
+            .unwrap_or_default();
         let id = self.create_element(&tag, &[]);
         for (aname, value) in attrs {
             self.doc.set_attr(id, aname, value);
@@ -467,7 +603,10 @@ impl<'a> Parser<'a> {
         if self.tag_is(id, "svg") || self.tag_is(id, "math") {
             self.foreign = self.foreign.saturating_sub(1);
         } else if self.in_foreign()
-            && self.doc.tag_of(id).is_some_and(|a| FOREIGN_INTEGRATION.contains(&self.doc.atom(a)))
+            && self
+                .doc
+                .tag_of(id)
+                .is_some_and(|a| FOREIGN_INTEGRATION.contains(&self.doc.atom(a)))
         {
             self.foreign += 1;
         }
@@ -477,7 +616,11 @@ impl<'a> Parser<'a> {
     /// when none of them is open — the bulk pops in the spec assume the element
     /// is still there, and an earlier step may already have closed it.
     fn pop_until_popped(&mut self, tags: &[&str]) {
-        if !self.open.iter().any(|id| tags.iter().any(|t| self.tag_is(*id, t))) {
+        if !self
+            .open
+            .iter()
+            .any(|id| tags.iter().any(|t| self.tag_is(*id, t)))
+        {
             return;
         }
         while let Some(id) = self.open.last().copied() {
@@ -526,7 +669,10 @@ impl<'a> Parser<'a> {
     }
 
     fn find_child(&self, parent: NodeId, tag: &str) -> Option<NodeId> {
-        self.doc.children(parent).into_iter().find(|id| self.tag_is(*id, tag))
+        self.doc
+            .children(parent)
+            .into_iter()
+            .find(|id| self.tag_is(*id, tag))
     }
 
     // ---- scope ---------------------------------------------------------
@@ -599,7 +745,11 @@ impl<'a> Parser<'a> {
         self.afe.push(Afe::El(id));
         // The "Noah's Ark" clause: nine identical `<font>` tags in a row is a
         // 1998 idiom, and the spec keeps the list bounded at three.
-        let start = self.afe.iter().rposition(|e| matches!(e, Afe::Marker)).map_or(0, |i| i + 1);
+        let start = self
+            .afe
+            .iter()
+            .rposition(|e| matches!(e, Afe::Marker))
+            .map_or(0, |i| i + 1);
         let same: Vec<usize> = (start..self.afe.len())
             .filter(|&i| self.afe[i] == Afe::El(id) || self.afe_tag(self.afe[i]) == Some(tag))
             .collect();
@@ -623,8 +773,14 @@ impl<'a> Parser<'a> {
     /// element the adoption agency will clone. End tags carry no attributes, so
     /// every entry with the name matches, which is what the spec wants.
     fn afe_match(&self, tag: &str) -> Option<usize> {
-        let start = self.afe.iter().rposition(|e| matches!(e, Afe::Marker)).map_or(0, |i| i + 1);
-        (start..self.afe.len()).rev().find(|&i| self.afe_tag(self.afe[i]) == Some(tag))
+        let start = self
+            .afe
+            .iter()
+            .rposition(|e| matches!(e, Afe::Marker))
+            .map_or(0, |i| i + 1);
+        (start..self.afe.len())
+            .rev()
+            .find(|&i| self.afe_tag(self.afe[i]) == Some(tag))
     }
 
     fn afe_remove_at(&mut self, idx: usize) {
@@ -676,7 +832,9 @@ impl<'a> Parser<'a> {
         }
         let mut i = start;
         loop {
-            let Some(Afe::El(old)) = self.afe.get(i).copied() else { break };
+            let Some(Afe::El(old)) = self.afe.get(i).copied() else {
+                break;
+            };
             let tag = self.afe_tag(Afe::El(old)).unwrap_or("").to_string();
             self.afe.remove(i);
             // A formatting element that was foster-parented out of a table is
@@ -698,8 +856,9 @@ impl<'a> Parser<'a> {
     /// Close the open `<p>`, `<li>`, `<dd>`, `<option>` … that a new block
     /// implies, except the tag named in `except`.
     fn generate_implied_end_tags(&mut self, except: Option<&str>) {
-        const IMPLIED: &[&str] =
-            &["dd", "dt", "li", "optgroup", "option", "p", "rb", "rtc", "rp", "rt"];
+        const IMPLIED: &[&str] = &[
+            "dd", "dt", "li", "optgroup", "option", "p", "rb", "rtc", "rp", "rt",
+        ];
         loop {
             let cur = self.current();
             let tag = self.doc.tag_of(cur).map(|a| self.doc.atom(a).to_string());
@@ -741,7 +900,9 @@ impl<'a> Parser<'a> {
             self.any_other_end_tag(name);
             return;
         };
-        let Some(Afe::El(fe)) = self.afe.get(fe_afe).copied() else { return };
+        let Some(Afe::El(fe)) = self.afe.get(fe_afe).copied() else {
+            return;
+        };
         if !self.node_in_scope(fe, Scope::Regular) {
             // Out of reach — a `<b>` opened before a `<table>` and closed inside a
             // cell. The end tag is ignored: it neither closes the element nor ends
@@ -1185,14 +1346,14 @@ impl<'a> Parser<'a> {
             return;
         }
         match name {
-            "blockquote" | "center" | "details" | "dialog" | "fieldset" | "figure"
-            | "footer" | "header" | "main" | "nav" | "section" | "search" | "aside"
-            | "article" => {
+            "blockquote" | "center" | "details" | "dialog" | "fieldset" | "figure" | "footer"
+            | "header" | "main" | "nav" | "section" | "search" | "aside" | "article" => {
                 self.close_p_if_open();
                 self.simple_insert(name, attrs);
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                if self.innermost_in_scope(&["h1", "h2", "h3", "h4", "h5", "h6"], Scope::Regular)
+                if self
+                    .innermost_in_scope(&["h1", "h2", "h3", "h4", "h5", "h6"], Scope::Regular)
                     .is_some()
                 {
                     self.error(offset, "nested-heading");
@@ -1287,8 +1448,9 @@ impl<'a> Parser<'a> {
                 self.insert_void(name, attrs);
                 // A hidden field is not visible content, so a `<frameset>` may
                 // still follow it.
-                let hidden =
-                    attrs.iter().any(|a| a.name == "type" && a.value.eq_ignore_ascii_case("hidden"));
+                let hidden = attrs
+                    .iter()
+                    .any(|a| a.name == "type" && a.value.eq_ignore_ascii_case("hidden"));
                 self.frameset_ok &= hidden;
             }
             "param" | "source" | "track" => {
@@ -1379,7 +1541,11 @@ impl<'a> Parser<'a> {
         self.generate_implied_end_tags(None);
         // `<ul>`/`<ol>` bound the search for an `<li>`, so a nested list keeps its
         // own item; `<dd>`/`<dt>` search ordinary scope.
-        let scope = if tag == "li" { Scope::ListItem } else { Scope::Regular };
+        let scope = if tag == "li" {
+            Scope::ListItem
+        } else {
+            Scope::Regular
+        };
         if self.innermost_in_scope(wanted, scope).is_some() {
             self.generate_implied_end_tags(None);
             self.pop_until_popped(wanted);
@@ -1698,7 +1864,10 @@ impl<'a> Parser<'a> {
         // of the table; the tags that belong to the table itself clear them away.
         // `<col>` is the exception — it belongs *inside* the `<colgroup>`.
         if matches!(self.mode, Mode::InTable | Mode::InTableText)
-            && matches!(name, "caption" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th")
+            && matches!(
+                name,
+                "caption" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
+            )
         {
             self.clear_back_to(TABLE_CONTEXT);
         }
@@ -1886,7 +2055,11 @@ impl<'a> Parser<'a> {
     fn clear_back_to(&mut self, tags: &[&str]) {
         while self.open.len() > 1 {
             let cur = self.current();
-            let tag = self.doc.tag_of(cur).map(|a| self.doc.atom(a).to_string()).unwrap_or_default();
+            let tag = self
+                .doc
+                .tag_of(cur)
+                .map(|a| self.doc.atom(a).to_string())
+                .unwrap_or_default();
             if tags.contains(&tag.as_str()) {
                 break;
             }
@@ -2062,11 +2235,16 @@ impl<'a> Parser<'a> {
     }
 
     fn only_whitespace(&self, node: NodeId) -> bool {
-        self.doc.children(node).into_iter().all(|c| match self.doc.node(c) {
-            Some(n) if n.kind == NodeKind::Text => n.data.bytes().all(|b| b.is_ascii_whitespace()),
-            Some(n) if n.kind == NodeKind::Comment => true,
-            _ => false,
-        })
+        self.doc
+            .children(node)
+            .into_iter()
+            .all(|c| match self.doc.node(c) {
+                Some(n) if n.kind == NodeKind::Text => {
+                    n.data.bytes().all(|b| b.is_ascii_whitespace())
+                }
+                Some(n) if n.kind == NodeKind::Comment => true,
+                _ => false,
+            })
     }
 
     fn in_frameset_start(&mut self, name: &str, attrs: &[Attribute]) {
@@ -2086,8 +2264,9 @@ impl<'a> Parser<'a> {
 }
 
 /// Tags that end a table cell, and so need the cell closed first.
-const CELL_TAGS: &[&str] =
-    &["caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"];
+const CELL_TAGS: &[&str] = &[
+    "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
 
 /// How far an end tag may reach when looking for what it closes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2124,8 +2303,14 @@ const QUIRKS_PUBLIC: &[&str] = &[
 /// "Almost standards": standards mode with one legacy quirk kept — `<img>` on
 /// the text baseline instead of the box bottom.
 const LIMITED_QUIRKS: &[(&str, &str)] = &[
-    ("-//W3C//DTD HTML 4.01 Transitional//EN", "http://www.w3.org/TR/html4/loose.dtd"),
-    ("-//W3C//DTD HTML 4.01 Frameset//EN", "http://www.w3.org/TR/html4/frameset.dtd"),
+    (
+        "-//W3C//DTD HTML 4.01 Transitional//EN",
+        "http://www.w3.org/TR/html4/loose.dtd",
+    ),
+    (
+        "-//W3C//DTD HTML 4.01 Frameset//EN",
+        "http://www.w3.org/TR/html4/frameset.dtd",
+    ),
     (
         "-//W3C//DTD XHTML 1.0 Transitional//EN",
         "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd",
@@ -2150,7 +2335,10 @@ fn quirks_for(d: &Doctype) -> Quirks {
     if d.system_id.is_empty() || QUIRKS_PUBLIC.iter().any(|p| d.public_id.starts_with(p)) {
         return Quirks::QuirksMode;
     }
-    if LIMITED_QUIRKS.iter().any(|(p, s)| d.public_id.starts_with(p) && d.system_id == *s) {
+    if LIMITED_QUIRKS
+        .iter()
+        .any(|(p, s)| d.public_id.starts_with(p) && d.system_id == *s)
+    {
         return Quirks::LimitedQuirks;
     }
     Quirks::NoQuirks
@@ -2179,7 +2367,11 @@ mod tests {
     fn head(src: &str) -> String {
         let r = parse(src);
         let html = r.html().expect("html");
-        let h = r.doc.children(html).into_iter().find(|id| r.doc.tag_of(*id).is_some_and(|a| r.doc.atom(a) == "head"));
+        let h = r
+            .doc
+            .children(html)
+            .into_iter()
+            .find(|id| r.doc.tag_of(*id).is_some_and(|a| r.doc.atom(a) == "head"));
         h.map(|h| serialize_fragment(&r.doc, h)).unwrap_or_default()
     }
 
@@ -2200,7 +2392,10 @@ mod tests {
 
     #[test]
     fn text_before_the_doctype_still_works() {
-        assert_eq!(whole("hello"), "<html><head></head><body>hello</body></html>");
+        assert_eq!(
+            whole("hello"),
+            "<html><head></head><body>hello</body></html>"
+        );
     }
 
     #[test]
@@ -2241,7 +2436,10 @@ mod tests {
     #[test]
     fn formatting_reconstructs_across_blocks() {
         // The spec's most visible rule: bold survives a paragraph break.
-        assert_eq!(body("<p><b>one<p>two"), "<p><b>one</b></p><p><b>two</b></p>");
+        assert_eq!(
+            body("<p><b>one<p>two"),
+            "<p><b>one</b></p><p><b>two</b></p>"
+        );
         // A `<div>` does not end the bold, so it ends up *around* the block.
         assert_eq!(body("<b>x<div>y</div>"), "<b>x<div>y</div></b>");
         // ... and text after a closed formatting element re-opens it.
@@ -2256,10 +2454,16 @@ mod tests {
         // the spec text, read literally, would leave the copy open.
         assert_eq!(body("<b>1<p>2</b>3</p>"), "<b>1</b><p><b>2</b>3</p>");
         assert_eq!(body("<em>a<b>c</em>d</b>"), "<em>a<b>c</b></em><b>d</b>");
-        assert_eq!(body("<b>1<p>2</b>3<p>4"), "<b>1</b><p><b>2</b>3</p><p>4</p>");
+        assert_eq!(
+            body("<b>1<p>2</b>3<p>4"),
+            "<b>1</b><p><b>2</b>3</p><p>4</p>"
+        );
         // A formatting element still open outside the end tag is rebuilt *around*
         // the block the adoption agency moves.
-        assert_eq!(body("<b><i>1<p>2</b>3"), "<b><i>1</i></b><i><p><b>2</b>3</p></i>");
+        assert_eq!(
+            body("<b><i>1<p>2</b>3"),
+            "<b><i>1</i></b><i><p><b>2</b>3</p></i>"
+        );
     }
 
     #[test]
@@ -2372,7 +2576,10 @@ mod tests {
 
     #[test]
     fn nested_links_are_closed_not_nested() {
-        assert_eq!(body("<a href=1>one<a href=2>two</a>"), r#"<a href="1">one</a><a href="2">two</a>"#);
+        assert_eq!(
+            body("<a href=1>one<a href=2>two</a>"),
+            r#"<a href="1">one</a><a href="2">two</a>"#
+        );
     }
 
     #[test]
@@ -2383,7 +2590,10 @@ mod tests {
             body("<p>x<script>var a = '<p>';</script>"),
             "<p>x<script>var a = '<p>';</script></p>"
         );
-        assert_eq!(head("<style>a{color:red}</style>"), "<style>a{color:red}</style>");
+        assert_eq!(
+            head("<style>a{color:red}</style>"),
+            "<style>a{color:red}</style>"
+        );
     }
 
     #[test]
@@ -2393,7 +2603,10 @@ mod tests {
             r#"<title>t</title><meta name="x" content="y"><link rel="stylesheet">"#
         );
         // `<title>` is escapable raw text: a tag inside it is part of the title.
-        assert_eq!(head("<title>a<meta x=1></title>"), "<title>a&lt;meta x=1&gt;</title>");
+        assert_eq!(
+            head("<title>a<meta x=1></title>"),
+            "<title>a&lt;meta x=1&gt;</title>"
+        );
     }
 
     #[test]
@@ -2401,26 +2614,11 @@ mod tests {
         // A comment before any element belongs to the Document, not the body.
         assert!(whole("<!--c--><p>x").starts_with("<!--c--><html>"));
         assert_eq!(body("<p>x<!--c-->"), "<p>x<!--c--></p>");
-        assert_eq!(body("<div>\n  <p>x</p>\n</div>"), "<div>\n  <p>x</p>\n</div>");
+        assert_eq!(
+            body("<div>\n  <p>x</p>\n</div>"),
+            "<div>\n  <p>x</p>\n</div>"
+        );
     }
 
     // ---- append new tests above this line ------------------------------
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

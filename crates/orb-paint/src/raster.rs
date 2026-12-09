@@ -77,7 +77,12 @@ impl Frame {
     #[inline]
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * self.width + x) * 4) as usize;
-        [self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3]]
+        [
+            self.rgba[i],
+            self.rgba[i + 1],
+            self.rgba[i + 2],
+            self.rgba[i + 3],
+        ]
     }
 }
 
@@ -95,7 +100,11 @@ pub fn render(dl: &DisplayList, width: u32, height: u32) -> Frame {
 /// scroll offset — the list is written in layer space, so scrolling is decided here
 /// and nowhere earlier.
 pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scale: f32) -> Frame {
-    let scale = if scale.is_finite() { scale.clamp(0.01, 16.0) } else { 1.0 };
+    let scale = if scale.is_finite() {
+        scale.clamp(0.01, 16.0)
+    } else {
+        1.0
+    };
     let dw = ((width as f32 * scale).ceil() as u32).max(1);
     let dh = ((height as f32 * scale).ceil() as u32).max(1);
     let mut p = Painter {
@@ -217,24 +226,44 @@ impl<'a> Painter<'a> {
                     self.paint(r, *color, move |x, y| f32::from(inside(x, y, r, radii)));
                 }
             }
-            PaintItem::Gradient { rect, radii, angle, stops } => {
-                self.paint_gradient(*rect, *radii, *angle, stops)
-            }
-            PaintItem::Border { rect, widths, styles, colors, radii } => {
-                self.paint_border(*rect, *widths, *styles, *colors, *radii)
-            }
-            PaintItem::Shadow { rect, radii, shadow } => self.paint_shadow(*rect, *radii, *shadow),
-            PaintItem::Line { from, to, width, color, style } => {
-                self.paint_line(*from, *to, *width, *color, *style)
-            }
+            PaintItem::Gradient {
+                rect,
+                radii,
+                angle,
+                stops,
+            } => self.paint_gradient(*rect, *radii, *angle, stops),
+            PaintItem::Border {
+                rect,
+                widths,
+                styles,
+                colors,
+                radii,
+            } => self.paint_border(*rect, *widths, *styles, *colors, *radii),
+            PaintItem::Shadow {
+                rect,
+                radii,
+                shadow,
+            } => self.paint_shadow(*rect, *radii, *shadow),
+            PaintItem::Line {
+                from,
+                to,
+                width,
+                color,
+                style,
+            } => self.paint_line(*from, *to, *width, *color, *style),
             PaintItem::Text(run) => self.paint_text(run),
             PaintItem::TextShadow { color, blur, quads } => {
                 self.paint_text_shadow(*color, *blur, quads)
             }
             PaintItem::Image(img) => self.paint_image(img),
-            PaintItem::Tile { area, pad, bits, origin, size, repeat } => {
-                self.paint_tiled(*area, *pad, bits, *origin, *size, *repeat)
-            }
+            PaintItem::Tile {
+                area,
+                pad,
+                bits,
+                origin,
+                size,
+                repeat,
+            } => self.paint_tiled(*area, *pad, bits, *origin, *size, *repeat),
             PaintItem::PushClip(_)
             | PaintItem::PopClip
             | PaintItem::PushOpacity(_)
@@ -296,7 +325,10 @@ impl<'a> Painter<'a> {
     }
 
     fn to_device_clip(&self, c: &Clip) -> Clip {
-        Clip { rect: self.dev(c.rect), radii: self.dev_radii(c.radii) }
+        Clip {
+            rect: self.dev(c.rect),
+            radii: self.dev_radii(c.radii),
+        }
     }
 
     /// The rows and columns the frame has to visit for a device-space rect: its own
@@ -381,7 +413,9 @@ impl<'a> Painter<'a> {
         let frame = Rect::new(0.0, 0.0, self.buf.w as f32, self.buf.h as f32);
         let mut bounds: Option<Rect> = None;
         for q in quads {
-            let Some(d) = self.letter_box(q) else { continue };
+            let Some(d) = self.letter_box(q) else {
+                continue;
+            };
             bounds = Some(match bounds {
                 Some(b) => b.union(&d),
                 None => d,
@@ -390,7 +424,10 @@ impl<'a> Painter<'a> {
         let Some(area) = bounds.and_then(|b| b.intersect(&frame)) else {
             return Mask::EMPTY;
         };
-        let (x0, y0) = (area.x.floor().max(0.0) as u32, area.y.floor().max(0.0) as u32);
+        let (x0, y0) = (
+            area.x.floor().max(0.0) as u32,
+            area.y.floor().max(0.0) as u32,
+        );
         let (x1, y1) = (
             area.right().ceil().min(self.buf.w as f32) as u32,
             area.bottom().ceil().min(self.buf.h as f32) as u32,
@@ -421,13 +458,20 @@ impl<'a> Painter<'a> {
             // texel, half a pixel in from the device pixel's own middle. What the word was seen
             // through comes along as `see`, so that a letter crossing the clip's edge keeps the
             // share of itself the clip leaves rather than all of it or none.
-            let Some(d) = self.letter_box(q) else { continue };
+            let Some(d) = self.letter_box(q) else {
+                continue;
+            };
             let (s, see) = (q.quad.src.norm(), q.clip.map(|c| self.dev(c).norm()));
             if d.w <= 0.0 || d.h <= 0.0 || s.w <= 0.0 || s.h <= 0.0 {
                 continue;
             }
-            let Some(part) = d.intersect(&mask.rect) else { continue };
-            let (gx0, gy0) = (part.x.floor().max(x0 as f32) as u32, part.y.floor().max(y0 as f32) as u32);
+            let Some(part) = d.intersect(&mask.rect) else {
+                continue;
+            };
+            let (gx0, gy0) = (
+                part.x.floor().max(x0 as f32) as u32,
+                part.y.floor().max(y0 as f32) as u32,
+            );
             let (gx1, gy1) = (
                 part.right().ceil().min(x1 as f32) as u32,
                 part.bottom().ceil().min(y1 as f32) as u32,
@@ -491,7 +535,11 @@ impl<'a> Painter<'a> {
                 }
                 if cov > 0.0 {
                     let cov = (cov / SUB_AREA).min(1.0);
-                    self.buf.blend(x, y, [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov]);
+                    self.buf.blend(
+                        x,
+                        y,
+                        [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov],
+                    );
                 }
             }
         }
@@ -518,7 +566,11 @@ impl<'a> Painter<'a> {
             for x in x0..x1 {
                 let cov = cy * axis_cov(x as f32, r.x, r.right());
                 if cov > 0.0 {
-                    self.buf.blend(x, y, [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov]);
+                    self.buf.blend(
+                        x,
+                        y,
+                        [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov],
+                    );
                 }
             }
         }
@@ -565,7 +617,8 @@ impl<'a> Painter<'a> {
                     // samples included — that is what makes a half-covered pixel half
                     // as strong rather than full strength.
                     let s = 1.0 / SUB_AREA;
-                    self.buf.blend(x, y, [acc[0] * s, acc[1] * s, acc[2] * s, acc[3] * s]);
+                    self.buf
+                        .blend(x, y, [acc[0] * s, acc[1] * s, acc[2] * s, acc[3] * s]);
                 }
             }
         }
@@ -595,14 +648,23 @@ impl Mask {
     /// Nothing to cut to. A scope with no letters in it lets nothing through, which is the answer a
     /// `background-clip: text` box with no words in it has always had to have: a background cut to
     /// nothing is a background that is not seen.
-    const EMPTY: Mask =
-        Mask { rect: Rect::ZERO, x0: 0, y0: 0, w: 0, h: 0, alpha: Vec::new() };
+    const EMPTY: Mask = Mask {
+        rect: Rect::ZERO,
+        x0: 0,
+        y0: 0,
+        w: 0,
+        h: 0,
+        alpha: Vec::new(),
+    };
 
     /// The letters' coverage of one device point: the byte of the pixel the point falls on, and
     /// nothing at all outside the box the letters reach.
     #[inline]
     fn cov(&self, x: f32, y: f32) -> f32 {
-        let (ix, iy) = (x.floor() as i64 - self.x0 as i64, y.floor() as i64 - self.y0 as i64);
+        let (ix, iy) = (
+            x.floor() as i64 - self.x0 as i64,
+            y.floor() as i64 - self.y0 as i64,
+        );
         if ix < 0 || iy < 0 || ix >= self.w as i64 || iy >= self.h as i64 {
             return 0.0;
         }
@@ -670,7 +732,19 @@ fn radius_distance(x: f32, y: f32, r: Rect, c: Corners) -> f32 {
     let (cx, cy) = (r.x + hw, r.y + hh);
     let left = x < cx;
     let top = y < cy;
-    let radius = if top { if left { c.tl } else { c.tr } } else { if left { c.bl } else { c.br } };
+    let radius = if top {
+        if left {
+            c.tl
+        } else {
+            c.tr
+        }
+    } else {
+        if left {
+            c.bl
+        } else {
+            c.br
+        }
+    };
     let radius = radius.min(hw).min(hh).max(0.0);
     let dx = (x - cx).abs() - (hw - radius);
     let dy = (y - cy).abs() - (hh - radius);
@@ -787,7 +861,11 @@ impl<'a> Painter<'a> {
         // across whatever way the rule points. A rule of no length has an axis of its own choosing.
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len = (dx * dx + dy * dy).sqrt();
-        let (ux, uy) = if len > 0.0 { (dx / len, dy / len) } else { (1.0, 0.0) };
+        let (ux, uy) = if len > 0.0 {
+            (dx / len, dy / len)
+        } else {
+            (1.0, 0.0)
+        };
         let (px, py) = (-uy, ux);
         // Dashes and dots take the lengths an edge of the same weight takes — 3 widths of dash and
         // 1 of gap, 1 of dot and 1 of gap, as in `paint_border`. A wave's shape is the
@@ -798,7 +876,11 @@ impl<'a> Painter<'a> {
             DecoStyle::Dotted => Some((width * 2.0, width)),
             _ => None,
         };
-        let swing = if matches!(style, DecoStyle::Wavy) { width } else { 0.0 };
+        let swing = if matches!(style, DecoStyle::Wavy) {
+            width
+        } else {
+            0.0
+        };
         // `double` is two rules of `width` with a gap of `width` between them, the pair centred
         // where the single rule would have sat — the same thirds a `double` border cuts its band
         // into, worked out here from a segment rather than out of an edge's width. It is therefore
@@ -854,9 +936,16 @@ impl<'a> Painter<'a> {
         }
         let (r, radii) = (self.dev(rect), self.dev_radii(radii));
         let (ox, oy) = (self.dev_len(shadow.x), self.dev_len(shadow.y));
-        let (spread, blur) = (self.dev_len(shadow.spread), self.dev_len(shadow.blur).max(0.0));
-        let shape =
-            Rect::new(r.x + ox - spread, r.y + oy - spread, r.w + spread * 2.0, r.h + spread * 2.0);
+        let (spread, blur) = (
+            self.dev_len(shadow.spread),
+            self.dev_len(shadow.blur).max(0.0),
+        );
+        let shape = Rect::new(
+            r.x + ox - spread,
+            r.y + oy - spread,
+            r.w + spread * 2.0,
+            r.h + spread * 2.0,
+        );
         let grow = |v: f32| (v + spread).max(0.0);
         let shape_radii = Corners {
             tl: grow(radii.tl),
@@ -932,8 +1021,9 @@ impl<'a> Painter<'a> {
         );
         // The padding edge continues the outer corner curve, so each radius loses the
         // border beside it — the same shrink the scroll clip takes.
-        let cut =
-            |radius: f32, horizontal: f32, vertical: f32| (radius - horizontal.max(vertical)).max(0.0);
+        let cut = |radius: f32, horizontal: f32, vertical: f32| {
+            (radius - horizontal.max(vertical)).max(0.0)
+        };
         let inner_radii = Corners {
             tl: cut(radii.tl, w[3], w[0]),
             tr: cut(radii.tr, w[1], w[0]),
@@ -945,13 +1035,33 @@ impl<'a> Painter<'a> {
         // is what lets one rule split every band in half, 1px edge or 10px.
         let edge_at = |x: f32, y: f32| -> Option<(usize, f32)> {
             let d = [
-                if w[0] > 0.0 { Some((y - outer.y) / w[0]) } else { None },
-                if w[1] > 0.0 { Some((outer.right() - x) / w[1]) } else { None },
-                if w[2] > 0.0 { Some((outer.bottom() - y) / w[2]) } else { None },
-                if w[3] > 0.0 { Some((x - outer.x) / w[3]) } else { None },
+                if w[0] > 0.0 {
+                    Some((y - outer.y) / w[0])
+                } else {
+                    None
+                },
+                if w[1] > 0.0 {
+                    Some((outer.right() - x) / w[1])
+                } else {
+                    None
+                },
+                if w[2] > 0.0 {
+                    Some((outer.bottom() - y) / w[2])
+                } else {
+                    None
+                },
+                if w[3] > 0.0 {
+                    Some((x - outer.x) / w[3])
+                } else {
+                    None
+                },
             ];
             let mut best: Option<(usize, f32)> = None;
-            for (i, t) in d.into_iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
+            for (i, t) in d
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.map(|t| (i, t)))
+            {
                 if best.is_none_or(|(_, b)| t < b) {
                     best = Some((i, t));
                 }
@@ -972,7 +1082,11 @@ impl<'a> Painter<'a> {
                 BorderStyle::Dotted => (width * 2.0, width),
                 _ => return bevel(style, color, edge, t),
             };
-            if along.rem_euclid(period) < painted { Some(color) } else { None }
+            if along.rem_euclid(period) < painted {
+                Some(color)
+            } else {
+                None
+            }
         };
         self.paint_shaded(
             outer,
@@ -1004,7 +1118,11 @@ fn bevel(style: BorderStyle, color: Color, edge: usize, t: f32) -> Option<Color>
             let sunk = matches!(style, BorderStyle::Groove | BorderStyle::Inset);
             let shadowed = sunk == (edge == 0 || edge == 3);
             let lit = shadowed == (t >= 0.5);
-            Some(if lit { lighten(color, 0.35) } else { darken(color, 0.35) })
+            Some(if lit {
+                lighten(color, 0.35)
+            } else {
+                darken(color, 0.35)
+            })
         }
         _ => Some(color),
     }
@@ -1074,7 +1192,9 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let grown = self.dev(q.dst.outset(blur.max(0.0)));
-            let Some((x0, y0, x1, y1)) = self.span(grown) else { continue };
+            let Some((x0, y0, x1, y1)) = self.span(grown) else {
+                continue;
+            };
             // The kernel's reach in texels, which is its reach in device pixels seen through the
             // scale this letter's own quad is drawn at.
             let k = (reach * (s.w / d.w)).min(MAX_KERNEL) as i32;
@@ -1229,14 +1349,15 @@ impl<'a> Painter<'a> {
         };
         for y in y0..y1 {
             let fy = (y as f32 + 0.5 - d.y) / d.h;
-            let tv = ((s.y + fy * s.h).clamp(0.0, s.bottom() - 1e-3).max(0.0) as u32).min(height - 1);
+            let tv =
+                ((s.y + fy * s.h).clamp(0.0, s.bottom() - 1e-3).max(0.0) as u32).min(height - 1);
             for x in x0..x1 {
                 if !self.inside(x as f32 + 0.5, y as f32 + 0.5) {
                     continue;
                 }
                 let fx = (x as f32 + 0.5 - d.x) / d.w;
-                let tu = ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32)
-                    .min(width - 1);
+                let tu =
+                    ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32).min(width - 1);
                 let i = ((tv * width + tu) * 4) as usize;
                 let mut px = ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
                 // A sampled blit has no sample grid for a coverage to sit on, so the letters' byte
@@ -1285,7 +1406,12 @@ impl Axis {
     /// The copy the page positioned and nobody beside it: `no-repeat`, and what `space` and
     /// `round` come back to when the area has no room to space or round anything in.
     fn one(anchor: f32, asked: f32) -> Axis {
-        Axis { first: anchor, copy: asked, pitch: asked, copies: 1 }
+        Axis {
+            first: anchor,
+            copy: asked,
+            pitch: asked,
+            copies: 1,
+        }
     }
 }
 
@@ -1343,7 +1469,12 @@ fn tile_axis(
         RepeatAxis::Round if room > 0.0 => {
             let n = (room / asked).round().max(1.0) as u32;
             let copy = room / n as f32;
-            Axis { first: room_at, copy, pitch: copy, copies: n }
+            Axis {
+                first: room_at,
+                copy,
+                pitch: copy,
+                copies: n,
+            }
         }
         // `no-repeat` — and `round` over an area no wider than the borders that own it, which
         // leaves nothing to round a copy to.
@@ -1357,7 +1488,12 @@ fn tile_axis(
 /// [`Painter::paint_text`].
 fn image_ink(p: [u8; 4]) -> [f32; 4] {
     let a = p[3] as f32 / 255.0;
-    [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a, a]
+    [
+        p[0] as f32 / 255.0 * a,
+        p[1] as f32 / 255.0 * a,
+        p[2] as f32 / 255.0 * a,
+        a,
+    ]
 }
 
 /// A premultiplied-float RGBA buffer — the form [`Color::to_premul_f32`] hands over,
@@ -1372,7 +1508,11 @@ struct Buf {
 
 impl Buf {
     fn new(w: u32, h: u32) -> Self {
-        Self { w, h, px: vec![[0.0; 4]; (w as usize) * (h as usize)] }
+        Self {
+            w,
+            h,
+            px: vec![[0.0; 4]; (w as usize) * (h as usize)],
+        }
     }
 
     fn clear(&mut self, c: [f32; 4]) {
@@ -1436,7 +1576,11 @@ impl Buf {
                 // Un-premultiply: the buffer holds colour × alpha, the frame keeps the
                 // two apart.
                 let byte = |v: f32| {
-                    let c = if a > 0.0 { (v / f / a).clamp(0.0, 1.0) } else { 0.0 };
+                    let c = if a > 0.0 {
+                        (v / f / a).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     (c * 255.0 + 0.5) as u8
                 };
                 let i = ((cy * width + cx) * 4) as usize;
@@ -1446,7 +1590,11 @@ impl Buf {
                 rgba[i + 3] = (a * 255.0 + 0.5) as u8;
             }
         }
-        Frame { width, height, rgba }
+        Frame {
+            width,
+            height,
+            rgba,
+        }
     }
 }
 
@@ -1479,20 +1627,34 @@ mod tests {
     }
 
     fn fill(x: f32, y: f32, w: f32, h: f32, color: Color) -> PaintItem {
-        PaintItem::Fill { rect: Rect::new(x, y, w, h), color, radii: Corners::ZERO }
+        PaintItem::Fill {
+            rect: Rect::new(x, y, w, h),
+            color,
+            radii: Corners::ZERO,
+        }
     }
 
     fn clip(x: f32, y: f32, w: f32, h: f32) -> Clip {
-        Clip { rect: Rect::new(x, y, w, h), radii: Corners::ZERO }
+        Clip {
+            rect: Rect::new(x, y, w, h),
+            radii: Corners::ZERO,
+        }
     }
 
     /// The one thing a list promises, checked where it matters: the item that comes
     /// later is the one that shows.
     #[test]
     fn a_later_item_covers_an_earlier_one() {
-        let dl = list(vec![fill(0.0, 0.0, 10.0, 10.0, RED), fill(5.0, 0.0, 10.0, 10.0, BLUE)]);
+        let dl = list(vec![
+            fill(0.0, 0.0, 10.0, 10.0, RED),
+            fill(5.0, 0.0, 10.0, 10.0, BLUE),
+        ]);
         let f = render(&dl, 20, 10);
-        assert_eq!(f.pixel(2, 5), [255, 0, 0, 255], "only the first fill reaches here");
+        assert_eq!(
+            f.pixel(2, 5),
+            [255, 0, 0, 255],
+            "only the first fill reaches here"
+        );
         assert_eq!(f.pixel(7, 5), [0, 0, 255, 255], "the second fill is on top");
         assert_eq!(f.pixel(15, 5), WHITE, "and neither covers the canvas");
     }
@@ -1510,9 +1672,21 @@ mod tests {
         ]);
         let f = render(&dl, 20, 20);
         assert_eq!(f.pixel(2, 2), [255, 0, 0, 255]);
-        assert_eq!(f.pixel(6, 2), [0, 0, 255, 255], "inside the clip the new fill shows");
-        assert_eq!(f.pixel(14, 2), [255, 0, 0, 255], "outside it the clipped fill never landed");
-        assert_eq!(f.pixel(3, 11), [0, 255, 0, 255], "the pop restored the open canvas");
+        assert_eq!(
+            f.pixel(6, 2),
+            [0, 0, 255, 255],
+            "inside the clip the new fill shows"
+        );
+        assert_eq!(
+            f.pixel(14, 2),
+            [255, 0, 0, 255],
+            "outside it the clipped fill never landed"
+        );
+        assert_eq!(
+            f.pixel(3, 11),
+            [0, 255, 0, 255],
+            "the pop restored the open canvas"
+        );
     }
 
     /// Group opacity is a sheet laid over the page, not a thinner version of every
@@ -1529,8 +1703,14 @@ mod tests {
         let f = render(&dl, 20, 10);
         let single = f.pixel(2, 5);
         let overlap = f.pixel(7, 5);
-        assert_eq!(single, overlap, "the second fill cannot darken the first's own span");
-        assert!((120..=135).contains(&single[0]), "half of white is grey, not white: {single:?}");
+        assert_eq!(
+            single, overlap,
+            "the second fill cannot darken the first's own span"
+        );
+        assert!(
+            (120..=135).contains(&single[0]),
+            "half of white is grey, not white: {single:?}"
+        );
     }
 
     /// An opacity group under a clip is still clipped: the brackets nest and neither
@@ -1545,8 +1725,15 @@ mod tests {
             PaintItem::PopClip,
         ]);
         let f = render(&dl, 20, 10);
-        assert!((120..=135).contains(&f.pixel(2, 5)[0]), "inside the clip: faded");
-        assert_eq!(f.pixel(14, 5), WHITE, "outside it: nothing at all was drawn");
+        assert!(
+            (120..=135).contains(&f.pixel(2, 5)[0]),
+            "inside the clip: faded"
+        );
+        assert_eq!(
+            f.pixel(14, 5),
+            WHITE,
+            "outside it: nothing at all was drawn"
+        );
     }
 
     /// A border is a band, not a box: the content edge keeps the colour underneath, and
@@ -1568,7 +1755,11 @@ mod tests {
         assert_eq!(f.pixel(2, 10), [255, 0, 0, 255], "left band");
         assert_eq!(f.pixel(10, 17), [255, 0, 0, 255], "bottom band");
         assert_eq!(f.pixel(17, 10), [255, 0, 0, 255], "right band");
-        assert_eq!(f.pixel(10, 10), [0, 255, 0, 255], "inside the padding edge is the fill");
+        assert_eq!(
+            f.pixel(10, 10),
+            [0, 255, 0, 255],
+            "inside the padding edge is the fill"
+        );
         assert_eq!(f.pixel(22, 22), WHITE, "and nothing reaches past the box");
     }
 
@@ -1578,14 +1769,23 @@ mod tests {
         let dl = list(vec![PaintItem::Border {
             rect: Rect::new(0.0, 0.0, 20.0, 20.0),
             widths: [8.0, 0.0, 0.0, 0.0],
-            styles: [BorderStyle::Solid, BorderStyle::None, BorderStyle::None, BorderStyle::None],
+            styles: [
+                BorderStyle::Solid,
+                BorderStyle::None,
+                BorderStyle::None,
+                BorderStyle::None,
+            ],
             colors: [RED; 4],
             radii: Corners::ZERO,
         }]);
         let f = render(&dl, 20, 20);
         assert_eq!(f.pixel(10, 3), [255, 0, 0, 255]);
         assert_eq!(f.pixel(10, 12), WHITE, "the band is 8px deep and no deeper");
-        assert_eq!(f.pixel(2, 18), WHITE, "and the other three edges asked for nothing");
+        assert_eq!(
+            f.pixel(2, 18),
+            WHITE,
+            "and the other three edges asked for nothing"
+        );
     }
 
     /// Two edges of different widths meet at a corner neither owns outright: the wider
@@ -1600,9 +1800,21 @@ mod tests {
             radii: Corners::ZERO,
         }]);
         let f = render(&dl, 20, 20);
-        assert_eq!(f.pixel(3, 3), [255, 0, 0, 255], "the 10px top edge reaches into the corner");
-        assert_eq!(f.pixel(1, 15), [0, 255, 0, 255], "under it, the 2px left edge is back");
-        assert_eq!(f.pixel(18, 10), [0, 255, 0, 255], "and the right edge is 2px of green");
+        assert_eq!(
+            f.pixel(3, 3),
+            [255, 0, 0, 255],
+            "the 10px top edge reaches into the corner"
+        );
+        assert_eq!(
+            f.pixel(1, 15),
+            [0, 255, 0, 255],
+            "under it, the 2px left edge is back"
+        );
+        assert_eq!(
+            f.pixel(18, 10),
+            [0, 255, 0, 255],
+            "and the right edge is 2px of green"
+        );
     }
 
     /// A rounded corner is not filled, and the arc — not the bounding box — is the edge.
@@ -1614,9 +1826,17 @@ mod tests {
             radii: Corners::all(10.0),
         }]);
         let f = render(&dl, 20, 20);
-        assert_eq!(f.pixel(10, 10), [255, 0, 0, 255], "the middle of the circle");
+        assert_eq!(
+            f.pixel(10, 10),
+            [255, 0, 0, 255],
+            "the middle of the circle"
+        );
         assert_eq!(f.pixel(0, 0), WHITE, "the corner is outside it");
-        assert_eq!(f.pixel(0, 10), [255, 0, 0, 255], "the middle of the edge is inside it");
+        assert_eq!(
+            f.pixel(0, 10),
+            [255, 0, 0, 255],
+            "the middle of the edge is inside it"
+        );
         assert!(f.pixel(3, 2)[0] > 200, "and the arc runs between the two");
     }
 
@@ -1634,7 +1854,11 @@ mod tests {
         ]);
         let f = render(&dl, 20, 20);
         assert_eq!(f.pixel(10, 10), [255, 0, 0, 255]);
-        assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "outside the arc the clip held it back");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 255, 0, 255],
+            "outside the arc the clip held it back"
+        );
     }
 
     /// A gradient's angle is CSS's: 90deg runs left to right, 0deg runs bottom to top.
@@ -1649,9 +1873,15 @@ mod tests {
         }]);
         let f = render(&dl, 20, 10);
         assert!(f.pixel(1, 5)[0] < 40, "the first stop leads on the left");
-        assert!(f.pixel(18, 5)[0] > 215, "the last one finishes on the right");
+        assert!(
+            f.pixel(18, 5)[0] > 215,
+            "the last one finishes on the right"
+        );
         let (up, down) = (f.pixel(9, 2)[0] as i32, f.pixel(9, 7)[0] as i32);
-        assert!((up - down).abs() < 12, "a horizontal run does not vary down the box: {up} {down}");
+        assert!(
+            (up - down).abs() < 12,
+            "a horizontal run does not vary down the box: {up} {down}"
+        );
 
         let dl = list(vec![PaintItem::Gradient {
             rect: Rect::new(0.0, 0.0, 10.0, 20.0),
@@ -1660,7 +1890,10 @@ mod tests {
             stops,
         }]);
         let f = render(&dl, 10, 20);
-        assert!(f.pixel(5, 1)[0] > 215, "0deg is to top, so the last stop is at the top");
+        assert!(
+            f.pixel(5, 1)[0] > 215,
+            "0deg is to top, so the last stop is at the top"
+        );
         assert!(f.pixel(5, 18)[0] < 40, "and the first is at the bottom");
     }
 
@@ -1672,14 +1905,29 @@ mod tests {
             PaintItem::Shadow {
                 rect: Rect::new(10.0, 10.0, 20.0, 20.0),
                 radii: Corners::ZERO,
-                shadow: BoxShadow { inset: false, x: 0.0, y: 0.0, blur: 0.0, spread: 4.0, color: BLACK },
+                shadow: BoxShadow {
+                    inset: false,
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 0.0,
+                    spread: 4.0,
+                    color: BLACK,
+                },
             },
             fill(10.0, 10.0, 20.0, 20.0, Color::WHITE),
         ]);
         let f = render(&dl, 40, 40);
-        assert_eq!(f.pixel(8, 20), [0, 0, 0, 255], "the spread reaches 4px past the box");
+        assert_eq!(
+            f.pixel(8, 20),
+            [0, 0, 0, 255],
+            "the spread reaches 4px past the box"
+        );
         assert_eq!(f.pixel(35, 35), WHITE, "and no further than that");
-        assert_eq!(f.pixel(20, 20), WHITE, "the background covers the shadow's own body");
+        assert_eq!(
+            f.pixel(20, 20),
+            WHITE,
+            "the background covers the shadow's own body"
+        );
     }
 
     /// An inset shadow darkens the inside of the edge it is cast from and fades out a
@@ -1692,12 +1940,22 @@ mod tests {
             PaintItem::Shadow {
                 rect: Rect::new(0.0, 0.0, 20.0, 20.0),
                 radii: Corners::ZERO,
-                shadow: BoxShadow { inset: true, x: 0.0, y: 0.0, blur: 8.0, spread: 0.0, color: BLACK },
+                shadow: BoxShadow {
+                    inset: true,
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 8.0,
+                    spread: 0.0,
+                    color: BLACK,
+                },
             },
         ]);
         let f = render(&dl, 20, 20);
         let (rim, inwards, middle) = (f.pixel(0, 10)[0], f.pixel(2, 10)[0], f.pixel(10, 10)[0]);
-        assert!(rim < inwards && inwards < middle, "the ramp runs inward: {rim} {inwards} {middle}");
+        assert!(
+            rim < inwards && inwards < middle,
+            "the ramp runs inward: {rim} {inwards} {middle}"
+        );
         assert!(rim < 160, "and it is a visible band, not a hairline: {rim}");
         assert_eq!(middle, 255, "gone a blur's width in");
     }
@@ -1716,8 +1974,16 @@ mod tests {
         })]);
         dl.atlas = Some(Arc::new(Atlas::new(2, 1, inked)));
         let f = render(&dl, 2, 1);
-        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the inked cell takes the run's colour");
-        assert_eq!(f.pixel(1, 0), WHITE, "an empty cell holds nothing but the canvas");
+        assert_eq!(
+            f.pixel(0, 0),
+            [255, 0, 0, 255],
+            "the inked cell takes the run's colour"
+        );
+        assert_eq!(
+            f.pixel(1, 0),
+            WHITE,
+            "an empty cell holds nothing but the canvas"
+        );
     }
 
     /// A shadow of letters is the letters, elsewhere and in another colour: the same quads blitted at
@@ -1730,18 +1996,34 @@ mod tests {
             src: Rect::new(0.0, 0.0, 1.0, 1.0),
         };
         let mut dl = list(vec![
-            PaintItem::TextShadow { color: BLUE, blur: 0.0, quads: vec![glyph(2.0)] },
-            PaintItem::Text(TextRun { color: RED, quads: vec![glyph(0.0)], chars: 1 }),
+            PaintItem::TextShadow {
+                color: BLUE,
+                blur: 0.0,
+                quads: vec![glyph(2.0)],
+            },
+            PaintItem::Text(TextRun {
+                color: RED,
+                quads: vec![glyph(0.0)],
+                chars: 1,
+            }),
         ]);
         dl.atlas = Some(Arc::new(Atlas::new(1, 1, vec![255, 255, 255, 255])));
         let f = render(&dl, 4, 1);
-        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the word stands where it was placed");
+        assert_eq!(
+            f.pixel(0, 0),
+            [255, 0, 0, 255],
+            "the word stands where it was placed"
+        );
         assert_eq!(
             f.pixel(2, 0),
             [0, 0, 255, 255],
             "and its copy stands two pixels along, in the colour the shadow was writ in"
         );
-        assert_eq!(f.pixel(1, 0), WHITE, "nothing fills the room the letters are not in");
+        assert_eq!(
+            f.pixel(1, 0),
+            WHITE,
+            "nothing fills the room the letters are not in"
+        );
     }
 
     /// `blur` is the one thing a shadow of letters can ask that a word never does. The coverage is
@@ -1773,8 +2055,16 @@ mod tests {
             render(&dl, 5, 1)
         };
         let (hard, soft) = (row(0.0), row(2.0));
-        assert_eq!(hard.pixel(0, 0), [0, 0, 0, 255], "unsoftened, the copy is the word over again");
-        assert_eq!(hard.pixel(2, 0), WHITE, "and it stops where the letters stop");
+        assert_eq!(
+            hard.pixel(0, 0),
+            [0, 0, 0, 255],
+            "unsoftened, the copy is the word over again"
+        );
+        assert_eq!(
+            hard.pixel(2, 0),
+            WHITE,
+            "and it stops where the letters stop"
+        );
         let edge = soft.pixel(2, 0);
         assert!(
             edge[0] > 210 && edge[0] < 250 && edge[3] == 255,
@@ -1815,13 +2105,23 @@ mod tests {
         ]);
         dl.atlas = Some(Arc::new(Atlas::new(3, 1, sheet)));
         let f = render(&dl, 3, 1);
-        assert_eq!(f.pixel(0, 0), [0, 0, 255, 255], "a wholly inked letter keeps the whole background");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 0, 255, 255],
+            "a wholly inked letter keeps the whole background"
+        );
         let half = f.pixel(1, 0);
         assert!(
-            (half[0] as i32 - 127).abs() <= 3 && (half[2] as i32 - 255).abs() <= 3 && half[3] == 255,
+            (half[0] as i32 - 127).abs() <= 3
+                && (half[2] as i32 - 255).abs() <= 3
+                && half[3] == 255,
             "half an inked letter holds half the background: {half:?}"
         );
-        assert_eq!(f.pixel(2, 0), WHITE, "and where the letter is not, none of it is left");
+        assert_eq!(
+            f.pixel(2, 0),
+            WHITE,
+            "and where the letter is not, none of it is left"
+        );
     }
 
     /// The box of the letters is only half of what a background is cut by: inside that box it is the
@@ -1832,7 +2132,9 @@ mod tests {
         // One row of four cells: ink, nothing, ink, nothing. The middle of the letters' own box is a
         // hole the background has to fall into, and so is the last cell, which is the one the item
         // after the bracket takes back.
-        let sheet = vec![255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+        let sheet = vec![
+            255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
+        ];
         let mut dl = list(vec![
             PaintItem::PushTextClip(vec![MaskQuad {
                 quad: GlyphQuad {
@@ -1847,11 +2149,31 @@ mod tests {
         ]);
         dl.atlas = Some(Arc::new(Atlas::new(4, 1, sheet)));
         let f = render(&dl, 4, 2);
-        assert_eq!(f.pixel(0, 0), [0, 0, 255, 255], "an inked cell keeps the fill");
-        assert_eq!(f.pixel(2, 0), [0, 0, 255, 255], "and so does the next letter");
-        assert_eq!(f.pixel(1, 0), WHITE, "between the letters, inside their own box, none of it landed");
-        assert_eq!(f.pixel(3, 0), [0, 255, 0, 255], "and past the bracket the frame is open again");
-        assert_eq!(f.pixel(0, 1), WHITE, "below the letters, where no letter reaches, nothing is cut");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 0, 255, 255],
+            "an inked cell keeps the fill"
+        );
+        assert_eq!(
+            f.pixel(2, 0),
+            [0, 0, 255, 255],
+            "and so does the next letter"
+        );
+        assert_eq!(
+            f.pixel(1, 0),
+            WHITE,
+            "between the letters, inside their own box, none of it landed"
+        );
+        assert_eq!(
+            f.pixel(3, 0),
+            [0, 255, 0, 255],
+            "and past the bracket the frame is open again"
+        );
+        assert_eq!(
+            f.pixel(0, 1),
+            WHITE,
+            "below the letters, where no letter reaches, nothing is cut"
+        );
     }
 
     /// A box with no words in it has no letters to cut to, and the empty bracket lets nothing through
@@ -1886,10 +2208,22 @@ mod tests {
             PaintItem::PopTextClip,
         ]);
         // Wholly inked cells, so it is the clip and nothing else that empties the cut.
-        dl.atlas = Some(Arc::new(Atlas::new(1, 2, vec![255, 255, 255, 255, 255, 255, 255, 255])));
+        dl.atlas = Some(Arc::new(Atlas::new(
+            1,
+            2,
+            vec![255, 255, 255, 255, 255, 255, 255, 255],
+        )));
         let f = render(&dl, 1, 2);
-        assert_eq!(f.pixel(0, 0), WHITE, "the letter is whole but out of sight, so the cut is empty");
-        assert_eq!(f.pixel(0, 1), WHITE, "and nothing of the background reached the row beside it");
+        assert_eq!(
+            f.pixel(0, 0),
+            WHITE,
+            "the letter is whole but out of sight, so the cut is empty"
+        );
+        assert_eq!(
+            f.pixel(0, 1),
+            WHITE,
+            "and nothing of the background reached the row beside it"
+        );
     }
 
     /// A letter half out of a scroll port lends half of itself, and the half is really half: the clip
@@ -1914,14 +2248,24 @@ mod tests {
         ]);
         dl.atlas = Some(Arc::new(Atlas::new(1, 4, vec![255; 16])));
         let f = render(&dl, 1, 4);
-        assert_eq!(f.pixel(0, 0), [0, 0, 255, 255], "the part of the letter inside the port keeps its ink");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 0, 255, 255],
+            "the part of the letter inside the port keeps its ink"
+        );
         assert_eq!(f.pixel(0, 1), [0, 0, 255, 255], "whole, row after row");
         let edge = f.pixel(0, 2);
         assert!(
-            (edge[0] as i32 - 127).abs() <= 3 && (edge[2] as i32 - 255).abs() <= 3 && edge[3] == 255,
+            (edge[0] as i32 - 127).abs() <= 3
+                && (edge[2] as i32 - 255).abs() <= 3
+                && edge[3] == 255,
             "the row the port's edge runs through holds half the background: {edge:?}"
         );
-        assert_eq!(f.pixel(0, 3), WHITE, "and below the port the letter lends nothing, however tall it is");
+        assert_eq!(
+            f.pixel(0, 3),
+            WHITE,
+            "and below the port the letter lends nothing, however tall it is"
+        );
     }
 
     /// A picture cut to letters travels by the sampled blit, which has no sample grid for a coverage
@@ -1950,10 +2294,22 @@ mod tests {
             }),
             PaintItem::PopTextClip,
         ]);
-        dl.atlas = Some(Arc::new(Atlas::new(2, 1, vec![255, 255, 255, 255, 0, 0, 0, 0])));
+        dl.atlas = Some(Arc::new(Atlas::new(
+            2,
+            1,
+            vec![255, 255, 255, 255, 0, 0, 0, 0],
+        )));
         let f = render(&dl, 2, 1);
-        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the inked letter keeps the picture whole");
-        assert_eq!(f.pixel(1, 0), WHITE, "and the empty one keeps none of it, fringe or no fringe");
+        assert_eq!(
+            f.pixel(0, 0),
+            [255, 0, 0, 255],
+            "the inked letter keeps the picture whole"
+        );
+        assert_eq!(
+            f.pixel(1, 0),
+            WHITE,
+            "and the empty one keeps none of it, fringe or no fringe"
+        );
     }
 
     /// An image takes the part of itself `object-fit` kept, stretched over its box.
@@ -2022,7 +2378,14 @@ mod tests {
     /// over — the pair a bordered box hands the raster, and the two rects an axis that *fills* its
     /// room counts its copies against rather than runs past.
     fn tile_within(area: Rect, pad: Rect, origin: Pt, size: Sz, repeat: BgRepeat) -> PaintItem {
-        PaintItem::Tile { area, pad, bits: four_cell(), origin, size, repeat }
+        PaintItem::Tile {
+            area,
+            pad,
+            bits: four_cell(),
+            origin,
+            size,
+            repeat,
+        }
     }
 
     /// A background picture repeats at its own size: two CSS pixels here, so a six-by-four
@@ -2030,12 +2393,24 @@ mod tests {
     /// the same order (§CSS-BG-3 §3.10).
     #[test]
     fn a_tiled_background_repeats_at_its_own_size() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 4.0), Pt::ZERO, BgRepeat::BOTH)]);
+        let dl = list(vec![tile(
+            Rect::new(0.0, 0.0, 6.0, 4.0),
+            Pt::ZERO,
+            BgRepeat::BOTH,
+        )]);
         let f = render(&dl, 6, 4);
         for x in (0..6).step_by(2) {
-            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "every copy starts red at x {x}");
+            assert_eq!(
+                f.pixel(x, 0),
+                [255, 0, 0, 255],
+                "every copy starts red at x {x}"
+            );
             assert_eq!(f.pixel(x + 1, 0), [0, 255, 0, 255]);
-            assert_eq!(f.pixel(x, 3), [0, 0, 255, 255], "the second row down is a copy too");
+            assert_eq!(
+                f.pixel(x, 3),
+                [0, 0, 255, 255],
+                "the second row down is a copy too"
+            );
             assert_eq!(f.pixel(x + 1, 3), WHITE);
         }
     }
@@ -2046,22 +2421,54 @@ mod tests {
     /// running off the edge of a box looks like.
     #[test]
     fn a_copy_that_does_not_fit_is_cut_rather_than_squeezed() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 3.0, 3.0), Pt::ZERO, BgRepeat::BOTH)]);
+        let dl = list(vec![tile(
+            Rect::new(0.0, 0.0, 3.0, 3.0),
+            Pt::ZERO,
+            BgRepeat::BOTH,
+        )]);
         let f = render(&dl, 3, 3);
-        assert_eq!(f.pixel(2, 0), [255, 0, 0, 255], "the cut copy still leads with its own corner");
-        assert_eq!(f.pixel(2, 1), [0, 0, 255, 255], "and not its neighbour's colour");
-        assert_eq!(f.pixel(2, 2), [255, 0, 0, 255], "the copy cut on both edges starts over");
+        assert_eq!(
+            f.pixel(2, 0),
+            [255, 0, 0, 255],
+            "the cut copy still leads with its own corner"
+        );
+        assert_eq!(
+            f.pixel(2, 1),
+            [0, 0, 255, 255],
+            "and not its neighbour's colour"
+        );
+        assert_eq!(
+            f.pixel(2, 2),
+            [255, 0, 0, 255],
+            "the copy cut on both edges starts over"
+        );
     }
 
     /// `no-repeat` is the same walk after one copy, starting where the box's padding begins
     /// rather than where its border does — which is why the corner of the area can be bare.
     #[test]
     fn one_copy_starts_where_the_box_told_it_to() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 6.0), Pt { x: 1.0, y: 1.0 }, BgRepeat::NONE)]);
+        let dl = list(vec![tile(
+            Rect::new(0.0, 0.0, 6.0, 6.0),
+            Pt { x: 1.0, y: 1.0 },
+            BgRepeat::NONE,
+        )]);
         let f = render(&dl, 6, 6);
-        assert_eq!(f.pixel(0, 0), WHITE, "the band before the origin is the colour behind");
-        assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "the copy starts at the origin");
-        assert_eq!(f.pixel(2, 1), [0, 255, 0, 255], "and shows its own second cell");
+        assert_eq!(
+            f.pixel(0, 0),
+            WHITE,
+            "the band before the origin is the colour behind"
+        );
+        assert_eq!(
+            f.pixel(1, 1),
+            [255, 0, 0, 255],
+            "the copy starts at the origin"
+        );
+        assert_eq!(
+            f.pixel(2, 1),
+            [0, 255, 0, 255],
+            "and shows its own second cell"
+        );
         assert_eq!(f.pixel(3, 3), WHITE, "and it is the only copy");
     }
 
@@ -2071,14 +2478,38 @@ mod tests {
     /// does not begin with three pixels of bare background colour, it begins mid-picture.
     #[test]
     fn a_positioned_tiling_runs_backwards_as_well_as_forwards() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 6.0, 2.0), Pt { x: 3.0, y: 0.0 }, BgRepeat::BOTH)]);
+        let dl = list(vec![tile(
+            Rect::new(0.0, 0.0, 6.0, 2.0),
+            Pt { x: 3.0, y: 0.0 },
+            BgRepeat::BOTH,
+        )]);
         let f = render(&dl, 6, 2);
-        assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the copy that started off the left edge");
-        assert_eq!(f.pixel(0, 1), WHITE, "shows its second cell, then its second row");
-        assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "and the stride carries on from there");
-        assert_eq!(f.pixel(3, 0), [255, 0, 0, 255], "the copy the page positioned is there too");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 255, 0, 255],
+            "the copy that started off the left edge"
+        );
+        assert_eq!(
+            f.pixel(0, 1),
+            WHITE,
+            "shows its second cell, then its second row"
+        );
+        assert_eq!(
+            f.pixel(1, 0),
+            [255, 0, 0, 255],
+            "and the stride carries on from there"
+        );
+        assert_eq!(
+            f.pixel(3, 0),
+            [255, 0, 0, 255],
+            "the copy the page positioned is there too"
+        );
         assert_eq!(f.pixel(4, 0), [0, 255, 0, 255]);
-        assert_eq!(f.pixel(5, 0), [255, 0, 0, 255], "and the last copy is cut at the far edge");
+        assert_eq!(
+            f.pixel(5, 0),
+            [255, 0, 0, 255],
+            "and the last copy is cut at the far edge"
+        );
     }
 
     /// `no-repeat` takes the anchored copy and no other: pulled past the edge, it loses the
@@ -2086,10 +2517,22 @@ mod tests {
     /// still over the box — and no second copy appears to fill the gap it left.
     #[test]
     fn one_copy_pulled_past_the_edge_loses_its_own_part() {
-        let dl = list(vec![tile(Rect::new(0.0, 0.0, 4.0, 4.0), Pt { x: -1.0, y: 0.0 }, BgRepeat::NONE)]);
+        let dl = list(vec![tile(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Pt { x: -1.0, y: 0.0 },
+            BgRepeat::NONE,
+        )]);
         let f = render(&dl, 4, 4);
-        assert_eq!(f.pixel(0, 0), [0, 255, 0, 255], "the sheet's right-hand column, not its left");
-        assert_eq!(f.pixel(1, 0), WHITE, "and that is the only copy the box gets");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 255, 0, 255],
+            "the sheet's right-hand column, not its left"
+        );
+        assert_eq!(
+            f.pixel(1, 0),
+            WHITE,
+            "and that is the only copy the box gets"
+        );
     }
 
     /// A copy drawn bigger than the sheet it came from shows the picture at that size, not the
@@ -2134,11 +2577,23 @@ mod tests {
         )]);
         let f = render(&dl, 8, 4);
         for x in [0, 4] {
-            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy begins every four pixels, not two");
+            assert_eq!(
+                f.pixel(x, 0),
+                [255, 0, 0, 255],
+                "a copy begins every four pixels, not two"
+            );
             assert_eq!(f.pixel(x + 1, 0), [255, 0, 0, 255]);
-            assert_eq!(f.pixel(x + 2, 0), [0, 255, 0, 255], "each copy is the picture, scaled");
+            assert_eq!(
+                f.pixel(x + 2, 0),
+                [0, 255, 0, 255],
+                "each copy is the picture, scaled"
+            );
             assert_eq!(f.pixel(x + 3, 1), [0, 255, 0, 255]);
-            assert_eq!(f.pixel(x + 3, 3), WHITE, "and the copies stack in rows of four as well");
+            assert_eq!(
+                f.pixel(x + 3, 3),
+                WHITE,
+                "and the copies stack in rows of four as well"
+            );
         }
     }
 
@@ -2155,10 +2610,26 @@ mod tests {
             BgRepeat::NONE,
         )]);
         let f = render(&dl, 3, 4);
-        assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "the copy's first column is the sheet's first");
-        assert_eq!(f.pixel(2, 0), [0, 255, 0, 255], "and the last pixel standing is past the seam");
-        assert_eq!(f.pixel(2, 2), WHITE, "which holds down the copy as well as across it");
-        assert_eq!(f.pixel(0, 3), [0, 0, 255, 255], "and the row it was cut from is still its own");
+        assert_eq!(
+            f.pixel(1, 0),
+            [255, 0, 0, 255],
+            "the copy's first column is the sheet's first"
+        );
+        assert_eq!(
+            f.pixel(2, 0),
+            [0, 255, 0, 255],
+            "and the last pixel standing is past the seam"
+        );
+        assert_eq!(
+            f.pixel(2, 2),
+            WHITE,
+            "which holds down the copy as well as across it"
+        );
+        assert_eq!(
+            f.pixel(0, 3),
+            [0, 0, 255, 255],
+            "and the row it was cut from is still its own"
+        );
     }
 
     /// Scaled the other way, one pixel of a copy is worth more than one texel and the sample
@@ -2169,10 +2640,19 @@ mod tests {
     fn a_downscaled_copy_samples_the_texel_it_lands_on() {
         let dl = list(vec![
             fill(0.0, 0.0, 2.0, 2.0, RED),
-            tile_at(Rect::new(0.0, 0.0, 2.0, 2.0), Pt::ZERO, Sz::new(1.0, 1.0), BgRepeat::NONE),
+            tile_at(
+                Rect::new(0.0, 0.0, 2.0, 2.0),
+                Pt::ZERO,
+                Sz::new(1.0, 1.0),
+                BgRepeat::NONE,
+            ),
         ]);
         let f = render(&dl, 2, 2);
-        assert_eq!(f.pixel(0, 0), WHITE, "the texel the copy's one pixel is centred on");
+        assert_eq!(
+            f.pixel(0, 0),
+            WHITE,
+            "the texel the copy's one pixel is centred on"
+        );
         assert_eq!(f.pixel(1, 1), [255, 0, 0, 255], "and no copy beyond it");
     }
 
@@ -2187,11 +2667,27 @@ mod tests {
         ]);
         let f = render(&dl, 6, 4);
         for x in (0..6).step_by(2) {
-            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy starts every two pixels, at {x}");
-            assert_eq!(f.pixel(x + 1, 1), WHITE, "and the row shows all four of its cells");
+            assert_eq!(
+                f.pixel(x, 0),
+                [255, 0, 0, 255],
+                "a copy starts every two pixels, at {x}"
+            );
+            assert_eq!(
+                f.pixel(x + 1, 1),
+                WHITE,
+                "and the row shows all four of its cells"
+            );
         }
-        assert_eq!(f.pixel(0, 2), [0, 0, 0, 255], "and the row below it is the colour behind");
-        assert_eq!(f.pixel(5, 3), [0, 0, 0, 255], "right down to the area's far corner");
+        assert_eq!(
+            f.pixel(0, 2),
+            [0, 0, 0, 255],
+            "and the row below it is the colour behind"
+        );
+        assert_eq!(
+            f.pixel(5, 3),
+            [0, 0, 0, 255],
+            "right down to the area's far corner"
+        );
     }
 
     /// The same written the other way: copies down, and one column of them across.
@@ -2203,10 +2699,22 @@ mod tests {
         ]);
         let f = render(&dl, 4, 6);
         for y in (0..6).step_by(2) {
-            assert_eq!(f.pixel(0, y), [255, 0, 0, 255], "a copy starts every two rows, at {y}");
-            assert_eq!(f.pixel(1, y + 1), WHITE, "and the column shows all four of its cells");
+            assert_eq!(
+                f.pixel(0, y),
+                [255, 0, 0, 255],
+                "a copy starts every two rows, at {y}"
+            );
+            assert_eq!(
+                f.pixel(1, y + 1),
+                WHITE,
+                "and the column shows all four of its cells"
+            );
         }
-        assert_eq!(f.pixel(2, 0), [0, 0, 0, 255], "and the column beside it is the colour behind");
+        assert_eq!(
+            f.pixel(2, 0),
+            [0, 0, 0, 255],
+            "and the column beside it is the colour behind"
+        );
     }
 
     /// `space` takes the copies the positioning area holds whole and shares the room they leave
@@ -2222,19 +2730,46 @@ mod tests {
                 Rect::new(0.0, 0.0, 14.0, 4.0),
                 Pt { x: 6.0, y: 0.0 },
                 Sz::new(4.0, 4.0),
-                BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::NoRepeat },
+                BgRepeat {
+                    x: RepeatAxis::Space,
+                    y: RepeatAxis::NoRepeat,
+                },
             ),
         ]);
         let f = render(&dl, 14, 4);
         for x in [0, 5, 10] {
-            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy begins at {x}, position or none");
+            assert_eq!(
+                f.pixel(x, 0),
+                [255, 0, 0, 255],
+                "a copy begins at {x}, position or none"
+            );
             assert_eq!(f.pixel(x + 1, 0), [255, 0, 0, 255]);
-            assert_eq!(f.pixel(x + 2, 0), [0, 255, 0, 255], "and is the picture, four pixels wide");
-            assert_eq!(f.pixel(x, 2), [0, 0, 255, 255], "down its full height as well");
+            assert_eq!(
+                f.pixel(x + 2, 0),
+                [0, 255, 0, 255],
+                "and is the picture, four pixels wide"
+            );
+            assert_eq!(
+                f.pixel(x, 2),
+                [0, 0, 255, 255],
+                "down its full height as well"
+            );
         }
-        assert_eq!(f.pixel(4, 0), [0, 0, 0, 255], "the room between the first two copies");
-        assert_eq!(f.pixel(9, 0), [0, 0, 0, 255], "and the room between the last two");
-        assert_eq!(f.pixel(13, 0), [0, 255, 0, 255], "the last copy ends on the area's own edge");
+        assert_eq!(
+            f.pixel(4, 0),
+            [0, 0, 0, 255],
+            "the room between the first two copies"
+        );
+        assert_eq!(
+            f.pixel(9, 0),
+            [0, 0, 0, 255],
+            "and the room between the last two"
+        );
+        assert_eq!(
+            f.pixel(13, 0),
+            [0, 255, 0, 255],
+            "the last copy ends on the area's own edge"
+        );
     }
 
     /// Room for one copy is room to share out among nothing, and `space` comes back to the copy the
@@ -2249,14 +2784,29 @@ mod tests {
                 Rect::new(0.0, 0.0, 3.0, 2.0),
                 Pt { x: 1.0, y: 0.0 },
                 Sz::new(2.0, 2.0),
-                BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::NoRepeat },
+                BgRepeat {
+                    x: RepeatAxis::Space,
+                    y: RepeatAxis::NoRepeat,
+                },
             ),
         ]);
         let f = render(&dl, 8, 2);
-        assert_eq!(f.pixel(0, 0), [0, 0, 0, 255], "the room before the copy is the colour behind");
-        assert_eq!(f.pixel(1, 0), [255, 0, 0, 255], "the copy is where the page put it");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 0, 0, 255],
+            "the room before the copy is the colour behind"
+        );
+        assert_eq!(
+            f.pixel(1, 0),
+            [255, 0, 0, 255],
+            "the copy is where the page put it"
+        );
         assert_eq!(f.pixel(2, 0), [0, 255, 0, 255]);
-        assert_eq!(f.pixel(3, 0), [0, 0, 0, 255], "and no copy runs on into the rest of the area");
+        assert_eq!(
+            f.pixel(3, 0),
+            [0, 0, 0, 255],
+            "and no copy runs on into the rest of the area"
+        );
         assert_eq!(f.pixel(7, 0), [0, 0, 0, 255], "however far the area goes");
     }
 
@@ -2273,16 +2823,43 @@ mod tests {
                 Rect::new(0.0, 0.0, 12.0, 6.0),
                 Pt::ZERO,
                 Sz::new(5.0, 5.0),
-                BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round },
+                BgRepeat {
+                    x: RepeatAxis::Round,
+                    y: RepeatAxis::Round,
+                },
             ),
         ]);
         let f = render(&dl, 12, 6);
-        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the first copy, wider than it was asked");
-        assert_eq!(f.pixel(3, 0), [0, 255, 0, 255], "its second column now beginning at three");
-        assert_eq!(f.pixel(5, 0), [0, 255, 0, 255], "and running to the area's middle");
-        assert_eq!(f.pixel(6, 0), [255, 0, 0, 255], "where the second copy starts over");
-        assert_eq!(f.pixel(11, 5), WHITE, "and the second fills to the far corner");
-        assert_eq!(f.pixel(0, 3), [0, 0, 255, 255], "the height rounded the same way");
+        assert_eq!(
+            f.pixel(0, 0),
+            [255, 0, 0, 255],
+            "the first copy, wider than it was asked"
+        );
+        assert_eq!(
+            f.pixel(3, 0),
+            [0, 255, 0, 255],
+            "its second column now beginning at three"
+        );
+        assert_eq!(
+            f.pixel(5, 0),
+            [0, 255, 0, 255],
+            "and running to the area's middle"
+        );
+        assert_eq!(
+            f.pixel(6, 0),
+            [255, 0, 0, 255],
+            "where the second copy starts over"
+        );
+        assert_eq!(
+            f.pixel(11, 5),
+            WHITE,
+            "and the second fills to the far corner"
+        );
+        assert_eq!(
+            f.pixel(0, 3),
+            [0, 0, 255, 255],
+            "the height rounded the same way"
+        );
     }
 
     /// An area with room for less than one copy is not an area with room for none: `round` scales
@@ -2296,14 +2873,29 @@ mod tests {
                 Rect::new(0.0, 0.0, 3.0, 3.0),
                 Pt::ZERO,
                 Sz::new(5.0, 5.0),
-                BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round },
+                BgRepeat {
+                    x: RepeatAxis::Round,
+                    y: RepeatAxis::Round,
+                },
             ),
         ]);
         let f = render(&dl, 3, 3);
-        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255], "the copy still starts with its own corner");
-        assert_eq!(f.pixel(2, 0), [0, 255, 0, 255], "and gives the area's far edge its far column");
+        assert_eq!(
+            f.pixel(0, 0),
+            [255, 0, 0, 255],
+            "the copy still starts with its own corner"
+        );
+        assert_eq!(
+            f.pixel(2, 0),
+            [0, 255, 0, 255],
+            "and gives the area's far edge its far column"
+        );
         assert_eq!(f.pixel(0, 2), [0, 0, 255, 255], "down as well as across");
-        assert_eq!(f.pixel(2, 2), WHITE, "the whole picture inside three pixels");
+        assert_eq!(
+            f.pixel(2, 2),
+            WHITE,
+            "the whole picture inside three pixels"
+        );
     }
 
     /// The copies `space` and `round` count are counted against the positioning area and stop
@@ -2319,17 +2911,32 @@ mod tests {
                 Rect::new(2.0, 0.0, 8.0, 2.0),
                 Pt { x: 2.0, y: 0.0 },
                 Sz::new(2.0, 2.0),
-                BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round },
+                BgRepeat {
+                    x: RepeatAxis::Round,
+                    y: RepeatAxis::Round,
+                },
             ),
         ]);
         let f = render(&dl, 12, 2);
-        assert_eq!(f.pixel(0, 0), [0, 0, 0, 255], "the border's band is not the copies' to fill");
+        assert_eq!(
+            f.pixel(0, 0),
+            [0, 0, 0, 255],
+            "the border's band is not the copies' to fill"
+        );
         assert_eq!(f.pixel(1, 0), [0, 0, 0, 255]);
         for x in [2, 4, 6, 8] {
-            assert_eq!(f.pixel(x, 0), [255, 0, 0, 255], "a copy at {x}, none of them cut");
+            assert_eq!(
+                f.pixel(x, 0),
+                [255, 0, 0, 255],
+                "a copy at {x}, none of them cut"
+            );
             assert_eq!(f.pixel(x + 1, 0), [0, 255, 0, 255]);
         }
-        assert_eq!(f.pixel(10, 0), [0, 0, 0, 255], "and the band past the padding box is bare too");
+        assert_eq!(
+            f.pixel(10, 0),
+            [0, 0, 0, 255],
+            "and the band past the padding box is bare too"
+        );
     }
 
     /// `origin` is the scroll offset: it moves the viewport, not the page.
@@ -2337,7 +2944,11 @@ mod tests {
     fn an_origin_moves_the_viewport_not_the_page() {
         let dl = list(vec![fill(0.0, 0.0, 10.0, 10.0, RED)]);
         let f = render_scaled(&dl, Pt { x: 5.0, y: 5.0 }, 10, 10, 1.0);
-        assert_eq!(f.pixel(2, 2), [255, 0, 0, 255], "layer 7,7 is still inside the fill");
+        assert_eq!(
+            f.pixel(2, 2),
+            [255, 0, 0, 255],
+            "layer 7,7 is still inside the fill"
+        );
         assert_eq!(f.pixel(6, 6), WHITE, "layer 11,11 is past its edge");
     }
 
@@ -2393,10 +3004,21 @@ mod tests {
         let dl = list(vec![fill(0.0, 0.0, 4.5, 10.0, BLACK)]);
         for scale in [1.0, 2.0] {
             let f = render_scaled(&dl, Pt { x: 0.0, y: 0.0 }, 6, 10, scale);
-            assert_eq!(f.pixel(3, 5), [0, 0, 0, 255], "fully covered at scale {scale}");
+            assert_eq!(
+                f.pixel(3, 5),
+                [0, 0, 0, 255],
+                "fully covered at scale {scale}"
+            );
             let half = f.pixel(4, 5)[0];
-            assert!((110..=145).contains(&half), "half covered at scale {scale}: {half}");
-            assert_eq!(f.pixel(5, 5), WHITE, "and the next column is outside at {scale}");
+            assert!(
+                (110..=145).contains(&half),
+                "half covered at scale {scale}: {half}"
+            );
+            assert_eq!(
+                f.pixel(5, 5),
+                WHITE,
+                "and the next column is outside at {scale}"
+            );
         }
     }
 
@@ -2407,7 +3029,11 @@ mod tests {
         let dl = list(vec![
             fill(0.0, 0.0, 0.0, 10.0, RED),
             fill(5.0, 5.0, 4.0, 4.0, Color::TRANSPARENT),
-            PaintItem::Text(TextRun { color: RED, quads: vec![], chars: 0 }),
+            PaintItem::Text(TextRun {
+                color: RED,
+                quads: vec![],
+                chars: 0,
+            }),
             PaintItem::Line {
                 from: (0.0, 0.0),
                 to: (0.0, 0.0),
@@ -2419,7 +3045,10 @@ mod tests {
             PaintItem::PopClip,
         ]);
         let f = render(&dl, 8, 8);
-        assert!(f.rgba.chunks(4).all(|p| p == WHITE), "nothing landed anywhere");
+        assert!(
+            f.rgba.chunks(4).all(|p| p == WHITE),
+            "nothing landed anywhere"
+        );
     }
 
     /// One rule, three pixels thick and forty long, drawn in one of the shapes a decoration can
@@ -2469,19 +3098,42 @@ mod tests {
         // half-covered because a three-pixel rule centred on a row boundary straddles them.
         let f = render(&list(vec![rule(DecoStyle::Solid)]), w, h);
         for y in 3..7u32 {
-            assert_eq!(stretches(&f, y, w), vec![w], "a solid rule is unbroken, at row {y}");
+            assert_eq!(
+                stretches(&f, y, w),
+                vec![w],
+                "a solid rule is unbroken, at row {y}"
+            );
         }
-        assert_eq!(f.pixel(20, 4), [0, 0, 0, 255], "its middle rows are wholly its own");
+        assert_eq!(
+            f.pixel(20, 4),
+            [0, 0, 0, 255],
+            "its middle rows are wholly its own"
+        );
         let edge = f.pixel(20, 3)[0];
-        assert!((110..=145).contains(&edge), "and its edge rows are half: {edge}");
-        assert_eq!(f.pixel(20, 2), WHITE, "no thicker than the width it was given");
+        assert!(
+            (110..=145).contains(&edge),
+            "and its edge rows are half: {edge}"
+        );
+        assert_eq!(
+            f.pixel(20, 2),
+            WHITE,
+            "no thicker than the width it was given"
+        );
         assert_eq!(f.pixel(20, 7), WHITE, "on either side of it");
 
         // `dashed`: three widths of dash and one of gap, counted from the rule's own beginning —
         // nine pixels of ink, three of canvas, from the first letter to the last.
         let f = render(&list(vec![rule(DecoStyle::Dashed)]), w, h);
-        assert_eq!(stretches(&f, 5, w), vec![9, 9, 9, 4], "the dash, the gap, and the rule's end");
-        assert_eq!(stretches(&f, 4, w), vec![9, 9, 9, 4], "the whole width dashed alike");
+        assert_eq!(
+            stretches(&f, 5, w),
+            vec![9, 9, 9, 4],
+            "the dash, the gap, and the rule's end"
+        );
+        assert_eq!(
+            stretches(&f, 4, w),
+            vec![9, 9, 9, 4],
+            "the whole width dashed alike"
+        );
 
         // `dotted`: one width of dot and one of gap, so twice as many marks in the same room.
         let f = render(&list(vec![rule(DecoStyle::Dotted)]), w, h);
@@ -2492,18 +3144,33 @@ mod tests {
         let f = render(&list(vec![rule(DecoStyle::Double)]), w, h);
         assert_eq!(stretches(&f, 2, w), vec![w], "the upper of the two rules");
         assert_eq!(stretches(&f, 7, w), vec![w], "and the lower");
-        assert_eq!(stretches(&f, 4, w), Vec::<u32>::new(), "the gap between them is the page's own");
-        assert_eq!(stretches(&f, 5, w), Vec::<u32>::new(), "which is where a solid rule sat");
+        assert_eq!(
+            stretches(&f, 4, w),
+            Vec::<u32>::new(),
+            "the gap between them is the page's own"
+        );
+        assert_eq!(
+            stretches(&f, 5, w),
+            Vec::<u32>::new(),
+            "which is where a solid rule sat"
+        );
 
         // `wavy`: the same rule with its centre line swung one width either side. No row of it is
         // straight, it reaches no further than the swing takes it, and it covers more rows than the
         // plain rule does because of the way it goes up and down.
         let f = render(&list(vec![rule(DecoStyle::Wavy)]), w, h);
         for y in [10u32, 11] {
-            assert_eq!(stretches(&f, y, w), Vec::<u32>::new(), "half a width plus the swing: {y}");
+            assert_eq!(
+                stretches(&f, y, w),
+                Vec::<u32>::new(),
+                "half a width plus the swing: {y}"
+            );
         }
         let rows = (0..h).filter(|y| !stretches(&f, *y, w).is_empty()).count();
-        assert!(rows > 3, "a wave lies across more rows than a straight rule: {rows}");
+        assert!(
+            rows > 3,
+            "a wave lies across more rows than a straight rule: {rows}"
+        );
         for y in 0..h {
             assert!(
                 stretches(&f, y, w).iter().all(|s| *s < w),

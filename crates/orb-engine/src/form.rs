@@ -26,8 +26,9 @@ use orb_layout::control_of;
 /// buttons, the image, the carrier a page fills in for itself, and the two kinds of choice a reader
 /// flicks between rather than settles in. Everything else blocks — an unrecognised `type` included,
 /// which is HTML's way of saying a text field — and what blocking buys is described on [`enters`].
-const NEVER_BLOCKS_ENTER: &[&str] =
-    &["hidden", "image", "submit", "reset", "button", "checkbox", "radio"];
+const NEVER_BLOCKS_ENTER: &[&str] = &[
+    "hidden", "image", "submit", "reset", "button", "checkbox", "radio",
+];
 
 /// The controls a `<label>` is written to speak for. HTML's list is `button`, `input`, `meter`, `output`,
 /// `progress`, `select` and `textarea`; this engine lays out four of the seven, and among those only the
@@ -52,7 +53,9 @@ pub fn form_of(doc: &Document, node: NodeId) -> Option<NodeId> {
             .into_iter()
             .find(|id| doc.tag_of(*id) == Some(form) && named(doc, *id, "id") == name);
     }
-    doc.ancestors(node).into_iter().find(|a| doc.tag_of(*a) == Some(form))
+    doc.ancestors(node)
+        .into_iter()
+        .find(|a| doc.tag_of(*a) == Some(form))
 }
 
 /// The controls of a form, in the order the document holds them: every control whose form this is, whether
@@ -160,7 +163,9 @@ pub fn enters(doc: &Document, form: NodeId) -> bool {
 pub fn settler_in(doc: &Document, chain: &[NodeId]) -> Option<NodeId> {
     chain.iter().copied().find_map(|id| {
         // The box the pointer landed on, or the box a label written around it speaks for.
-        let box_ = chooses(doc, id).then_some(id).or_else(|| labelled(doc, id))?;
+        let box_ = chooses(doc, id)
+            .then_some(id)
+            .or_else(|| labelled(doc, id))?;
         settles(doc, box_).then_some(box_)
     })
 }
@@ -313,14 +318,21 @@ pub fn is_select(doc: &Document, node: NodeId) -> bool {
 /// The `<select>` an option belongs to: the nearest element above it that is one. An `<optgroup>` is
 /// walked through rather than answered, its options belonging to the select the group stands in.
 pub fn select_of(doc: &Document, option: NodeId) -> Option<NodeId> {
-    doc.ancestors(option).into_iter().find(|a| is_select(doc, *a))
+    doc.ancestors(option)
+        .into_iter()
+        .find(|a| is_select(doc, *a))
 }
 
 /// The options written inside a `<select>`, in the order the page wrote them — which is the order a
 /// reader reads down the list and the order the keyboard steps through.
 fn options(doc: &Document, select: NodeId) -> Vec<NodeId> {
-    let Some(option) = doc.lookup("option") else { return Vec::new() };
-    doc.descendants(select).into_iter().filter(|id| doc.tag_of(*id) == Some(option)).collect()
+    let Some(option) = doc.lookup("option") else {
+        return Vec::new();
+    };
+    doc.descendants(select)
+        .into_iter()
+        .filter(|id| doc.tag_of(*id) == Some(option))
+        .collect()
 }
 
 /// Whether a press of this node chooses one of a `<select>`'s answers: an option, of a select the page
@@ -345,7 +357,11 @@ pub fn option_in(doc: &Document, chain: &[NodeId]) -> Option<NodeId> {
 pub fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
     let list = options(doc, select);
     let marked = |id: NodeId| doc.lookup("selected").is_some_and(|a| doc.has_attr(id, a));
-    list.iter().rev().copied().find(|id| marked(*id)).or_else(|| list.first().copied())
+    list.iter()
+        .rev()
+        .copied()
+        .find(|id| marked(*id))
+        .or_else(|| list.first().copied())
 }
 
 /// What the option a select stands at sends: the `value` the page wrote, and where it wrote none the
@@ -370,7 +386,9 @@ fn chosen_words(doc: &Document, option: NodeId) -> String {
 /// *starting* answer rather than the live one — and it is made openly: what a page wrote and what a
 /// reader chose are the same question here, asked of the same element.
 pub fn choose(doc: &mut Document, option: NodeId) -> bool {
-    let Some(select) = select_of(doc, option) else { return false };
+    let Some(select) = select_of(doc, option) else {
+        return false;
+    };
     if !pickable(doc, option) || chosen(doc, select) == Some(option) {
         return false;
     }
@@ -404,13 +422,16 @@ pub fn hop(doc: &mut Document, select: NodeId, hop: Hop) -> bool {
     if unusable(doc, select) {
         return false;
     }
-    let open: Vec<NodeId> =
-        options(doc, select).into_iter().filter(|id| !unusable(doc, *id)).collect();
+    let open: Vec<NodeId> = options(doc, select)
+        .into_iter()
+        .filter(|id| !unusable(doc, *id))
+        .collect();
     if open.is_empty() {
         return false;
     }
-    let at =
-        chosen(doc, select).and_then(|was| open.iter().position(|id| *id == was)).unwrap_or(0);
+    let at = chosen(doc, select)
+        .and_then(|was| open.iter().position(|id| *id == was))
+        .unwrap_or(0);
     let last = open.len() - 1;
     let next = match hop {
         Hop::Onward => (at + 1).min(last),
@@ -428,7 +449,9 @@ pub fn hop(doc: &mut Document, select: NodeId, hop: Hop) -> bool {
 /// document, rather than answered three ways by the painter, the form and a page that asks. A page that did
 /// mark an option is left exactly as it wrote it, and a page with no options in it has nothing to mark.
 pub fn mark_default_options(doc: &mut Document) {
-    let Some(select_tag) = doc.lookup("select") else { return };
+    let Some(select_tag) = doc.lookup("select") else {
+        return;
+    };
     let mut named = doc.lookup("selected");
     for id in doc.descendants(NodeId::ROOT) {
         if doc.tag_of(id) != Some(select_tag) {
@@ -483,7 +506,9 @@ pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(
         if Some(id) == submitter || unusable(doc, id) {
             continue;
         }
-        let Some(name) = said(doc, id, "name") else { continue };
+        let Some(name) = said(doc, id, "name") else {
+            continue;
+        };
         if let Some(field) = control_of(doc, id) {
             out.push((name.to_string(), field.value));
         } else if settles(doc, id) {
@@ -523,7 +548,11 @@ fn pressed_words(doc: &Document, button: NodeId) -> String {
     }
     // An `<input type=submit>` with no `value` is painted with HTML's own word and sends it; a
     // `<button>`'s word is its text, which is not a value and so sends nothing.
-    if tag(doc, button) == Some("input") { "Submit".to_string() } else { String::new() }
+    if tag(doc, button) == Some("input") {
+        "Submit".to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// The tag as the page wrote it, or `None` for text and for nothing at all.
@@ -534,7 +563,9 @@ fn tag(doc: &Document, node: NodeId) -> Option<&str> {
 /// An attribute as written, empty where the page left it off. Every attribute asked of here reads the
 /// same way: absent and empty are one answer for all of them.
 fn named<'d>(doc: &'d Document, node: NodeId, what: &str) -> &'d str {
-    doc.lookup(what).and_then(|a| doc.attr(node, a)).unwrap_or("")
+    doc.lookup(what)
+        .and_then(|a| doc.attr(node, a))
+        .unwrap_or("")
 }
 
 /// An attribute that says something — `None` when it is absent or all spaces, which for a `name` or an
@@ -547,7 +578,8 @@ fn said<'d>(doc: &'d Document, node: NodeId, what: &str) -> Option<&'d str> {
 /// `disabled`, which takes a control out of the answer and out of a press alike — however it was written,
 /// since these flags mean *present*.
 fn unusable(doc: &Document, node: NodeId) -> bool {
-    doc.lookup("disabled").is_some_and(|a| doc.has_attr(node, a))
+    doc.lookup("disabled")
+        .is_some_and(|a| doc.has_attr(node, a))
 }
 
 #[cfg(test)]
@@ -571,16 +603,14 @@ mod tests {
     /// Which of the controls in a form go, in which order, and which stay home.
     #[test]
     fn the_named_controls_of_a_form_go_and_the_rest_stay() {
-        let d = doc(
-            "<form id=f>\
+        let d = doc("<form id=f>\
                <input name=q value=hello>\
                <input value=never-named>\
                <input name=gone value=unchecked disabled>\
                <input name=seen value=not-the-readers-to-change readonly>\
                <input name=carry type=hidden value=7>\
                <textarea name=note>two lines\nof it</textarea>\
-             </form>",
-        );
+             </form>");
         assert_eq!(
             entries(&d, by_id(&d, "f"), None),
             vec![
@@ -608,14 +638,12 @@ mod tests {
     /// value of its own to send.
     #[test]
     fn the_button_that_was_pressed_goes_last_and_once() {
-        let d = doc(
-            "<form id=f>\
+        let d = doc("<form id=f>\
                <input id=first name=a value=1>\
                <input id=go type=submit name=go value=Send>\
                <input id=bare type=submit name=bare>\
                <button id=plain name=plain>Send it</button>\
-             </form>",
-        );
+             </form>");
         let form = by_id(&d, "f");
         let fields = || vec![("a".to_string(), "1".to_string())];
         assert_eq!(
@@ -648,25 +676,43 @@ mod tests {
              <span id=s>elsewhere</span>",
         );
         let (button, word, span) = (by_id(&d, "b"), by_id(&d, "w"), by_id(&d, "s"));
-        assert_eq!(submitter_in(&d, &[word, button]), Some(button), "the button, not its letter");
-        assert_eq!(submitter_in(&d, &[span]), None, "a span is nobody's submit control");
-        assert_eq!(default_button(&d, by_id(&d, "f")), Some(button), "and `Enter` means this one");
+        assert_eq!(
+            submitter_in(&d, &[word, button]),
+            Some(button),
+            "the button, not its letter"
+        );
+        assert_eq!(
+            submitter_in(&d, &[span]),
+            None,
+            "a span is nobody's submit control"
+        );
+        assert_eq!(
+            default_button(&d, by_id(&d, "f")),
+            Some(button),
+            "and `Enter` means this one"
+        );
     }
 
     /// A `<button type=button>` and a disabled submit control are the page's own business, and a form of
     /// nothing but them has no button for `Enter` to mean.
     #[test]
     fn a_button_that_does_not_send_is_not_a_button() {
-        let d = doc(
-            "<form id=f>\
+        let d = doc("<form id=f>\
                <button id=plain type=button>Click me</button>\
                <input id=shut type=submit name=shut disabled>\
-             </form>",
-        );
+             </form>");
         let form = by_id(&d, "f");
-        assert_eq!(default_button(&d, form), None, "neither of them sends anything");
+        assert_eq!(
+            default_button(&d, form),
+            None,
+            "neither of them sends anything"
+        );
         assert_eq!(submitter_in(&d, &[by_id(&d, "plain")]), None);
-        assert_eq!(submitter_in(&d, &[by_id(&d, "shut")]), None, "a closed button presses nothing");
+        assert_eq!(
+            submitter_in(&d, &[by_id(&d, "shut")]),
+            None,
+            "a closed button presses nothing"
+        );
     }
 
     /// `Enter` is a request to send a form with a button of its own, and one without only from the single
@@ -674,33 +720,70 @@ mod tests {
     #[test]
     fn enter_sends_a_form_with_a_button_and_a_lone_field() {
         let one_of_many = doc("<form id=f><input name=a><input name=b><button>Go</button></form>");
-        assert!(enters(&one_of_many, by_id(&one_of_many, "f")), "the button has already said what sending means");
+        assert!(
+            enters(&one_of_many, by_id(&one_of_many, "f")),
+            "the button has already said what sending means"
+        );
 
         let lone = doc("<form id=f><input name=a></form>");
-        assert!(enters(&lone, by_id(&lone, "f")), "one box, and only one answer it could be");
+        assert!(
+            enters(&lone, by_id(&lone, "f")),
+            "one box, and only one answer it could be"
+        );
 
         let two_boxes = doc("<form id=f><input name=a><input name=b></form>");
-        assert!(!enters(&two_boxes, by_id(&two_boxes, "f")), "two boxes and no button says nothing about which");
+        assert!(
+            !enters(&two_boxes, by_id(&two_boxes, "f")),
+            "two boxes and no button says nothing about which"
+        );
 
         let choices =
             doc("<form id=f><input type=checkbox name=a><input type=checkbox name=b></form>");
-        assert!(enters(&choices, by_id(&choices, "f")), "a reader ticking boxes is not mid-word");
+        assert!(
+            enters(&choices, by_id(&choices, "f")),
+            "a reader ticking boxes is not mid-word"
+        );
 
         let shut = doc("<form id=f><input name=a><input name=b disabled></form>");
-        assert!(enters(&shut, by_id(&shut, "f")), "and a closed box is not one being written in");
+        assert!(
+            enters(&shut, by_id(&shut, "f")),
+            "and a closed box is not one being written in"
+        );
     }
 
     /// Which form a control belongs to is which form it is standing in — nearest, and nobody's if the page
     /// wrote no form around it. Naming a form with a `form=` is the other way in, and outranks this one.
     #[test]
     fn the_form_a_control_is_in_is_the_nearest_one() {
-        let d = doc("<div id=out><form id=in><input id=q name=q></form></div><button id=b>Loose</button>");
-        let (inner, outer, field, loose) =
-            (by_id(&d, "in"), by_id(&d, "out"), by_id(&d, "q"), by_id(&d, "b"));
-        assert_eq!(form_of(&d, field), Some(inner), "the form the field stands in");
-        assert_eq!(form_of(&d, inner), None, "a form is in no form: it is the one");
-        assert_eq!(form_of(&d, outer), None, "and a div around it belongs to none either");
-        assert_eq!(form_of(&d, loose), None, "a button on the open page is a page's own control");
+        let d = doc(
+            "<div id=out><form id=in><input id=q name=q></form></div><button id=b>Loose</button>",
+        );
+        let (inner, outer, field, loose) = (
+            by_id(&d, "in"),
+            by_id(&d, "out"),
+            by_id(&d, "q"),
+            by_id(&d, "b"),
+        );
+        assert_eq!(
+            form_of(&d, field),
+            Some(inner),
+            "the form the field stands in"
+        );
+        assert_eq!(
+            form_of(&d, inner),
+            None,
+            "a form is in no form: it is the one"
+        );
+        assert_eq!(
+            form_of(&d, outer),
+            None,
+            "and a div around it belongs to none either"
+        );
+        assert_eq!(
+            form_of(&d, loose),
+            None,
+            "a button on the open page is a page's own control"
+        );
     }
 
     /// A control joins the form its `form=` names from wherever the page put it, which is how a page with
@@ -717,13 +800,21 @@ mod tests {
              <footer><button id=go name=go value=Send form=card>Send</button></footer>",
         );
         let card = by_id(&d, "card");
-        assert_eq!(form_of(&d, by_id(&d, "joined")), Some(card), "the form it names from outside it");
+        assert_eq!(
+            form_of(&d, by_id(&d, "joined")),
+            Some(card),
+            "the form it names from outside it"
+        );
         assert_eq!(
             form_of(&d, by_id(&d, "stray")),
             None,
             "a name that matches nothing beats the form it is standing in"
         );
-        assert_eq!(form_of(&d, by_id(&d, "loose")), None, "and naming nothing leaves a control its own");
+        assert_eq!(
+            form_of(&d, by_id(&d, "loose")),
+            None,
+            "and naming nothing leaves a control its own"
+        );
         assert_eq!(
             default_button(&d, card),
             Some(by_id(&d, "go")),
@@ -740,7 +831,10 @@ mod tests {
         );
         // One field and a button the field cannot see: `Enter` is still the reader asking the form to send,
         // the button having said what sending means wherever the page wrote it.
-        assert!(enters(&d, card), "a form whose button stands outside it takes `Enter` all the same");
+        assert!(
+            enters(&d, card),
+            "a form whose button stands outside it takes `Enter` all the same"
+        );
     }
 
     /// Radios of one name are one question where their form is one form, and a radio written outside the
@@ -753,13 +847,32 @@ mod tests {
              <input id=joined type=radio name=c value=out form=f>           \
              <input id=loose type=radio name=c value=loose>",
         );
-        let (inside, joined, loose) = (by_id(&d, "inside"), by_id(&d, "joined"), by_id(&d, "loose"));
-        assert!(settle(&mut d, inside), "the radio inside the form takes the choice");
-        assert!(settle(&mut d, loose), "the radio belonging to nothing is another question");
-        assert!(is_settled(&d, inside), "settling it does not reach across forms");
-        assert!(settle(&mut d, joined), "the radio that joined by name is the same question as the one inside");
-        assert!(!is_settled(&d, inside), "and settling it takes the choice off the one inside");
-        assert!(is_settled(&d, loose), "still its own question, and still answered");
+        let (inside, joined, loose) =
+            (by_id(&d, "inside"), by_id(&d, "joined"), by_id(&d, "loose"));
+        assert!(
+            settle(&mut d, inside),
+            "the radio inside the form takes the choice"
+        );
+        assert!(
+            settle(&mut d, loose),
+            "the radio belonging to nothing is another question"
+        );
+        assert!(
+            is_settled(&d, inside),
+            "settling it does not reach across forms"
+        );
+        assert!(
+            settle(&mut d, joined),
+            "the radio that joined by name is the same question as the one inside"
+        );
+        assert!(
+            !is_settled(&d, inside),
+            "and settling it takes the choice off the one inside"
+        );
+        assert!(
+            is_settled(&d, loose),
+            "still its own question, and still answered"
+        );
     }
 
     /// Method and action, read the way HTML reads them: absent is the default, and the default of an
@@ -773,15 +886,18 @@ mod tests {
         assert!(posts(&d, a), "`POST`, in whichever case the page chose");
         assert!(!posts(&d, b), "and no method written at all means `get`");
         assert_eq!(action(&d, a), Some("/search"));
-        assert_eq!(action(&d, b), None, "no action, which is this address again");
+        assert_eq!(
+            action(&d, b),
+            None,
+            "no action, which is this address again"
+        );
     }
 
     /// A box the reader settled goes with the words, with the value the page wrote for it or HTML's own
     /// `on`; a box nobody settled goes nowhere at all, and a closed one neither.
     #[test]
     fn a_settled_box_goes_and_an_untouched_one_stays_home() {
-        let d = doc(
-            "<form id=f>                                        \
+        let d = doc("<form id=f>                                        \
                <input id=on type=checkbox name=agree checked>   \
                <input id=off type=checkbox name=skip>           \
                <input id=blank type=checkbox name=blank value=\"\" checked>  \
@@ -789,8 +905,7 @@ mod tests {
                <input id=red type=radio name=size value=red checked>  \
                <input id=blu type=radio name=size value=blue>   \
                <input id=anon type=radio value=nomime>          \
-             </form>",
-        );
+             </form>");
         assert_eq!(
             entries(&d, by_id(&d, "f"), None),
             vec![
@@ -813,7 +928,10 @@ mod tests {
         assert!(!is_settled(&d, box_), "as the page wrote it");
         assert!(settle(&mut d, box_), "the first press settles it");
         assert!(is_settled(&d, box_), "and the document knows");
-        assert!(settle(&mut d, box_), "and the second press is somebody's business too");
+        assert!(
+            settle(&mut d, box_),
+            "and the second press is somebody's business too"
+        );
         assert!(!is_settled(&d, box_), "back where the page left it");
     }
 
@@ -821,28 +939,39 @@ mod tests {
     /// with the same name in the same form, and pressing the settled one again moves nothing.
     #[test]
     fn one_radio_of_a_name_is_settled_at_a_time() {
-        let mut d = doc(
-            "<form id=f>                                        \
+        let mut d = doc("<form id=f>                                        \
                <input id=red type=radio name=size value=red>     \
                <input id=blu type=radio name=size value=blue>    \
                <input id=say type=radio name=say value=yes checked>  \
              </form>                                            \
-             <input id=elsewhere type=radio name=size value=other checked>",
+             <input id=elsewhere type=radio name=size value=other checked>");
+        let (red, blu, say, outside) = (
+            by_id(&d, "red"),
+            by_id(&d, "blu"),
+            by_id(&d, "say"),
+            by_id(&d, "elsewhere"),
         );
-        let (red, blu, say, outside) =
-            (by_id(&d, "red"), by_id(&d, "blu"), by_id(&d, "say"), by_id(&d, "elsewhere"));
         assert!(settle(&mut d, blu), "the reader chooses blue");
-        assert!(is_settled(&d, blu) && !is_settled(&d, red), "blue stands, red does not");
+        assert!(
+            is_settled(&d, blu) && !is_settled(&d, red),
+            "blue stands, red does not"
+        );
         assert!(
             is_settled(&d, say),
             "another name in the same form is another question and keeps its answer"
         );
-        assert!(is_settled(&d, outside), "and a radio outside the form is not this group at all");
+        assert!(
+            is_settled(&d, outside),
+            "and a radio outside the form is not this group at all"
+        );
         assert!(
             entries(&d, by_id(&d, "f"), None).contains(&("size".to_string(), "blue".to_string())),
             "and the group sends the one that stands"
         );
-        assert!(!settle(&mut d, blu), "pressing the settled one again is not a happening");
+        assert!(
+            !settle(&mut d, blu),
+            "pressing the settled one again is not a happening"
+        );
         assert!(is_settled(&d, blu), "and the group is left as it stood");
     }
 
@@ -850,15 +979,22 @@ mod tests {
     /// document — and a checkbox is in nobody's group.
     #[test]
     fn radios_loose_on_a_page_are_one_question_and_boxes_are_their_own() {
-        let mut d = doc(
-            "<input id=a type=radio name=colour value=a checked>  \
+        let mut d = doc("<input id=a type=radio name=colour value=a checked>  \
              <input id=b type=radio name=colour value=b>          \
-             <input id=c type=checkbox name=c>",
-        );
+             <input id=c type=checkbox name=c>");
         let (a, b, c) = (by_id(&d, "a"), by_id(&d, "b"), by_id(&d, "c"));
-        assert!(settle(&mut d, b), "a box with no form is still a box a reader can choose");
-        assert!(is_settled(&d, b) && !is_settled(&d, a), "and it took the choice off its group");
-        assert!(settle(&mut d, c), "a loose checkbox settles on its own, nobody else being touched");
+        assert!(
+            settle(&mut d, b),
+            "a box with no form is still a box a reader can choose"
+        );
+        assert!(
+            is_settled(&d, b) && !is_settled(&d, a),
+            "and it took the choice off its group"
+        );
+        assert!(
+            settle(&mut d, c),
+            "a loose checkbox settles on its own, nobody else being touched"
+        );
         assert!(is_settled(&d, c));
     }
 
@@ -870,12 +1006,24 @@ mod tests {
             "<label id=l><input id=shut type=checkbox name=s disabled></label>  \
              <p id=p><input id=ok type=checkbox name=o></p>",
         );
-        let (shut, ok, about, label) =
-            (by_id(&d, "shut"), by_id(&d, "ok"), by_id(&d, "p"), by_id(&d, "l"));
+        let (shut, ok, about, label) = (
+            by_id(&d, "shut"),
+            by_id(&d, "ok"),
+            by_id(&d, "p"),
+            by_id(&d, "l"),
+        );
         assert!(!settles(&d, shut), "a closed box presses nothing");
         assert!(!settle(&mut d, shut), "nor is it settled by anything else");
-        assert_eq!(settler_in(&d, &[ok, about]), Some(ok), "the box, not the paragraph around it");
-        assert_eq!(settler_in(&d, &[about]), None, "a paragraph is nobody's choice");
+        assert_eq!(
+            settler_in(&d, &[ok, about]),
+            Some(ok),
+            "the box, not the paragraph around it"
+        );
+        assert_eq!(
+            settler_in(&d, &[about]),
+            None,
+            "a paragraph is nobody's choice"
+        );
         assert_eq!(
             settler_in(&d, &[label]),
             None,
@@ -895,12 +1043,28 @@ mod tests {
              <label id=name>Name <input id=write type=text></label>        \
              <label id=both>Both <input id=also type=text><input id=later type=checkbox></label>",
         );
-        let (word, inside, name, both) =
-            (by_id(&d, "word"), by_id(&d, "inside"), by_id(&d, "name"), by_id(&d, "both"));
+        let (word, inside, name, both) = (
+            by_id(&d, "word"),
+            by_id(&d, "inside"),
+            by_id(&d, "name"),
+            by_id(&d, "both"),
+        );
         let (terms, red, later) = (by_id(&d, "terms"), by_id(&d, "red"), by_id(&d, "later"));
-        assert_eq!(settler_in(&d, &[word]), Some(terms), "a `for` reaches the box it names from anywhere");
-        assert_eq!(settler_in(&d, &[inside]), Some(red), "and a label holding a box speaks for that box");
-        assert_eq!(settler_in(&d, &[name]), None, "a label about a field has nothing a reader settles");
+        assert_eq!(
+            settler_in(&d, &[word]),
+            Some(terms),
+            "a `for` reaches the box it names from anywhere"
+        );
+        assert_eq!(
+            settler_in(&d, &[inside]),
+            Some(red),
+            "and a label holding a box speaks for that box"
+        );
+        assert_eq!(
+            settler_in(&d, &[name]),
+            None,
+            "a label about a field has nothing a reader settles"
+        );
         assert_eq!(
             settler_in(&d, &[both]),
             None,
@@ -913,14 +1077,21 @@ mod tests {
         );
 
         let pressed = settler_in(&d, &[word]).expect("the word speaks for a box");
-        assert!(settle(&mut d, pressed), "and a press of the word settles the box it was written for");
-        assert!(is_settled(&d, terms), "the mark is on the box, where the painter and the form look");
+        assert!(
+            settle(&mut d, pressed),
+            "and a press of the word settles the box it was written for"
+        );
+        assert!(
+            is_settled(&d, terms),
+            "the mark is on the box, where the painter and the form look"
+        );
     }
 
     /// Whether an option wears the mark — read off the attribute, which is where the painter, the cascade and
     /// the form all read it from.
     fn marked(doc: &Document, option: NodeId) -> bool {
-        doc.lookup("selected").is_some_and(|a| doc.has_attr(option, a))
+        doc.lookup("selected")
+            .is_some_and(|a| doc.has_attr(option, a))
     }
 
     /// A `<select>` sends the option it stands at: the one the page marked, or — none being marked — its
@@ -951,43 +1122,77 @@ mod tests {
     /// the page closed is not on offer, and a select pressed back onto where it stands has moved nothing.
     #[test]
     fn choosing_an_option_moves_the_mark_and_leaves_the_rest() {
-        let mut d = doc(
-            "<select id=s>                                         \
+        let mut d = doc("<select id=s>                                         \
                <option id=a>One</option>                          \
                <option id=b selected>Two</option>                 \
                <option id=c disabled>Three</option>               \
-             </select>",
+             </select>");
+        let (s, a, b, c) = (
+            by_id(&d, "s"),
+            by_id(&d, "a"),
+            by_id(&d, "b"),
+            by_id(&d, "c"),
         );
-        let (s, a, b, c) = (by_id(&d, "s"), by_id(&d, "a"), by_id(&d, "b"), by_id(&d, "c"));
-        assert_eq!(chosen(&d, s), Some(b), "the option the page marked is where the select stands");
-        assert!(!choose(&mut d, b), "pressing where it already stands moves nothing");
+        assert_eq!(
+            chosen(&d, s),
+            Some(b),
+            "the option the page marked is where the select stands"
+        );
+        assert!(
+            !choose(&mut d, b),
+            "pressing where it already stands moves nothing"
+        );
         assert!(choose(&mut d, a), "pressing another moves it");
         assert_eq!(chosen(&d, s), Some(a));
-        assert!(!marked(&d, b), "and the option the mark came off wears nothing now");
-        assert!(!choose(&mut d, c), "an option the page closed is not one a reader can choose");
-        assert_eq!(chosen(&d, s), Some(a), "the select stands where the reader left it");
+        assert!(
+            !marked(&d, b),
+            "and the option the mark came off wears nothing now"
+        );
+        assert!(
+            !choose(&mut d, c),
+            "an option the page closed is not one a reader can choose"
+        );
+        assert_eq!(
+            chosen(&d, s),
+            Some(a),
+            "the select stands where the reader left it"
+        );
     }
 
     /// The keyboard walks a select's list and stops at its ends, stepping over the options the page closed —
     /// the ends being walls rather than a loop, which is what a reader pressing on at the bottom expects.
     #[test]
     fn the_keyboard_walks_a_select_and_stops_at_its_ends() {
-        let mut d = doc(
-            "<select id=s>                                         \
+        let mut d = doc("<select id=s>                                         \
                <option id=a>One</option>                          \
                <option id=b disabled>Two</option>                 \
                <option id=c>Three</option>                        \
-             </select>",
-        );
+             </select>");
         let (s, a, c) = (by_id(&d, "s"), by_id(&d, "a"), by_id(&d, "c"));
-        assert_eq!(chosen(&d, s), Some(a), "the first option, none having been marked");
-        assert!(hop(&mut d, s, Hop::Onward), "the closed option is stepped over");
+        assert_eq!(
+            chosen(&d, s),
+            Some(a),
+            "the first option, none having been marked"
+        );
+        assert!(
+            hop(&mut d, s, Hop::Onward),
+            "the closed option is stepped over"
+        );
         assert_eq!(chosen(&d, s), Some(c));
-        assert!(!hop(&mut d, s, Hop::Onward), "the end of a list is a wall, not a loop");
-        assert!(hop(&mut d, s, Hop::First), "`First` reaches the top of the list from the bottom");
+        assert!(
+            !hop(&mut d, s, Hop::Onward),
+            "the end of a list is a wall, not a loop"
+        );
+        assert!(
+            hop(&mut d, s, Hop::First),
+            "`First` reaches the top of the list from the bottom"
+        );
         assert_eq!(chosen(&d, s), Some(a));
         assert!(!hop(&mut d, s, Hop::First), "and is a wall the other way");
-        assert!(hop(&mut d, s, Hop::Last), "`Last` reaches the bottom from the top");
+        assert!(
+            hop(&mut d, s, Hop::Last),
+            "`Last` reaches the bottom from the top"
+        );
         assert_eq!(chosen(&d, s), Some(c));
     }
 
@@ -1001,11 +1206,26 @@ mod tests {
              <select id=two><option id=c>C</option><option id=d selected>D</option></select>",
         );
         mark_default_options(&mut d);
-        let (a, b, c, dd) = (by_id(&d, "a"), by_id(&d, "b"), by_id(&d, "c"), by_id(&d, "d"));
-        assert!(marked(&d, a), "the first option of a select that marked nothing wears the mark");
+        let (a, b, c, dd) = (
+            by_id(&d, "a"),
+            by_id(&d, "b"),
+            by_id(&d, "c"),
+            by_id(&d, "d"),
+        );
+        assert!(
+            marked(&d, a),
+            "the first option of a select that marked nothing wears the mark"
+        );
         assert!(!marked(&d, b), "and its other options wear nothing");
-        assert!(!marked(&d, c), "a select that marked an option is left exactly as it was written");
+        assert!(
+            !marked(&d, c),
+            "a select that marked an option is left exactly as it was written"
+        );
         assert!(marked(&d, dd));
-        assert_eq!(chosen(&d, by_id(&d, "one")), Some(a), "the answer the form reads is the marked one");
+        assert_eq!(
+            chosen(&d, by_id(&d, "one")),
+            Some(a),
+            "the answer the form reads is the marked one"
+        );
     }
 }

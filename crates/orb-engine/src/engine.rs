@@ -297,7 +297,11 @@ struct Fetcher {
 impl Fetcher {
     fn new() -> Fetcher {
         let (tx, rx) = channel();
-        Fetcher { tx, rx, inflight: 0 }
+        Fetcher {
+            tx,
+            rx,
+            inflight: 0,
+        }
     }
 
     fn start(&mut self, job: Job) {
@@ -334,11 +338,25 @@ impl Fetcher {
 /// Do the exchange and put the body in the shape its consumer wants. This is the worker
 /// thread, so everything in here is allowed to block.
 fn run_job(job: Job) -> Done {
-    let Job { client, request, what, gen, url, .. } = job;
+    let Job {
+        client,
+        request,
+        what,
+        gen,
+        url,
+        ..
+    } = job;
     let asked = request.url.clone();
     let started = Instant::now();
-    let mut done =
-        Done { gen, what, url, fetched: asked, ms: 0.0, bytes: 0, outcome: Err(String::new()) };
+    let mut done = Done {
+        gen,
+        what,
+        url,
+        fetched: asked,
+        ms: 0.0,
+        bytes: 0,
+        outcome: Err(String::new()),
+    };
     done.outcome = match exchange(&client, request) {
         Err(e) => Err(e),
         Ok(f) => {
@@ -357,7 +375,9 @@ fn run_job(job: Job) -> Done {
                 // reason it is not parsed for a stylesheet: it is not the engine's grammar.
                 Ok(Payload::Text(String::from_utf8_lossy(&f.body).into_owned()))
             } else {
-                Ok(Payload::Text(decode_html(&f.body, f.charset.as_deref()).text))
+                Ok(Payload::Text(
+                    decode_html(&f.body, f.charset.as_deref()).text,
+                ))
             }
         }
     };
@@ -394,7 +414,10 @@ fn elapsed_micro(t: Instant) -> u64 {
 /// because a blank page is a destination — the URL bar accepts it and a link can point at it
 /// — and the engine writes that document itself instead of asking anyone for it.
 fn is_loadable(url: &Url) -> bool {
-    matches!(url.scheme.as_str(), "http" | "https" | "file" | "data" | "about")
+    matches!(
+        url.scheme.as_str(),
+        "http" | "https" | "file" | "data" | "about"
+    )
 }
 
 /// A title as HTML means one: any run of whitespace, newlines included, stands for a
@@ -649,7 +672,11 @@ impl Engine {
     /// difference — but boxes always do: every containing block just changed.
     fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
         let viewport = Sz::new(width.max(1.0), height.max(1.0));
-        let scale = if scale.is_finite() { scale.clamp(0.1, 16.0) } else { 1.0 };
+        let scale = if scale.is_finite() {
+            scale.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
         let media = StyleCache::media_of(viewport, scale, false, false);
         let resized = viewport.w != self.viewport.w || viewport.h != self.viewport.h;
         if self.style.set_media(media) {
@@ -688,7 +715,11 @@ impl Engine {
     fn navigate(&mut self, url: Url, reason: LoadReason, restore: Option<f32>) {
         self.gen += 1;
         let gen = self.gen;
-        self.pending = Some(Pending { reason, restore, started: Instant::now() });
+        self.pending = Some(Pending {
+            reason,
+            restore,
+            started: Instant::now(),
+        });
         self.page.state = LoadState::Fetching;
         // Interaction state belongs to the document that earned it — and the document losing it is told
         // nothing of the keyboard going, because the element that had it belongs to a page on its way out.
@@ -761,8 +792,14 @@ impl Engine {
             // `orb_net` reads this and skips its own cache for the request.
             request.headers.insert("cache-control", "no-cache");
         }
-        let job =
-            Job { client: self.client.clone(), request, what, gen, url: key, to: self.fetch.tx.clone() };
+        let job = Job {
+            client: self.client.clone(),
+            request,
+            what,
+            gen,
+            url: key,
+            to: self.fetch.tx.clone(),
+        };
         if self.fetch.inflight < CONCURRENCY {
             self.fetch.start(job);
         } else {
@@ -774,7 +811,9 @@ impl Engine {
     /// possible.
     fn start_queued(&mut self) {
         while self.fetch.inflight < CONCURRENCY {
-            let Some(job) = self.queued.pop_front() else { break };
+            let Some(job) = self.queued.pop_front() else {
+                break;
+            };
             self.fetch.start(job);
         }
     }
@@ -828,9 +867,7 @@ impl Engine {
                 // A `<style>` element is its own sheet in document order, addressed by the
                 // document's URL, which is also what its selectors' relative URLs would
                 // resolve against.
-                CssPlan::Inline { text } => {
-                    sheets.push(SheetRef { url: doc_url, text })
-                }
+                CssPlan::Inline { text } => sheets.push(SheetRef { url: doc_url, text }),
                 CssPlan::External { key, media } => {
                     // `all and print` can never match the screen this paints on, and such a
                     // sheet is not even fetched.
@@ -878,7 +915,9 @@ impl Engine {
             if out.contains_key(raw) {
                 continue;
             }
-            let Some(url) = self.resolve(raw) else { continue };
+            let Some(url) = self.resolve(raw) else {
+                continue;
+            };
             if let Some(bits) = self.resources.image(&url.serialize()) {
                 out.insert(raw.clone(), bits);
             }
@@ -918,10 +957,12 @@ impl Engine {
             // them is painted, so a page that wrote `background: a.png, b.png` is holding two
             // files and not the one it happened to list first (§CSS-BG-3 §3.10).
             if let Some(style) = b.style.as_ref() {
-                let pictures = style
-                    .background_image
-                    .iter()
-                    .chain(style.background_over.iter().filter_map(|layer| layer.image.as_ref()));
+                let pictures = style.background_image.iter().chain(
+                    style
+                        .background_over
+                        .iter()
+                        .filter_map(|layer| layer.image.as_ref()),
+                );
                 for image in pictures {
                     // A gradient carries no address, and one picture named twice is one fetch.
                     if let (Some(key), Some((src, base))) = (image.key(), image.url()) {
@@ -964,7 +1005,9 @@ impl Engine {
             if !self.resources.want_image(address) {
                 continue;
             }
-            let Ok(url) = Url::parse(address) else { continue };
+            let Ok(url) = Url::parse(address) else {
+                continue;
+            };
             self.resources.mark_image_pending(address);
             self.request(url, What::Image, gen);
             asked += 1;
@@ -1073,7 +1116,10 @@ impl Engine {
         self.list = Some(list);
         self.page.paint_ms = micro as f64 / 1000.0;
         self.need_list = false;
-        self.emit(NavEvent::Stage { stage: "paint", micro });
+        self.emit(NavEvent::Stage {
+            stage: "paint",
+            micro,
+        });
     }
 
     /// The caret as the painter needs it: a rule one CSS pixel wide, standing where the reader is
@@ -1168,7 +1214,10 @@ impl Engine {
                 radii: Corners::default(),
             });
         }
-        (!fills.is_empty()).then_some(Choice { area: content, fills })
+        (!fills.is_empty()).then_some(Choice {
+            area: content,
+            fills,
+        })
     }
 
     /// The marks of the boxes a reader settles — a tick across a checkbox, a dot in the middle of a radio —
@@ -1193,9 +1242,13 @@ impl Engine {
             }
             // What the box knows is taken out before the engine is asked anything else, the pair of hands
             // being the same one the caret borrows.
-            let Some(box_) = self.box_for(node) else { continue };
+            let Some(box_) = self.box_for(node) else {
+                continue;
+            };
             let content = box_.content();
-            let Some(style) = box_.style.clone() else { continue };
+            let Some(style) = box_.style.clone() else {
+                continue;
+            };
             let (w, h) = (content.w, content.h);
             if w <= 0.0 || h <= 0.0 {
                 continue;
@@ -1212,14 +1265,21 @@ impl Engine {
                         dot,
                     ),
                     color,
-                    radii: Corners { tl: radius, tr: radius, br: radius, bl: radius },
+                    radii: Corners {
+                        tl: radius,
+                        tr: radius,
+                        br: radius,
+                        bl: radius,
+                    },
                 });
             } else {
                 let (x, y) = (content.x, content.y);
                 let stroke = (w.min(h) * 0.16).max(1.0);
                 let bend = (x + w * 0.42, y + h * 0.72);
-                for (from, to) in [((x + w * 0.18, y + h * 0.5), bend), (bend, (x + w * 0.84, y + h * 0.24))]
-                {
+                for (from, to) in [
+                    ((x + w * 0.18, y + h * 0.5), bend),
+                    (bend, (x + w * 0.84, y + h * 0.24)),
+                ] {
                     out.push(PaintItem::Line {
                         from,
                         to,
@@ -1254,12 +1314,18 @@ impl Engine {
     /// leaves nothing chosen, and a drag holds the end it started from while the pointer walks away
     /// from it.
     fn place_caret(&mut self, node: NodeId, x: f32, y: f32, extend: bool) -> bool {
-        let Some(field) = orb_layout::control_of(&self.page.doc, node) else { return false };
+        let Some(field) = orb_layout::control_of(&self.page.doc, node) else {
+            return false;
+        };
         // What the box knows is taken out before the measurer is asked, the same pair of hands being
         // borrowed from the engine for both.
-        let Some(field_box) = self.box_for(node) else { return false };
+        let Some(field_box) = self.box_for(node) else {
+            return false;
+        };
         let content = field_box.content();
-        let Some(style) = field_box.style.clone() else { return false };
+        let Some(style) = field_box.style.clone() else {
+            return false;
+        };
         let heights: Vec<f32> = field_box.lines.iter().map(|line| line.rect.h).collect();
         // A pointer arrives in the window's space and the boxes are in the layer's, which differ by
         // the scroll; both are then told of the field's own content box, where its words begin.
@@ -1325,13 +1391,17 @@ impl Engine {
     /// before its first word is reached — chooses nothing and leaves the caret where the place of it said,
     /// which is the answer a single press would have given.
     fn choose_word(&mut self, node: NodeId, x: f32, y: f32) -> bool {
-        let Some(field) = orb_layout::control_of(&self.page.doc, node) else { return false };
+        let Some(field) = orb_layout::control_of(&self.page.doc, node) else {
+            return false;
+        };
         let shown: Vec<char> = field.shown.chars().collect();
         if !self.place_caret(node, x, y, false) {
             return false;
         }
         let at = self.caret.unwrap_or_default().min(shown.len());
-        let Some((lo, hi)) = word_span(&shown, at) else { return true };
+        let Some((lo, hi)) = word_span(&shown, at) else {
+            return true;
+        };
         self.caret = Some(hi);
         self.anchor = Some(lo);
         self.need_list = true;
@@ -1434,12 +1504,15 @@ impl Engine {
         let now = Instant::now();
         // A reply with no navigation waiting behind it means `stop` has already run, and the
         // generation would have caught it; this arm only exists so no path invents a start.
-        let Pending { reason, restore, started } =
-            self.pending.take().unwrap_or(Pending {
-                reason: LoadReason::Script,
-                restore: None,
-                started: now,
-            });
+        let Pending {
+            reason,
+            restore,
+            started,
+        } = self.pending.take().unwrap_or(Pending {
+            reason: LoadReason::Script,
+            restore: None,
+            started: now,
+        });
         let text = match done.outcome {
             Ok(Payload::Text(text)) => text,
             // Bytes that are not a document are not a document: rendering `image/png` as text
@@ -1498,8 +1571,7 @@ impl Engine {
         // after the page is on screen: a timer that fires a minute later is still this page's.
         self.page.script_ms = 0.0;
         self.page.state = LoadState::Loading;
-        self.page.title =
-            collapsed(self.page.extracted.title.as_deref().unwrap_or_default());
+        self.page.title = collapsed(self.page.extracted.title.as_deref().unwrap_or_default());
 
         // A reload means the bytes have to come again, and a stylesheet this tab still holds
         // would satisfy `want_sheet` and never be asked for.
@@ -1549,9 +1621,18 @@ impl Engine {
         }
         self.record_history(reason);
         let (can_back, can_forward) = (self.history.can_back(), self.history.can_forward());
-        self.emit(NavEvent::History { can_back, can_forward });
-        self.emit(NavEvent::Stage { stage: "network", micro: (done.ms * 1000.0) as u64 });
-        self.emit(NavEvent::Stage { stage: "parse", micro: (parse_ms * 1000.0) as u64 });
+        self.emit(NavEvent::History {
+            can_back,
+            can_forward,
+        });
+        self.emit(NavEvent::Stage {
+            stage: "network",
+            micro: (done.ms * 1000.0) as u64,
+        });
+        self.emit(NavEvent::Stage {
+            stage: "parse",
+            micro: (parse_ms * 1000.0) as u64,
+        });
 
         // The reader's place, or the fragment's. Restoring an offset has to survive the clamp,
         // and the clamp needs boxes — so both happen after the first pass, not before it.
@@ -1601,7 +1682,9 @@ impl Engine {
                     if link.disabled {
                         continue;
                     }
-                    let Some(url) = self.resolve(&link.href) else { continue };
+                    let Some(url) = self.resolve(&link.href) else {
+                        continue;
+                    };
                     let key = url.serialize();
                     // `false` means the text is in hand already or somebody has asked: the
                     // second is what stops a `<link>` written twice in one page asking twice,
@@ -1611,7 +1694,10 @@ impl Engine {
                         self.request(url, What::Sheet, gen);
                         expected += 1;
                     }
-                    self.css.push(CssPlan::External { key, media: link.media });
+                    self.css.push(CssPlan::External {
+                        key,
+                        media: link.media,
+                    });
                 }
             }
         }
@@ -1619,7 +1705,9 @@ impl Engine {
         // is in the cache by the time a box needs its size and the display list can blit it
         // without another round trip. Their count is also what the URL-bar meter is made of.
         for raw in self.page.extracted.images.clone() {
-            let Some(url) = self.resolve(&raw) else { continue };
+            let Some(url) = self.resolve(&raw) else {
+                continue;
+            };
             let key = url.serialize();
             if self.resources.want_image(&key) {
                 self.resources.mark_image_pending(&key);
@@ -1814,9 +1902,11 @@ impl Engine {
             // [`crate::extract::Loading`].
             let loading = script.loading();
             let entry = match script {
-                Script::Inline { text, .. } => {
-                    JsScript { key: String::new(), text: Some(text), expected: false }
-                }
+                Script::Inline { text, .. } => JsScript {
+                    key: String::new(),
+                    text: Some(text),
+                    expected: false,
+                },
                 Script::External { src, .. } => {
                     let Some(url) = self.resolve(&src) else {
                         self.console(ConsoleLevel::Error, format!("script has no address: {src}"));
@@ -1830,7 +1920,11 @@ impl Engine {
                     // finished with. `async` asks for the bytes early, not for fewer of them.
                     self.page.sub_expected += 1;
                     self.request(url, What::Script, self.page.generation);
-                    JsScript { key, text: None, expected: true }
+                    JsScript {
+                        key,
+                        text: None,
+                        expected: true,
+                    }
                 }
             };
             match loading {
@@ -1842,7 +1936,9 @@ impl Engine {
         if modules > 0 {
             self.console(
                 ConsoleLevel::Warn,
-                format!("{modules} `<script type=module>` left unrun: this engine loads no modules"),
+                format!(
+                    "{modules} `<script type=module>` left unrun: this engine loads no modules"
+                ),
             );
         }
         self.pump_scripts();
@@ -1907,7 +2003,10 @@ impl Engine {
                 return;
             }
             // Checked in the line above, so this cannot fail.
-            let script = self.ordered(which).pop_front().expect("a front was just checked");
+            let script = self
+                .ordered(which)
+                .pop_front()
+                .expect("a front was just checked");
             // A script that never arrived and an empty `<script></script>` both have nothing to
             // run, and skipping them is not tidiness: running nothing is no reason to build a
             // realm, and a realm built for a page with nothing in it would then be told about a
@@ -1968,7 +2067,10 @@ impl Engine {
             // A script that is not there is a page missing that script, not a navigation that
             // failed. The reader stays where they are and the console says what is missing.
             Err(err) => {
-                self.console(ConsoleLevel::Error, format!("could not load script {key}: {err}"));
+                self.console(
+                    ConsoleLevel::Error,
+                    format!("could not load script {key}: {err}"),
+                );
                 None
             }
             Ok(Payload::Image(_)) => None,
@@ -2005,7 +2107,11 @@ impl Engine {
     /// value rather than only the effects.
     fn ask_realm(&mut self, source: &str, keep_value: bool) -> JsOutcome {
         self.with_realm(move |js, page| {
-            if keep_value { js.evaluate(source, page) } else { js.run(source, page) }
+            if keep_value {
+                js.evaluate(source, page)
+            } else {
+                js.run(source, page)
+            }
         })
     }
 
@@ -2020,10 +2126,7 @@ impl Engine {
     /// Every question the realm is asked comes through here, a `<script>` and a dispatched event
     /// alike, so that a page's click handler cannot quietly cost less or more than the script that
     /// wrote it: same realm, same accounting, same effects applied in the order the page asked.
-    fn with_realm(
-        &mut self,
-        what: impl FnOnce(&mut JsRuntime, &JsPage) -> JsOutcome,
-    ) -> JsOutcome {
+    fn with_realm(&mut self, what: impl FnOnce(&mut JsRuntime, &JsPage) -> JsOutcome) -> JsOutcome {
         let page = self.js_page();
         if !self.js_open {
             // The document's first script. Built here rather than when the document arrived, so
@@ -2124,9 +2227,19 @@ impl Engine {
                 // not an element, so an element under it has no row to be found in.
                 parent: node.parent.0,
                 children,
-                id: node.id_attr.map_or_else(String::new, |a| doc.atom(a).to_string()),
-                classes: node.classes.iter().map(|c| doc.atom(*c).to_string()).collect(),
-                attrs: node.attrs.iter().map(|(k, v)| (doc.atom(*k).to_string(), v.clone())).collect(),
+                id: node
+                    .id_attr
+                    .map_or_else(String::new, |a| doc.atom(a).to_string()),
+                classes: node
+                    .classes
+                    .iter()
+                    .map(|c| doc.atom(*c).to_string())
+                    .collect(),
+                attrs: node
+                    .attrs
+                    .iter()
+                    .map(|(k, v)| (doc.atom(*k).to_string(), v.clone()))
+                    .collect(),
                 text: doc.text_content(id),
                 // Only the field the keyboard is in has a place to report; every other row says so
                 // by saying nothing, and the realm answers a field nobody is writing in from the
@@ -2176,7 +2289,9 @@ impl Engine {
                     // will not let a script overwrite or read back an `HttpOnly` cookie, and
                     // refusing is the only way that rule means anything in an engine with one jar.
                     let url = self.page.url.clone();
-                    self.client.jar().set_from_response(&url, raw, false, now_secs());
+                    self.client
+                        .jar()
+                        .set_from_response(&url, raw, false, now_secs());
                 }
                 Effect::Navigate(raw) => match self.resolve(raw) {
                     Some(url) if is_loadable(&url) => {
@@ -2201,7 +2316,12 @@ impl Engine {
                         self.emit(NavEvent::Title(title));
                     }
                 }
-                Effect::Arm { id, delay_ms, every, source } => {
+                Effect::Arm {
+                    id,
+                    delay_ms,
+                    every,
+                    source,
+                } => {
                     // The clock is the engine's, because that is the clock a navigation and
                     // `stop()` can empty and the one the shell's cadence drives. `source` is the
                     // realm's own expression for a callback that never left the realm, so this is
@@ -2238,15 +2358,15 @@ impl Engine {
 /// brings its own clock when it is the one answering a `Set-Cookie` header; here the engine reads
 /// the jar's contents by hand and so has to bring one to the comparison.
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 // ---------------------------------------------------------------------------
 // geometry, focus, scroll
 // ---------------------------------------------------------------------------
-
-
-
 
 impl Engine {
     /// The page as the pipeline holds it, for the things that have to read a document rather
@@ -2267,9 +2387,16 @@ impl Engine {
         // rather than named: a page that never wrote an `id` has no atom for one, and then
         // there is nothing for a fragment to have found.
         let key = self.page.doc.lookup("id")?;
-        self.page.doc.descendants(NodeId::ROOT).into_iter().find(|node| {
-            self.page.doc.attr(*node, key).is_some_and(|value| value == id)
-        })
+        self.page
+            .doc
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|node| {
+                self.page
+                    .doc
+                    .attr(*node, key)
+                    .is_some_and(|value| value == id)
+            })
     }
 
     /// The box a node ended up with, if the page gave it one.
@@ -2329,10 +2456,16 @@ impl Engine {
         // may still be moving, but what it is moving over is another element now.
         self.dragging = None;
         if let Some(out) = out {
-            self.dispatch_event(JsEvent::Blur { target: out.0, related: arrived });
+            self.dispatch_event(JsEvent::Blur {
+                target: out.0,
+                related: arrived,
+            });
         }
         if let Some(node) = node {
-            self.dispatch_event(JsEvent::Focus { target: node.0, related: gone });
+            self.dispatch_event(JsEvent::Focus {
+                target: node.0,
+                related: gone,
+            });
         }
     }
 
@@ -2342,7 +2475,9 @@ impl Engine {
     /// scroll stops the moment the box fits. Sideways follows only when the box actually
     /// overflows, since a horizontal jump costs the reader their place for little gain.
     fn scroll_into_view(&mut self, node: NodeId) {
-        let Some(rect) = self.box_for(node).map(|b| b.rect) else { return };
+        let Some(rect) = self.box_for(node).map(|b| b.rect) else {
+            return;
+        };
         let (width, height) = (self.viewport.w, self.viewport.h);
         let (x, y) = (self.page.scroll.x, self.page.scroll.y);
         let mut target = (x, y);
@@ -2370,7 +2505,10 @@ impl Engine {
     /// it, which is why a flick across a long page costs a repaint and not a relayout.
     fn scroll(&mut self, x: f32, y: f32) -> bool {
         let (max_x, max_y) = self.scroll_max();
-        let (x, y) = (clamp_axis(x).clamp(0.0, max_x), clamp_axis(y).clamp(0.0, max_y));
+        let (x, y) = (
+            clamp_axis(x).clamp(0.0, max_x),
+            clamp_axis(y).clamp(0.0, max_y),
+        );
         if (x - self.page.scroll.x).abs() < 0.5 && (y - self.page.scroll.y).abs() < 0.5 {
             // Already there. A wheel at the top of a page has nowhere to go, and a shell that
             // is told so keeps its gesture instead of spending a frame on nothing.
@@ -2574,7 +2712,9 @@ impl Engine {
         if self.style.set_active(None) {
             self.need_style = true;
         }
-        let Some(hit) = self.hit(x, y) else { return InputOutcome::Ignored };
+        let Some(hit) = self.hit(x, y) else {
+            return InputOutcome::Ignored;
+        };
         // The release is told wherever the pointer was when the reader let go, whether or not the press
         // began in the same place, and before the click that may follow it. What the page can refuse here
         // is nothing: a release carries no action of the engine's — the navigating belongs to the click —
@@ -2586,7 +2726,9 @@ impl Engine {
             y: hit.y as f64,
             button: 0,
         });
-        let Some(node) = pressed else { return InputOutcome::Ignored };
+        let Some(node) = pressed else {
+            return InputOutcome::Ignored;
+        };
         if hit.node != node {
             // Released somewhere else: the press is withdrawn and nothing follows it.
             return InputOutcome::Consumed;
@@ -2638,8 +2780,12 @@ impl Engine {
                 }
             }
         }
-        let Some(href) = hit.href(&self.page.doc) else { return InputOutcome::Consumed };
-        let Some(url) = self.resolve(href) else { return InputOutcome::Consumed };
+        let Some(href) = hit.href(&self.page.doc) else {
+            return InputOutcome::Consumed;
+        };
+        let Some(url) = self.resolve(href) else {
+            return InputOutcome::Consumed;
+        };
         if self.targets_this_tab(&hit) {
             self.navigate(url.clone(), LoadReason::Link, None);
             InputOutcome::Navigate(url.serialize())
@@ -2661,7 +2807,9 @@ impl Engine {
         // The interner is the document's own, so the name has to be looked up rather than
         // named: a page that never wrote `target` has no atom for it, and such a page is the
         // common case.
-        let Some(target) = self.page.doc.lookup("target") else { return true };
+        let Some(target) = self.page.doc.lookup("target") else {
+            return true;
+        };
         let name = hit
             .chain
             .iter()
@@ -2709,7 +2857,11 @@ impl Engine {
                     return InputOutcome::Consumed;
                 }
                 let order = self.page.extracted.focusable.clone();
-                let dir = if mods.shift { FocusDirection::Backward } else { FocusDirection::Forward };
+                let dir = if mods.shift {
+                    FocusDirection::Backward
+                } else {
+                    FocusDirection::Forward
+                };
                 self.focus_node(move_focus(&order, self.focus, dir));
                 // The page hears the movement from inside `focus_node`, once the ring has actually moved;
                 // the ring itself is drawn from the focused element's own `:focus` style, which is why the
@@ -2732,7 +2884,9 @@ impl Engine {
                 // anything moves (a radio already settled has nowhere further to go, and a window that
                 // answers with a scroll has eaten a keystroke the reader aimed at the box), and a page that
                 // took the key leaves the box where it stands.
-                let box_ = self.focus.filter(|node| form::settles(&self.page.doc, *node));
+                let box_ = self
+                    .focus
+                    .filter(|node| form::settles(&self.page.doc, *node));
                 if let Some(node) = box_ {
                     if key != " " {
                         return InputOutcome::Ignored;
@@ -2748,7 +2902,9 @@ impl Engine {
                 // moved — a reader at the end of a list who presses on again has aimed the key at the
                 // select, and a window that answered by scrolling would have moved the page out from under
                 // the list they were reading.
-                let picker = self.focus.filter(|node| form::is_select(&self.page.doc, *node));
+                let picker = self
+                    .focus
+                    .filter(|node| form::is_select(&self.page.doc, *node));
                 if let Some(node) = picker {
                     let hop = match key {
                         "ArrowDown" | "ArrowRight" => Some(form::Hop::Onward),
@@ -2899,7 +3055,9 @@ impl Engine {
         // two boxes have left the page not saying which one is meant, leave the key as unanswered as it
         // has always been.
         if key == "Enter" && !field.multiline {
-            let Some(form) = form::form_of(&self.page.doc, node) else { return false };
+            let Some(form) = form::form_of(&self.page.doc, node) else {
+                return false;
+            };
             if !form::enters(&self.page.doc, form) {
                 return false;
             }
@@ -3032,7 +3190,9 @@ impl Engine {
     /// has generally brought the keyboard here already, an option being inside the select and the select
     /// being the thing `Tab` stops at; said again here, it is just as true of a choice made any other way.
     fn choose_option(&mut self, option: NodeId) -> bool {
-        let Some(select) = form::select_of(&self.page.doc, option) else { return false };
+        let Some(select) = form::select_of(&self.page.doc, option) else {
+            return false;
+        };
         self.focus_node(Some(select));
         if !form::choose(&mut self.page.doc, option) {
             return false;
@@ -3185,7 +3345,10 @@ fn word_span(shown: &[char], at: usize) -> Option<(usize, usize)> {
     } else {
         return None;
     };
-    let lo = shown[..=inside].iter().rposition(|c| !word(*c)).map_or(0, |i| i + 1);
+    let lo = shown[..=inside]
+        .iter()
+        .rposition(|c| !word(*c))
+        .map_or(0, |i| i + 1);
     let hi = shown[inside..]
         .iter()
         .position(|c| !word(*c))
@@ -3234,7 +3397,10 @@ fn line_at(heights: &[f32], font_size: f32, y: f32) -> usize {
 /// which is how the caret counts the line it stands on and how a choice counts the two lines it may
 /// stretch between.
 fn line_of(shown: &[char], at: usize) -> usize {
-    shown[..at.min(shown.len())].iter().filter(|c| **c == '\n').count()
+    shown[..at.min(shown.len())]
+        .iter()
+        .filter(|c| **c == '\n')
+        .count()
 }
 
 /// The characters of the given line of a field's shown text, counted the way the caret is drawn: a
@@ -3249,7 +3415,14 @@ fn line_span(shown: &[char], line: usize) -> (usize, usize) {
         }
     }
     let rest = shown.len() - start;
-    (start, start + shown[start..].iter().position(|c| *c == '\n').unwrap_or(rest))
+    (
+        start,
+        start
+            + shown[start..]
+                .iter()
+                .position(|c| *c == '\n')
+                .unwrap_or(rest),
+    )
 }
 
 /// Where the line the caret stands on begins, counted in characters.
@@ -3477,13 +3650,17 @@ impl EngineBackend for Engine {
 
     fn back(&mut self) -> bool {
         self.leave_current_entry();
-        let Some(entry) = self.history.back() else { return false };
+        let Some(entry) = self.history.back() else {
+            return false;
+        };
         self.follow_entry(&entry, LoadReason::Back)
     }
 
     fn forward(&mut self) -> bool {
         self.leave_current_entry();
-        let Some(entry) = self.history.forward() else { return false };
+        let Some(entry) = self.history.forward() else {
+            return false;
+        };
         self.follow_entry(&entry, LoadReason::Forward)
     }
 
@@ -3513,9 +3690,12 @@ impl EngineBackend for Engine {
             // meaning here; the middle button's "somewhere else" is answered by the press,
             // which is the moment the button is still known. How many presses in one place this
             // is travels with it, because the second of them means the word rather than the spot.
-            InputEvent::PointerDown { x, y, button, click_count } => {
-                self.pointer_down(*x, *y, *button == 0, *click_count)
-            }
+            InputEvent::PointerDown {
+                x,
+                y,
+                button,
+                click_count,
+            } => self.pointer_down(*x, *y, *button == 0, *click_count),
             InputEvent::PointerUp { x, y, .. } => self.pointer_up(*x, *y),
             InputEvent::Wheel { dx, dy, .. } => {
                 if self.scroll(self.page.scroll.x + dx, self.page.scroll.y + dy) {
@@ -3528,7 +3708,12 @@ impl EngineBackend for Engine {
             // The shell owns its accelerators, so `Meta` travels with `Ctrl`. The key's `chars` are
             // what a text field would have been given, and there is no text field to give them to;
             // `code` is the physical key, which a page listening for `W` on any layout asked for.
-            InputEvent::Key { key, chars, code, mods } => self.key(key, chars.as_deref(), code, mods),
+            InputEvent::Key {
+                key,
+                chars,
+                code,
+                mods,
+            } => self.key(key, chars.as_deref(), code, mods),
             // The release of that press, told the same way and answering with less: nothing of the
             // engine's moves on a key coming up, so a `Consumed` here can only be the page having taken
             // the release rather than the engine having used it.
@@ -3580,7 +3765,11 @@ impl EngineBackend for Engine {
         if width == 0 || height == 0 {
             return Err(EngineError::Init("frame target has no size".into()));
         }
-        let scale = if px.scale.is_finite() && px.scale > 0.0 { px.scale } else { 1.0 };
+        let scale = if px.scale.is_finite() && px.scale > 0.0 {
+            px.scale
+        } else {
+            1.0
+        };
         let started = Instant::now();
         // No list at all is a document that has never been through the pipeline. A blank
         // viewport is the honest answer to that; a black one would be a bug report.
@@ -3592,7 +3781,12 @@ impl EngineBackend for Engine {
             height,
             scale,
             micro: elapsed_micro(started),
-            pixels: Some(PixelVec { width, height, scale, rgba: frame.rgba }),
+            pixels: Some(PixelVec {
+                width,
+                height,
+                scale,
+                rgba: frame.rgba,
+            }),
         })
     }
 
@@ -3627,9 +3821,15 @@ impl EngineBackend for Engine {
             extra: vec![
                 // The client is shared with the rest of the profile, so this count is wider
                 // than the page. The label says so rather than the number lying.
-                ("cache hits (this client)".into(), net.cache_hits.to_string()),
+                (
+                    "cache hits (this client)".into(),
+                    net.cache_hits.to_string(),
+                ),
                 ("stylesheets".into(), self.css.len().to_string()),
-                ("replies in flight".into(), (self.fetch.inflight + self.queued.len()).to_string()),
+                (
+                    "replies in flight".into(),
+                    (self.fetch.inflight + self.queued.len()).to_string(),
+                ),
                 (
                     "subresources".into(),
                     format!("{}/{}", self.page.sub_done, self.page.sub_expected),
@@ -3643,7 +3843,11 @@ impl EngineBackend for Engine {
         // The address of the document on screen, not of the one being fetched: while a
         // navigation is out the tab is still about the page the reader is looking at.
         let title = if self.page.title.is_empty() {
-            self.page.url.host.clone().unwrap_or_else(|| self.doc_url.clone())
+            self.page
+                .url
+                .host
+                .clone()
+                .unwrap_or_else(|| self.doc_url.clone())
         } else {
             self.page.title.clone()
         };
@@ -3696,7 +3900,9 @@ impl Engine {
     /// scheme this engine cannot fetch. In practice neither happens: only a document that
     /// arrived gets into the list, and only an address that can be fetched arrives.
     fn follow_entry(&mut self, entry: &Entry, reason: LoadReason) -> bool {
-        let Ok(url) = Url::parse(&entry.url) else { return false };
+        let Ok(url) = Url::parse(&entry.url) else {
+            return false;
+        };
         if !is_loadable(&url) {
             return false;
         }
@@ -3755,7 +3961,11 @@ mod tests {
              </style>",
         );
         for row in 0..40 {
-            let block = if row % 2 == 0 { "<div>&nbsp;</div>" } else { "<div class=\"b\">&nbsp;</div>" };
+            let block = if row % 2 == 0 {
+                "<div>&nbsp;</div>"
+            } else {
+                "<div class=\"b\">&nbsp;</div>"
+            };
             html.push_str(block);
         }
         html
@@ -3847,7 +4057,11 @@ mod tests {
 
     #[test]
     fn a_document_arrives_and_says_what_it_is() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (engine, events) = open(&address(&dir, "one.html"));
         let info = engine.page_info();
         // Every run of whitespace inside `<title>` — the newline included — stands for one
@@ -3856,22 +4070,49 @@ mod tests {
         assert_eq!(info.url, address(&dir, "one.html"));
         assert!(!info.loading, "a tab at rest is not loading");
         assert_eq!(info.progress, 1.0);
-        assert!(!info.can_back && !info.can_forward, "one page is not a history");
+        assert!(
+            !info.can_back && !info.can_forward,
+            "one page is not a history"
+        );
         assert!(saw(&events, |e| matches!(e, NavEvent::Started)));
-        assert!(saw(&events, |e| matches!(e, NavEvent::Title(t) if t == "First page")));
-        assert!(saw(&events, |e| matches!(e, NavEvent::Progress(p) if *p >= 0.999)));
+        assert!(saw(
+            &events,
+            |e| matches!(e, NavEvent::Title(t) if t == "First page")
+        ));
+        assert!(saw(
+            &events,
+            |e| matches!(e, NavEvent::Progress(p) if *p >= 0.999)
+        ));
         // The document and the sheet it named: two exchanges, counted as two.
         let stats = engine.stats();
-        assert_eq!(stats.requests, 2, "the page and the stylesheet it asked for");
-        assert!(stats.dom_nodes > 0 && stats.elements > 0, "a parsed page has a tree");
+        assert_eq!(
+            stats.requests, 2,
+            "the page and the stylesheet it asked for"
+        );
+        assert!(
+            stats.dom_nodes > 0 && stats.elements > 0,
+            "a parsed page has a tree"
+        );
         assert!(stats.css_rules >= 2, "the inline rule and the fetched one");
-        assert!(stats.matched_rules > 0, "the cascade found something to apply");
-        assert!(stats.layout_boxes > 0, "a body with two links in it has boxes");
+        assert!(
+            stats.matched_rules > 0,
+            "the cascade found something to apply"
+        );
+        assert!(
+            stats.layout_boxes > 0,
+            "a body with two links in it has boxes"
+        );
         assert_eq!(stats.engine, EngineKind::Native);
-        assert_eq!(stats.script_ms, 0.0, "this page writes no scripts, so no realm was built");
+        assert_eq!(
+            stats.script_ms, 0.0,
+            "this page writes no scripts, so no realm was built"
+        );
         // The words of the two links reach the list as glyph quads, which is what the sheet the
         // measurer filled them from is for.
-        assert!(stats.glyphs > 0, "a page with sentences in it paints sentences");
+        assert!(
+            stats.glyphs > 0,
+            "a page with sentences in it paints sentences"
+        );
         assert_eq!(stats.images, 0, "this page names no image");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
@@ -3893,9 +4134,18 @@ mod tests {
         let (mut engine, _) = open(&address(&dir, "bare.html"));
 
         let stats = engine.stats();
-        assert!(stats.matched_rules > 0, "the user-agent sheet matched, and it is a sheet");
-        assert!(stats.layout_boxes > 0, "a heading, a paragraph and a list are boxes");
-        assert!(stats.glyphs > 0, "and the words in them are letters, not nothing");
+        assert!(
+            stats.matched_rules > 0,
+            "the user-agent sheet matched, and it is a sheet"
+        );
+        assert!(
+            stats.layout_boxes > 0,
+            "a heading, a paragraph and a list are boxes"
+        );
+        assert!(
+            stats.glyphs > 0,
+            "and the words in them are letters, not nothing"
+        );
         let frame = engine
             .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
             .expect("a frame")
@@ -3914,14 +4164,20 @@ mod tests {
         engine.navigate(again, LoadReason::UrlBar, None);
         settle(&mut engine, &mut Vec::new());
         let stats = engine.stats();
-        assert!(stats.matched_rules > 0 && stats.glyphs > 0, "the second page is cascaded too");
+        assert!(
+            stats.matched_rules > 0 && stats.glyphs > 0,
+            "the second page is cascaded too"
+        );
         let moved = engine
             .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
             .expect("a second frame")
             .pixels
             .expect("a CPU buffer")
             .rgba;
-        assert!(moved.chunks_exact(4).any(|pixel| pixel != canvas), "and it paints");
+        assert!(
+            moved.chunks_exact(4).any(|pixel| pixel != canvas),
+            "and it paints"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -3936,14 +4192,20 @@ mod tests {
         const TWO: &str =
             "<!doctype html><title>Two</title><link rel=stylesheet href=sheet.css><p>second page</p>";
         const SHEET_BG: &str = "body { background: rgb(10, 20, 30) }\n";
-        let dir =
-            workspace(&[("one.html", ONE), ("two.html", TWO), ("sheet.css", SHEET_BG)]);
+        let dir = workspace(&[
+            ("one.html", ONE),
+            ("two.html", TWO),
+            ("sheet.css", SHEET_BG),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
         let next = Url::parse(&address(&dir, "two.html")).expect("a file address");
         engine.navigate(next, LoadReason::Link, None);
         settle(&mut engine, &mut Vec::new());
 
-        assert!(engine.stats().glyphs > 0, "the second page has letters on it");
+        assert!(
+            engine.stats().glyphs > 0,
+            "the second page has letters on it"
+        );
         let frame = engine
             .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
             .expect("a frame")
@@ -3951,7 +4213,9 @@ mod tests {
             .expect("a CPU buffer")
             .rgba;
         assert!(
-            frame.chunks_exact(4).any(|pixel| pixel == [10, 20, 30, 255]),
+            frame
+                .chunks_exact(4)
+                .any(|pixel| pixel == [10, 20, 30, 255]),
             "the sheet the two pages share was applied to the one that just arrived"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -3973,7 +4237,9 @@ mod tests {
         let (field, hidden, button) = {
             let doc = &engine.page.doc;
             let of = |name: &str| -> Vec<NodeId> {
-                let tag = doc.lookup(name).expect("the tag was interned while parsing");
+                let tag = doc
+                    .lookup(name)
+                    .expect("the tag was interned while parsing");
                 doc.descendants(NodeId::ROOT)
                     .into_iter()
                     .filter(|id| doc.tag_of(*id) == Some(tag))
@@ -3983,7 +4249,10 @@ mod tests {
             (inputs[0], inputs[1], of("button")[0])
         };
 
-        assert!(engine.stats().glyphs > 0, "the value and the label are shaped into letters");
+        assert!(
+            engine.stats().glyphs > 0,
+            "the value and the label are shaped into letters"
+        );
         let field_box = engine.box_for(field).expect("a field has a box");
         assert!(
             field_box.rect.w > 40.0 && field_box.rect.h > 10.0,
@@ -3991,10 +4260,17 @@ mod tests {
             field_box.rect
         );
         assert!(
-            !engine.box_for(button).expect("a button has a box").children.is_empty(),
+            !engine
+                .box_for(button)
+                .expect("a button has a box")
+                .children
+                .is_empty(),
             "the button holds the label the page wrote on it"
         );
-        assert!(engine.box_for(hidden).is_none(), "a hidden field is nowhere on the page");
+        assert!(
+            engine.box_for(hidden).is_none(),
+            "a hidden field is nowhere on the page"
+        );
 
         let frame = engine
             .snapshot(FrameTarget::Cpu(PixelVec::blank(800, 600, 1.0)))
@@ -4002,8 +4278,14 @@ mod tests {
             .pixels
             .expect("a CPU buffer")
             .rgba;
-        let inked = frame.chunks_exact(4).filter(|p| p[0] < 60 && p[1] < 60 && p[2] < 60).count();
-        assert!(inked > 20, "the words inside the controls are inked, not merely in the tree");
+        let inked = frame
+            .chunks_exact(4)
+            .filter(|p| p[0] < 60 && p[1] < 60 && p[2] < 60)
+            .count();
+        assert!(
+            inked > 20,
+            "the words inside the controls are inked, not merely in the tree"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -4501,10 +4783,15 @@ mod tests {
             key_press(&mut engine, "ArrowLeft");
         }
         assert_eq!(engine.caret, Some(2));
-        let after_two = caret_of(&mut engine).expect("the keyboard has drawn a caret").x;
+        let after_two = caret_of(&mut engine)
+            .expect("the keyboard has drawn a caret")
+            .x;
 
         assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
-        assert!(caret_of(&mut engine).is_none(), "the caret left with the keyboard");
+        assert!(
+            caret_of(&mut engine).is_none(),
+            "the caret left with the keyboard"
+        );
 
         engine.handle_input(&InputEvent::PointerDown {
             x: after_two + 0.5,
@@ -4528,7 +4815,11 @@ mod tests {
             "the rule is drawn under the pointer that asked for it: {back:?} against {after_two}"
         );
         assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "heXllo", "the letter went into the middle of the word");
+        assert_eq!(
+            words_of(&engine, field),
+            "heXllo",
+            "the letter went into the middle of the word"
+        );
 
         // Past the last letter of the line, where a reader reaching beyond the word they can see means
         // the end of it rather than nowhere at all.
@@ -4538,7 +4829,11 @@ mod tests {
             button: 0,
             click_count: 1,
         });
-        assert_eq!(engine.caret, Some(6), "clicking past the words lands at the end of them");
+        assert_eq!(
+            engine.caret,
+            Some(6),
+            "clicking past the words lands at the end of them"
+        );
         key_char(&mut engine, '!');
         assert_eq!(words_of(&engine, field), "heXllo!");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -4564,10 +4859,16 @@ mod tests {
         key_press(&mut engine, "ArrowUp");
         assert_eq!(engine.caret, Some(7), "the same column, a line up");
         let second = caret_of(&mut engine).expect("a caret on the second line");
-        assert!(second.y < end.y, "one line above the note's last: {second:?} against {end:?}");
+        assert!(
+            second.y < end.y,
+            "one line above the note's last: {second:?} against {end:?}"
+        );
         key_press(&mut engine, "ArrowUp");
         let first = caret_of(&mut engine).expect("…and one on the first");
-        assert!(first.y < second.y, "the two lines are drawn a line apart: {first:?} {second:?}");
+        assert!(
+            first.y < second.y,
+            "the two lines are drawn a line apart: {first:?} {second:?}"
+        );
 
         assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
         engine.handle_input(&InputEvent::PointerDown {
@@ -4576,7 +4877,11 @@ mod tests {
             button: 0,
             click_count: 1,
         });
-        assert_eq!(engine.focus, Some(note), "the press handed the note the keyboard");
+        assert_eq!(
+            engine.focus,
+            Some(note),
+            "the press handed the note the keyboard"
+        );
         assert_eq!(
             engine.caret,
             Some(7),
@@ -4630,7 +4935,11 @@ mod tests {
             "the marks were what got counted, and a mark is one apiece for the letters"
         );
         assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, pw), "abXc", "the letter went between the two it was clicked");
+        assert_eq!(
+            words_of(&engine, pw),
+            "abXc",
+            "the letter went between the two it was clicked"
+        );
         assert_eq!(
             orb_layout::control_text(&engine.page.doc, pw).as_deref(),
             Some("••••"),
@@ -4666,7 +4975,9 @@ mod tests {
         assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
         key_press(&mut engine, "ArrowLeft");
         key_press(&mut engine, "ArrowLeft");
-        let at_three = caret_of(&mut engine).expect("the arrows walk about inside it").x;
+        let at_three = caret_of(&mut engine)
+            .expect("the arrows walk about inside it")
+            .x;
         assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
 
         engine.handle_input(&InputEvent::PointerDown {
@@ -4675,11 +4986,31 @@ mod tests {
             button: 0,
             click_count: 1,
         });
-        assert_eq!(engine.focus, Some(field), "a closed field takes the keyboard like any other");
-        assert_eq!(engine.caret, Some(3), "and takes a caret placed among its words");
-        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed, "the key is still its own");
-        assert_eq!(words_of(&engine, field), "hello", "and the words are still the page's");
-        assert_eq!(engine.caret, Some(3), "which leaves the caret where the click put it");
+        assert_eq!(
+            engine.focus,
+            Some(field),
+            "a closed field takes the keyboard like any other"
+        );
+        assert_eq!(
+            engine.caret,
+            Some(3),
+            "and takes a caret placed among its words"
+        );
+        assert_eq!(
+            key_char(&mut engine, 'X'),
+            InputOutcome::Consumed,
+            "the key is still its own"
+        );
+        assert_eq!(
+            words_of(&engine, field),
+            "hello",
+            "and the words are still the page's"
+        );
+        assert_eq!(
+            engine.caret,
+            Some(3),
+            "which leaves the caret where the click put it"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -4708,10 +5039,21 @@ mod tests {
             button: 0,
             click_count: 1,
         });
-        assert_eq!(engine.focus, None, "the press found no keyboard to hand over");
+        assert_eq!(
+            engine.focus, None,
+            "the press found no keyboard to hand over"
+        );
         assert!(caret_of(&mut engine).is_none(), "and so no caret to draw");
-        assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Ignored, "and nothing to type into");
-        assert_eq!(words_of(&engine, field), "hello", "the words the page wrote are as they were");
+        assert_eq!(
+            key_char(&mut engine, 'X'),
+            InputOutcome::Ignored,
+            "and nothing to type into"
+        );
+        assert_eq!(
+            words_of(&engine, field),
+            "hello",
+            "the words the page wrote are as they were"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -4753,8 +5095,16 @@ mod tests {
             click_count: 1,
         });
         events.append(&mut engine.pump());
-        assert_eq!(engine.focus, Some(field), "the field had the keyboard before and keeps it");
-        assert_eq!(engine.caret, Some(2), "and the page kept the caret where it had left it");
+        assert_eq!(
+            engine.focus,
+            Some(field),
+            "the field had the keyboard before and keeps it"
+        );
+        assert_eq!(
+            engine.caret,
+            Some(2),
+            "and the page kept the caret where it had left it"
+        );
         assert!(
             console_of(&events).contains(&"Log: kept the press".to_string()),
             "and said so: {:?}",
@@ -4779,14 +5129,22 @@ mod tests {
             key: key.to_string(),
             chars: None,
             code: String::new(),
-            mods: Modifiers { shift: true, ..Default::default() },
+            mods: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         })
     }
 
     /// A press, written out in full often enough in this file to be worth a name. `clicks` is the count a
     /// shell keeps of presses in one place, the second of them meaning the word rather than the spot.
     fn press(engine: &mut Engine, x: f32, y: f32, clicks: u8) {
-        engine.handle_input(&InputEvent::PointerDown { x, y, button: 0, click_count: clicks });
+        engine.handle_input(&InputEvent::PointerDown {
+            x,
+            y,
+            button: 0,
+            click_count: clicks,
+        });
     }
 
     /// …and the button coming back up, which is where a choice stops growing.
@@ -4825,12 +5183,17 @@ mod tests {
     /// Where a field's letters begin in the list — the place a highlight has to come before, and found
     /// the way the painter finds it: the first run of glyphs standing inside the field's own content box.
     fn first_ink_of(engine: &Engine, area: Rect) -> Option<usize> {
-        engine.list.as_ref()?.items.iter().position(|item| match item {
-            PaintItem::Text(run) => run.quads.first().is_some_and(|quad| {
-                area.contains(quad.dst.x + quad.dst.w / 2.0, quad.dst.y + quad.dst.h / 2.0)
-            }),
-            _ => false,
-        })
+        engine
+            .list
+            .as_ref()?
+            .items
+            .iter()
+            .position(|item| match item {
+                PaintItem::Text(run) => run.quads.first().is_some_and(|quad| {
+                    area.contains(quad.dst.x + quad.dst.w / 2.0, quad.dst.y + quad.dst.h / 2.0)
+                }),
+                _ => false,
+            })
     }
 
     /// Shift and the arrows choose words, and the highlight they leave behind is painted *under* the
@@ -4857,7 +5220,10 @@ mod tests {
             "at the start of the word and choosing nothing"
         );
 
-        assert_eq!(shift_press(&mut engine, "ArrowRight"), InputOutcome::Consumed);
+        assert_eq!(
+            shift_press(&mut engine, "ArrowRight"),
+            InputOutcome::Consumed
+        );
         assert_eq!(
             (engine.caret, engine.anchor),
             (Some(1), Some(0)),
@@ -4870,14 +5236,23 @@ mod tests {
         let marks = highlight_of(&mut engine);
         assert_eq!(marks.len(), 1, "one line of words is one rule of highlight");
         let (at, mark) = marks[0];
-        assert!(mark.w > 0.0 && mark.h > 4.0, "a rule with letters to stand on: {mark:?}");
+        assert!(
+            mark.w > 0.0 && mark.h > 4.0,
+            "a rule with letters to stand on: {mark:?}"
+        );
         assert!(
             (mark.x - content.x).abs() <= 1.0,
             "beginning where the word begins: {mark:?} against {content:?}"
         );
         let ink = first_ink_of(&engine, content).expect("the field's letters are on the list");
-        assert!(at < ink, "and behind them rather than over them: {at} against {ink}");
-        assert!(caret_of(&mut engine).is_some(), "the caret stands at the end of the choice");
+        assert!(
+            at < ink,
+            "and behind them rather than over them: {at} against {ink}"
+        );
+        assert!(
+            caret_of(&mut engine).is_some(),
+            "the caret stands at the end of the choice"
+        );
 
         // And in the pixels of a frame, since a list is not a picture: the highlight colour, in a patch
         // big enough to be the letters it was asked to lie under rather than one antialiased edge.
@@ -4891,15 +5266,26 @@ mod tests {
             .chunks_exact(4)
             .filter(|p| p[0] == HIGHLIGHT.r && p[1] == HIGHLIGHT.g && p[2] == HIGHLIGHT.b)
             .count();
-        assert!(lit > 100, "the chosen letters stand on highlight: {lit} pixels of it");
+        assert!(
+            lit > 100,
+            "the chosen letters stand on highlight: {lit} pixels of it"
+        );
 
         // Further still, with the far end not moving at all — which is what a key held down is for, and
         // what an engine that moved both ends of a choice never manages.
         shift_press(&mut engine, "End");
-        assert_eq!((engine.caret, engine.anchor), (Some(5), Some(0)), "the whole of the word");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(5), Some(0)),
+            "the whole of the word"
+        );
         let whole = highlight_of(&mut engine);
         assert_eq!(whole.len(), 1);
-        assert!(whole[0].1.w > mark.w, "a wider rule for more words: {:?} against {mark:?}", whole[0].1);
+        assert!(
+            whole[0].1.w > mark.w,
+            "a wider rule for more words: {:?} against {mark:?}",
+            whole[0].1
+        );
 
         // And a plain arrow is the reader saying where they are, which is an end to the choosing.
         key_press(&mut engine, "ArrowLeft");
@@ -4908,7 +5294,10 @@ mod tests {
             (Some(4), None),
             "the caret moved and the choice went with it"
         );
-        assert!(highlight_of(&mut engine).is_empty(), "and the page has stopped showing it");
+        assert!(
+            highlight_of(&mut engine).is_empty(),
+            "and the page has stopped showing it"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -4932,9 +5321,17 @@ mod tests {
         for _ in 0..2 {
             shift_press(&mut engine, "ArrowRight");
         }
-        assert_eq!(engine.chosen(5), Some((0, 2)), "the first two letters of the word");
+        assert_eq!(
+            engine.chosen(5),
+            Some((0, 2)),
+            "the first two letters of the word"
+        );
         assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "Xllo", "the two that were chosen, gone");
+        assert_eq!(
+            words_of(&engine, field),
+            "Xllo",
+            "the two that were chosen, gone"
+        );
         assert_eq!(
             (engine.caret, engine.anchor),
             (Some(1), None),
@@ -4946,8 +5343,16 @@ mod tests {
             shift_press(&mut engine, "ArrowRight");
         }
         assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "lo", "the whole choice, not the letter before the caret");
-        assert_eq!(engine.caret, Some(0), "and the caret at the place the choice began");
+        assert_eq!(
+            words_of(&engine, field),
+            "lo",
+            "the whole choice, not the letter before the caret"
+        );
+        assert_eq!(
+            engine.caret,
+            Some(0),
+            "and the caret at the place the choice began"
+        );
 
         for _ in 0..3 {
             shift_press(&mut engine, "ArrowRight");
@@ -4972,7 +5377,11 @@ mod tests {
         assert_eq!(words_of(&engine, field), "abc");
         assert_eq!(engine.caret, Some(3));
         assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "ab", "one letter, as it always was");
+        assert_eq!(
+            words_of(&engine, field),
+            "ab",
+            "one letter, as it always was"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5001,12 +5410,20 @@ mod tests {
         for _ in 0..6 {
             shift_press(&mut engine, "ArrowRight");
         }
-        assert_eq!(engine.chosen(11), Some((0, 6)), "the word and the space after it");
+        assert_eq!(
+            engine.chosen(11),
+            Some((0, 6)),
+            "the word and the space after it"
+        );
         let six = caret_of(&mut engine).expect("a caret six letters in").x;
         assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
 
         press(&mut engine, content.x + 0.5, middle, 1);
-        assert_eq!(engine.focus, Some(field), "the press handed the field the keyboard");
+        assert_eq!(
+            engine.focus,
+            Some(field),
+            "the press handed the field the keyboard"
+        );
         assert_eq!(
             (engine.caret, engine.anchor),
             (Some(0), None),
@@ -5020,7 +5437,11 @@ mod tests {
         );
         let marks = highlight_of(&mut engine);
         assert_eq!(marks.len(), 1, "one rule, the length of the choice");
-        assert!(marks[0].1.w > 20.0, "wide enough to be the word and its space: {:?}", marks[0].1);
+        assert!(
+            marks[0].1.w > 20.0,
+            "wide enough to be the word and its space: {:?}",
+            marks[0].1
+        );
 
         release(&mut engine, six - 0.5, middle);
         assert_eq!(
@@ -5035,7 +5456,11 @@ mod tests {
             "and a pointer moving afterwards chooses nothing further"
         );
         assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "Xworld", "the chosen words written over");
+        assert_eq!(
+            words_of(&engine, field),
+            "Xworld",
+            "the chosen words written over"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5063,9 +5488,13 @@ mod tests {
         for _ in 0..5 {
             shift_press(&mut engine, "ArrowRight");
         }
-        let end_of_first = caret_of(&mut engine).expect("a caret at the end of the first word").x;
+        let end_of_first = caret_of(&mut engine)
+            .expect("a caret at the end of the first word")
+            .x;
         shift_press(&mut engine, "ArrowRight");
-        let start_of_second = caret_of(&mut engine).expect("…and at the start of the second").x;
+        let start_of_second = caret_of(&mut engine)
+            .expect("…and at the start of the second")
+            .x;
 
         // Once is the place, twice is the word — which is the only difference the shell's count makes, and
         // worth proving before the word is written over.
@@ -5085,13 +5514,25 @@ mod tests {
         let marks = highlight_of(&mut engine);
         assert_eq!(marks.len(), 1, "one word is one rule");
         assert_eq!(key_char(&mut engine, 'X'), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "hello X", "the word written over, the space left standing");
+        assert_eq!(
+            words_of(&engine, field),
+            "hello X",
+            "the word written over, the space left standing"
+        );
 
         // A press at the end of the first word is inside it, which is the word the pointer came out of.
         press(&mut engine, end_of_first - 0.5, middle, 2);
-        assert_eq!((engine.caret, engine.anchor), (Some(5), Some(0)), "the first word, whole");
+        assert_eq!(
+            (engine.caret, engine.anchor),
+            (Some(5), Some(0)),
+            "the first word, whole"
+        );
         assert_eq!(key_char(&mut engine, 'Y'), InputOutcome::Consumed);
-        assert_eq!(words_of(&engine, field), "Y X", "and this one gone the same way");
+        assert_eq!(
+            words_of(&engine, field),
+            "Y X",
+            "and this one gone the same way"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5119,25 +5560,53 @@ mod tests {
         key_press(&mut engine, "ArrowUp");
         assert_eq!(engine.caret, Some(0), "the first letter of the first line");
 
-        assert_eq!(shift_press(&mut engine, "ArrowDown"), InputOutcome::Consumed);
+        assert_eq!(
+            shift_press(&mut engine, "ArrowDown"),
+            InputOutcome::Consumed
+        );
         shift_press(&mut engine, "ArrowDown");
-        assert_eq!(engine.chosen(13), Some((0, 8)), "two whole lines and the breaks that end them");
+        assert_eq!(
+            engine.chosen(13),
+            Some((0, 8)),
+            "two whole lines and the breaks that end them"
+        );
 
         let marks = highlight_of(&mut engine);
-        assert_eq!(marks.len(), 2, "a rule on each of the two lines, and none for a break");
+        assert_eq!(
+            marks.len(),
+            2,
+            "a rule on each of the two lines, and none for a break"
+        );
         let (first, second) = (marks[0].1, marks[1].1);
-        assert!(second.y > first.y, "one under the other: {first:?} against {second:?}");
+        assert!(
+            second.y > first.y,
+            "one under the other: {first:?} against {second:?}"
+        );
         assert!(
             (first.x - content.x).abs() <= 1.0 && (second.x - content.x).abs() <= 1.0,
             "both beginning at the left of the note: {first:?} {second:?}"
         );
-        assert!(first.w > 0.0 && second.w > 0.0, "and each as wide as the line it stands on");
+        assert!(
+            first.w > 0.0 && second.w > 0.0,
+            "and each as wide as the line it stands on"
+        );
         let ink = first_ink_of(&engine, content).expect("the note's letters are on the list");
-        assert!(marks.iter().all(|(at, _)| *at < ink), "every rule behind the words it marks");
+        assert!(
+            marks.iter().all(|(at, _)| *at < ink),
+            "every rule behind the words it marks"
+        );
 
         shift_press(&mut engine, "ArrowRight");
-        assert_eq!(engine.chosen(13), Some((0, 9)), "the third line touched by a single letter");
-        assert_eq!(highlight_of(&mut engine).len(), 3, "…and a third rule to show for it");
+        assert_eq!(
+            engine.chosen(13),
+            Some((0, 9)),
+            "the third line touched by a single letter"
+        );
+        assert_eq!(
+            highlight_of(&mut engine).len(),
+            3,
+            "…and a third rule to show for it"
+        );
 
         key_press(&mut engine, "ArrowUp");
         assert_eq!(
@@ -5145,7 +5614,10 @@ mod tests {
             (Some(5), None),
             "and one arrow with nothing held leaves the reader somewhere and chooses nothing"
         );
-        assert!(highlight_of(&mut engine).is_empty(), "which is what the page shows");
+        assert!(
+            highlight_of(&mut engine).is_empty(),
+            "which is what the page shows"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5179,14 +5651,24 @@ mod tests {
         press(&mut engine, content.x + content.w - 1.0, middle, 1);
         move_to(&mut engine, content.x + 20.0, middle);
         move_to(&mut engine, content.x + 1.0, middle);
-        assert_eq!(engine.caret, Some(0), "the refused press moved nothing, and the moves after it move nothing");
+        assert_eq!(
+            engine.caret,
+            Some(0),
+            "the refused press moved nothing, and the moves after it move nothing"
+        );
         assert_eq!(engine.anchor, None, "and choose nothing either");
-        assert!(highlight_of(&mut engine).is_empty(), "so there is nothing for the page to show");
+        assert!(
+            highlight_of(&mut engine).is_empty(),
+            "so there is nothing for the page to show"
+        );
 
         // Letting go ends the refusal — but the refusal was of the press, not of the keyboard: shift and an
         // arrow choose the same as they do in a field nobody wrote a handler for.
         release(&mut engine, content.x + 1.0, middle);
-        assert_eq!(shift_press(&mut engine, "ArrowRight"), InputOutcome::Consumed);
+        assert_eq!(
+            shift_press(&mut engine, "ArrowRight"),
+            InputOutcome::Consumed
+        );
         assert_eq!(
             (engine.caret, engine.anchor),
             (Some(1), Some(0)),
@@ -5214,18 +5696,37 @@ mod tests {
         for _ in 0..3 {
             shift_press(&mut engine, "ArrowRight");
         }
-        assert_eq!(engine.chosen(5), Some((0, 3)), "three letters chosen in a field that cannot be written");
+        assert_eq!(
+            engine.chosen(5),
+            Some((0, 3)),
+            "three letters chosen in a field that cannot be written"
+        );
         let marks = highlight_of(&mut engine);
-        assert_eq!(marks.len(), 1, "and shown as chosen, the same as in an open field");
+        assert_eq!(
+            marks.len(),
+            1,
+            "and shown as chosen, the same as in an open field"
+        );
 
-        assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed, "the key is still the field's");
-        assert_eq!(words_of(&engine, field), "hello", "and the words are still the page's");
+        assert_eq!(
+            key_press(&mut engine, "Backspace"),
+            InputOutcome::Consumed,
+            "the key is still the field's"
+        );
+        assert_eq!(
+            words_of(&engine, field),
+            "hello",
+            "and the words are still the page's"
+        );
         assert_eq!(
             engine.chosen(5),
             Some((0, 3)),
             "which leaves the choice standing where it was, still worth showing"
         );
-        assert!(!highlight_of(&mut engine).is_empty(), "and the page still shows it");
+        assert!(
+            !highlight_of(&mut engine).is_empty(),
+            "and the page still shows it"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5261,10 +5762,20 @@ mod tests {
         settle(&mut engine, &mut events);
 
         let gone = engine.page.url.serialize();
-        assert!(gone.ends_with("results.html?q=red+car"), "the words went as the query, spaces and all: {gone}");
-        assert_eq!(engine.page_info().title, "Results", "and the page named is the one that answered");
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::UrlChanged(u) if u.ends_with("q=red+car"))),
+            gone.ends_with("results.html?q=red+car"),
+            "the words went as the query, spaces and all: {gone}"
+        );
+        assert_eq!(
+            engine.page_info().title,
+            "Results",
+            "and the page named is the one that answered"
+        );
+        assert!(
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::UrlChanged(u) if u.ends_with("q=red+car"))
+            ),
             "and the address bar was told where the reader now is: {events:?}"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -5283,12 +5794,18 @@ mod tests {
             </form>";
         let dir = workspace(&[("one.html", ASK)]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let button = engine.element_by_id("go").expect("the page's button is in its document");
+        let button = engine
+            .element_by_id("go")
+            .expect("the page's button is in its document");
         let rect = engine.box_for(button).expect("a button has a box").rect;
         let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
 
         press(&mut engine, x, y, 1);
-        assert_eq!(engine.focus, Some(button), "the press handed the button the keyboard as it always does");
+        assert_eq!(
+            engine.focus,
+            Some(button),
+            "the press handed the button the keyboard as it always does"
+        );
         let outcome = engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 });
         let InputOutcome::Navigate(gone) = outcome else {
             panic!("a press of the button that sends a form is a navigation, not {outcome:?}");
@@ -5314,7 +5831,10 @@ mod tests {
                 console.log('held the words back');\n\
               });\n\
             </script>";
-        let dir = workspace(&[("one.html", page), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", page),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
 
@@ -5331,7 +5851,11 @@ mod tests {
             "the reader did not go anywhere: {}",
             engine.page.url.serialize()
         );
-        assert_eq!(engine.page_info().title, "Held", "the page they were on is still the page they are on");
+        assert_eq!(
+            engine.page_info().title,
+            "Held",
+            "the page they were on is still the page they are on"
+        );
         assert!(
             console_of(&events).contains(&"Log: held the words back".to_string()),
             "and the page is the one that said so: {:?}",
@@ -5349,7 +5873,10 @@ mod tests {
             <title>Posting</title>\n\
             <style>input { display: block; width: 240px; height: 32px }</style>\n\
             <form action=\"results.html\" method=\"post\"><input id=\"q\" name=\"q\" value=\"cat\"></form>";
-        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", ASK),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
 
@@ -5360,7 +5887,10 @@ mod tests {
             "the engine has no way to carry the words and says so by handing the key back"
         );
         settle(&mut engine, &mut events);
-        assert!(engine.page.url.serialize().ends_with("one.html"), "the reader stayed put");
+        assert!(
+            engine.page.url.serialize().ends_with("one.html"),
+            "the reader stayed put"
+        );
         assert_eq!(engine.page_info().title, "Posting");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
@@ -5377,16 +5907,30 @@ mod tests {
               <input id=\"a\" name=\"a\" value=\"one\">\
               <input id=\"b\" name=\"b\" value=\"two\">\
             </form>";
-        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", ASK),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
 
         assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
-        assert_eq!(key_press(&mut engine, "Enter"), InputOutcome::Ignored, "the first box");
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Ignored,
+            "the first box"
+        );
         assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
-        assert_eq!(key_press(&mut engine, "Enter"), InputOutcome::Ignored, "and the second box alike");
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Ignored,
+            "and the second box alike"
+        );
         settle(&mut engine, &mut events);
-        assert!(engine.page.url.serialize().ends_with("one.html"), "nothing was guessed at");
+        assert!(
+            engine.page.url.serialize().ends_with("one.html"),
+            "nothing was guessed at"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5401,15 +5945,24 @@ mod tests {
         let dir = workspace(&[("one.html", ASK)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let button = engine.element_by_id("go").expect("the page's button is in its document");
+        let button = engine
+            .element_by_id("go")
+            .expect("the page's button is in its document");
         let rect = engine.box_for(button).expect("a button has a box").rect;
         let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
 
         press(&mut engine, x, y, 1);
         let outcome = engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 });
-        assert!(!matches!(outcome, InputOutcome::Navigate(_)), "no form, no address: {outcome:?}");
+        assert!(
+            !matches!(outcome, InputOutcome::Navigate(_)),
+            "no form, no address: {outcome:?}"
+        );
         settle(&mut engine, &mut events);
-        assert_eq!(engine.page_info().title, "Loose", "and the reader is still on the page they pressed on");
+        assert_eq!(
+            engine.page_info().title,
+            "Loose",
+            "and the reader is still on the page they pressed on"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5433,7 +5986,9 @@ mod tests {
         let dir = workspace(&[("one.html", ASK), ("results.html", ANSWER)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let button = engine.element_by_id("go").expect("the button outside the form is in its document");
+        let button = engine
+            .element_by_id("go")
+            .expect("the button outside the form is in its document");
 
         let outcome = click_at(&mut engine, button);
         let InputOutcome::Navigate(gone) = outcome else {
@@ -5444,7 +5999,11 @@ mod tests {
             "the field inside, the one that joined by name, then the button; nothing for the stray: {gone}"
         );
         settle(&mut engine, &mut events);
-        assert_eq!(engine.page_info().title, "Results", "and the page named is the one that answered");
+        assert_eq!(
+            engine.page_info().title,
+            "Results",
+            "and the page named is the one that answered"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5462,7 +6021,11 @@ mod tests {
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
 
-        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "the keyboard reaches the box");
+        assert_eq!(
+            key_press(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "the keyboard reaches the box"
+        );
         for ch in ['m', 'a', 'r', 's'] {
             key_char(&mut engine, ch);
         }
@@ -5473,7 +6036,10 @@ mod tests {
         );
         settle(&mut engine, &mut events);
         let gone = engine.page.url.serialize();
-        assert!(gone.ends_with("results.html?q=mars&go=Send"), "the button's words went with it: {gone}");
+        assert!(
+            gone.ends_with("results.html?q=mars&go=Send"),
+            "the button's words went with it: {gone}"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5507,12 +6073,21 @@ mod tests {
               <input id=\"b\" type=\"checkbox\" name=\"b\">\
               <button id=\"go\">Go on</button>\
             </form>";
-        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", ASK),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let agree = engine.element_by_id("a").expect("the page's first box is in its document");
+        let agree = engine
+            .element_by_id("a")
+            .expect("the page's first box is in its document");
         let button = engine.element_by_id("go").expect("and so is its button");
 
-        assert_eq!(click_at(&mut engine, agree), InputOutcome::Consumed, "the press settled the box");
+        assert_eq!(
+            click_at(&mut engine, agree),
+            InputOutcome::Consumed,
+            "the press settled the box"
+        );
         assert!(settled(&engine, agree), "and the document knows it");
         let outcome = click_at(&mut engine, button);
         let InputOutcome::Navigate(gone) = outcome else {
@@ -5537,15 +6112,24 @@ mod tests {
             <input id=\"c\" type=\"checkbox\" name=\"c\">";
         let dir = workspace(&[("one.html", PAGE)]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let box_ = engine
+            .element_by_id("c")
+            .expect("the page's one box is in its document");
 
         click_at(&mut engine, box_);
         let ticked = frame_of(&mut engine);
         click_at(&mut engine, box_);
         let empty = frame_of(&mut engine);
-        assert_ne!(ticked, empty, "a ticked box is not the same picture as an empty one");
+        assert_ne!(
+            ticked, empty,
+            "a ticked box is not the same picture as an empty one"
+        );
         click_at(&mut engine, box_);
-        assert_eq!(ticked, frame_of(&mut engine), "and the tick that comes back is the same tick");
+        assert_eq!(
+            ticked,
+            frame_of(&mut engine),
+            "and the tick that comes back is the same tick"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5562,21 +6146,37 @@ mod tests {
               <input id=\"m\" type=\"radio\" name=\"size\" value=\"m\" checked>\
               <button id=\"go\">Go on</button>\
             </form>";
-        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", ASK),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let small = engine.element_by_id("s").expect("the page's first answer is in its document");
-        let middle = engine.element_by_id("m").expect("and so is the one the page chose");
+        let small = engine
+            .element_by_id("s")
+            .expect("the page's first answer is in its document");
+        let middle = engine
+            .element_by_id("m")
+            .expect("and so is the one the page chose");
         let button = engine.element_by_id("go").expect("and so is its button");
 
-        assert!(settled(&engine, middle), "the page came with an answer already chosen");
+        assert!(
+            settled(&engine, middle),
+            "the page came with an answer already chosen"
+        );
         assert_eq!(click_at(&mut engine, small), InputOutcome::Consumed);
         assert!(settled(&engine, small), "the reader chose another");
-        assert!(!settled(&engine, middle), "and the first choice went away with it");
+        assert!(
+            !settled(&engine, middle),
+            "and the first choice went away with it"
+        );
         let outcome = click_at(&mut engine, button);
         let InputOutcome::Navigate(gone) = outcome else {
             panic!("the group is still a form's control, not {outcome:?}");
         };
-        assert!(gone.ends_with("results.html?size=s"), "one answer to one question: {gone}");
+        assert!(
+            gone.ends_with("results.html?size=s"),
+            "one answer to one question: {gone}"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5597,7 +6197,9 @@ mod tests {
         let dir = workspace(&[("one.html", page)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let box_ = engine
+            .element_by_id("c")
+            .expect("the page's one box is in its document");
 
         click_at(&mut engine, box_);
         settle(&mut engine, &mut events);
@@ -5644,8 +6246,12 @@ mod tests {
         let dir = workspace(&[("one.html", PAGE)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let box_ = engine.element_by_id("box").expect("the page's box is in its document");
-        let middle = engine.element_by_id("m").expect("and so is the answer nobody chose");
+        let box_ = engine
+            .element_by_id("box")
+            .expect("the page's box is in its document");
+        let middle = engine
+            .element_by_id("m")
+            .expect("and so is the answer nobody chose");
         let reads = |engine: &mut Engine| {
             engine
                 .evaluate(
@@ -5661,9 +6267,16 @@ mod tests {
 
         // Before a reader has touched anything, the marks are the ones the page was written with, and a
         // paragraph beside the boxes has no such thing to answer.
-        assert_eq!(reads(&mut engine), "false|true|false", "the tick the page wrote and nothing else");
         assert_eq!(
-            engine.evaluate("String(document.getElementById('plain').checked)").ok().as_deref(),
+            reads(&mut engine),
+            "false|true|false",
+            "the tick the page wrote and nothing else"
+        );
+        assert_eq!(
+            engine
+                .evaluate("String(document.getElementById('plain').checked)")
+                .ok()
+                .as_deref(),
             Some("undefined"),
             "a paragraph has nothing to settle and answers nothing"
         );
@@ -5674,7 +6287,10 @@ mod tests {
         events.append(&mut engine.pump());
         assert_eq!(
             console_of(&events),
-            vec!["Log: input true".to_string(), "Log: change true read true".to_string()],
+            vec![
+                "Log: input true".to_string(),
+                "Log: change true read true".to_string()
+            ],
             "a page listening for either settling reads the box as the reader left it"
         );
         assert_eq!(
@@ -5690,7 +6306,10 @@ mod tests {
         events.append(&mut engine.pump());
         assert_eq!(
             console_of(&events),
-            vec!["Log: input false".to_string(), "Log: change false read false".to_string()],
+            vec![
+                "Log: input false".to_string(),
+                "Log: change false read false".to_string()
+            ],
             "an unticking is told with an unticked box"
         );
 
@@ -5705,7 +6324,11 @@ mod tests {
             "one radio is told of its own mark and of the one that moved away from it, the group being one \
              question the document holds the answer to"
         );
-        assert_eq!(reads(&mut engine), "false|false|true", "and the group stands where the reader left it");
+        assert_eq!(
+            reads(&mut engine),
+            "false|false|true",
+            "and the group stands where the reader left it"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5726,11 +6349,20 @@ mod tests {
         let dir = workspace(&[("one.html", page)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let box_ = engine
+            .element_by_id("c")
+            .expect("the page's one box is in its document");
 
-        assert_eq!(click_at(&mut engine, box_), InputOutcome::Consumed, "the page took the press");
+        assert_eq!(
+            click_at(&mut engine, box_),
+            InputOutcome::Consumed,
+            "the page took the press"
+        );
         settle(&mut engine, &mut events);
-        assert!(!settled(&engine, box_), "and the box is where the page left it");
+        assert!(
+            !settled(&engine, box_),
+            "and the box is where the page left it"
+        );
         assert!(
             console_of(&events).contains(&"Log: the page will settle this itself".to_string()),
             "so it is the page that has to say so: {:?}",
@@ -5749,14 +6381,32 @@ mod tests {
             <input id=\"c\" type=\"checkbox\" name=\"c\">";
         let dir = workspace(&[("one.html", PAGE)]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let box_ = engine
+            .element_by_id("c")
+            .expect("the page's one box is in its document");
 
-        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "the ring comes to the box");
-        assert_eq!(key_press(&mut engine, " "), InputOutcome::Consumed, "the space is the box's");
+        assert_eq!(
+            key_press(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "the ring comes to the box"
+        );
+        assert_eq!(
+            key_press(&mut engine, " "),
+            InputOutcome::Consumed,
+            "the space is the box's"
+        );
         assert!(settled(&engine, box_), "and it settled the box");
-        assert_eq!(key_press(&mut engine, " "), InputOutcome::Consumed, "so is the next space");
+        assert_eq!(
+            key_press(&mut engine, " "),
+            InputOutcome::Consumed,
+            "so is the next space"
+        );
         assert!(!settled(&engine, box_), "which un-ticked it");
-        assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "a box takes no characters");
+        assert_eq!(
+            key_press(&mut engine, "x"),
+            InputOutcome::Ignored,
+            "a box takes no characters"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5782,14 +6432,27 @@ mod tests {
                 console.log('the reader agreed');\n\
               });\n\
             </script>";
-        let dir = workspace(&[("one.html", page), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", page),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let word = engine.element_by_id("word").expect("the page's word is in its document");
-        let agree = engine.element_by_id("a").expect("and so is the box it names");
-        let inside = engine.element_by_id("inside").expect("and the word that holds a box");
-        let red = engine.element_by_id("b").expect("and the box held inside it");
-        let button = engine.element_by_id("go").expect("and so is the form's button");
+        let word = engine
+            .element_by_id("word")
+            .expect("the page's word is in its document");
+        let agree = engine
+            .element_by_id("a")
+            .expect("and so is the box it names");
+        let inside = engine
+            .element_by_id("inside")
+            .expect("and the word that holds a box");
+        let red = engine
+            .element_by_id("b")
+            .expect("and the box held inside it");
+        let button = engine
+            .element_by_id("go")
+            .expect("and so is the form's button");
 
         assert_eq!(
             click_at(&mut engine, word),
@@ -5797,32 +6460,51 @@ mod tests {
             "a press of the word is a press of the box it was written for"
         );
         settle(&mut engine, &mut events);
-        assert!(settled(&engine, agree), "and the mark is on the box, not on the word");
+        assert!(
+            settled(&engine, agree),
+            "and the mark is on the box, not on the word"
+        );
         assert!(
             console_of(&events).contains(&"Log: the reader agreed".to_string()),
             "the box is what the page is told about: {:?}",
             console_of(&events)
         );
-        assert_eq!(engine.focus, Some(agree), "and the box a word settled has the keyboard now");
+        assert_eq!(
+            engine.focus,
+            Some(agree),
+            "and the box a word settled has the keyboard now"
+        );
 
         // The premise of the press that follows: the pointer is among the words, and not on the little box
         // the label holds — a press landing on the box would settle it by the box's own route and prove
         // nothing about the word beside it.
-        let words = engine.box_for(inside).expect("the word was given a box").rect;
-        let held = engine.box_for(red).expect("and so was the box held among it").rect;
+        let words = engine
+            .box_for(inside)
+            .expect("the word was given a box")
+            .rect;
+        let held = engine
+            .box_for(red)
+            .expect("and so was the box held among it")
+            .rect;
         assert!(
             !held.contains(words.x + words.w / 2.0, words.y + words.h / 2.0),
             "the press that follows lands among the words, not on the box written among them"
         );
 
         click_at(&mut engine, inside);
-        assert!(settled(&engine, red), "a label holding a box is the same press on the box inside it");
+        assert!(
+            settled(&engine, red),
+            "a label holding a box is the same press on the box inside it"
+        );
 
         let outcome = click_at(&mut engine, button);
         let InputOutcome::Navigate(gone) = outcome else {
             panic!("a form whose boxes were settled by their words still sends, not {outcome:?}");
         };
-        assert!(gone.ends_with("results.html?a=on&b=red"), "both answers are on the address: {gone}");
+        assert!(
+            gone.ends_with("results.html?a=on&b=red"),
+            "both answers are on the address: {gone}"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5843,13 +6525,30 @@ mod tests {
         let dir = workspace(&[("one.html", page)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let box_ = engine
+            .element_by_id("c")
+            .expect("the page's one box is in its document");
 
-        assert_eq!(click_at(&mut engine, box_), InputOutcome::Consumed, "the box is what was pressed");
+        assert_eq!(
+            click_at(&mut engine, box_),
+            InputOutcome::Consumed,
+            "the box is what was pressed"
+        );
         settle(&mut engine, &mut events);
-        assert!(settled(&engine, box_), "and it stands ticked, not ticked and un-ticked again");
-        let told = console_of(&events).iter().filter(|line| *line == "Log: told").count();
-        assert_eq!(told, 1, "one settling is told once: {:?}", console_of(&events));
+        assert!(
+            settled(&engine, box_),
+            "and it stands ticked, not ticked and un-ticked again"
+        );
+        let told = console_of(&events)
+            .iter()
+            .filter(|line| *line == "Log: told")
+            .count();
+        assert_eq!(
+            told,
+            1,
+            "one settling is told once: {:?}",
+            console_of(&events)
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5866,10 +6565,15 @@ mod tests {
             <input id=\"c\" type=\"checkbox\" name=\"c\">";
         let dir = workspace(&[("one.html", page)]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let box_ = engine.element_by_id("c").expect("the page's one box is in its document");
+        let box_ = engine
+            .element_by_id("c")
+            .expect("the page's one box is in its document");
         let ground = |engine: &mut Engine| {
             engine.pump();
-            engine.box_for(box_).and_then(|b| b.style.clone()).map(|s| s.background_color)
+            engine
+                .box_for(box_)
+                .and_then(|b| b.style.clone())
+                .map(|s| s.background_color)
         };
 
         assert_ne!(
@@ -5878,9 +6582,17 @@ mod tests {
             "untouched, the page's own rule is not answering"
         );
         click_at(&mut engine, box_);
-        assert_eq!(ground(&mut engine), Some(Color::rgb(200, 0, 0)), "ticked, it is");
+        assert_eq!(
+            ground(&mut engine),
+            Some(Color::rgb(200, 0, 0)),
+            "ticked, it is"
+        );
         click_at(&mut engine, box_);
-        assert_ne!(ground(&mut engine), Some(Color::rgb(200, 0, 0)), "and un-ticked, it stops answering");
+        assert_ne!(
+            ground(&mut engine),
+            Some(Color::rgb(200, 0, 0)),
+            "and un-ticked, it stops answering"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5906,10 +6618,17 @@ mod tests {
               </select>\
               <button id=\"go\">Go on</button>\
             </form>";
-        let dir = workspace(&[("one.html", ASK), ("results.html", "<title>Results</title>")]);
+        let dir = workspace(&[
+            ("one.html", ASK),
+            ("results.html", "<title>Results</title>"),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let select = engine.element_by_id("size").expect("the page's select is in its document");
-        let first = engine.element_by_id("s").expect("the page's first option is in its document");
+        let select = engine
+            .element_by_id("size")
+            .expect("the page's select is in its document");
+        let first = engine
+            .element_by_id("s")
+            .expect("the page's first option is in its document");
         let middle = engine.element_by_id("m").expect("and so is its second");
         let button = engine.element_by_id("go").expect("and so is its button");
 
@@ -5918,14 +6637,29 @@ mod tests {
             Some(first),
             "nothing written `selected`, so the select came standing at its first option"
         );
-        assert_eq!(click_at(&mut engine, middle), InputOutcome::Consumed, "the press chose the option");
-        assert_eq!(stands_at(&engine, select), Some(middle), "and the select stands there now");
-        assert_eq!(engine.focus, Some(select), "the keyboard came with the choice");
+        assert_eq!(
+            click_at(&mut engine, middle),
+            InputOutcome::Consumed,
+            "the press chose the option"
+        );
+        assert_eq!(
+            stands_at(&engine, select),
+            Some(middle),
+            "and the select stands there now"
+        );
+        assert_eq!(
+            engine.focus,
+            Some(select),
+            "the keyboard came with the choice"
+        );
         let outcome = click_at(&mut engine, button);
         let InputOutcome::Navigate(gone) = outcome else {
             panic!("a select with an answer in it sends its form, not {outcome:?}");
         };
-        assert!(gone.ends_with("results.html?size=m"), "the option's value, not its word: {gone}");
+        assert!(
+            gone.ends_with("results.html?size=m"),
+            "the option's value, not its word: {gone}"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -5952,28 +6686,64 @@ mod tests {
         let dir = workspace(&[("one.html", page)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let select = engine.element_by_id("n").expect("the page's select is in its document");
-        let first = engine.element_by_id("a").expect("the page's first option is in its document");
-        let shut = engine.element_by_id("b").expect("and the one the page closed");
+        let select = engine
+            .element_by_id("n")
+            .expect("the page's select is in its document");
+        let first = engine
+            .element_by_id("a")
+            .expect("the page's first option is in its document");
+        let shut = engine
+            .element_by_id("b")
+            .expect("and the one the page closed");
         let last = engine.element_by_id("c").expect("and its last");
 
-        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "the ring comes to the select");
-        assert_eq!(key_press(&mut engine, "ArrowDown"), InputOutcome::Consumed, "the arrow is the select's");
-        assert_eq!(stands_at(&engine, select), Some(last), "the closed option was stepped over");
+        assert_eq!(
+            key_press(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "the ring comes to the select"
+        );
+        assert_eq!(
+            key_press(&mut engine, "ArrowDown"),
+            InputOutcome::Consumed,
+            "the arrow is the select's"
+        );
+        assert_eq!(
+            stands_at(&engine, select),
+            Some(last),
+            "the closed option was stepped over"
+        );
         assert_eq!(
             key_press(&mut engine, "ArrowDown"),
             InputOutcome::Consumed,
             "pressing on at the end of the list is still the select's key, not the window's scroll"
         );
-        assert_eq!(stands_at(&engine, select), Some(last), "the end of a list is a wall, not a loop");
-        assert_ne!(stands_at(&engine, select), Some(shut), "an option the page closed is not on offer");
+        assert_eq!(
+            stands_at(&engine, select),
+            Some(last),
+            "the end of a list is a wall, not a loop"
+        );
+        assert_ne!(
+            stands_at(&engine, select),
+            Some(shut),
+            "an option the page closed is not on offer"
+        );
         assert_eq!(key_press(&mut engine, "Home"), InputOutcome::Consumed);
-        assert_eq!(stands_at(&engine, select), Some(first), "`Home` is the beginning of the list");
-        assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "a select takes no characters");
+        assert_eq!(
+            stands_at(&engine, select),
+            Some(first),
+            "`Home` is the beginning of the list"
+        );
+        assert_eq!(
+            key_press(&mut engine, "x"),
+            InputOutcome::Ignored,
+            "a select takes no characters"
+        );
         events.append(&mut engine.pump());
         let told = console_of(&events);
         assert_eq!(
-            told.iter().filter(|line| line.as_str() == "Log: the reader chose").count(),
+            told.iter()
+                .filter(|line| line.as_str() == "Log: the reader chose")
+                .count(),
             2,
             "twice the choice moved and twice the select was told: {told:?}"
         );
@@ -5995,28 +6765,47 @@ mod tests {
             </select>";
         let dir = workspace(&[("one.html", PAGE)]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        let first = engine.element_by_id("a").expect("the page's first option is in its document");
+        let first = engine
+            .element_by_id("a")
+            .expect("the page's first option is in its document");
         let second = engine.element_by_id("b").expect("and so is its second");
         let chosen = Color::rgb(173, 214, 245);
 
         let wears_it = |engine: &mut Engine, option: NodeId| {
             engine.pump();
-            let row = engine.box_for(option).expect("the option was given a box").content();
+            let row = engine
+                .box_for(option)
+                .expect("the option was given a box")
+                .content();
             engine
                 .list
                 .as_ref()
                 .expect("the page was listed")
                 .items
                 .iter()
-                .any(|it| matches!(it, PaintItem::Fill { rect, color, .. }
-                    if *color == chosen && rect.intersect(&row).is_some()))
+                .any(|it| {
+                    matches!(it, PaintItem::Fill { rect, color, .. }
+                    if *color == chosen && rect.intersect(&row).is_some())
+                })
         };
 
-        assert!(wears_it(&mut engine, first), "the select came standing at its first option");
-        assert!(!wears_it(&mut engine, second), "and its other option wears nothing");
+        assert!(
+            wears_it(&mut engine, first),
+            "the select came standing at its first option"
+        );
+        assert!(
+            !wears_it(&mut engine, second),
+            "and its other option wears nothing"
+        );
         click_at(&mut engine, second);
-        assert!(wears_it(&mut engine, second), "a press carries the mark along with the choice");
-        assert!(!wears_it(&mut engine, first), "and takes it off the option it was left on");
+        assert!(
+            wears_it(&mut engine, second),
+            "a press carries the mark along with the choice"
+        );
+        assert!(
+            !wears_it(&mut engine, first),
+            "and takes it off the option it was left on"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -6043,10 +6832,15 @@ mod tests {
         let dir = workspace(&[("one.html", PAGE)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let middle = engine.element_by_id("m").expect("the page's second option is in its document");
+        let middle = engine
+            .element_by_id("m")
+            .expect("the page's second option is in its document");
 
         assert_eq!(
-            engine.evaluate("document.getElementById('size').value").ok().as_deref(),
+            engine
+                .evaluate("document.getElementById('size').value")
+                .ok()
+                .as_deref(),
             Some("s"),
             "before the reader touches it, a select answers with the option it came standing at"
         );
@@ -6059,7 +6853,10 @@ mod tests {
              the event and through the element it looks out again"
         );
         assert_eq!(
-            engine.evaluate("document.getElementById('size').value").ok().as_deref(),
+            engine
+                .evaluate("document.getElementById('size').value")
+                .ok()
+                .as_deref(),
             Some("m"),
             "and it is still what the page reads once the telling is over"
         );
@@ -6119,7 +6916,9 @@ mod tests {
              select and asking its first option answer the same question the same way"
         );
 
-        let large = engine.element_by_id("l").expect("the page's last option is in its document");
+        let large = engine
+            .element_by_id("l")
+            .expect("the page's last option is in its document");
         click_at(&mut engine, large);
         events.append(&mut engine.pump());
         assert_eq!(
@@ -6206,7 +7005,9 @@ mod tests {
         );
 
         // The keyboard comes into the field and the reader goes to the start of its words.
-        let q = engine.element_by_id("q").expect("the page's field is in its document");
+        let q = engine
+            .element_by_id("q")
+            .expect("the page's field is in its document");
         click_at(&mut engine, q);
         events.append(&mut engine.pump());
         assert_eq!(key_press(&mut engine, "Home"), InputOutcome::Consumed);
@@ -6247,7 +7048,9 @@ mod tests {
 
         // The place goes with the keyboard rather than being carried: the field that gave it up is answered
         // from its own words again, and the one that took the keyboard has a place of its own from here.
-        let note = engine.element_by_id("note").expect("the page's note is in its document");
+        let note = engine
+            .element_by_id("note")
+            .expect("the page's note is in its document");
         click_at(&mut engine, note);
         events.append(&mut engine.pump());
         assert_eq!(
@@ -6264,7 +7067,6 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
-
 
     #[test]
     fn a_frame_is_the_pixels_of_the_page() {
@@ -6293,12 +7095,23 @@ mod tests {
             .pixels
             .expect("the same kind of buffer")
             .rgba;
-        assert_ne!(before, moved, "a page scrolled a hundred pixels does not paint the same frame");
+        assert_ne!(
+            before, moved,
+            "a page scrolled a hundred pixels does not paint the same frame"
+        );
         // A target this engine has no way of filling is refused out loud rather than answered
         // with a blank frame that looks like a page.
-        let target = FrameTarget::MetalLayer { layer: 0, width: 800, height: 600, scale: 1.0 };
+        let target = FrameTarget::MetalLayer {
+            layer: 0,
+            width: 800,
+            height: 600,
+            scale: 1.0,
+        };
         let metal = engine.snapshot(target);
-        assert!(matches!(metal, Err(EngineError::Unimplemented(_))), "no Core Animation here");
+        assert!(
+            matches!(metal, Err(EngineError::Unimplemented(_))),
+            "no Core Animation here"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -6322,22 +7135,35 @@ mod tests {
         let needs = engine.background_needs();
         assert_eq!(needs.len(), 1, "one box paints one background");
         let (key, asked) = needs.iter().next().expect("the picture the sheet named");
-        assert_eq!(asked, &address(&dir, "img/wall.png"), "joined against the sheet, not the page");
+        assert_eq!(
+            asked,
+            &address(&dir, "img/wall.png"),
+            "joined against the sheet, not the page"
+        );
         assert!(
             engine.background_pictures().contains_key(key),
             "and what came back is filed under the pair the style carries"
         );
         let list = engine.list.as_ref().expect("the page was listed");
         assert!(
-            list.items.iter().any(|it| matches!(it, PaintItem::Tile { .. })),
+            list.items
+                .iter()
+                .any(|it| matches!(it, PaintItem::Tile { .. })),
             "the walk found it there and drew it: {:?}",
             list.stats()
         );
         // The picture was not in the document, so it joined the load late — and the load
         // waited for it rather than calling itself finished without it.
         assert_eq!(engine.page.requests, 3, "document, sheet, picture");
-        assert_eq!(engine.page.state, LoadState::Complete, "the load came back for the picture");
-        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "and said so when it had");
+        assert_eq!(
+            engine.page.state,
+            LoadState::Complete,
+            "the load came back for the picture"
+        );
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Finished)),
+            "and said so when it had"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -6363,14 +7189,22 @@ mod tests {
         let (engine, _) = open(&address(&dir, "page.html"));
 
         let needs = engine.background_needs();
-        assert_eq!(needs.len(), 2, "two layers, two files, and one of them is not the whole ask");
+        assert_eq!(
+            needs.len(),
+            2,
+            "two layers, two files, and one of them is not the whole ask"
+        );
         assert!(
             needs.keys().any(|k| k.ends_with("top.png"))
                 && needs.keys().any(|k| k.ends_with("bottom.png")),
             "each layer's own address is asked for: {needs:?}"
         );
         let filed = engine.background_pictures();
-        assert_eq!(filed.len(), 2, "and both answers are filed under the pair their layer carries");
+        assert_eq!(
+            filed.len(),
+            2,
+            "and both answers are filed under the pair their layer carries"
+        );
 
         let list = engine.list.as_ref().expect("the page was listed");
         let copies: Vec<(f32, f32)> = list
@@ -6386,7 +7220,10 @@ mod tests {
             vec![(2.0, 2.0), (6.0, 6.0)],
             "the layer listed last is painted first, and the one listed first rides over it"
         );
-        assert_eq!(engine.page.requests, 3, "the document and the two pictures it stands on");
+        assert_eq!(
+            engine.page.requests, 3,
+            "the document and the two pictures it stands on"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -6413,8 +7250,18 @@ mod tests {
             .items
             .iter()
             .find_map(|it| match it {
-                PaintItem::Tile { area, origin, size, repeat, .. } => {
-                    assert_eq!(*repeat, BgRepeat::NONE, "and `no-repeat` came along with it");
+                PaintItem::Tile {
+                    area,
+                    origin,
+                    size,
+                    repeat,
+                    ..
+                } => {
+                    assert_eq!(
+                        *repeat,
+                        BgRepeat::NONE,
+                        "and `no-repeat` came along with it"
+                    );
                     Some((*area, *origin, *size))
                 }
                 _ => None,
@@ -6450,14 +7297,27 @@ mod tests {
             LoadState::Complete,
             "a missing picture is answered, not waited on"
         );
-        assert_eq!(engine.background_needs().len(), 1, "the `<style>` block asked for one");
-        assert!(engine.background_pictures().is_empty(), "nothing arrived, so nothing is filed");
+        assert_eq!(
+            engine.background_needs().len(),
+            1,
+            "the `<style>` block asked for one"
+        );
+        assert!(
+            engine.background_pictures().is_empty(),
+            "nothing arrived, so nothing is filed"
+        );
         let list = engine.list.as_ref().expect("the page was listed");
         assert!(
-            !list.items.iter().any(|it| matches!(it, PaintItem::Tile { .. })),
+            !list
+                .items
+                .iter()
+                .any(|it| matches!(it, PaintItem::Tile { .. })),
             "and the walk painted no wallpaper"
         );
-        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "the load still finished");
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Finished)),
+            "the load still finished"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -6468,7 +7328,10 @@ mod tests {
         let (mut engine, mut events) = open(&address(&dir, "tall.html"));
         let boxes_before = engine.stats().layout_boxes;
         let (_, max_y) = engine.scroll_max();
-        assert!(max_y > 300.0, "forty blocks should outgrow a window of 600 (max_y {max_y})");
+        assert!(
+            max_y > 300.0,
+            "forty blocks should outgrow a window of 600 (max_y {max_y})"
+        );
         engine.scroll_to(0.0, 4000.0);
         events.append(&mut engine.pump());
         let info = engine.page_info();
@@ -6478,24 +7341,44 @@ mod tests {
             info.scroll_y
         );
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::Scroll { y, max } if (y - max).abs() < 0.51)),
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::Scroll { y, max } if (y - max).abs() < 0.51)
+            ),
             "the shell is told where the page ended up"
         );
-        assert_eq!(engine.stats().layout_boxes, boxes_before, "a scroll relayouts nothing");
+        assert_eq!(
+            engine.stats().layout_boxes,
+            boxes_before,
+            "a scroll relayouts nothing"
+        );
         engine.scroll_to(0.0, -100.0);
         events.append(&mut engine.pump());
         assert_eq!(engine.page_info().scroll_y, 0.0, "above the top is the top");
-        assert!(engine.pump().is_empty(), "everything that happened has been handed over");
+        assert!(
+            engine.pump().is_empty(),
+            "everything that happened has been handed over"
+        );
         engine.scroll_to(0.0, 0.0);
-        assert!(engine.pump().is_empty(), "an offset that did not move is not an event");
+        assert!(
+            engine.pump().is_empty(),
+            "an offset that did not move is not an event"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
     #[test]
     fn a_click_on_a_link_moves_the_tab_and_says_where() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
-        assert!(engine.hit(40.0, 20.0).is_some(), "the first link should be under the pointer");
+        assert!(
+            engine.hit(40.0, 20.0).is_some(),
+            "the first link should be under the pointer"
+        );
         let motion = InputEvent::PointerMove { x: 40.0, y: 20.0 };
         assert_eq!(engine.handle_input(&motion), InputOutcome::Consumed);
         let events = engine.pump();
@@ -6504,8 +7387,17 @@ mod tests {
             Some(address(&dir, "two.html").as_str()),
             "the status bubble is filled from the resolved address"
         );
-        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
-        let release = InputEvent::PointerUp { x: 40.0, y: 20.0, button: 0 };
+        let press = InputEvent::PointerDown {
+            x: 40.0,
+            y: 20.0,
+            button: 0,
+            click_count: 1,
+        };
+        let release = InputEvent::PointerUp {
+            x: 40.0,
+            y: 20.0,
+            button: 0,
+        };
         assert_eq!(engine.handle_input(&press), InputOutcome::Consumed);
         let outcome = engine.handle_input(&release);
         let InputOutcome::Navigate(href) = outcome else {
@@ -6514,15 +7406,25 @@ mod tests {
         assert!(href.ends_with("two.html"), "{href}");
         let mut events = Vec::new();
         settle(&mut engine, &mut events);
-        assert!(saw(&events, |e| matches!(e, NavEvent::Title(t) if t == "Second page")));
+        assert!(saw(
+            &events,
+            |e| matches!(e, NavEvent::Title(t) if t == "Second page")
+        ));
         assert_eq!(engine.page_info().title, "Second page");
-        assert!(engine.page_info().can_back, "a link followed is a place to go back to");
+        assert!(
+            engine.page_info().can_back,
+            "a link followed is a place to go back to"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
     #[test]
     fn a_link_that_wants_another_tab_asks_for_one() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         let motion = InputEvent::PointerMove { x: 40.0, y: 70.0 };
         engine.handle_input(&motion);
@@ -6532,8 +7434,17 @@ mod tests {
             Some(address(&dir, "two.html#blank").as_str()),
             "the pointer should be over the second of the two links"
         );
-        let press = InputEvent::PointerDown { x: 40.0, y: 70.0, button: 0, click_count: 1 };
-        let release = InputEvent::PointerUp { x: 40.0, y: 70.0, button: 0 };
+        let press = InputEvent::PointerDown {
+            x: 40.0,
+            y: 70.0,
+            button: 0,
+            click_count: 1,
+        };
+        let release = InputEvent::PointerUp {
+            x: 40.0,
+            y: 70.0,
+            button: 0,
+        };
         engine.handle_input(&press);
         assert_eq!(
             engine.handle_input(&release),
@@ -6542,22 +7453,44 @@ mod tests {
         );
         events.append(&mut engine.pump());
         let asked_for = address(&dir, "two.html#blank");
-        let opened = saw(&events, |e| matches!(e, NavEvent::OpenTab(u) if *u == asked_for));
-        assert!(opened, "the request for a tab is the shell's to answer, not the engine's");
-        assert_eq!(engine.page_info().title, "First page", "this tab kept its document");
+        let opened = saw(
+            &events,
+            |e| matches!(e, NavEvent::OpenTab(u) if *u == asked_for),
+        );
+        assert!(
+            opened,
+            "the request for a tab is the shell's to answer, not the engine's"
+        );
+        assert_eq!(
+            engine.page_info().title,
+            "First page",
+            "this tab kept its document"
+        );
         assert!(!engine.page_info().can_back, "and asked for no history");
         // A middle press asks for a tab the same way, and navigates nothing.
-        let middle = InputEvent::PointerDown { x: 40.0, y: 70.0, button: 1, click_count: 1 };
+        let middle = InputEvent::PointerDown {
+            x: 40.0,
+            y: 70.0,
+            button: 1,
+            click_count: 1,
+        };
         assert_eq!(engine.handle_input(&middle), InputOutcome::Consumed);
         events.append(&mut engine.pump());
-        let asked = events.iter().filter(|e| matches!(e, NavEvent::OpenTab(_))).count();
+        let asked = events
+            .iter()
+            .filter(|e| matches!(e, NavEvent::OpenTab(_)))
+            .count();
         assert_eq!(asked, 2, "a click and a middle press each ask once");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
     #[test]
     fn input_the_engine_cannot_use_is_handed_back() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
         let letter = InputEvent::Key {
             key: "a".into(),
@@ -6565,7 +7498,11 @@ mod tests {
             code: "KeyA".into(),
             mods: Modifiers::default(),
         };
-        assert_eq!(engine.handle_input(&letter), InputOutcome::Ignored, "nothing here takes text");
+        assert_eq!(
+            engine.handle_input(&letter),
+            InputOutcome::Ignored,
+            "nothing here takes text"
+        );
         let tab = InputEvent::Key {
             key: "Tab".into(),
             chars: None,
@@ -6573,12 +7510,19 @@ mod tests {
             mods: Modifiers::default(),
         };
         let ring = engine.handle_input(&tab);
-        assert_eq!(ring, InputOutcome::Consumed, "the focus ring is the engine's to move");
+        assert_eq!(
+            ring,
+            InputOutcome::Consumed,
+            "the focus ring is the engine's to move"
+        );
         let shortcut = InputEvent::Key {
             key: "r".into(),
             chars: Some("r".into()),
             code: "KeyR".into(),
-            mods: Modifiers { ctrl: true, ..Default::default() },
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
         };
         assert_eq!(
             engine.handle_input(&shortcut),
@@ -6590,12 +7534,23 @@ mod tests {
         let shortcut_release = InputEvent::KeyUp {
             key: "r".into(),
             code: "KeyR".into(),
-            mods: Modifiers { ctrl: true, ..Default::default() },
+            mods: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
         };
-        assert_eq!(engine.handle_input(&shortcut_release), InputOutcome::Ignored);
+        assert_eq!(
+            engine.handle_input(&shortcut_release),
+            InputOutcome::Ignored
+        );
         // A page no taller than the window has nowhere to scroll to, so the wheel is not the
         // engine's to keep.
-        let wheel = InputEvent::Wheel { x: 40.0, y: 40.0, dx: 0.0, dy: 120.0 };
+        let wheel = InputEvent::Wheel {
+            x: 40.0,
+            y: 40.0,
+            dx: 0.0,
+            dy: 120.0,
+        };
         let held = engine.handle_input(&wheel);
         assert_eq!(held, InputOutcome::Ignored, "there is nothing to scroll");
         assert_eq!(engine.page_info().scroll_y, 0.0);
@@ -6606,9 +7561,15 @@ mod tests {
         let (mut engine, mut events) = open(&address(&dir, "tall.html"));
         assert_eq!(engine.handle_input(&wheel), InputOutcome::Consumed);
         events.append(&mut engine.pump());
-        assert!(engine.page_info().scroll_y > 0.0, "the wheel moved the page");
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::Scroll { y, .. } if *y > 0.0)),
+            engine.page_info().scroll_y > 0.0,
+            "the wheel moved the page"
+        );
+        assert!(
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::Scroll { y, .. } if *y > 0.0)
+            ),
             "and the shell was told"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -6620,12 +7581,22 @@ mod tests {
         assert_eq!(engine.kind(), EngineKind::Native);
         let caps = engine.capabilities();
         assert!(caps.javascript, "a `<script>` reaches the realm");
-        assert!(caps.dom_events, "and what happens to the page reaches the page");
+        assert!(
+            caps.dom_events,
+            "and what happens to the page reaches the page"
+        );
         assert!(!caps.gpu_raster, "every frame here is a CPU raster");
-        assert!(caps.images, "a picture is fetched, decoded, sized and painted");
+        assert!(
+            caps.images,
+            "a picture is fetched, decoded, sized and painted"
+        );
         // An empty tab has no realm until it is asked a question, and then answers it like any
         // other page would: `about:blank` is a document, and its title is nothing.
-        assert_eq!(engine.evaluate("1 + 1").ok().as_deref(), Some("2"), "the realm answers");
+        assert_eq!(
+            engine.evaluate("1 + 1").ok().as_deref(),
+            Some("2"),
+            "the realm answers"
+        );
         assert_eq!(
             engine.evaluate("document.title").ok().as_deref(),
             Some(""),
@@ -6635,28 +7606,52 @@ mod tests {
             matches!(engine.evaluate("nope("), Err(EngineError::Js(_))),
             "a page that does not compile is reported as not compiling, not as answering nothing"
         );
-        assert_eq!(engine.stats().requests, 0, "a tab nobody has typed an address into");
+        assert_eq!(
+            engine.stats().requests,
+            0,
+            "a tab nobody has typed an address into"
+        );
         // What the realm complained about comes out as console events, the same channel a page's
         // `console.error` uses — the uncompiled expression above is one of them. Drained here so
         // that the reload below is measured on its own rather than against a queue this test
         // filled.
         let console = engine.pump();
         assert!(
-            saw(&console, |e| matches!(e, NavEvent::Console { level: ConsoleLevel::Error, .. })),
+            saw(&console, |e| matches!(
+                e,
+                NavEvent::Console {
+                    level: ConsoleLevel::Error,
+                    ..
+                }
+            )),
             "a page that does not compile says so, in the console like any other mistake"
         );
         let info = engine.snapshot(FrameTarget::Cpu(PixelVec::blank(400, 300, 1.0)));
-        assert!(info.is_ok(), "an empty tab is still a tab: {:?}", info.err());
-        assert!(!engine.page_info().loading, "and it is not waiting for anything");
+        assert!(
+            info.is_ok(),
+            "an empty tab is still a tab: {:?}",
+            info.err()
+        );
+        assert!(
+            !engine.page_info().loading,
+            "and it is not waiting for anything"
+        );
         // Reloading with nothing loaded is not an exchange with the network.
         engine.reload();
-        assert!(engine.pump().is_empty(), "there was nothing to ask for again");
+        assert!(
+            engine.pump().is_empty(),
+            "there was nothing to ask for again"
+        );
         assert_eq!(engine.stats().requests, 0);
     }
 
     #[test]
     fn back_and_forward_walk_the_entries_they_were_given() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         // A second address typed over the first, which is the other way a page gets here.
         let request = LoadRequest::new(address(&dir, "two.html"), 800.0, 600.0);
@@ -6664,47 +7659,89 @@ mod tests {
         settle(&mut engine, &mut events);
         assert_eq!(engine.page_info().title, "Second page");
         assert_eq!(engine.page_info().url, address(&dir, "two.html"));
-        assert!(engine.page_info().can_back, "the first page is behind this one");
+        assert!(
+            engine.page_info().can_back,
+            "the first page is behind this one"
+        );
         assert!(!engine.page_info().can_forward, "and nothing ahead of it");
         assert!(engine.back(), "there is somewhere to go back to");
         settle(&mut engine, &mut events);
-        assert_eq!(engine.page_info().title, "First page", "the entry was re-read, not remembered");
-        assert!(engine.page_info().can_forward, "which makes forward available again");
+        assert_eq!(
+            engine.page_info().title,
+            "First page",
+            "the entry was re-read, not remembered"
+        );
+        assert!(
+            engine.page_info().can_forward,
+            "which makes forward available again"
+        );
         assert!(engine.forward());
         settle(&mut engine, &mut events);
         assert_eq!(engine.page_info().title, "Second page");
-        assert!(!engine.page_info().can_forward, "forward runs out at the newest entry");
+        assert!(
+            !engine.page_info().can_forward,
+            "forward runs out at the newest entry"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
     #[test]
     fn an_address_with_nothing_behind_it_fails_without_losing_the_page() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         let request = LoadRequest::new(address(&dir, "nowhere.html"), 800.0, 600.0);
-        engine.load(&request).expect("the address itself is one to try");
+        engine
+            .load(&request)
+            .expect("the address itself is one to try");
         settle(&mut engine, &mut events);
-        assert!(saw(&events, |e| matches!(e, NavEvent::Failed(_))), "a missing file is a failure");
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Failed(_))),
+            "a missing file is a failure"
+        );
         // What was on the tab stays on the tab, and the address that failed never entered the
         // history — the reader can still go back over the pages they actually read.
         assert_eq!(engine.page_info().title, "First page");
         assert_eq!(engine.page_info().url, address(&dir, "one.html"));
-        assert!(!engine.page_info().can_back, "the failed address is not an entry");
-        assert_eq!(engine.progress(), 1.0, "a failed page is as finished as a loaded one");
-        assert_eq!(engine.stats().requests, 2, "nothing that failed was applied");
+        assert!(
+            !engine.page_info().can_back,
+            "the failed address is not an entry"
+        );
+        assert_eq!(
+            engine.progress(),
+            1.0,
+            "a failed page is as finished as a loaded one"
+        );
+        assert_eq!(
+            engine.stats().requests,
+            2,
+            "nothing that failed was applied"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
     #[test]
     fn a_blank_page_is_a_page_like_any_other() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         let request = LoadRequest::new("about:blank", 800.0, 600.0);
-        engine.load(&request).expect("the URL bar accepts about:blank");
+        engine
+            .load(&request)
+            .expect("the URL bar accepts about:blank");
         settle(&mut engine, &mut events);
         // Nobody was asked for it, and that is not a failure: the blank page is a destination,
         // not the absence of one.
-        assert!(!saw(&events, |e| matches!(e, NavEvent::Failed(_))), "about:blank arrived");
+        assert!(
+            !saw(&events, |e| matches!(e, NavEvent::Failed(_))),
+            "about:blank arrived"
+        );
         assert_eq!(engine.page_info().url, "about:blank");
         // A page counts its own loads, and this one has exactly one — of nothing at all.
         let stats = engine.stats();
@@ -6725,27 +7762,45 @@ mod tests {
             .expect("a blank page paints");
         let rgba = &info.pixels.expect("a CPU buffer").rgba;
         let canvas = &rgba[0..4];
-        assert!(rgba.chunks_exact(4).all(|p| p == canvas), "nothing is on the blank page");
+        assert!(
+            rgba.chunks_exact(4).all(|p| p == canvas),
+            "nothing is on the blank page"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
     #[test]
     fn stopping_a_navigation_leaves_the_tab_where_it_was() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let mut engine = Engine::new();
         let request = LoadRequest::new(address(&dir, "one.html"), 800.0, 600.0);
-        engine.load(&request).expect("an address to start and call off");
+        engine
+            .load(&request)
+            .expect("an address to start and call off");
         engine.stop();
         let mut events = Vec::new();
         settle(&mut engine, &mut events);
         // A reply may well still arrive; it belongs to a navigation nobody is waiting for, so
         // it is read, thrown away, and not called a failure.
-        assert!(!saw(&events, |e| matches!(e, NavEvent::Failed(_))), "a stop is not a failure");
-        let meter = saw(&events, |e| matches!(e, NavEvent::Progress(p) if *p >= 0.999));
+        assert!(
+            !saw(&events, |e| matches!(e, NavEvent::Failed(_))),
+            "a stop is not a failure"
+        );
+        let meter = saw(
+            &events,
+            |e| matches!(e, NavEvent::Progress(p) if *p >= 0.999),
+        );
         assert!(meter, "the meter came down");
         assert_eq!(engine.stats().requests, 0, "nothing was applied to the tab");
         assert_eq!(engine.page_info().title, "", "there is no document to name");
-        assert!(!engine.page_info().loading, "and nothing is being waited for");
+        assert!(
+            !engine.page_info().loading,
+            "and nothing is being waited for"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -6792,7 +7847,10 @@ mod tests {
             "Error: broken",
             "Log: no trailing newline",
         ] {
-            assert!(lines.iter().any(|line| line == expected), "{lines:?} has no {expected:?}");
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{lines:?} has no {expected:?}"
+            );
         }
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
@@ -6808,7 +7866,10 @@ mod tests {
             "the tab says what the page said"
         );
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::Title(t) if t == "Written by the page")),
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::Title(t) if t == "Written by the page")
+            ),
             "and the shell was told, rather than only the engine knowing"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -6846,16 +7907,25 @@ mod tests {
             "Log: true",
             "Log: list",
         ] {
-            assert!(lines.iter().any(|line| line == expected), "{lines:?} has no {expected:?}");
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{lines:?} has no {expected:?}"
+            );
         }
         // `textContent` is a thing a page writes, and this document cannot be written: the page is
         // told so, on its own console, and the document it painted is the one it was served.
         assert!(
-            lines.iter().any(|line| line.starts_with("Error") && line.contains("cannot change this document")),
+            lines
+                .iter()
+                .any(|line| line.starts_with("Error")
+                    && line.contains("cannot change this document")),
             "the write is refused out loud: {lines:?}"
         );
         assert_eq!(
-            engine.evaluate("document.getElementById('headline').textContent").ok().as_deref(),
+            engine
+                .evaluate("document.getElementById('headline').textContent")
+                .ok()
+                .as_deref(),
             Some("Hello world"),
             "and the refusal means it afterwards as well"
         );
@@ -6866,9 +7936,17 @@ mod tests {
     /// made of the release. A test that aims at an element rather than at a number does not have to
     /// know how the user-agent sheet spaced the page in order to find it.
     fn click_at(engine: &mut Engine, node: NodeId) -> InputOutcome {
-        let rect = engine.box_for(node).expect("the element was given a box").rect;
+        let rect = engine
+            .box_for(node)
+            .expect("the element was given a box")
+            .rect;
         let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-        engine.handle_input(&InputEvent::PointerDown { x, y, button: 0, click_count: 1 });
+        engine.handle_input(&InputEvent::PointerDown {
+            x,
+            y,
+            button: 0,
+            click_count: 1,
+        });
         engine.handle_input(&InputEvent::PointerUp { x, y, button: 0 })
     }
 
@@ -6910,16 +7988,32 @@ mod tests {
         let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
-        assert_eq!(click_at(&mut engine, link), InputOutcome::Consumed, "the page took the click");
+        let link = engine
+            .element_by_id("onward")
+            .expect("the page's one link is in its document");
+        assert_eq!(
+            click_at(&mut engine, link),
+            InputOutcome::Consumed,
+            "the page took the click"
+        );
         events.append(&mut engine.pump());
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::Console { text, .. } if text == "the page will do this itself")),
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::Console { text, .. } if text == "the page will do this itself")
+            ),
             "the handler ran: {:?}",
             console_of(&events)
         );
-        assert_eq!(engine.page_info().title, "Refused", "and the tab did not move");
-        assert!(!engine.page_info().can_back, "nor asked for a place to come back to");
+        assert_eq!(
+            engine.page_info().title,
+            "Refused",
+            "and the tab did not move"
+        );
+        assert!(
+            !engine.page_info().can_back,
+            "nor asked for a place to come back to"
+        );
         assert!(
             !saw(&events, |e| matches!(e, NavEvent::Started)),
             "the engine did not begin what the page refused: {:?}",
@@ -6947,8 +8041,13 @@ mod tests {
         let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
-        assert!(matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)));
+        let link = engine
+            .element_by_id("onward")
+            .expect("the page's one link is in its document");
+        assert!(matches!(
+            click_at(&mut engine, link),
+            InputOutcome::Navigate(_)
+        ));
         events.append(&mut engine.pump());
         assert_eq!(
             console_of(&events),
@@ -6981,12 +8080,22 @@ mod tests {
         let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        let link = engine
+            .element_by_id("onward")
+            .expect("the page's one link is in its document");
         let rect = engine.box_for(link).expect("the link was given a box").rect;
         let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-        engine.handle_input(&InputEvent::PointerDown { x, y, button: 0, click_count: 1 });
+        engine.handle_input(&InputEvent::PointerDown {
+            x,
+            y,
+            button: 0,
+            click_count: 1,
+        });
         events.append(&mut engine.pump());
-        assert!(engine.focus.is_none(), "the press the page refused moved the keyboard nowhere");
+        assert!(
+            engine.focus.is_none(),
+            "the press the page refused moved the keyboard nowhere"
+        );
         assert!(
             console_of(&events).contains(&"Log: the page keeps the keyboard".to_string()),
             "and the page said so: {:?}",
@@ -7020,10 +8129,17 @@ mod tests {
         let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
-        let away = engine.element_by_id("elsewhere").expect("the paragraph below it is in it too");
+        let link = engine
+            .element_by_id("onward")
+            .expect("the page's one link is in its document");
+        let away = engine
+            .element_by_id("elsewhere")
+            .expect("the paragraph below it is in it too");
         let press = engine.box_for(link).expect("the link was given a box").rect;
-        let over = engine.box_for(away).expect("the paragraph was given a box").rect;
+        let over = engine
+            .box_for(away)
+            .expect("the paragraph was given a box")
+            .rect;
         // Pressed on the link and let go over the paragraph: the release is still told, over the element
         // the pointer was over, and no click follows a press that did not end where it began.
         engine.handle_input(&InputEvent::PointerDown {
@@ -7046,7 +8162,11 @@ mod tests {
             "the release was told where it happened: {:?}",
             console_of(&events)
         );
-        assert_eq!(engine.page_info().title, "Released", "and no click followed the press");
+        assert_eq!(
+            engine.page_info().title,
+            "Released",
+            "and no click followed the press"
+        );
         // Pressed and released on the link itself: the page refused that release too, and the link goes
         // anyway, a link waiting on a click rather than on the release, and the click was never refused.
         assert!(
@@ -7094,7 +8214,11 @@ mod tests {
             "the press, then the release, each in its own name: {:?}",
             console_of(&events)
         );
-        assert_eq!(engine.page_info().title, "Keyboard", "a release navigates nothing of its own");
+        assert_eq!(
+            engine.page_info().title,
+            "Keyboard",
+            "a release navigates nothing of its own"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7117,8 +8241,14 @@ mod tests {
         events.clear();
         key_press(&mut engine, "Tab");
         events.append(&mut engine.pump());
-        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
-        assert_eq!(engine.focus, Some(link), "the press gave the keyboard to the link");
+        let link = engine
+            .element_by_id("onward")
+            .expect("the page's one link is in its document");
+        assert_eq!(
+            engine.focus,
+            Some(link),
+            "the press gave the keyboard to the link"
+        );
         events.clear();
         assert_eq!(
             key_release(&mut engine, "Tab"),
@@ -7132,7 +8262,11 @@ mod tests {
             "and said so from inside the event: {:?}",
             console_of(&events)
         );
-        assert_eq!(engine.focus, Some(link), "a taken release leaves the keyboard where the press put it");
+        assert_eq!(
+            engine.focus,
+            Some(link),
+            "a taken release leaves the keyboard where the press put it"
+        );
         assert_eq!(
             engine.page_info().title,
             "Taken",
@@ -7157,11 +8291,16 @@ mod tests {
         let dir = workspace(&[("page.html", page)]);
         let (mut engine, mut events) = open(&address(&dir, "page.html"));
         events.clear();
-        let two = engine.element_by_id("two").expect("the second item is in the document");
+        let two = engine
+            .element_by_id("two")
+            .expect("the second item is in the document");
         assert_eq!(click_at(&mut engine, two), InputOutcome::Consumed);
         events.append(&mut engine.pump());
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::Console { text, .. } if text == "clicked two inside menu")),
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::Console { text, .. } if text == "clicked two inside menu")
+            ),
             "the list heard what happened to its item: {:?}",
             console_of(&events)
         );
@@ -7172,12 +8311,25 @@ mod tests {
     /// built to ask the question would be a realm built for a page that cannot answer it.
     #[test]
     fn a_page_with_no_script_is_asked_nothing_when_it_is_clicked() {
-        let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+        let dir = workspace(&[
+            ("one.html", FIRST),
+            ("two.html", SECOND),
+            ("sheet.css", SHEET),
+        ]);
         let (mut engine, _) = open(&address(&dir, "one.html"));
         let motion = InputEvent::PointerMove { x: 40.0, y: 20.0 };
         engine.handle_input(&motion);
-        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
-        let release = InputEvent::PointerUp { x: 40.0, y: 20.0, button: 0 };
+        let press = InputEvent::PointerDown {
+            x: 40.0,
+            y: 20.0,
+            button: 0,
+            click_count: 1,
+        };
+        let release = InputEvent::PointerUp {
+            x: 40.0,
+            y: 20.0,
+            button: 0,
+        };
         engine.handle_input(&press);
         assert_eq!(
             engine.handle_input(&release),
@@ -7212,19 +8364,45 @@ mod tests {
         let dir = workspace(&[("page.html", page)]);
         let (mut engine, mut events) = open(&address(&dir, "page.html"));
         // A key the page let go of is still the engine's to hand back, unanswered.
-        assert_eq!(key_press(&mut engine, "x"), InputOutcome::Ignored, "nothing here takes text");
-        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed, "this one the page took");
+        assert_eq!(
+            key_press(&mut engine, "x"),
+            InputOutcome::Ignored,
+            "nothing here takes text"
+        );
+        assert_eq!(
+            key_press(&mut engine, "Tab"),
+            InputOutcome::Consumed,
+            "this one the page took"
+        );
         events.append(&mut engine.pump());
-        assert_eq!(engine.focus, None, "and the ring stayed away, as the page asked");
-        assert!(console_of(&events).contains(&"Log: kept: Tab".to_string()), "and said so: {:?}", console_of(&events));
+        assert_eq!(
+            engine.focus, None,
+            "and the ring stayed away, as the page asked"
+        );
+        assert!(
+            console_of(&events).contains(&"Log: kept: Tab".to_string()),
+            "and said so: {:?}",
+            console_of(&events)
+        );
 
         // A press gives a link the keyboard, and Escape — also refused — does not take it back.
-        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
+        let press = InputEvent::PointerDown {
+            x: 40.0,
+            y: 20.0,
+            button: 0,
+            click_count: 1,
+        };
         engine.handle_input(&press);
-        assert!(engine.focus.is_some(), "the control a press lands on takes the keyboard");
+        assert!(
+            engine.focus.is_some(),
+            "the control a press lands on takes the keyboard"
+        );
         assert_eq!(key_press(&mut engine, "Escape"), InputOutcome::Consumed);
         events.append(&mut engine.pump());
-        assert!(engine.focus.is_some(), "the page kept the keyboard it asked to keep");
+        assert!(
+            engine.focus.is_some(),
+            "the page kept the keyboard it asked to keep"
+        );
         assert!(
             console_of(&events).contains(&"Log: kept: Escape".to_string()),
             "and said that too: {:?}",
@@ -7250,13 +8428,25 @@ mod tests {
         let (mut engine, mut events) = open(&address(&dir, "page.html"));
         // Pressed and not released: the focus a press earns is the point of it, and the navigation a
         // release would finish is somebody else's business.
-        let press = InputEvent::PointerDown { x: 40.0, y: 20.0, button: 0, click_count: 1 };
+        let press = InputEvent::PointerDown {
+            x: 40.0,
+            y: 20.0,
+            button: 0,
+            click_count: 1,
+        };
         engine.handle_input(&press);
         events.append(&mut engine.pump());
-        assert_eq!(key_press(&mut engine, "Enter"), InputOutcome::Ignored, "the engine still has no use for it");
+        assert_eq!(
+            key_press(&mut engine, "Enter"),
+            InputOutcome::Ignored,
+            "the engine still has no use for it"
+        );
         events.append(&mut engine.pump());
         assert!(
-            saw(&events, |e| matches!(e, NavEvent::Console { text, .. } if text == "keydown Enter on onward phase 2")),
+            saw(
+                &events,
+                |e| matches!(e, NavEvent::Console { text, .. } if text == "keydown Enter on onward phase 2")
+            ),
             "the key went to the element that had the keyboard: {:?}",
             console_of(&events)
         );
@@ -7288,13 +8478,18 @@ mod tests {
         let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let two = engine.element_by_id("two").expect("the page's second link is in its document");
+        let two = engine
+            .element_by_id("two")
+            .expect("the page's second link is in its document");
         // `Tab` with nothing focused: the keyboard arrives somewhere and there is nobody to say it left.
         key_press(&mut engine, "Tab");
         events.append(&mut engine.pump());
         assert!(engine.focus.is_some(), "the ring landed on the first link");
         // A press on the other control: the pair, the one that lost it first, each naming the other.
-        let rect = engine.box_for(two).expect("the second link was given a box").rect;
+        let rect = engine
+            .box_for(two)
+            .expect("the second link was given a box")
+            .rect;
         engine.handle_input(&InputEvent::PointerDown {
             x: rect.x + rect.w / 2.0,
             y: rect.y + rect.h / 2.0,
@@ -7316,7 +8511,10 @@ mod tests {
             "each side of each move told once, and never the document at large: {:?}",
             console_of(&events)
         );
-        assert!(engine.focus.is_none(), "the ring is nowhere, however much the page objected to it moving");
+        assert!(
+            engine.focus.is_none(),
+            "the ring is nowhere, however much the page objected to it moving"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7340,11 +8538,18 @@ mod tests {
         let dir = workspace(&[("one.html", page), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let link = engine.element_by_id("one").expect("the page's link is in its document");
-        let plain = engine.element_by_id("plain").expect("so is the paragraph under it");
+        let link = engine
+            .element_by_id("one")
+            .expect("the page's link is in its document");
+        let plain = engine
+            .element_by_id("plain")
+            .expect("so is the paragraph under it");
         // Pressed, twice, and never released: the second press is the one that means somewhere else.
         for node in [link, plain] {
-            let rect = engine.box_for(node).expect("the element was given a box").rect;
+            let rect = engine
+                .box_for(node)
+                .expect("the element was given a box")
+                .rect;
             engine.handle_input(&InputEvent::PointerDown {
                 x: rect.x + rect.w / 2.0,
                 y: rect.y + rect.h / 2.0,
@@ -7359,7 +8564,10 @@ mod tests {
             "the keyboard arrived once and left once, nobody being told it arrived again: {:?}",
             console_of(&events)
         );
-        assert!(engine.focus.is_none(), "a press on a paragraph leaves the keyboard with nobody");
+        assert!(
+            engine.focus.is_none(),
+            "a press on a paragraph leaves the keyboard with nobody"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7380,7 +8588,9 @@ mod tests {
         let dir = workspace(&[("one.html", first), ("two.html", SECOND)]);
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         events.clear();
-        let link = engine.element_by_id("onward").expect("the page's one link is in its document");
+        let link = engine
+            .element_by_id("onward")
+            .expect("the page's one link is in its document");
         assert!(
             matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)),
             "the press took the keyboard and the release spent the page on it"
@@ -7392,7 +8602,10 @@ mod tests {
             "the keyboard arriving was news while the page still held it: {:?}",
             console_of(&events)
         );
-        assert!(engine.focus.is_none(), "the new document has nothing focused");
+        assert!(
+            engine.focus.is_none(),
+            "the new document has nothing focused"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7423,18 +8636,26 @@ mod tests {
         let (mut engine, mut events) = open(&address(&dir, "one.html"));
         // The click that gets the reader to the second page belongs to the first, and its listener is
         // entitled to hear it — that page is still the one on screen while its link is being followed.
-        let link = engine.element_by_id("hook").expect("the first page's link is in its document");
+        let link = engine
+            .element_by_id("hook")
+            .expect("the first page's link is in its document");
         assert!(
             matches!(click_at(&mut engine, link), InputOutcome::Navigate(_)),
             "with nothing refusing it, the link is the engine's to follow"
         );
         settle(&mut engine, &mut events);
-        assert_eq!(engine.page_info().title, "Second", "the reader is on the second page now");
+        assert_eq!(
+            engine.page_info().title,
+            "Second",
+            "the reader is on the second page now"
+        );
         events.clear();
         // The second document carries an element of the same id and a listener of its own. Clicking it
         // reaches that listener and only that one: the realm the first page's listener lived in was
         // rebuilt when the second document arrived, and took the first page's listeners with it.
-        let para = engine.element_by_id("hook").expect("the second page's paragraph carries the same id");
+        let para = engine
+            .element_by_id("hook")
+            .expect("the second page's paragraph carries the same id");
         assert_eq!(click_at(&mut engine, para), InputOutcome::Consumed);
         events.append(&mut engine.pump());
         let said = console_of(&events);
@@ -7466,13 +8687,20 @@ mod tests {
         let jar = engine.client.jar();
         let written = jar.get(&url, "orb", 0).map(|c| c.value.clone());
         let second = jar.get(&url, "second", 0).map(|c| c.value.clone());
-        assert_eq!(written.as_deref(), Some("seen"), "the jar the network holds is the jar the script wrote to");
+        assert_eq!(
+            written.as_deref(),
+            Some("seen"),
+            "the jar the network holds is the jar the script wrote to"
+        );
         assert_eq!(second.as_deref(), Some("two"), "and holds both of them");
         let read = console_of(&events)
             .into_iter()
             .find(|line| line.starts_with("Log: read:"))
             .expect("the page read its own cookies back");
-        assert!(read.contains("orb=seen") && read.contains("second=two"), "the page read {read:?}");
+        assert!(
+            read.contains("orb=seen") && read.contains("second=two"),
+            "the page read {read:?}"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7480,20 +8708,30 @@ mod tests {
     fn a_script_that_moves_the_address_bar_moves_the_tab() {
         let first = r#"<title>First</title><script>console.log("before");
                location.href = "second.html";</script>"#;
-        let dir = workspace(&[("first.html", first), ("second.html", "<title>Second</title>")]);
+        let dir = workspace(&[
+            ("first.html", first),
+            ("second.html", "<title>Second</title>"),
+        ]);
         let (engine, events) = open(&address(&dir, "first.html"));
         assert_eq!(
             engine.page_info().url,
             address(&dir, "second.html"),
             "the tab is on the page the script named"
         );
-        assert_eq!(engine.page_info().title, "Second", "and shows what that page is called");
+        assert_eq!(
+            engine.page_info().title,
+            "Second",
+            "and shows what that page is called"
+        );
         assert!(
             saw(&events, |e| matches!(e, NavEvent::Started)),
             "a move a script made is a navigation the shell sees like any other"
         );
         let lines = console_of(&events);
-        assert!(lines.iter().any(|l| l == "Log: before"), "the script said what it said first");
+        assert!(
+            lines.iter().any(|l| l == "Log: before"),
+            "the script said what it said first"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7511,7 +8749,10 @@ mod tests {
         let dir = workspace(&[("page.html", page)]);
         let (engine, events) = open(&address(&dir, "page.html"));
         let lines = console_of(&events);
-        assert!(lines.iter().any(|l| l == "Log: before"), "the first script ran up to the call it cannot make");
+        assert!(
+            lines.iter().any(|l| l == "Log: before"),
+            "the first script ran up to the call it cannot make"
+        );
         assert!(
             !lines.iter().any(|l| l.contains("never")),
             "a throw stops the statement after it, which is what a throw is for: {lines:?}"
@@ -7551,13 +8792,17 @@ mod tests {
         let until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < until {
             events.extend(engine.pump());
-            if !engine.has_pending_work() && console_of(&events).iter().any(|l| l == "Log: tick 3") {
+            if !engine.has_pending_work() && console_of(&events).iter().any(|l| l == "Log: tick 3")
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         let lines = console_of(&events);
-        assert!(lines.iter().any(|l| l == "Log: once"), "a timeout waited out its delay: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "Log: once"),
+            "a timeout waited out its delay: {lines:?}"
+        );
         for n in 1..=3 {
             assert!(
                 lines.iter().any(|l| l == &format!("Log: tick {n}")),
@@ -7593,7 +8838,11 @@ mod tests {
         let (engine, events) = open(&address(&dir, "page.html"));
         assert_eq!(
             console_of(&events),
-            ["Log: first, inline", "Log: second, from the file", "Log: third, inline"],
+            [
+                "Log: first, inline",
+                "Log: second, from the file",
+                "Log: third, inline"
+            ],
             "document order, with the script that had to be fetched in the middle of it"
         );
         assert_eq!(
@@ -7601,8 +8850,15 @@ mod tests {
             "Named by the file",
             "a script read off disk renames the tab exactly as one written into the page does"
         );
-        assert_eq!(engine.page.requests, 2, "the page and the script it asked for");
-        assert_eq!(engine.page.state, LoadState::Complete, "and the load waited for the script");
+        assert_eq!(
+            engine.page.requests, 2,
+            "the page and the script it asked for"
+        );
+        assert_eq!(
+            engine.page.state,
+            LoadState::Complete,
+            "and the load waited for the script"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7623,18 +8879,32 @@ mod tests {
         let (engine, events) = open(&address(&dir, "page.html"));
         let lines = console_of(&events);
         assert!(
-            lines.iter().any(|l| l.starts_with("Error:") && l.contains("missing.js")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Error:") && l.contains("missing.js")),
             "the page was told which of its scripts it is missing: {lines:?}"
         );
-        assert!(lines.iter().any(|l| l == "Log: the one behind it"), "and went on regardless: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "Log: the one behind it"),
+            "and went on regardless: {lines:?}"
+        );
         assert!(
             lines.iter().any(|l| l == "Log: ready anyway"),
             "a script that refused to arrive is still an answer, so the document gets ready: {lines:?}"
         );
         let info = engine.page_info();
-        assert!(!info.loading && info.progress >= 0.999, "a missing script leaves no tab loading forever");
-        assert_eq!(info.title, "Half a page", "the page that did arrive keeps its own name");
-        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "the load finished, one script short");
+        assert!(
+            !info.loading && info.progress >= 0.999,
+            "a missing script leaves no tab loading forever"
+        );
+        assert_eq!(
+            info.title, "Half a page",
+            "the page that did arrive keeps its own name"
+        );
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Finished)),
+            "the load finished, one script short"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7665,7 +8935,10 @@ mod tests {
             "Log: ready: interactive",
             "Log: whole: complete",
         ] {
-            assert!(lines.iter().any(|l| l == expected), "{lines:?} has no {expected:?}");
+            assert!(
+                lines.iter().any(|l| l == expected),
+                "{lines:?} has no {expected:?}"
+            );
         }
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
@@ -7727,7 +9000,10 @@ mod tests {
             turn("third, deferred") < turn("sixth, ready"),
             "`DOMContentLoaded` waiting for the deferred scripts is the reason `defer` exists: {lines:?}"
         );
-        assert_eq!(engine.page.requests, 3, "the page and the two scripts it asked for");
+        assert_eq!(
+            engine.page.requests, 3,
+            "the page and the two scripts it asked for"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7741,7 +9017,11 @@ mod tests {
     #[test]
     fn a_deferred_script_waits_for_a_blocking_one_still_on_the_wire() {
         let mut engine = Engine::new();
-        engine.js_scripts.push_back(JsScript { key: "slow.js".into(), text: None, expected: true });
+        engine.js_scripts.push_back(JsScript {
+            key: "slow.js".into(),
+            text: None,
+            expected: true,
+        });
         engine.js_defer.push_back(JsScript {
             key: "ready.js".into(),
             text: Some("console.log('deferred');".into()),
@@ -7753,12 +9033,22 @@ mod tests {
             "a deferred script holds its bytes and its turn while the page waits for a script \
              written above it"
         );
-        assert_eq!(engine.js_defer.len(), 1, "and stays in the queue that waits for the page");
-        assert!(!engine.js_ready, "a page still waiting for a script has not reached ready");
+        assert_eq!(
+            engine.js_defer.len(),
+            1,
+            "and stays in the queue that waits for the page"
+        );
+        assert!(
+            !engine.js_ready,
+            "a page still waiting for a script has not reached ready"
+        );
 
         // The reply the page was waiting for arrives. Everything queued behind it — the rest of its
         // own scripts, then the deferred ones — goes in the order the page wrote them.
-        let front = engine.js_scripts.front_mut().expect("the blocking script is still queued");
+        let front = engine
+            .js_scripts
+            .front_mut()
+            .expect("the blocking script is still queued");
         front.text = Some("console.log('blocking');".into());
         front.expected = false;
         engine.pump_scripts();
@@ -7772,7 +9062,6 @@ mod tests {
             "and only once both queues had run dry did the document call itself ready"
         );
     }
-
 
     /// An `async` script is the page saying *do not wait for this one*. In an engine that already
     /// has every byte of the document there is no earlier moment it could have been asked for, so
@@ -7803,8 +9092,14 @@ mod tests {
              made it in time for the load"
         );
         let info = engine.page_info();
-        assert_eq!(info.title, "Async", "the page kept the name its own script gave it");
-        assert!(!info.loading && info.progress >= 0.999, "and the page finished, async script and all");
+        assert_eq!(
+            info.title, "Async",
+            "the page kept the name its own script gave it"
+        );
+        assert!(
+            !info.loading && info.progress >= 0.999,
+            "and the page finished, async script and all"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7849,18 +9144,29 @@ mod tests {
         let lines = console_of(&events);
         for missing in ["nope-async.js", "nope-defer.js"] {
             assert!(
-                lines.iter().any(|l| l.starts_with("Error:") && l.contains(missing)),
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("Error:") && l.contains(missing)),
                 "the page was told which of its scripts it is missing: {lines:?}"
             );
         }
-        assert!(lines.iter().any(|l| l == "Log: ready"), "and the document got ready regardless: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "Log: ready"),
+            "and the document got ready regardless: {lines:?}"
+        );
         let info = engine.page_info();
-        assert_eq!(info.title, "Neither came", "the page that did arrive keeps its own name");
+        assert_eq!(
+            info.title, "Neither came",
+            "the page that did arrive keeps its own name"
+        );
         assert!(
             !info.loading && info.progress >= 0.999,
             "and nothing is left waiting on a file that was never there"
         );
-        assert!(saw(&events, |e| matches!(e, NavEvent::Finished)), "the load finished, two scripts short");
+        assert!(
+            saw(&events, |e| matches!(e, NavEvent::Finished)),
+            "the load finished, two scripts short"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -7879,14 +9185,22 @@ mod tests {
         let dir = workspace(&[("page.html", page.as_bytes())]);
         let (_, events) = open(&address(&dir, "page.html"));
         let lines = console_of(&events);
-        assert!(lines.iter().any(|l| l == "Log: the classic ran"), "a type that means JavaScript runs: {lines:?}");
-        assert!(!lines.iter().any(|l| l.contains("json ran")), "a block of JSON is not code: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l == "Log: the classic ran"),
+            "a type that means JavaScript runs: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("json ran")),
+            "a block of JSON is not code: {lines:?}"
+        );
         assert!(
             !lines.iter().any(|l| l.contains("module ran")),
             "a module wants an import graph this engine has no runner for, so it is not attempted: {lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("Warn:") && l.contains("module")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Warn:") && l.contains("module")),
             "and the page is told one script was left out rather than left guessing: {lines:?}"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -7905,21 +9219,41 @@ mod tests {
         let parsed = Url::parse(&url).expect("a file address parses");
         // Both go in through the door the network uses — `from_http` is what marks one as the
         // server's own — so the only difference between them is the mark the server put on it.
-        engine.client.jar().set_from_response(&parsed, "plain=visible; Path=/", true, now_secs());
-        engine.client.jar().set_from_response(&parsed, "token=secret; Path=/; HttpOnly", true, now_secs());
+        engine
+            .client
+            .jar()
+            .set_from_response(&parsed, "plain=visible; Path=/", true, now_secs());
+        engine.client.jar().set_from_response(
+            &parsed,
+            "token=secret; Path=/; HttpOnly",
+            true,
+            now_secs(),
+        );
         let mut events = Vec::new();
-        engine.load(&LoadRequest::new(&url, 800.0, 600.0)).expect("a file address is loadable");
+        engine
+            .load(&LoadRequest::new(&url, 800.0, 600.0))
+            .expect("a file address is loadable");
         settle(&mut engine, &mut events);
 
         let read = console_of(&events)
             .into_iter()
             .find(|line| line.starts_with("Log: read:"))
             .expect("the page read its own cookies");
-        assert!(read.contains("plain=visible"), "the ordinary one is the page's to read: {read}");
-        assert!(!read.contains("secret"), "the `HttpOnly` one is not, on a page that reached it \
-             through a script: {read}");
+        assert!(
+            read.contains("plain=visible"),
+            "the ordinary one is the page's to read: {read}"
+        );
+        assert!(
+            !read.contains("secret"),
+            "the `HttpOnly` one is not, on a page that reached it \
+             through a script: {read}"
+        );
         assert_eq!(
-            engine.client.jar().get(&parsed, "token", now_secs()).map(|c| c.value.clone()),
+            engine
+                .client
+                .jar()
+                .get(&parsed, "token", now_secs())
+                .map(|c| c.value.clone()),
             Some("secret".to_string()),
             "and a script that wrote over an `HttpOnly` cookie wrote nothing at all"
         );
@@ -7936,19 +9270,54 @@ mod tests {
         let dir = workspace(&[("page.html", page.as_str())]);
         let (engine, events) = open(&address(&dir, "page.html"));
         let stats = engine.stats();
-        assert!(stats.script_ms > 0.0, "a page with a realm in it spent measurable time in it: {stats:?}");
-        assert_eq!(stats.requests, 1, "and none of that time was spent waiting for a server");
         assert!(
-            console_of(&events).iter().any(|l| l == "Log: sum 1799970000"),
+            stats.script_ms > 0.0,
+            "a page with a realm in it spent measurable time in it: {stats:?}"
+        );
+        assert_eq!(
+            stats.requests, 1,
+            "and none of that time was spent waiting for a server"
+        );
+        assert!(
+            console_of(&events)
+                .iter()
+                .any(|l| l == "Log: sum 1799970000"),
             "the loop the page wrote is the loop that ran: {:?}",
             console_of(&events)
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
+
+    /// A table's columns are where the pointer is sent. The second cell of a row is a box
+    /// of its own, beside the first rather than under it — the table's own 2px gap between
+    /// them, which is the first thing that makes them two boxes — and a press in the middle
+    /// of it belongs to that cell, which is only true because the row was laid out as a grid
+    /// and because the row and the table around it are boxes the pointer walk can pass
+    /// through on the way.
+    #[test]
+    fn a_press_lands_on_the_cell_the_columns_put_it_in() {
+        let dir = workspace(&[(
+            "one.html",
+            "<!doctype html><title>Table</title><table><tr><td id=a>first</td><td id=b>second</td></tr></table>",
+        )]);
+        let (engine, _) = open(&address(&dir, "one.html"));
+        let a = engine.element_by_id("a").expect("the first cell has a box");
+        let b = engine.element_by_id("b").expect("and so the second");
+        let ra = engine.box_for(a).expect("a box for the first").rect;
+        let rb = engine.box_for(b).expect("a box for the second").rect;
+        assert_eq!(ra.y, rb.y, "one row, one line of cells: {ra:?} {rb:?}");
+        assert!(
+            (rb.x - (ra.x + ra.w + 2.0)).abs() < 0.01,
+            "the second begins where the first ends, gap and all: {ra:?} {rb:?}"
+        );
+
+        let hit = engine
+            .hit(rb.x + rb.w / 2.0, rb.y + rb.h / 2.0)
+            .expect("the second cell is under the pointer");
+        assert_eq!(
+            hit.node, b,
+            "and the pointer stands on it, not on its neighbour"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
 }
-
-
-
-
-
-

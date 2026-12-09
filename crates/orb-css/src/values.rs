@@ -203,7 +203,12 @@ impl Default for LengthRef {
     /// The CSS initial font size, no viewport — the shape used while parsing a
     /// sheet, where neither the element nor the window is known.
     fn default() -> Self {
-        LengthRef { em_px: 16.0, rem_px: 16.0, vw: 0.0, vh: 0.0 }
+        LengthRef {
+            em_px: 16.0,
+            rem_px: 16.0,
+            vw: 0.0,
+            vh: 0.0,
+        }
     }
 }
 
@@ -253,10 +258,15 @@ impl Calc {
     /// its unit while the viewport is unknown.
     pub fn into_length(self, r: &LengthRef) -> Length {
         let mut px = self.px + self.em * r.em_px + self.rem * r.rem_px;
-        let kinds = [(self.vw != 0.0), (self.vh != 0.0), (self.vmin != 0.0), (self.vmax != 0.0)]
-            .iter()
-            .filter(|k| **k)
-            .count();
+        let kinds = [
+            (self.vw != 0.0),
+            (self.vh != 0.0),
+            (self.vmin != 0.0),
+            (self.vmax != 0.0),
+        ]
+        .iter()
+        .filter(|k| **k)
+        .count();
         if kinds == 1 && px == 0.0 && self.percent == 0.0 {
             if self.vw != 0.0 {
                 return Length::Vw(self.vw);
@@ -281,7 +291,10 @@ impl Calc {
             return if px == 0.0 {
                 Length::Percent(self.percent)
             } else {
-                Length::Calc { px, percent: self.percent }
+                Length::Calc {
+                    px,
+                    percent: self.percent,
+                }
             };
         }
         if px == 0.0 {
@@ -377,7 +390,10 @@ fn eval_minmax(inner: &str, want_min: bool, r: &LengthRef) -> Option<Length> {
 
 /// `calc()` over `+`, `-`, `*`, `/` and parentheses, evaluated to a [`Calc`].
 pub fn parse_calc(inner: &str) -> Option<Calc> {
-    let mut p = CalcParser { c: inner.chars().collect(), i: 0 };
+    let mut p = CalcParser {
+        c: inner.chars().collect(),
+        i: 0,
+    };
     p.expr()
 }
 
@@ -469,7 +485,11 @@ impl CalcParser {
         {
             self.i += 1;
         }
-        self.c[start..self.i].iter().collect::<String>().parse::<f32>().ok()
+        self.c[start..self.i]
+            .iter()
+            .collect::<String>()
+            .parse::<f32>()
+            .ok()
     }
 }
 
@@ -596,7 +616,11 @@ fn parse_rgb_like(inner: &str) -> Option<Color> {
         Some((b, a)) => (b, Some(a.trim().to_string())),
         None => (inner, None),
     };
-    let parts = if body.contains(',') { split_top(body, ',') } else { split_ws(body) };
+    let parts = if body.contains(',') {
+        split_top(body, ',')
+    } else {
+        split_ws(body)
+    };
     if parts.len() < 3 {
         return None;
     }
@@ -616,7 +640,11 @@ fn parse_hsl(inner: &str) -> Option<Color> {
         Some((b, a)) => (b, Some(a.trim().to_string())),
         None => (inner, None),
     };
-    let parts = if body.contains(',') { split_top(body, ',') } else { split_ws(body) };
+    let parts = if body.contains(',') {
+        split_top(body, ',')
+    } else {
+        split_ws(body)
+    };
     if parts.len() < 3 {
         return None;
     }
@@ -655,8 +683,14 @@ mod tests {
 
     #[test]
     fn splitters_respect_parens() {
-        assert_eq!(split_top("rgba(0, 0, 0, .5), red", ','), vec!["rgba(0, 0, 0, .5)", "red"]);
-        assert_eq!(split_ws("1px solid rgb(1, 2, 3)"), vec!["1px", "solid", "rgb(1, 2, 3)"]);
+        assert_eq!(
+            split_top("rgba(0, 0, 0, .5), red", ','),
+            vec!["rgba(0, 0, 0, .5)", "red"]
+        );
+        assert_eq!(
+            split_ws("1px solid rgb(1, 2, 3)"),
+            vec!["1px", "solid", "rgb(1, 2, 3)"]
+        );
         assert_eq!(split_ws("url(a b. png)"), vec!["url(a b. png)"]);
         assert_eq!(unquote("\"Helvetica Neue\""), "Helvetica Neue");
     }
@@ -668,7 +702,10 @@ mod tests {
         assert_eq!(parse_length("2em"), Some(Length::Em(2.0)));
         assert_eq!(parse_length("auto"), Some(Length::Auto));
         assert_eq!(parse_length("0"), Some(Length::Zero));
-        assert_eq!(parse_length("max-content"), Some(Length::Intrinsic(Intrinsic::MaxContent)));
+        assert_eq!(
+            parse_length("max-content"),
+            Some(Length::Intrinsic(Intrinsic::MaxContent))
+        );
         assert_eq!(parse_length("1in"), Some(Length::Px(96.0)));
         assert_eq!(parse_length("-4px"), Some(Length::Px(-4.0)));
         assert_eq!(parse_length("solid"), None);
@@ -676,13 +713,29 @@ mod tests {
 
     #[test]
     fn calc_folds_like_terms() {
-        let em = LengthRef { em_px: 16.0, ..Default::default() };
-        assert_eq!(parse_length_at("calc(100% - 2em)", &em), Some(Length::Calc { px: -32.0, percent: 1.0 }));
+        let em = LengthRef {
+            em_px: 16.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_length_at("calc(100% - 2em)", &em),
+            Some(Length::Calc {
+                px: -32.0,
+                percent: 1.0
+            })
+        );
         assert_eq!(parse_length("calc(10px + 4px)"), Some(Length::Px(14.0)));
         assert_eq!(parse_length("calc(2 * 8px)"), Some(Length::Px(16.0)));
         assert_eq!(parse_length("100vh"), Some(Length::Vh(100.0)));
-        let vp = LengthRef { vw: 1000.0, vh: 800.0, ..Default::default() };
-        assert_eq!(parse_length_at("calc(10px + 50vh)", &vp), Some(Length::Px(410.0)));
+        let vp = LengthRef {
+            vw: 1000.0,
+            vh: 800.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_length_at("calc(10px + 50vh)", &vp),
+            Some(Length::Px(410.0))
+        );
         assert_eq!(parse_length("min(10px, 20px)"), Some(Length::Px(10.0)));
         assert_eq!(parse_length("max(10px, 20px)"), Some(Length::Px(20.0)));
     }
@@ -690,12 +743,27 @@ mod tests {
     #[test]
     fn colours_every_syntax() {
         assert_eq!(parse_color("#fff", None), Some(Color::rgb(255, 255, 255)));
-        assert_eq!(parse_color("#FF000080", None), Some(Color::rgba(255, 0, 0, 128)));
+        assert_eq!(
+            parse_color("#FF000080", None),
+            Some(Color::rgba(255, 0, 0, 128))
+        );
         assert_eq!(parse_color("rgb(1 2 3)", None), Some(Color::rgb(1, 2, 3)));
-        assert_eq!(parse_color("rgba(0,0,0,.5)", None), Some(Color::rgba(0, 0, 0, 128)));
-        assert_eq!(parse_color("hsl(0, 100%, 50%)", None), Some(Color::rgb(255, 0, 0)));
-        assert_eq!(parse_color("hsl(120 100% 50% / 1)", None), Some(Color::rgb(0, 255, 0)));
-        assert_eq!(parse_color("RebeccaPurple", None), Some(Color::rgb(102, 51, 153)));
+        assert_eq!(
+            parse_color("rgba(0,0,0,.5)", None),
+            Some(Color::rgba(0, 0, 0, 128))
+        );
+        assert_eq!(
+            parse_color("hsl(0, 100%, 50%)", None),
+            Some(Color::rgb(255, 0, 0))
+        );
+        assert_eq!(
+            parse_color("hsl(120 100% 50% / 1)", None),
+            Some(Color::rgb(0, 255, 0))
+        );
+        assert_eq!(
+            parse_color("RebeccaPurple", None),
+            Some(Color::rgb(102, 51, 153))
+        );
         assert_eq!(
             parse_color("currentColor", Some(Color::rgb(9, 9, 9))),
             Some(Color::rgb(9, 9, 9))

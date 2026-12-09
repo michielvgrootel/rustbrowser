@@ -265,7 +265,10 @@ impl StyleCache {
     pub fn restyle(&mut self, doc: &mut Document, sheets: &[SheetRef]) -> Option<StyleStats> {
         let keys: Vec<SheetKey> = sheets
             .iter()
-            .map(|s| SheetKey { url: s.url.to_string(), len: s.text.len() })
+            .map(|s| SheetKey {
+                url: s.url.to_string(),
+                len: s.text.len(),
+            })
             .collect();
         if keys == self.held && self.is_clean() {
             return None;
@@ -308,19 +311,30 @@ mod tests {
 
     fn link(doc: &Document) -> NodeId {
         let a = doc.lookup("a").unwrap();
-        doc.descendants(NodeId::ROOT).into_iter().find(|id| doc.tag_of(*id) == Some(a)).unwrap()
+        doc.descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|id| doc.tag_of(*id) == Some(a))
+            .unwrap()
     }
 
     fn color(doc: &Document, node: NodeId) -> Color {
-        orb_css::computed_style(doc, node).map(|s| s.color).unwrap_or(Color::TRANSPARENT)
+        orb_css::computed_style(doc, node)
+            .map(|s| s.color)
+            .unwrap_or(Color::TRANSPARENT)
     }
 
     #[test]
     fn a_hover_restyles_without_parsing_the_sheet_again() {
         let mut doc = doc();
-        let sheets = [SheetRef { url: "https://o.test/a.css", text: CSS }];
+        let sheets = [SheetRef {
+            url: "https://o.test/a.css",
+            text: CSS,
+        }];
         let mut cache = StyleCache::new(MediaCtx::default());
-        assert!(cache.restyle(&mut doc, &sheets).is_some(), "the first pass must run");
+        assert!(
+            cache.restyle(&mut doc, &sheets).is_some(),
+            "the first pass must run"
+        );
         let a = link(&doc);
         assert_eq!(color(&doc, a), Color::rgb(1, 2, 3));
 
@@ -328,10 +342,20 @@ mod tests {
         assert!(cache.restyle(&mut doc, &sheets).is_none());
 
         assert!(cache.set_hover(&doc, Some(a)));
-        assert!(!cache.set_hover(&doc, Some(a)), "hovering the same node changes nothing");
+        assert!(
+            !cache.set_hover(&doc, Some(a)),
+            "hovering the same node changes nothing"
+        );
         assert!(cache.restyle(&mut doc, &sheets).is_some());
-        assert_eq!(color(&doc, a), Color::rgb(4, 5, 6), ":hover won, as it should");
-        assert!(cache.restyle(&mut doc, &sheets).is_none(), "and it settled at once");
+        assert_eq!(
+            color(&doc, a),
+            Color::rgb(4, 5, 6),
+            ":hover won, as it should"
+        );
+        assert!(
+            cache.restyle(&mut doc, &sheets).is_none(),
+            "and it settled at once"
+        );
     }
 
     #[test]
@@ -345,7 +369,10 @@ mod tests {
             Color::rgb(0x00, 0x00, 0xEE),
             "the UA sheet alone: a link is blue because the UA says so"
         );
-        let one = [SheetRef { url: "https://o.test/a.css", text: CSS }];
+        let one = [SheetRef {
+            url: "https://o.test/a.css",
+            text: CSS,
+        }];
         assert!(cache.restyle(&mut doc, &one).is_some(), "a sheet appeared");
         assert_eq!(color(&doc, a), Color::rgb(1, 2, 3));
         // Same URL and length, different bytes: only an invalidation sees that.
@@ -353,8 +380,15 @@ mod tests {
             url: "https://o.test/a.css",
             text: "a { color: rgb(7, 8, 9) } a:hover { color: rgb(4, 5, 6) }",
         }];
-        assert_eq!(same_len[0].text.len(), CSS.len(), "the test needs equal lengths");
-        assert!(cache.restyle(&mut doc, &same_len).is_none(), "nothing was reported dirty");
+        assert_eq!(
+            same_len[0].text.len(),
+            CSS.len(),
+            "the test needs equal lengths"
+        );
+        assert!(
+            cache.restyle(&mut doc, &same_len).is_none(),
+            "nothing was reported dirty"
+        );
         cache.invalidate_sheets();
         assert!(cache.restyle(&mut doc, &same_len).is_some());
         assert_eq!(color(&doc, a), Color::rgb(7, 8, 9));
@@ -363,15 +397,32 @@ mod tests {
     #[test]
     fn media_that_cannot_be_seen_does_not_restyle() {
         let mut cache = StyleCache::new(MediaCtx::default());
-        assert!(!cache.set_media(MediaCtx::default()), "the same viewport changes nothing");
+        assert!(
+            !cache.set_media(MediaCtx::default()),
+            "the same viewport changes nothing"
+        );
         let mut no_hover = MediaCtx::default();
         no_hover.hover_possible = false;
-        assert!(cache.set_media(no_hover), "hover: none is a query a page can test");
-        let big = StyleCache::media_of(Sz { w: 1200.0, h: 900.0 }, 2.0, false, false);
+        assert!(
+            cache.set_media(no_hover),
+            "hover: none is a query a page can test"
+        );
+        let big = StyleCache::media_of(
+            Sz {
+                w: 1200.0,
+                h: 900.0,
+            },
+            2.0,
+            false,
+            false,
+        );
         assert!(cache.set_media(big));
         assert!(cache.sheet_applies(""), "no attribute means all media");
         assert!(cache.sheet_applies("  All "), "and is case-insensitive");
-        assert!(!cache.sheet_applies("(max-width: 400px)"), "we are at 1200 wide");
+        assert!(
+            !cache.sheet_applies("(max-width: 400px)"),
+            "we are at 1200 wide"
+        );
         assert!(cache.sheet_applies("(min-width: 800px) and (min-resolution: 2dppx)"));
         assert!(cache.sheet_applies("screen"), "which is what a window is");
         assert!(
@@ -398,7 +449,10 @@ mod tests {
         assert!(!cache.is_clean(), "all of that is dirt");
         assert!(cache.restyle(&mut doc, &[]).is_some());
         assert!(cache.is_clean(), "and the restyle took it");
-        assert!(cache.stats.elements > 1, "the whole subtree got a computed style");
+        assert!(
+            cache.stats.elements > 1,
+            "the whole subtree got a computed style"
+        );
     }
 
     /// The dirt a sheet comparison cannot see: a document the cascade has never written, arriving
@@ -410,21 +464,36 @@ mod tests {
     fn a_new_document_is_cascaded_even_with_the_sheets_it_already_saw() {
         let mut first = doc();
         let mut cache = StyleCache::new(MediaCtx::default());
-        assert!(cache.restyle(&mut first, &[]).is_some(), "the document that arrives is written");
-        assert!(cache.restyle(&mut first, &[]).is_none(), "the same document asked again is not");
+        assert!(
+            cache.restyle(&mut first, &[]).is_some(),
+            "the document that arrives is written"
+        );
+        assert!(
+            cache.restyle(&mut first, &[]).is_none(),
+            "the same document asked again is not"
+        );
 
         // A second document. Nothing is dirty and the sheet list is the one already held, which
         // is exactly the state a navigation lands in.
         let mut second = orb_html::parse("<p>another page <a href=y>link</a></p>").doc;
         cache.open_document();
-        assert!(!cache.is_clean(), "a document the cascade has not written is dirt of its own");
-        assert!(cache.restyle(&mut second, &[]).is_some(), "…and it is not answered with `None`");
+        assert!(
+            !cache.is_clean(),
+            "a document the cascade has not written is dirt of its own"
+        );
+        assert!(
+            cache.restyle(&mut second, &[]).is_some(),
+            "…and it is not answered with `None`"
+        );
         assert_eq!(
             color(&second, link(&second)),
             Color::rgb(0x00, 0x00, 0xEE),
             "the new document got a cascade, not the empty table it came with"
         );
-        assert!(cache.restyle(&mut second, &[]).is_none(), "one cascade per document is enough");
+        assert!(
+            cache.restyle(&mut second, &[]).is_none(),
+            "one cascade per document is enough"
+        );
     }
 
     /// The other half of the same moment: the states are node ids, and a parse reissues them. A
@@ -432,7 +501,10 @@ mod tests {
     /// whatever wears that number now.
     #[test]
     fn the_hover_of_one_document_is_not_the_hover_of_the_next() {
-        let sheets = [SheetRef { url: "https://o.test/a.css", text: CSS }];
+        let sheets = [SheetRef {
+            url: "https://o.test/a.css",
+            text: CSS,
+        }];
         let mut cache = StyleCache::new(MediaCtx::default());
         let mut first = doc();
         cache.restyle(&mut first, &sheets);
@@ -440,7 +512,11 @@ mod tests {
         assert!(cache.set_hover(&first, Some(a)));
         assert!(cache.set_active(Some(a)));
         assert!(cache.restyle(&mut first, &sheets).is_some());
-        assert_eq!(color(&first, a), Color::rgb(4, 5, 6), "the pointer and the button are on it");
+        assert_eq!(
+            color(&first, a),
+            Color::rgb(4, 5, 6),
+            "the pointer and the button are on it"
+        );
 
         let mut second = doc();
         cache.open_document();
@@ -456,5 +532,3 @@ mod tests {
         );
     }
 }
-
-

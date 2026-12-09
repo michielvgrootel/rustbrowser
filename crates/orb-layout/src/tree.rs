@@ -15,6 +15,10 @@
 //!   inherits — the font and `white-space` that make bare text readable — and none
 //!   of the margin, padding, position or `overflow` its parent was given
 //!   ([`ComputedStyle::generated_from`]).
+//! * A row's children are cells, so each run of a row's children that is not one is
+//!   wrapped in an anonymous *cell* instead of an anonymous block
+//!   ([`BoxTree::wrap_cells`]): a formatter that reads cells out of a row has nowhere
+//!   else to put a word written between them.
 //! * Atomic inlines (`inline-block`, replaced elements) keep their subtree: they
 //!   take part in the parent's inline context as one unbreakable item and lay
 //!   their own children out internally.
@@ -57,8 +61,9 @@ const REPLACED_TAGS: &[&str] = &[
 /// checkbox's `value` is what the form carries to the server, not what the page shows beside the
 /// box, and printing it would put a word where the reader expects a tick. A `type` the page leaves
 /// off is `text`, which is what the empty name in this list stands for.
-const TEXTUAL_TYPES: &[&str] =
-    &["", "text", "search", "email", "tel", "url", "password", "number"];
+const TEXTUAL_TYPES: &[&str] = &[
+    "", "text", "search", "email", "tel", "url", "password", "number",
+];
 
 /// The controls that are a button written as an `<input>`: their `value` is the label on them.
 const BUTTON_TYPES: &[&str] = &["submit", "button", "reset"];
@@ -79,7 +84,11 @@ pub fn control_text(doc: &Document, node: NodeId) -> Option<String> {
     }
     // A name this document never mentions is a name no element carries, which answers the same as
     // the attribute being absent: an `<input>` with no `type` written on it is a text field.
-    let named = |what: &str| doc.lookup(what).and_then(|a| doc.attr(node, a)).unwrap_or("");
+    let named = |what: &str| {
+        doc.lookup(what)
+            .and_then(|a| doc.attr(node, a))
+            .unwrap_or("")
+    };
     let typ = named("type").trim();
     let value = named("value");
     if typ.eq_ignore_ascii_case("password") {
@@ -89,7 +98,9 @@ pub fn control_text(doc: &Document, node: NodeId) -> Option<String> {
         .iter()
         .chain(BUTTON_TYPES.iter())
         .any(|name| name.eq_ignore_ascii_case(typ));
-    shows_its_value.then(|| value.to_string()).filter(|text| !text.is_empty())
+    shows_its_value
+        .then(|| value.to_string())
+        .filter(|text| !text.is_empty())
 }
 
 /// One box of the arena.
@@ -284,10 +295,55 @@ impl BoxTree {
         // block container, and so is allowed anonymous boxes.
         self.arena[idx].children = if style.display == Display::Inline {
             kids
+        } else if style.display == Display::TableRow {
+            // A row's children are all one kind already — cells — and anything that
+            // is not one becomes a cell rather than an anonymous block.
+            self.wrap_cells(style, kids)
         } else {
             self.wrap_runs(style, kids)
         };
         idx
+    }
+
+    /// Wrap everything a row holds that is not a cell in an anonymous cell of its own
+    /// (§17.5.2.2).
+    ///
+    /// This is the row's version of [`wrap_runs`](Self::wrap_runs), and it exists for
+    /// the same reason: a table formatter reads *cells* out of a row, so a word written
+    /// between them — `<tr><td>one</td>and then<td>two</td></tr>`, or the `<div>` a page
+    /// forgot to wrap — has to be given a cell to be laid out in, or it drops off the
+    /// page. The box is a cell in every way the formatter asks about, and an anonymous
+    /// one in every way the cascade is: it borrows what CSS inherits and nothing the row
+    /// was styled with. Whitespace between two tags collapses away as it does anywhere
+    /// else, which is what keeps the indentation of a hand-written table from becoming a
+    /// column.
+    fn wrap_cells(&mut self, parent_style: &Arc<ComputedStyle>, kids: Vec<usize>) -> Vec<usize> {
+        let mut gen = ComputedStyle::generated_from(parent_style);
+        gen.display = Display::TableCell;
+        let style = Arc::new(gen);
+        let mut out: Vec<usize> = Vec::with_capacity(kids.len());
+        let mut run: Vec<usize> = Vec::new();
+        for k in kids {
+            // A cell ends the run of whatever came before it. An out-of-flow box is
+            // blockified, but it is not *in* the flow: it neither starts a cell of its
+            // own nor breaks the one it sits in.
+            if self.arena[k].out_of_flow || !self.is_cell_box(k) {
+                run.push(k);
+            } else {
+                self.flush_run(&style, &mut out, &mut run);
+                out.push(k);
+            }
+        }
+        self.flush_run(&style, &mut out, &mut run);
+        out
+    }
+
+    /// True for the box a `display: table-cell` generates. A text box borrows the style
+    /// of the element it was written in, so a text node inside a row answers `table-row`
+    /// rather than being one; an anonymous cell has no node and says `table-cell`.
+    fn is_cell_box(&self, id: usize) -> bool {
+        let n = &self.arena[id];
+        !n.is_text() && n.style.display == Display::TableCell
     }
 
     /// Wrap each run of inline-level siblings in an anonymous block box, the rule
@@ -434,7 +490,11 @@ pub fn control_of(doc: &Document, node: NodeId) -> Option<Control> {
     // A name this document never mentions is a name no element carries, which answers the same as
     // the attribute being absent. `readonly` and `disabled` are flags: present is what means set,
     // whatever they were written as.
-    let named = |what: &str| doc.lookup(what).and_then(|a| doc.attr(node, a)).unwrap_or("");
+    let named = |what: &str| {
+        doc.lookup(what)
+            .and_then(|a| doc.attr(node, a))
+            .unwrap_or("")
+    };
     let flagged = |what: &str| doc.lookup(what).is_some_and(|a| doc.has_attr(node, a));
     let fixed = flagged("readonly") || flagged("disabled");
     match tag {
@@ -442,11 +502,19 @@ pub fn control_of(doc: &Document, node: NodeId) -> Option<Control> {
         // that is both what it holds and what it shows.
         "textarea" => {
             let value = doc.text_content(node);
-            Some(Control { shown: value.clone(), value, fixed, multiline: true })
+            Some(Control {
+                shown: value.clone(),
+                value,
+                fixed,
+                multiline: true,
+            })
         }
         "input" => {
             let typ = named("type").trim();
-            if !TEXTUAL_TYPES.iter().any(|name| name.eq_ignore_ascii_case(typ)) {
+            if !TEXTUAL_TYPES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(typ))
+            {
                 return None;
             }
             Some(Control {

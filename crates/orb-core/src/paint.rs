@@ -21,7 +21,11 @@ pub struct Atlas {
 impl Atlas {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Self { width, height, rgba: Arc::new(rgba) }
+        Self {
+            width,
+            height,
+            rgba: Arc::new(rgba),
+        }
     }
 
     /// Byte size — reported by `orb-cli render`.
@@ -104,11 +108,24 @@ pub struct Clip {
 #[derive(Debug)]
 pub enum PaintItem {
     /// Solid, optionally rounded, fill.
-    Fill { rect: Rect, color: Color, radii: Corners },
+    Fill {
+        rect: Rect,
+        color: Color,
+        radii: Corners,
+    },
     /// Outset or inset box shadow.
-    Shadow { rect: Rect, radii: Corners, shadow: BoxShadow },
+    Shadow {
+        rect: Rect,
+        radii: Corners,
+        shadow: BoxShadow,
+    },
     /// Linear gradient fill; `angle` is CSS degrees (0deg = to top).
-    Gradient { rect: Rect, radii: Corners, angle: f32, stops: Vec<(f32, Color)> },
+    Gradient {
+        rect: Rect,
+        radii: Corners,
+        angle: f32,
+        stops: Vec<(f32, Color)>,
+    },
     /// Border box: per-edge widths / styles / colours (top,right,bottom,left).
     Border {
         rect: Rect,
@@ -122,7 +139,13 @@ pub enum PaintItem {
     /// of rules and the gap between them — rather than a decoration that came to the list twice,
     /// and `Dashed`, `Dotted` and `Wavy` break that same rule along its own length instead of
     /// drawing a second one. Either way a decoration is one item, and one rung of the paint order.
-    Line { from: (f32, f32), to: (f32, f32), width: f32, color: Color, style: DecoStyle },
+    Line {
+        from: (f32, f32),
+        to: (f32, f32),
+        width: f32,
+        color: Color,
+        style: DecoStyle,
+    },
     /// Already-shaped glyphs.
     Text(TextRun),
     /// A `text-shadow`: the letters of a [`PaintItem::Text`] again, moved to where the shadow sits,
@@ -134,7 +157,11 @@ pub enum PaintItem {
     /// shadow cannot drift away from the letters it was cast from, and the whole item goes down *under*
     /// the run it belongs to — a list of them arriving bottom-up, since CSS stacks the first written
     /// on top.
-    TextShadow { color: Color, blur: f32, quads: Vec<GlyphQuad> },
+    TextShadow {
+        color: Color,
+        blur: f32,
+        quads: Vec<GlyphQuad>,
+    },
     /// Already-decoded image.
     Image(ImageInstance),
     /// A decoded picture repeated over `area` — a `background-image` that tiles (§CSS-BG-3
@@ -357,10 +384,25 @@ mod tests {
     fn culling_keeps_clip_pairs() {
         let mut dl = DisplayList::new();
         let far = Rect::new(9000.0, 9000.0, 10.0, 10.0);
-        dl.push(PaintItem::Fill { rect: Rect::new(0.0, 0.0, 10.0, 10.0), color: Color::BLACK, radii: Corners::ZERO });
-        dl.push(PaintItem::Fill { rect: far, color: Color::BLACK, radii: Corners::ZERO });
-        dl.push(PaintItem::PushClip(Clip { rect: Rect::new(0.0, 0.0, 50.0, 50.0), radii: Corners::ZERO }));
-        dl.push(PaintItem::Fill { rect: far, color: Color::WHITE, radii: Corners::ZERO });
+        dl.push(PaintItem::Fill {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: Color::BLACK,
+            radii: Corners::ZERO,
+        });
+        dl.push(PaintItem::Fill {
+            rect: far,
+            color: Color::BLACK,
+            radii: Corners::ZERO,
+        });
+        dl.push(PaintItem::PushClip(Clip {
+            rect: Rect::new(0.0, 0.0, 50.0, 50.0),
+            radii: Corners::ZERO,
+        }));
+        dl.push(PaintItem::Fill {
+            rect: far,
+            color: Color::WHITE,
+            radii: Corners::ZERO,
+        });
         dl.push(PaintItem::PopClip);
         let vis = dl.visible(&Rect::new(0.0, 0.0, 800.0, 600.0));
         // visible fill + the whole clip group, culled offscreen fill dropped
@@ -417,4 +459,3 @@ mod tests {
         assert_eq!(a.bytes(), 8);
     }
 }
-

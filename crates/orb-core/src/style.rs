@@ -51,7 +51,10 @@ impl Display {
         !matches!(self, Display::None | Display::Contents)
     }
     pub fn is_inline(&self) -> bool {
-        matches!(self, Display::Inline | Display::InlineBlock | Display::ListItem)
+        matches!(
+            self,
+            Display::Inline | Display::InlineBlock | Display::ListItem
+        )
     }
 }
 
@@ -116,17 +119,26 @@ pub enum WhiteSpace {
 impl WhiteSpace {
     /// Collapse runs of whitespace and strip newlines?
     pub fn collapses(&self) -> bool {
-        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::BreakSpaces)
+        matches!(
+            self,
+            WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::BreakSpaces
+        )
     }
     /// Preserve hard line breaks?
     pub fn preserves_newlines(&self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine)
+        matches!(
+            self,
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+        )
     }
     /// Allow soft wrapping?
     pub fn wraps(&self) -> bool {
         matches!(
             self,
-            WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces
+            WhiteSpace::Normal
+                | WhiteSpace::PreWrap
+                | WhiteSpace::PreLine
+                | WhiteSpace::BreakSpaces
         )
     }
 }
@@ -235,7 +247,10 @@ pub enum Length {
     Vmin(f32),
     Vmax(f32),
     /// `calc()` that could not be fully folded: px + percent (0..1).
-    Calc { px: f32, percent: f32 },
+    Calc {
+        px: f32,
+        percent: f32,
+    },
     /// `fit-content` / `max-content` / `min-content`.
     Intrinsic(Intrinsic),
     Zero,
@@ -359,7 +374,12 @@ pub struct Sides {
 
 impl Sides {
     pub fn all(v: Length) -> Self {
-        Sides { top: v, right: v, bottom: v, left: v }
+        Sides {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
     }
 
     pub const AUTO: Sides = Sides {
@@ -373,9 +393,24 @@ impl Sides {
     pub fn from_1_4(vals: &[Length]) -> Self {
         match vals.len() {
             1 => Self::all(vals[0]),
-            2 => Sides { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] },
-            3 => Sides { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] },
-            4 => Sides { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] },
+            2 => Sides {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[0],
+                left: vals[1],
+            },
+            3 => Sides {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[2],
+                left: vals[1],
+            },
+            4 => Sides {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[2],
+                left: vals[3],
+            },
             _ => Sides::default(),
         }
     }
@@ -393,10 +428,7 @@ impl Sides {
     }
 
     pub fn has_auto(&self) -> bool {
-        self.top.is_auto()
-            || self.right.is_auto()
-            || self.bottom.is_auto()
-            || self.left.is_auto()
+        self.top.is_auto() || self.right.is_auto() || self.bottom.is_auto() || self.left.is_auto()
     }
 }
 
@@ -410,9 +442,19 @@ pub struct Corners {
 }
 
 impl Corners {
-    pub const ZERO: Corners = Corners { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 };
+    pub const ZERO: Corners = Corners {
+        tl: 0.0,
+        tr: 0.0,
+        br: 0.0,
+        bl: 0.0,
+    };
     pub const fn all(v: f32) -> Self {
-        Corners { tl: v, tr: v, br: v, bl: v }
+        Corners {
+            tl: v,
+            tr: v,
+            br: v,
+            bl: v,
+        }
     }
     pub fn any(&self) -> bool {
         self.tl > 0.0 || self.tr > 0.0 || self.br > 0.0 || self.bl > 0.0
@@ -421,7 +463,12 @@ impl Corners {
     /// follows when it stands off a rounded corner. Meaningless on a square box, whose
     /// outline keeps its square corners, so callers ask [`Corners::any`] first.
     pub fn outset(&self, by: f32) -> Corners {
-        Corners { tl: self.tl + by, tr: self.tr + by, br: self.br + by, bl: self.bl + by }
+        Corners {
+            tl: self.tl + by,
+            tr: self.tr + by,
+            br: self.br + by,
+            bl: self.bl + by,
+        }
     }
 }
 
@@ -576,8 +623,14 @@ impl ObjectPosition {
     /// start edge with no distance is that corner written the other way — and it is decidedly
     /// not `default()`, which is the middle that `object-position` starts from.
     pub const CORNER: ObjectPosition = ObjectPosition {
-        x: PositionAxis { pin: Pin::Start, off: None },
-        y: PositionAxis { pin: Pin::Start, off: None },
+        x: PositionAxis {
+            pin: Pin::Start,
+            off: None,
+        },
+        y: PositionAxis {
+            pin: Pin::Start,
+            off: None,
+        },
     };
 }
 
@@ -650,7 +703,10 @@ pub enum BgSize {
     /// A width and a height, either of them `auto` and therefore whatever the picture's own
     /// ratio makes of the other. `auto` on both is [`BgSize::Auto`], which is why the parser
     /// answers with that rather than a pair of nothing.
-    Sides { w: Option<AxisOffset>, h: Option<AxisOffset> },
+    Sides {
+        w: Option<AxisOffset>,
+        h: Option<AxisOffset>,
+    },
 }
 
 /// One axis of `background-repeat`: what happens to the copies along it once the first of them
@@ -691,11 +747,20 @@ pub struct BgRepeat {
 impl BgRepeat {
     /// `repeat repeat`, the initial value: the copies run the area's whole width and stack down
     /// it as far as it goes.
-    pub const BOTH: BgRepeat = BgRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::Repeat };
+    pub const BOTH: BgRepeat = BgRepeat {
+        x: RepeatAxis::Repeat,
+        y: RepeatAxis::Repeat,
+    };
     /// `repeat no-repeat`: copies across, and one row of them.
-    pub const X: BgRepeat = BgRepeat { x: RepeatAxis::Repeat, y: RepeatAxis::NoRepeat };
+    pub const X: BgRepeat = BgRepeat {
+        x: RepeatAxis::Repeat,
+        y: RepeatAxis::NoRepeat,
+    };
     /// `no-repeat repeat`: copies down, and one column of them.
-    pub const Y: BgRepeat = BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::Repeat };
+    pub const Y: BgRepeat = BgRepeat {
+        x: RepeatAxis::NoRepeat,
+        y: RepeatAxis::Repeat,
+    };
     /// `no-repeat no-repeat`: the copy the page positioned, and nobody beside it.
     pub const NONE: BgRepeat = BgRepeat {
         x: RepeatAxis::NoRepeat,
@@ -737,9 +802,15 @@ pub enum BgImage {
     /// carries it, or against the document when the declaration is the page's own), and
     /// this crate has no URL parser and no business having one. Whoever fetches joins the
     /// pair; [`BgImage::key`] is how whoever paints finds the fetched picture again.
-    Url { src: String, base: Option<std::sync::Arc<str>> },
+    Url {
+        src: String,
+        base: Option<std::sync::Arc<str>>,
+    },
     /// `linear-gradient(angle_deg, stop0, stop1, …)`; stops carry 0..1 offsets.
-    LinearGradient { angle: f32, stops: Vec<(f32, Color)> },
+    LinearGradient {
+        angle: f32,
+        stops: Vec<(f32, Color)>,
+    },
 }
 
 impl BgImage {
@@ -970,6 +1041,16 @@ pub struct ComputedStyle {
     pub border_styles: [BorderStyle; 4],
     pub border_colors: [Color; 4],
     pub radii: Corners,
+    /// The gap a table leaves between its cells, and between its cells and its own
+    /// border (§CSS21 §17.6.1) — the separated border model, which is the only one this
+    /// engine lays out. One property written as one or two lengths (`border-spacing: h v`),
+    /// held as two axes the way `overflow` is held as two.
+    ///
+    /// Zero, which is the CSS initial value: the two pixels an HTML table comes with are
+    /// the user-agent sheet's doing, so a `display: table` written on a `<div>` is gapless
+    /// and a `<table>` is not.
+    pub border_spacing_x: f32,
+    pub border_spacing_y: f32,
 
     // ---- outline ----
     // A border that takes no room: it goes round the border box and layout never hears
@@ -1123,6 +1204,11 @@ impl Default for ComputedStyle {
             border_styles: [BorderStyle::None; 4],
             border_colors: [Color::BLACK; 4],
             radii: Corners::ZERO,
+            // The initial `border-spacing` is no gap at all: a table of CSS's own making —
+            // a `display: table` written onto a `<div>` — has its cells touching. The two
+            // pixels an HTML table comes with are the user-agent sheet's doing.
+            border_spacing_x: 0.0,
+            border_spacing_y: 0.0,
             // `outline-width` starts at `medium` and still paints nothing: without a
             // style there is no ring, whatever width it is written with.
             outline_width: 3.0,
@@ -1205,7 +1291,9 @@ impl ComputedStyle {
             (w.left, self.border_styles[3]),
         ]
         .into_iter()
-        .any(|(width, edge)| width > 0.0 && !matches!(edge, BorderStyle::None | BorderStyle::Hidden));
+        .any(|(width, edge)| {
+            width > 0.0 && !matches!(edge, BorderStyle::None | BorderStyle::Hidden)
+        });
         self.background_color.a == 0
             && self.background_image.is_none()
             // A layer written over the bottom one paints whatever the bottom one leaves, so an
@@ -1342,6 +1430,11 @@ impl ComputedStyle {
                 | Display::Flex
                 | Display::Grid
                 | Display::Table
+                // §9.4.1 names a table cell alongside these. It is the box a float has to
+                // be kept inside: a cell whose column is a measured width would otherwise
+                // have its words pushed aside by a float in the cell beside it, and its
+                // row would never learn the height the float asked for.
+                | Display::TableCell
                 | Display::InlineBlock
         ) || self.float != Float::None
             || self.position.is_out_of_flow()
@@ -1405,11 +1498,17 @@ mod tests {
         );
         // A declaration with no sheet — the UA sheet, or `style="…"` — is not the same
         // request as a sheet's `bg.png`, and the key says so even where the names match.
-        let no_sheet = BgImage::Url { src: "bg.png".into(), base: None };
+        let no_sheet = BgImage::Url {
+            src: "bg.png".into(),
+            base: None,
+        };
         assert_eq!(no_sheet.key().as_deref(), Some("\0bg.png"));
         assert_ne!(no_sheet.key(), in_sheet.key());
         assert_eq!(no_sheet.url(), Some(("bg.png", None)));
-        let gradient = BgImage::LinearGradient { angle: 0.0, stops: vec![] };
+        let gradient = BgImage::LinearGradient {
+            angle: 0.0,
+            stops: vec![],
+        };
         assert_eq!(gradient.key(), None, "a gradient has nothing to fetch");
         assert_eq!(gradient.url(), None);
     }
@@ -1424,7 +1523,11 @@ mod tests {
         assert_eq!(Length::Vw(10.0).resolve(&c), Some(128.0));
         assert_eq!(Length::Auto.resolve(&c), None);
         assert_eq!(
-            Length::Calc { px: 10.0, percent: 0.25 }.resolve(&c),
+            Length::Calc {
+                px: 10.0,
+                percent: 0.25
+            }
+            .resolve(&c),
             Some(260.0)
         );
         // percentage against an indefinite block is `auto`
@@ -1451,7 +1554,11 @@ mod tests {
         assert_eq!(child.color, Color::rgb(1, 2, 3));
         assert_eq!(child.font.size, 13.0);
         assert_eq!(child.text_align, TextAlign::Center);
-        assert_eq!(child.margin, Sides::all(Length::ZERO), "margin does not inherit");
+        assert_eq!(
+            child.margin,
+            Sides::all(Length::ZERO),
+            "margin does not inherit"
+        );
         assert!(!child.paints_background());
     }
     #[test]
@@ -1501,8 +1608,6 @@ mod tests {
         assert!(s.inset.left.is_auto() && s.inset.top.is_auto());
     }
 
-
-
     #[test]
     fn bfc_and_clip_predicates() {
         let mut s = ComputedStyle::default();
@@ -1530,25 +1635,33 @@ mod tests {
         // `none`: a width the painter has no ring to use.
         assert_eq!(s.outline_width, 3.0);
         assert_eq!(s.outline(), None);
-        assert!(s.paints_nothing(), "a page that declares no ring is a page with no ring");
+        assert!(
+            s.paints_nothing(),
+            "a page that declares no ring is a page with no ring"
+        );
 
         s.outline_style = BorderStyle::Dotted;
         let ring = s.outline().expect("a style makes a ring");
         assert_eq!(ring.width, 3.0);
         assert_eq!(ring.offset, 0.0);
-        assert_eq!(ring.color, s.color, "`currentColor` is the initial `outline-color`");
+        assert_eq!(
+            ring.color, s.color,
+            "`currentColor` is the initial `outline-color`"
+        );
         // A ring is the box's own paint: it has something for a child to sit behind.
         assert!(!s.paints_nothing());
 
         s.outline_color = Some(Color::rgb(1, 2, 3));
-        assert_eq!(s.outline().expect("still a ring").color, Color::rgb(1, 2, 3));
+        assert_eq!(
+            s.outline().expect("still a ring").color,
+            Color::rgb(1, 2, 3)
+        );
         s.outline_width = 0.0;
-        assert_eq!(s.outline(), None, "a ring with no width has nothing to draw with");
+        assert_eq!(
+            s.outline(),
+            None,
+            "a ring with no width has nothing to draw with"
+        );
         assert!(s.paints_nothing(), "and so is a box that paints nothing");
     }
 }
-
-
-
-
-

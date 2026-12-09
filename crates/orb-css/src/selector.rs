@@ -89,7 +89,10 @@ impl Nth {
             };
             Some(Nth { a, b })
         } else {
-            Some(Nth { a: 0, b: t.parse::<i32>().ok()? })
+            Some(Nth {
+                a: 0,
+                b: t.parse::<i32>().ok()?,
+            })
         }
     }
 }
@@ -150,7 +153,12 @@ pub enum Simple {
     /// `.card`
     Class(String),
     /// `[href^="https"]`
-    Attr { name: String, op: AttrOp, value: String, insensitive: bool },
+    Attr {
+        name: String,
+        op: AttrOp,
+        value: String,
+        insensitive: bool,
+    },
     Pseudo(Pseudo),
     /// `::before` — parsed, counted, never matched.
     PseudoElement(String),
@@ -164,8 +172,7 @@ pub struct Compound {
 
 impl Compound {
     pub fn matches_any(&self) -> bool {
-        self.simples.is_empty()
-            || self.simples.iter().all(|s| matches!(s, Simple::Universal))
+        self.simples.is_empty() || self.simples.iter().all(|s| matches!(s, Simple::Universal))
     }
 }
 
@@ -185,7 +192,10 @@ pub struct Selector {
 impl Selector {
     /// Parse one compound-free selector string; `None` when it is malformed.
     pub fn parse(s: &str) -> Option<Selector> {
-        let mut p = SelParser { c: s.chars().collect(), i: 0 };
+        let mut p = SelParser {
+            c: s.chars().collect(),
+            i: 0,
+        };
         let sel = p.selector()?;
         p.ws();
         if !p.at_end() && p.peek() != Some(',') {
@@ -246,10 +256,12 @@ impl Specificity {
 
     /// Specificity of a selector list, i.e. of its most specific member.
     fn max_of(list: &[Selector]) -> Specificity {
-        list.iter().map(|s| s.specificity).max_by_key(|s| s.key()).unwrap_or_default()
+        list.iter()
+            .map(|s| s.specificity)
+            .max_by_key(|s| s.key())
+            .unwrap_or_default()
     }
 }
-
 
 // ------------------------------------------------------------- parsing
 
@@ -377,7 +389,12 @@ impl SelParser {
                 }
             }
         }
-        Some(Selector { parts, combinators: combs, specificity, pseudo_element })
+        Some(Selector {
+            parts,
+            combinators: combs,
+            specificity,
+            pseudo_element,
+        })
     }
 
     fn compound(&mut self) -> Option<Compound> {
@@ -465,7 +482,12 @@ impl SelParser {
         self.ws();
         if self.peek() == Some(']') {
             self.i += 1;
-            return Some(Simple::Attr { name, op: AttrOp::Exists, value: String::new(), insensitive: false });
+            return Some(Simple::Attr {
+                name,
+                op: AttrOp::Exists,
+                value: String::new(),
+                insensitive: false,
+            });
         }
         // `=` is one character, every other operator two — skipping the wrong
         // width would silently eat the first character of the value.
@@ -507,7 +529,12 @@ impl SelParser {
             return None;
         }
         self.i += 1;
-        Some(Simple::Attr { name, op, value, insensitive })
+        Some(Simple::Attr {
+            name,
+            op,
+            value,
+            insensitive,
+        })
     }
 
     /// The argument list of a functional pseudo-class, `(` already consumed.
@@ -764,7 +791,10 @@ fn next_element(doc: &Document, node: NodeId) -> NodeId {
 
 fn compound_matches(doc: &Document, comp: &Compound, node: NodeId, ctx: &MatchCtx) -> bool {
     doc.node(node).is_some_and(|n| n.kind == NodeKind::Element)
-        && comp.simples.iter().all(|s| simple_matches(doc, s, node, ctx))
+        && comp
+            .simples
+            .iter()
+            .all(|s| simple_matches(doc, s, node, ctx))
 }
 
 /// Attribute value by (lowercase) name. HTML lowercases names at parse time, so
@@ -776,8 +806,10 @@ pub fn attr<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> 
 
 fn class_is(doc: &Document, node: NodeId, want: &str, case_ins: bool) -> bool {
     if case_ins {
-        return attr(doc, node, "class")
-            .is_some_and(|v| v.split_ascii_whitespace().any(|c| c.eq_ignore_ascii_case(want)));
+        return attr(doc, node, "class").is_some_and(|v| {
+            v.split_ascii_whitespace()
+                .any(|c| c.eq_ignore_ascii_case(want))
+        });
     }
     match doc.lookup(want) {
         // A class nobody in the document uses was never interned.
@@ -796,8 +828,6 @@ fn id_is(doc: &Document, node: NodeId, want: &str, case_ins: bool) -> bool {
     }
 }
 
-
-
 fn simple_matches(doc: &Document, s: &Simple, node: NodeId, ctx: &MatchCtx) -> bool {
     let n = match doc.node(node) {
         Some(n) => n,
@@ -808,23 +838,21 @@ fn simple_matches(doc: &Document, s: &Simple, node: NodeId, ctx: &MatchCtx) -> b
         Simple::Type(t) => doc.atom(n.tag) == t.as_str(),
         Simple::Id(id) => id_is(doc, node, id, ctx.quirks),
         Simple::Class(c) => class_is(doc, node, c, ctx.quirks),
-        Simple::Attr { name, op, value, insensitive } => {
-            attr_match(doc, node, name, *op, value, *insensitive || ctx.quirks)
-        }
+        Simple::Attr {
+            name,
+            op,
+            value,
+            insensitive,
+        } => attr_match(doc, node, name, *op, value, *insensitive || ctx.quirks),
         Simple::Pseudo(p) => pseudo_matches(doc, p, node, ctx),
         Simple::PseudoElement(_) => false,
     }
 }
 
-fn attr_match(
-    doc: &Document,
-    node: NodeId,
-    name: &str,
-    op: AttrOp,
-    want: &str,
-    ins: bool,
-) -> bool {
-    let Some(v) = attr(doc, node, name) else { return false };
+fn attr_match(doc: &Document, node: NodeId, name: &str, op: AttrOp, want: &str, ins: bool) -> bool {
+    let Some(v) = attr(doc, node, name) else {
+        return false;
+    };
     if op == AttrOp::Exists {
         return true;
     }
@@ -839,9 +867,19 @@ fn attr_match(
                     && eq(&v[..want.len()], want)
                     && v.as_bytes()[want.len()] == b'-')
         }
-        AttrOp::Prefix => v.starts_with(want) || (ins && v.to_ascii_lowercase().starts_with(&want.to_ascii_lowercase())),
-        AttrOp::Suffix => v.ends_with(want) || (ins && v.to_ascii_lowercase().ends_with(&want.to_ascii_lowercase())),
-        AttrOp::Substring => v.contains(want) || (ins && v.to_ascii_lowercase().contains(&want.to_ascii_lowercase())),
+        AttrOp::Prefix => {
+            v.starts_with(want)
+                || (ins
+                    && v.to_ascii_lowercase()
+                        .starts_with(&want.to_ascii_lowercase()))
+        }
+        AttrOp::Suffix => {
+            v.ends_with(want)
+                || (ins && v.to_ascii_lowercase().ends_with(&want.to_ascii_lowercase()))
+        }
+        AttrOp::Substring => {
+            v.contains(want) || (ins && v.to_ascii_lowercase().contains(&want.to_ascii_lowercase()))
+        }
     }
 }
 
@@ -900,7 +938,10 @@ fn is_form_field(t: &str) -> bool {
 }
 
 fn is_form_element(t: &str) -> bool {
-    matches!(t, "input" | "select" | "textarea" | "button" | "option" | "optgroup" | "fieldset")
+    matches!(
+        t,
+        "input" | "select" | "textarea" | "button" | "option" | "optgroup" | "fieldset"
+    )
 }
 
 fn in_disabled_fieldset(doc: &Document, node: NodeId) -> bool {
@@ -924,14 +965,15 @@ fn is_checked(doc: &Document, node: NodeId) -> bool {
     }
 }
 
-
 fn pseudo_matches(doc: &Document, p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> bool {
     let n = match doc.node(node) {
         Some(n) => n,
         None => return false,
     };
     match p {
-        Pseudo::Root => doc.node(n.parent).is_some_and(|pa| pa.kind == NodeKind::Document),
+        Pseudo::Root => doc
+            .node(n.parent)
+            .is_some_and(|pa| pa.kind == NodeKind::Document),
         Pseudo::Empty => {
             // Level 4: any element or text child makes it non-empty; comments
             // and doctypes do not.
@@ -966,12 +1008,15 @@ fn pseudo_matches(doc: &Document, p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> b
         Pseudo::Hover => ctx.hover.contains(&node),
         Pseudo::Active => ctx.active == Some(node),
         Pseudo::Focus => ctx.focus == Some(node),
-        Pseudo::FocusWithin => ctx.focus.is_some_and(|f| f == node || doc.ancestors(f).contains(&node)),
+        Pseudo::FocusWithin => ctx
+            .focus
+            .is_some_and(|f| f == node || doc.ancestors(f).contains(&node)),
         Pseudo::Link => link_href(doc, node).is_some_and(|h| !ctx.visited.contains(h)),
         Pseudo::Visited => link_href(doc, node).is_some_and(|h| ctx.visited.contains(h)),
         Pseudo::AnyLink => link_href(doc, node).is_some(),
-        Pseudo::Target => attr(doc, node, "id")
-            .is_some_and(|id| ctx.target.as_deref().is_some_and(|t| t == id)),
+        Pseudo::Target => {
+            attr(doc, node, "id").is_some_and(|id| ctx.target.as_deref().is_some_and(|t| t == id))
+        }
         Pseudo::Checked => is_checked(doc, node),
         Pseudo::Disabled => is_disabled(doc, node),
         Pseudo::Enabled => is_form_element(tag(doc, node)) && !is_disabled(doc, node),
@@ -981,9 +1026,11 @@ fn pseudo_matches(doc: &Document, p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> b
             matches!(tag(doc, node), "input" | "textarea")
                 && (has(doc, node, "readonly") || is_disabled(doc, node))
         }
-        Pseudo::ReadWrite => matches!(tag(doc, node), "input" | "textarea")
-            && !has(doc, node, "readonly")
-            && !is_disabled(doc, node),
+        Pseudo::ReadWrite => {
+            matches!(tag(doc, node), "input" | "textarea")
+                && !has(doc, node, "readonly")
+                && !is_disabled(doc, node)
+        }
         Pseudo::Unsupported(_) => false,
     }
 }
@@ -995,7 +1042,6 @@ fn inner_matches(doc: &Document, sel: &Selector, node: NodeId, ctx: &MatchCtx) -
     }
     walk(doc, sel, sel.parts.len() - 1, node, ctx, Some(node))
 }
-
 
 /// `:has(…)`: the argument selector must match somewhere in the element's
 /// future, never above it — hence `anchor`.
@@ -1069,7 +1115,6 @@ pub fn key_of(sel: &Selector) -> Option<Key> {
     class.map(Key::Class).or_else(|| tag.map(Key::Tag))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,14 +1155,63 @@ mod tests {
     #[test]
     fn specificity_counts_the_right_things() {
         let sp = |s: &str| sel(s).specificity;
-        assert_eq!(sp("#main"), Specificity { ids: 1, classes: 0, types: 0 });
-        assert_eq!(sp("ul li.red"), Specificity { ids: 0, classes: 1, types: 2 });
-        assert_eq!(sp("li:nth-child(2n+1)"), Specificity { ids: 0, classes: 1, types: 1 });
-        assert_eq!(sp("a[href^=http] > b"), Specificity { ids: 0, classes: 1, types: 2 });
+        assert_eq!(
+            sp("#main"),
+            Specificity {
+                ids: 1,
+                classes: 0,
+                types: 0
+            }
+        );
+        assert_eq!(
+            sp("ul li.red"),
+            Specificity {
+                ids: 0,
+                classes: 1,
+                types: 2
+            }
+        );
+        assert_eq!(
+            sp("li:nth-child(2n+1)"),
+            Specificity {
+                ids: 0,
+                classes: 1,
+                types: 1
+            }
+        );
+        assert_eq!(
+            sp("a[href^=http] > b"),
+            Specificity {
+                ids: 0,
+                classes: 1,
+                types: 2
+            }
+        );
         // `:where()` is free; `:is()` takes the most specific argument.
-        assert_eq!(sp(":where(.x) #y"), Specificity { ids: 1, classes: 0, types: 0 });
-        assert_eq!(sp(":is(.a, #b)"), Specificity { ids: 1, classes: 0, types: 0 });
-        assert_eq!(sp("div::before"), Specificity { ids: 0, classes: 0, types: 2 });
+        assert_eq!(
+            sp(":where(.x) #y"),
+            Specificity {
+                ids: 1,
+                classes: 0,
+                types: 0
+            }
+        );
+        assert_eq!(
+            sp(":is(.a, #b)"),
+            Specificity {
+                ids: 1,
+                classes: 0,
+                types: 0
+            }
+        );
+        assert_eq!(
+            sp("div::before"),
+            Specificity {
+                ids: 0,
+                classes: 0,
+                types: 2
+            }
+        );
         assert!(sel("div::before").pseudo_element);
         // The packed key orders by component, not by field order.
         assert!(sp("#a").key() > sp(".b.c.d").key());
@@ -1135,9 +1229,18 @@ mod tests {
         assert!(hit(&d, "#nav", ul));
         assert!(hit(&d, "ul.list#nav", ul));
         assert!(hit(&d, "#nav > li", lis[0]));
-        assert!(!hit(&d, "#nav > b", b), "the child combinator may not skip a level");
-        assert!(hit(&d, "#nav b", b), "the descendant combinator walks up through li");
-        assert!(hit(&d, "li + li", lis[1]), "text siblings must not break A + B");
+        assert!(
+            !hit(&d, "#nav > b", b),
+            "the child combinator may not skip a level"
+        );
+        assert!(
+            hit(&d, "#nav b", b),
+            "the descendant combinator walks up through li"
+        );
+        assert!(
+            hit(&d, "li + li", lis[1]),
+            "text siblings must not break A + B"
+        );
         assert!(!hit(&d, "li + li", lis[0]));
         assert!(hit(&d, "li ~ li", lis[2]));
         assert!(hit(&d, "li.first", lis[0]));
@@ -1189,9 +1292,15 @@ mod tests {
         assert!(hit(&d, "li:not(.first)", lis[1]));
         assert!(!hit(&d, "li:not(.first)", lis[0]));
         assert!(hit(&d, "li:not([class])", lis[1]));
-        assert!(hit(&d, "ul:has(b)", ul), "an element nested below still counts");
+        assert!(
+            hit(&d, "ul:has(b)", ul),
+            "an element nested below still counts"
+        );
         assert!(hit(&d, "ul:has(> li)", ul));
-        assert!(!hit(&d, "p:has(> b)", p), "the walk may not escape the anchor");
+        assert!(
+            !hit(&d, "p:has(> b)", p),
+            "the walk may not escape the anchor"
+        );
         assert!(!hit(&d, "b:has(> ul)", first(&d, "b")), "nor look upwards");
         assert!(hit(&d, "p:has(> span)", p));
         assert!(hit(&d, "li:has(+ li)", lis[0]));
@@ -1213,8 +1322,14 @@ mod tests {
         let m = |s: &str, n: NodeId| matches(&d, &sel(s), n, &ctx);
 
         assert!(m("a:hover", links[0]));
-        assert!(m("body:hover", first(&d, "body")), "hover propagates to ancestors");
-        assert!(m("p ~ a:hover", links[0]), "the sibling combinator walks backwards");
+        assert!(
+            m("body:hover", first(&d, "body")),
+            "hover propagates to ancestors"
+        );
+        assert!(
+            m("p ~ a:hover", links[0]),
+            "the sibling combinator walks backwards"
+        );
         assert!(!m("a:hover", links[1]));
         assert!(m("a:focus", links[1]));
         assert!(m("p:has(~ a:focus)", first(&d, "p")));
@@ -1231,7 +1346,10 @@ mod tests {
         assert!(m("input:read-write", inputs[1]));
         let inside = inputs[3];
         assert_eq!(d.tag_of(inside).map(|a| d.atom(a)), Some("input"));
-        assert!(m("input:disabled", inside), "a disabled fieldset disables its inputs");
+        assert!(
+            m("input:disabled", inside),
+            "a disabled fieldset disables its inputs"
+        );
         assert!(m("#inside:target", inside));
     }
 
@@ -1250,7 +1368,14 @@ mod tests {
         // An unknown pseudo-class fails the match without breaking the selector.
         let s = sel("p::-moz-selection");
         assert!(!matches(&d, &s, first(&d, "p"), &MatchCtx::default()));
-        assert_eq!(s.specificity, Specificity { ids: 0, classes: 0, types: 2 });
+        assert_eq!(
+            s.specificity,
+            Specificity {
+                ids: 0,
+                classes: 0,
+                types: 2
+            }
+        );
     }
 
     #[test]
@@ -1271,4 +1396,3 @@ mod tests {
         assert_eq!(Nth::parse("even").unwrap(), Nth { a: 2, b: 0 });
     }
 }
-

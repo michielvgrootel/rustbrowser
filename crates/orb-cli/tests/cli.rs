@@ -52,7 +52,11 @@ fn tall() -> String {
          .b{background:rgb(40,40,200)}</style>",
     );
     for row in 0..40 {
-        html.push_str(if row % 2 == 0 { "<div>&nbsp;</div>" } else { "<div class=b>&nbsp;</div>" });
+        html.push_str(if row % 2 == 0 {
+            "<div>&nbsp;</div>"
+        } else {
+            "<div class=b>&nbsp;</div>"
+        });
     }
     html
 }
@@ -105,10 +109,18 @@ fn err(output: &Output) -> String {
 
 #[test]
 fn load_reports_the_page_that_arrived() {
-    let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+    let dir = workspace(&[
+        ("one.html", FIRST),
+        ("two.html", SECOND),
+        ("sheet.css", SHEET),
+    ]);
     let page = orb(&dir, &["load", &address(&dir, "one.html")]);
     let text = out(&page);
-    assert!(page.status.success(), "a page that loaded exits 0: {text}{}", err(&page));
+    assert!(
+        page.status.success(),
+        "a page that loaded exits 0: {text}{}",
+        err(&page)
+    );
     // The title is the page's, with the newline inside `<title>` collapsed to a space and the
     // ends of it trimmed — the same string a tab label would show.
     assert!(text.contains("Orb fixture"), "{text}");
@@ -119,7 +131,10 @@ fn load_reports_the_page_that_arrived() {
     assert!(text.contains("network"), "the stage timings: {text}");
     // The words of the page reached the display list as glyphs, which is what a shell paints.
     assert!(text.contains("glyphs"), "{text}");
-    assert!(!text.contains(" 0 glyphs"), "a page with sentences in it has glyphs: {text}");
+    assert!(
+        !text.contains(" 0 glyphs"),
+        "a page with sentences in it has glyphs: {text}"
+    );
 }
 
 #[test]
@@ -127,51 +142,95 @@ fn a_script_that_speaks_is_heard_by_the_report() {
     let dir = workspace(&[("spoken.html", SPOKEN)]);
     let page = orb(&dir, &["load", &address(&dir, "spoken.html")]);
     let text = out(&page);
-    assert!(page.status.success(), "a page that runs a script still exits 0: {text}{}", err(&page));
+    assert!(
+        page.status.success(),
+        "a page that runs a script still exits 0: {text}{}",
+        err(&page)
+    );
 
     // The title the script wrote overtook the one the markup carried, which is the effect a tab
     // most visibly shows.
-    assert!(text.contains("Renamed by the page"), "a script's title is the tab's title: {text}");
-    assert!(!text.contains("Written by the fixture"), "and the title it replaced is gone: {text}");
+    assert!(
+        text.contains("Renamed by the page"),
+        "a script's title is the tab's title: {text}"
+    );
+    assert!(
+        !text.contains("Written by the fixture"),
+        "and the title it replaced is gone: {text}"
+    );
 
-    let events = text.lines().find(|line| line.trim().starts_with("events")).unwrap_or_default();
-    assert!(events.contains("console"), "the script's own words are in the trail: {text}");
+    let events = text
+        .lines()
+        .find(|line| line.trim().starts_with("events"))
+        .unwrap_or_default();
+    assert!(
+        events.contains("console"),
+        "the script's own words are in the trail: {text}"
+    );
 
     let timed = text.lines().any(|line| line.trim().starts_with("script "));
-    assert!(timed, "the time the scripts took is reported, measured rather than invented: {text}");
+    assert!(
+        timed,
+        "the time the scripts took is reported, measured rather than invented: {text}"
+    );
 }
 
 #[test]
 fn text_is_the_page_and_not_the_markup() {
-    let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+    let dir = workspace(&[
+        ("one.html", FIRST),
+        ("two.html", SECOND),
+        ("sheet.css", SHEET),
+    ]);
     let page = orb(&dir, &["text", &address(&dir, "one.html")]);
     let text = out(&page);
     assert!(page.status.success(), "{}", err(&page));
     assert!(text.contains("Heading one"), "{text}");
-    assert!(text.contains("A paragraph of text that has to reach the picture as ink."), "{text}");
+    assert!(
+        text.contains("A paragraph of text that has to reach the picture as ink."),
+        "{text}"
+    );
     // A block per line: the two list items each get their own, marked as what they are.
     assert!(text.contains("- first\n- second\n"), "{text}");
     // What a reader is not: the markup, the script, the CSS, or the title element's own text.
     assert!(!text.contains("<p>"), "the tags are not the page: {text}");
-    assert!(!text.contains("invisible"), "a script is not the page: {text}");
-    assert!(!text.contains("rgb(9, 9, 9)"), "a style rule is not the page: {text}");
-    assert!(!text.contains("Orb fixture"), "the title belongs to the tab, not the page: {text}");
+    assert!(
+        !text.contains("invisible"),
+        "a script is not the page: {text}"
+    );
+    assert!(
+        !text.contains("rgb(9, 9, 9)"),
+        "a style rule is not the page: {text}"
+    );
+    assert!(
+        !text.contains("Orb fixture"),
+        "the title belongs to the tab, not the page: {text}"
+    );
 }
 
 #[test]
 fn links_are_the_addresses_the_engine_would_sail_to() {
-    let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
+    let dir = workspace(&[
+        ("one.html", FIRST),
+        ("two.html", SECOND),
+        ("sheet.css", SHEET),
+    ]);
     let page = orb(&dir, &["links", &address(&dir, "one.html")]);
     let text = out(&page);
     assert!(page.status.success(), "{}", err(&page));
     // A root-relative href is listed as the address, not the attribute: the same resolution a
     // click and the status bubble use.
     assert!(text.contains(&address(&dir, "two.html")), "{text}");
-    assert!(text.contains("https://example.com/deep/path?q=1#frag"), "{text}");
-    assert!(text.contains("to the second"), "a link is worth its text too: {text}");
+    assert!(
+        text.contains("https://example.com/deep/path?q=1#frag"),
+        "{text}"
+    );
+    assert!(
+        text.contains("to the second"),
+        "a link is worth its text too: {text}"
+    );
     assert!(err(&page).contains("2 links"), "{}", err(&page));
 }
-
 
 /// Pixels that are not the picture's own background — the question `PixelVec::non_blank_ratio`
 /// asks of a frame, asked of the file the CLI wrote.
@@ -187,19 +246,40 @@ fn inked(image: &image::RgbaImage) -> usize {
 
 #[test]
 fn render_writes_a_picture_with_the_words_in_it() {
-    let dir = workspace(&[("one.html", FIRST), ("two.html", SECOND), ("sheet.css", SHEET)]);
-    let page = orb(&dir, &["render", &address(&dir, "one.html"), "-o", "one.png"]);
+    let dir = workspace(&[
+        ("one.html", FIRST),
+        ("two.html", SECOND),
+        ("sheet.css", SHEET),
+    ]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "one.html"), "-o", "one.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
     let file = dir.join("one.png");
-    assert!(file.is_file(), "`-o one.png` was asked for in the working directory");
+    assert!(
+        file.is_file(),
+        "`-o one.png` was asked for in the working directory"
+    );
     let picture = image::open(&file).expect("a PNG").to_rgba8();
-    assert_eq!(picture.dimensions(), (640, 400), "the viewport, whatever the scale");
+    assert_eq!(
+        picture.dimensions(),
+        (640, 400),
+        "the viewport, whatever the scale"
+    );
     // Most of the picture is the fixture's grey background; the rest is a heading, a paragraph
     // and a list — which is the whole point of the run: words that were measured and laid out
     // end up as ink the reader can see.
-    assert!(inked(&picture) > 800, "a page of text is not a blank rectangle");
+    assert!(
+        inked(&picture) > 800,
+        "a page of text is not a blank rectangle"
+    );
     // And a page with no canvas background still opens as a picture, not as a hole.
-    assert_eq!(picture.get_pixel(0, 0).0, [240, 240, 240, 255], "the page's own background");
+    assert_eq!(
+        picture.get_pixel(0, 0).0,
+        [240, 240, 240, 255],
+        "the page's own background"
+    );
 }
 
 /// A page that ships no CSS at all: the user-agent sheet is the only stylesheet it has, and the
@@ -212,11 +292,21 @@ fn a_page_with_no_stylesheet_still_paints() {
                         <p>A paragraph of text that has to reach the picture as ink.</p>\\\n    \
                         <ul><li>first</li><li>second</li></ul>";
     let dir = workspace(&[("bare.html", BARE)]);
-    let page = orb(&dir, &["render", &address(&dir, "bare.html"), "-o", "bare.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "bare.html"), "-o", "bare.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
     let picture = image::open(dir.join("bare.png")).expect("a PNG").to_rgba8();
-    assert!(inked(&picture) > 800, "a page of text with no stylesheet is not a blank rectangle");
-    assert_eq!(picture.get_pixel(0, 0).0, [255, 255, 255, 255], "on a canvas nobody coloured");
+    assert!(
+        inked(&picture) > 800,
+        "a page of text with no stylesheet is not a blank rectangle"
+    );
+    assert_eq!(
+        picture.get_pixel(0, 0).0,
+        [255, 255, 255, 255],
+        "on a canvas nobody coloured"
+    );
 }
 
 /// A page whose words all live inside a table, which is how a large part of the web is still built —
@@ -228,9 +318,14 @@ fn a_page_with_no_stylesheet_still_paints() {
 fn a_page_built_out_of_tables_still_paints_its_words() {
     const TABLED: &str = "<!doctype html><title>Tabled fixture</title><center><table><tr><td>first cell</td><td>second cell</td></tr><tr><td>third cell</td></tr></table></center>";
     let dir = workspace(&[("tabled.html", TABLED)]);
-    let page = orb(&dir, &["render", &address(&dir, "tabled.html"), "-o", "tabled.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "tabled.html"), "-o", "tabled.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let picture = image::open(dir.join("tabled.png")).expect("a PNG").to_rgba8();
+    let picture = image::open(dir.join("tabled.png"))
+        .expect("a PNG")
+        .to_rgba8();
     assert!(
         inked(&picture) > 400,
         "three table cells are not a blank rectangle: {} px of ink",
@@ -250,11 +345,17 @@ fn a_page_built_out_of_tables_still_paints_its_words() {
 /// document and so laid out nothing at all — no value in the field, no label on the button.
 #[test]
 fn a_field_paints_what_it_holds() {
-    const FIELD: &str = "<!doctype html><title>Field fixture</title><input value=\"orbit browser\">";
+    const FIELD: &str =
+        "<!doctype html><title>Field fixture</title><input value=\"orbit browser\">";
     let dir = workspace(&[("field.html", FIELD)]);
-    let page = orb(&dir, &["render", &address(&dir, "field.html"), "-o", "field.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "field.html"), "-o", "field.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let picture = image::open(dir.join("field.png")).expect("a PNG").to_rgba8();
+    let picture = image::open(dir.join("field.png"))
+        .expect("a PNG")
+        .to_rgba8();
     // The border of the box is the grey the user-agent sheet gives it; only the value is written in
     // the black of the text colour, so counting dark pixels asks whether the field has words in it
     // rather than merely having edges.
@@ -265,7 +366,10 @@ fn a_field_paints_what_it_holds() {
             p[0] < 60 && p[1] < 60 && p[2] < 60
         })
         .count();
-    assert!(letters > 100, "a field's value reaches the picture as ink: {letters} dark pixels");
+    assert!(
+        letters > 100,
+        "a field's value reaches the picture as ink: {letters} dark pixels"
+    );
 }
 
 /// The one background that is not a box: `background-clip: text` puts the colour on the ink and
@@ -285,7 +389,10 @@ fn a_background_cut_to_letters_paints_the_letters_and_not_the_box() {
         .cut{background-clip:text}.ink{color:rgb(0,0,0);background:none}</style>\
         <p class=cut>illness</p><p>illness</p><p class=ink>illness</p>";
     let dir = workspace(&[("cut.html", CUT)]);
-    let page = orb(&dir, &["render", &address(&dir, "cut.html"), "-o", "cut.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "cut.html"), "-o", "cut.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
     let picture = image::open(dir.join("cut.png")).expect("a PNG").to_rgba8();
     // Both counts ask the same question of a pixel — three quarters covered or more — so that the
@@ -300,12 +407,20 @@ fn a_background_cut_to_letters_paints_the_letters_and_not_the_box() {
     };
     // How much of a paragraph's own band of rows each of the two inks covers.
     let band = |top: u32, hit: &dyn Fn(u32, u32) -> bool| -> usize {
-        (0..28).map(|y| (0..200).filter(|&x| hit(x, top + y)).count()).sum()
+        (0..28)
+            .map(|y| (0..200).filter(|&x| hit(x, top + y)).count())
+            .sum()
     };
     let (cut, box_red, ink) = (band(0, &red), band(28, &red), band(56, &black));
-    assert!(box_red > 5000, "uncut, the background fills the box it was given: {box_red}");
+    assert!(
+        box_red > 5000,
+        "uncut, the background fills the box it was given: {box_red}"
+    );
     assert!(cut > 0, "cut, it still reaches the letters: {cut}");
-    assert!(cut * 4 < box_red, "and keeps a letter's worth of it, not a box's: {cut} of {box_red}");
+    assert!(
+        cut * 4 < box_red,
+        "and keeps a letter's worth of it, not a box's: {cut} of {box_red}"
+    );
     let difference = cut.abs_diff(ink);
     assert!(
         difference * 4 < ink,
@@ -330,20 +445,38 @@ fn a_background_cut_to_letters_is_cut_to_the_letters_a_page_shows() {
         .port{overflow:hidden;height:14px}</style>\
         <div class=cut><div class=port>illness</div></div><div class=plain>illness</div>";
     let dir = workspace(&[("clipped.html", CUT)]);
-    let page = orb(&dir, &["render", &address(&dir, "clipped.html"), "-o", "clipped.png"]);
+    let page = orb(
+        &dir,
+        &[
+            "render",
+            &address(&dir, "clipped.html"),
+            "-o",
+            "clipped.png",
+        ],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let picture = image::open(dir.join("clipped.png")).expect("a PNG").to_rgba8();
+    let picture = image::open(dir.join("clipped.png"))
+        .expect("a PNG")
+        .to_rgba8();
     let red = |x: u32, y: u32| {
         let p = picture.get_pixel(x, y).0;
         p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] == 255
     };
     // How much of a band of rows the cut's red covers.
     let band = |top: u32, rows: u32| -> usize {
-        (0..rows).map(|y| (0..200).filter(|&x| red(x, top + y)).count()).sum()
+        (0..rows)
+            .map(|y| (0..200).filter(|&x| red(x, top + y)).count())
+            .sum()
     };
     let (above, behind, shown) = (band(0, 14), band(14, 14), band(42, 14));
-    assert!(above > 20, "the part of the word inside the port keeps its background: {above}");
-    assert_eq!(behind, 0, "and the half the port rolled away lends its shape to nothing: {behind}");
+    assert!(
+        above > 20,
+        "the part of the word inside the port keeps its background: {above}"
+    );
+    assert_eq!(
+        behind, 0,
+        "and the half the port rolled away lends its shape to nothing: {behind}"
+    );
     assert!(
         shown > 20 && shown > behind * 4,
         "the same word with nothing rolled out of sight keeps its own lower half: {shown}, against \
@@ -366,9 +499,14 @@ fn a_word_casts_its_shadow_across_the_page() {
         .ink{color:rgb(0,0,0)}</style>\
         <p class=cast>illness</p><p class=ink>illness</p>";
     let dir = workspace(&[("shadow.html", CAST)]);
-    let page = orb(&dir, &["render", &address(&dir, "shadow.html"), "-o", "shadow.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "shadow.html"), "-o", "shadow.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let picture = image::open(dir.join("shadow.png")).expect("a PNG").to_rgba8();
+    let picture = image::open(dir.join("shadow.png"))
+        .expect("a PNG")
+        .to_rgba8();
     // A column counts as inked when some row of the band leaves the page's own white.
     let columns = |top: u32| -> Vec<u32> {
         (0..200)
@@ -382,7 +520,10 @@ fn a_word_casts_its_shadow_across_the_page() {
     };
     let (cast, ink) = (columns(0), columns(28));
     assert!(!ink.is_empty(), "the inked word leaves its mark: {ink:?}");
-    assert!(!cast.is_empty(), "and a word with no ink of its own still casts the shadow it was writ in: {cast:?}");
+    assert!(
+        !cast.is_empty(),
+        "and a word with no ink of its own still casts the shadow it was writ in: {cast:?}"
+    );
     assert_eq!(
         cast,
         ink.iter().map(|x| x + 6).collect::<Vec<u32>>(),
@@ -401,8 +542,16 @@ fn a_word_casts_its_shadow_across_the_page() {
             })
             .count()
     };
-    assert_eq!(foreign(0, true), 0, "the first paragraph is all of it the shadow's red");
-    assert_eq!(foreign(28, false), 0, "and the second is the black the page inked it in");
+    assert_eq!(
+        foreign(0, true),
+        0,
+        "the first paragraph is all of it the shadow's red"
+    );
+    assert_eq!(
+        foreign(28, false),
+        0,
+        "and the second is the black the page inked it in"
+    );
 }
 
 /// A page of seven lines, none of them wrapped by accident: a paragraph forty pixels
@@ -411,7 +560,11 @@ fn a_word_casts_its_shadow_across_the_page() {
 /// last paragraph two. Asked for with and without the `<u>`, the two pictures hold the
 /// same words and only one of them holds rules.
 fn lines_page(underlined: bool) -> String {
-    let (open, close) = if underlined { ("<u>", "</u>") } else { ("", "") };
+    let (open, close) = if underlined {
+        ("<u>", "</u>")
+    } else {
+        ("", "")
+    };
     format!(
         "<title>Lines fixture</title>\
          <style>html,body{{margin:0;padding:0;background:#fff}}\
@@ -491,39 +644,336 @@ fn text_bands(picture: &image::RgbaImage) -> Vec<(u32, u32)> {
     out
 }
 
+/// The words one band of ink holds, left to right. The letters of a word sit closer to
+/// each other than a space does, so a gap of more than `space` pixels is what tells one
+/// word from the next; each word comes back as where its ink starts and where it stops.
+///
+/// Two words written flush together come back as one, which is not a fault of this
+/// reader's: a table's widest cell decides its column, so in the row that cell was
+/// written in there is nothing left between it and its neighbour to find.
+fn words_in_band(picture: &image::RgbaImage, band: (u32, u32), space: u32) -> Vec<(u32, u32)> {
+    let (top, bottom) = band;
+    let inked = |x: u32| (top..=bottom).any(|y| picture.get_pixel(x, y).0[0] < 128);
+    let mut words: Vec<(u32, u32)> = Vec::new();
+    let mut x = 0;
+    while x < picture.width() {
+        if !inked(x) {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        while x < picture.width() && inked(x) {
+            x += 1;
+        }
+        // Still the same word if the last one ended less than a space ago.
+        match words.last_mut() {
+            Some(last) if start - last.1 <= space => last.1 = x,
+            _ => words.push((start, x)),
+        }
+    }
+    words
+}
+
 #[test]
 fn every_line_of_a_page_is_drawn_and_a_decoration_follows_each_fragment() {
     let words = lines_page(true);
     let bare = lines_page(false);
-    let dir = workspace(&[("lines.html", words.as_str()), ("plain.html", bare.as_str())]);
-    let decorated = orb(&dir, &["render", &address(&dir, "lines.html"), "-o", "lines.png"]);
+    let dir = workspace(&[
+        ("lines.html", words.as_str()),
+        ("plain.html", bare.as_str()),
+    ]);
+    let decorated = orb(
+        &dir,
+        &["render", &address(&dir, "lines.html"), "-o", "lines.png"],
+    );
     assert!(decorated.status.success(), "{}", err(&decorated));
-    assert!(orb(&dir, &["render", &address(&dir, "plain.html"), "-o", "plain.png"]).status.success());
-    let drawn = image::open(dir.join("lines.png")).expect("a PNG").to_rgba8();
-    let undecorated = image::open(dir.join("plain.png")).expect("a PNG").to_rgba8();
+    assert!(orb(
+        &dir,
+        &["render", &address(&dir, "plain.html"), "-o", "plain.png"]
+    )
+    .status
+    .success());
+    let drawn = image::open(dir.join("lines.png"))
+        .expect("a PNG")
+        .to_rgba8();
+    let undecorated = image::open(dir.join("plain.png"))
+        .expect("a PNG")
+        .to_rgba8();
 
     // Eight lines: the three words that each took a line of the forty-pixel box, the
     // three the newlines in the `pre` made, and the two the `<br>` left. A walk that
     // stopped at the first line of a block — or a run placed on one baseline whatever the
     // markup said — would leave five of them out of the picture.
-    assert_eq!(text_bands(&drawn).len(), 8, "bands of the decorated page: {:?}", text_bands(&drawn));
-    assert_eq!(text_bands(&undecorated).len(), 8, "the same words, no decoration on them");
+    assert_eq!(
+        text_bands(&drawn).len(),
+        8,
+        "bands of the decorated page: {:?}",
+        text_bands(&drawn)
+    );
+    assert_eq!(
+        text_bands(&undecorated).len(),
+        8,
+        "the same words, no decoration on them"
+    );
 
     // One rule for each fragment the underline broke into — three fragments, three rules,
     // and not one for the page as a whole.
     let lines = rules(&drawn, 24);
-    assert_eq!(lines.len(), 3, "one rule per fragment, top to bottom: {lines:?}");
-    assert!(rules(&undecorated, 24).is_empty(), "a page with no decoration draws no rule");
+    assert_eq!(
+        lines.len(),
+        3,
+        "one rule per fragment, top to bottom: {lines:?}"
+    );
+    assert!(
+        rules(&undecorated, 24).is_empty(),
+        "a page with no decoration draws no rule"
+    );
 
     // Each rule rides the line it belongs to, a line-height apart, and is as wide as the
     // word under it rather than as wide as the line box: `alphabetical` reaches over
     // `beta` by the difference between them, which no font draws the same.
     for pair in lines.windows(2) {
         let gap = pair[1].0 - pair[0].0;
-        assert!((20..=28).contains(&gap), "a rule per line, not per box: {lines:?}");
+        assert!(
+            (20..=28).contains(&gap),
+            "a rule per line, not per box: {lines:?}"
+        );
     }
-    assert!(lines[0].1 > lines[1].1 + 20, "the long word keeps the long rule: {lines:?}");
-    assert!(inked(&drawn) > inked(&undecorated), "the rules put down ink the plain page has not got");
+    assert!(
+        lines[0].1 > lines[1].1 + 20,
+        "the long word keeps the long rule: {lines:?}"
+    );
+    assert!(
+        inked(&drawn) > inked(&undecorated),
+        "the rules put down ink the plain page has not got"
+    );
+}
+
+/// A `<table>` written in the markup with nothing else to say what one is: the parser
+/// puts the rows inside a `<tbody>` no page wrote, the user-agent sheet supplies the
+/// three display types, and the formatter is left holding the whole job — the cells of a
+/// row beside each other, and every column as wide as the widest cell written in it, in
+/// whichever row that cell happens to be.
+#[test]
+fn a_table_in_the_markup_is_read_across_and_measured_down() {
+    const TABLE: &str = "<!doctype html><title>Table fixture</title>\
+                         <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+                         table,td{color:rgb(0,0,0);font-family:sans-serif;font-size:20px}\
+                         </style>\
+                         <table><tr><td>one</td><td>two</td></tr>\
+                         <tr><td>thirteen</td><td>four</td></tr></table>";
+    let dir = workspace(&[("table.html", TABLE)]);
+    let page = orb(&dir, &["text", &address(&dir, "table.html")]);
+    let text = out(&page);
+    assert!(page.status.success(), "{}", err(&page));
+    // Read across the row and down: the four words are the page, in the order the table
+    // was written. A cell the formatter lost, or turned into a block of its own and left
+    // for later, would put these out of their order or off the page.
+    let at = |word: &str| {
+        text.find(word)
+            .unwrap_or_else(|| panic!("`{word}` is not in the page: {text}"))
+    };
+    assert!(
+        at("one") < at("two") && at("two") < at("thirteen") && at("thirteen") < at("four"),
+        "{text}"
+    );
+
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "table.html"), "-o", "table.png"],
+    );
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("table.png"))
+        .expect("a PNG")
+        .to_rgba8();
+    // Two bands, not four: the two cells of a row are inked on one line of the page,
+    // which is the whole difference between a table and a stack of blocks.
+    let bands = text_bands(&picture);
+    assert_eq!(bands.len(), 2, "one band to a row: {bands:?}");
+    let first = words_in_band(&picture, bands[0], 8);
+    assert_eq!(first.len(), 2, "`one` and `two` on one line: {first:?}");
+    // `one` is a short word in a column measured against `thirteen` a row below it, so
+    // it rides a column far wider than itself and its neighbour starts well past it —
+    // where a column measured one row at a time would have put them a space apart.
+    assert!(
+        first[1].0 > first[0].1 + 12,
+        "the column is as wide as its widest cell, in any row: {first:?}"
+    );
+    // And both rows begin at the same place, the left edge of the same first column.
+    let second = words_in_band(&picture, bands[1], 8);
+    assert!(
+        first[0].0.abs_diff(second[0].0) <= 2,
+        "the rows share their columns: {first:?} {second:?}"
+    );
+}
+
+/// The first and last row of ink inside one column's width — where the words a column holds
+/// stand in the picture, which is what a cell's `vertical-align` is written to move.
+fn column_ink(picture: &image::RgbaImage, from: u32, to: u32) -> (u32, u32) {
+    let rows: Vec<u32> = (0..picture.height())
+        .filter(|&y| (from..to).any(|x| picture.get_pixel(x, y).0[0] < 128))
+        .collect();
+    (
+        *rows
+            .first()
+            .unwrap_or_else(|| panic!("nothing inked between {from} and {to}")),
+        *rows.last().expect("the same column has a last row"),
+    )
+}
+
+/// One row of five cells, four of them asking for their words at a different height of it and
+/// the fifth left alone, and the picture that comes of it. The row is as tall as the tallest
+/// cell and every cell fills it (§17.5.2.2), so the five words are the same size in the same
+/// width of column and only their height in the row can differ — which is the one thing a walk
+/// over stacked blocks cannot produce and §17.6.2 asks a row for.
+///
+/// The cell left alone is part of the point. HTML §15.3.8 gives a table row `vertical-align:
+/// middle` rather than CSS's `baseline`, so a page that says nothing about alignment gets its
+/// cells centred — which is what the `valign` attribute was invented to undo, and what makes
+/// "the fifth column lands where the third one did" a fact about HTML rather than about CSS.
+#[test]
+fn a_cell_puts_its_words_where_it_asks_in_the_row() {
+    const ROW: &str = "<!doctype html><title>Aligned fixture</title>\
+                       <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+                       table,td{color:rgb(0,0,0);font-family:sans-serif;font-size:20px}\
+                       table{border-spacing:0}td{width:120px}\
+                       .tall{height:120px;vertical-align:baseline}\
+                       .base{vertical-align:baseline}.mid{vertical-align:middle}\
+                       .low{vertical-align:bottom}</style>\
+                       <table><tr><td class=tall>tall</td><td class=base>base</td>\
+                       <td class=mid>middle</td><td class=low>bottom</td><td>default</td></tr></table>";
+    let dir = workspace(&[("row.html", ROW)]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "row.html"), "-o", "row.png"],
+    );
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("row.png")).expect("a PNG").to_rgba8();
+
+    // Three bands, not one: the five words are in one row of the page, and stand at three
+    // different heights in it. A cell that stayed where a stack of blocks would have left it
+    // would give one band and nothing else.
+    let bands = text_bands(&picture);
+    assert_eq!(
+        bands.len(),
+        3,
+        "the row's words stand at three heights: {bands:?}"
+    );
+
+    // Each column is 120 wide, its words 20 pixels tall: what differs is how far down the
+    // row that ink sits.
+    let ink = |col: u32| column_ink(&picture, col * 120 + 2, (col + 1) * 120 - 2);
+    let (tall, base) = (ink(0), ink(1));
+    let (mid, low) = (ink(2), ink(3));
+    let quiet = ink(4);
+    for (what, band) in [
+        ("tall", tall),
+        ("base", base),
+        ("mid", mid),
+        ("low", low),
+        ("default", quiet),
+    ] {
+        assert!(
+            band.1 - band.0 > 10 && band.1 - band.0 < 40,
+            "`{what}` is one line of words, not a smear: {band:?}"
+        );
+    }
+    assert!(
+        tall.0.abs_diff(base.0) <= 2,
+        "two cells of one size told to stand on the baseline share it: {tall:?} {base:?}"
+    );
+    assert!(
+        mid.0.abs_diff(quiet.0) <= 2,
+        "the cell nobody told takes its row's middle, which is HTML's default and not CSS's: \
+         {mid:?} {quiet:?}"
+    );
+    assert!(
+        mid.0 > base.0 + 20,
+        "the middle of the room is a good way below the top of it: {base:?} {mid:?}"
+    );
+    assert!(
+        low.0 > mid.0 + 20,
+        "and the bottom below the middle: {mid:?} {low:?}"
+    );
+    assert!(
+        (low.0 - mid.0).abs_diff(mid.0 - base.0) <= 4,
+        "the middle sits between the two, in the room the row left and not the words: \
+         {base:?} {mid:?} {low:?}"
+    );
+    // The row is the tall cell's 120 pixels of height, and the bottom cell's ink ends at the
+    // bottom of it — the descent a line leaves under its letters being all that is between.
+    assert!(
+        low.1 > 96 && low.1 <= 121,
+        "the bottom word reaches the bottom of the 120 pixels of row: {low:?} {bands:?}"
+    );
+}
+
+/// The same three heights, asked for in markup alone: no `vertical-align` anywhere, only the
+/// attributes HTML has carried since before there was CSS. §15.3.8 makes them declarations, and
+/// the picture is the proof that they arrived as such — the words stand at three heights, a
+/// `width` on a cell is a column the measure of 150, and a legacy `bgcolor` that left its `#`
+/// behind paints the whole of the row the cell's box fills.
+#[test]
+fn markup_alone_puts_its_words_where_it_asks() {
+    const ROW: &str = "<!doctype html><title>Attribute fixture</title>\
+                       <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+                       table,td{color:rgb(0,0,0);font-family:sans-serif;font-size:20px}</style>\
+                       <table cellspacing=0 cellpadding=0><tr>\
+                       <td width=150 height=120>tall</td>\
+                       <td width=150 valign=top bgcolor=ffff00>top</td>\
+                       <td width=150>middle</td>\
+                       <td width=150 valign=bottom>bottom</td></tr></table>";
+    let dir = workspace(&[("attrs.html", ROW)]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "attrs.html"), "-o", "attrs.png"],
+    );
+    assert!(page.status.success(), "{}", err(&page));
+    let picture = image::open(dir.join("attrs.png"))
+        .expect("a PNG")
+        .to_rgba8();
+
+    let bands = text_bands(&picture);
+    assert_eq!(
+        bands.len(),
+        3,
+        "three heights in one row, with nothing but attributes saying so: {bands:?}"
+    );
+    // Four columns of exactly 150: what `width=150` on each cell asks for, and what it would not
+    // get were the cell's own padding still the user-agent sheet's pixel — `cellpadding=0` is
+    // itself a hint, and it is what makes these column edges land where they do.
+    let ink = |col: u32| column_ink(&picture, col * 150 + 2, (col + 1) * 150 - 2);
+    let (tall, top) = (ink(0), ink(1));
+    let (mid, low) = (ink(2), ink(3));
+    assert!(
+        top.0 + 20 < mid.0,
+        "`valign=top` is the top of the row and well above the middle: {top:?} {mid:?}"
+    );
+    assert!(
+        mid.0 + 20 < low.0,
+        "and `valign=bottom` is the bottom of it: {mid:?} {low:?}"
+    );
+    assert!(
+        tall.0.abs_diff(mid.0) <= 2,
+        "both cells left alone take HTML's middle — the one whose `height=120` divides its own box \
+         and the one stretched to the row divides the row's: {tall:?} {mid:?}"
+    );
+    assert!(
+        low.1 > 96 && low.1 <= 121,
+        "the row is the 120 pixels the tall cell asked for, and the bottom word reaches it: {low:?}"
+    );
+
+    let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
+    assert_eq!(
+        at(160, 110),
+        [255, 255, 0, 255],
+        "the legacy `bgcolor=ffff00` paints the whole row the cell's box fills, not just its words"
+    );
+    assert_eq!(
+        at(310, 110),
+        [255, 255, 255, 255],
+        "and none of it leaks into the column beside it"
+    );
 }
 
 /// The same four words, ruled four ways and once not at all, and once more at a distance of the
@@ -550,8 +1000,13 @@ fn ruled(cls: &str) -> String {
 /// `text-underline-offset`, none of these numbers knows where the rule's own font puts it.
 #[test]
 fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
-    let (plain, solid, dashed, double, tinted) =
-        (ruled("plain"), ruled("solid"), ruled("dashed"), ruled("double"), ruled("tinted"));
+    let (plain, solid, dashed, double, tinted) = (
+        ruled("plain"),
+        ruled("solid"),
+        ruled("dashed"),
+        ruled("double"),
+        ruled("tinted"),
+    );
     let dir = workspace(&[
         ("plain.html", plain.as_str()),
         ("solid.html", solid.as_str()),
@@ -562,7 +1017,9 @@ fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
     let picture = |name: &str| -> image::RgbaImage {
         let page = orb(&dir, &["render", &address(&dir, name), "-o", "ruled.png"]);
         assert!(page.status.success(), "{}", err(&page));
-        image::open(dir.join("ruled.png")).expect("a PNG").to_rgba8()
+        image::open(dir.join("ruled.png"))
+            .expect("a PNG")
+            .to_rgba8()
     };
     let (plain, solid, dashed, double, tinted) = (
         picture("plain.html"),
@@ -577,11 +1034,22 @@ fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
 
     // A rule the page asked for is drawn, and is drawn in addition to the word under it.
     let solid_ink = rule_ink(&solid, &plain);
-    assert!(solid_ink > 200, "a ruled page has ink the unruled one has not: {solid_ink}");
+    assert!(
+        solid_ink > 200,
+        "a ruled page has ink the unruled one has not: {solid_ink}"
+    );
     // Solid: unbroken the whole width of the word, which at this size no letter is — the rules a
     // forty-pixel span filters for are rules and nothing else.
-    assert_eq!(rules(&solid, 40).len(), 1, "one unbroken rule: {:?}", rules(&solid, 40));
-    assert!(rules(&plain, 40).is_empty(), "and no such rule where the page asked for none");
+    assert_eq!(
+        rules(&solid, 40).len(),
+        1,
+        "one unbroken rule: {:?}",
+        rules(&solid, 40)
+    );
+    assert!(
+        rules(&plain, 40).is_empty(),
+        "and no such rule where the page asked for none"
+    );
 
     // Dashed: three widths of dash and one of gap, so the same rule arrives in pieces. Nothing
     // about it runs forty pixels, and a quarter of its ink is the page's own colour showing back
@@ -607,12 +1075,24 @@ fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
     // And the colour is the rule's own: the same rule in blue puts down exactly as much ink as the
     // black one, none of it black and none of it the letters' colour.
     let blues = |p: &image::RgbaImage| -> usize {
-        p.pixels().filter(|px| px.0[2] > 128 && px.0[0] < 128 && px.0[1] < 128).count()
+        p.pixels()
+            .filter(|px| px.0[2] > 128 && px.0[0] < 128 && px.0[1] < 128)
+            .count()
     };
-    assert_eq!(blues(&solid), 0, "nothing blue on a page that asked for no colour");
-    assert!(blues(&tinted) > solid_ink / 2, "the rule painted in the colour it was given");
+    assert_eq!(
+        blues(&solid),
+        0,
+        "nothing blue on a page that asked for no colour"
+    );
+    assert!(
+        blues(&tinted) > solid_ink / 2,
+        "the rule painted in the colour it was given"
+    );
     let difference = inked(&tinted).abs_diff(inked(&solid));
-    assert!(difference <= 2, "the same rule in another colour covers the same pixels: {difference}");
+    assert!(
+        difference <= 2,
+        "the same rule in another colour covers the same pixels: {difference}"
+    );
 }
 
 /// The distance a rule keeps from its letters is the page's to write, and a picture shows it: the
@@ -622,7 +1102,10 @@ fn a_decoration_is_drawn_in_the_colour_weight_and_shape_the_page_asked_for() {
 #[test]
 fn an_underline_stands_the_distance_off_its_letters_the_page_asked_for() {
     let (solid, raised_page) = (ruled("solid"), ruled("raised"));
-    let dir = workspace(&[("solid.html", solid.as_str()), ("raised.html", raised_page.as_str())]);
+    let dir = workspace(&[
+        ("solid.html", solid.as_str()),
+        ("raised.html", raised_page.as_str()),
+    ]);
     let picture = |name: &str| -> image::RgbaImage {
         let page = orb(&dir, &["render", &address(&dir, name), "-o", "off.png"]);
         assert!(page.status.success(), "{}", err(&page));
@@ -631,16 +1114,33 @@ fn an_underline_stands_the_distance_off_its_letters_the_page_asked_for() {
     let (solid, raised) = (picture("solid.html"), picture("raised.html"));
     let (plain, moved) = (rules(&solid, 40), rules(&raised, 40));
     assert_eq!(plain.len(), 1, "one rule under the word: {plain:?}");
-    assert_eq!(moved.len(), 1, "one rule under the same word, lower down: {moved:?}");
+    assert_eq!(
+        moved.len(),
+        1,
+        "one rule under the same word, lower down: {moved:?}"
+    );
     // The fixture asks for fourteen pixels of stand-off. Where a rule lands is settled at the
     // device's own precision, so the two rows are that far apart give or take a pixel of rounding
     // — and with nothing written, which is what every other class here did, they would have been
     // the same row.
     let dropped = plain[0].0.abs_diff(moved[0].0);
-    assert!((13..=15).contains(&dropped), "fourteen rows down, not {dropped}: {plain:?} vs {moved:?}");
-    assert_eq!(plain[0].1, moved[0].1, "as wide a rule as it was, in the same place across");
-    assert!(inked(&solid).abs_diff(inked(&raised)) <= 4, "the same ink, on another row");
-    assert_eq!(text_bands(&solid), text_bands(&raised), "and the words did not move for it");
+    assert!(
+        (13..=15).contains(&dropped),
+        "fourteen rows down, not {dropped}: {plain:?} vs {moved:?}"
+    );
+    assert_eq!(
+        plain[0].1, moved[0].1,
+        "as wide a rule as it was, in the same place across"
+    );
+    assert!(
+        inked(&solid).abs_diff(inked(&raised)) <= 4,
+        "the same ink, on another row"
+    );
+    assert_eq!(
+        text_bands(&solid),
+        text_bands(&raised),
+        "and the words did not move for it"
+    );
 }
 
 /// The same sentence, twice over and full of the letters that hang below the line: once ruled with
@@ -676,8 +1176,11 @@ fn a_rule_gives_way_to_the_letters_hanging_down_into_it() {
         assert!(page.status.success(), "{}", err(&page));
         image::open(dir.join("skip.png")).expect("a PNG").to_rgba8()
     };
-    let (bare, giving, through) =
-        (picture("plain.html"), picture("giving.html"), picture("through.html"));
+    let (bare, giving, through) = (
+        picture("plain.html"),
+        picture("giving.html"),
+        picture("through.html"),
+    );
     let lit = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0[0] < 128;
 
     // One rule's worth of rows in each picture, on the same row: the rule did not move, it only
@@ -685,12 +1188,19 @@ fn a_rule_gives_way_to_the_letters_hanging_down_into_it() {
     let (broken, whole) = (rules(&giving, 20), rules(&through, 20));
     assert_eq!(broken.len(), 1, "one broken rule, and no more: {broken:?}");
     assert_eq!(whole.len(), 1, "one unbroken rule: {whole:?}");
-    assert_eq!(broken[0].0, whole[0].0, "the same rule on the same row: {broken:?} vs {whole:?}");
+    assert_eq!(
+        broken[0].0, whole[0].0,
+        "the same rule on the same row: {broken:?} vs {whole:?}"
+    );
     assert!(
         whole[0].1 > broken[0].1 + 8,
         "no piece of a broken rule is as wide as the whole of one: {whole:?} vs {broken:?}"
     );
-    assert_eq!(text_bands(&giving), text_bands(&through), "and the words did not move for it");
+    assert_eq!(
+        text_bands(&giving),
+        text_bands(&through),
+        "and the words did not move for it"
+    );
 
     // Every stretch the giving-way rule left empty is a stretch where the unruled page has ink
     // coming down towards the row the rule sits on: a descender, and nothing else, is why the rule
@@ -709,12 +1219,16 @@ fn a_rule_gives_way_to_the_letters_hanging_down_into_it() {
             x += 1;
         }
     }
-    assert!(gaps.len() > 4, "a sentence of descenders, and hardly a gap in the rule: {gaps:?}");
+    assert!(
+        gaps.len() > 4,
+        "a sentence of descenders, and hardly a gap in the rule: {gaps:?}"
+    );
     // A column counts as standing under a letter when the unruled page inks it — or inks the room
     // beside it, which is how far a cut reaches out from the ink that caused it — anywhere on the
     // way down to the row the rule sits on.
     let under_a_letter = |c: u32| {
-        (c.saturating_sub(6)..=c + 6).any(|x| (row.saturating_sub(10)..=row).any(|r| lit(&bare, x, r)))
+        (c.saturating_sub(6)..=c + 6)
+            .any(|x| (row.saturating_sub(10)..=row).any(|r| lit(&bare, x, r)))
     };
     let (mut gave_way, mut unexplained) = (0, 0);
     for x in 0..giving.width() {
@@ -727,8 +1241,14 @@ fn a_rule_gives_way_to_the_letters_hanging_down_into_it() {
             unexplained += 1;
         }
     }
-    assert!(gave_way > 20, "the rule barely gave way at all: {gave_way} columns: {gaps:?}");
-    assert_eq!(unexplained, 0, "a rule missing with no letter above it, or drawn over one: {gaps:?}");
+    assert!(
+        gave_way > 20,
+        "the rule barely gave way at all: {gave_way} columns: {gaps:?}"
+    );
+    assert_eq!(
+        unexplained, 0,
+        "a rule missing with no letter above it, or drawn over one: {gaps:?}"
+    );
 
     // The ink the two rules put down differs by about the room the gaps take: the letters are the
     // same ink in both pictures, so that difference is all rule.
@@ -755,7 +1275,10 @@ fn an_outline_draws_outside_the_box_it_belongs_to() {
         .b{background:rgb(0,255,0)}</style>\
         <div class=a></div><div class=b></div>";
     let dir = workspace(&[("ring.html", RING)]);
-    let page = orb(&dir, &["render", &address(&dir, "ring.html"), "-o", "ring.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "ring.html"), "-o", "ring.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
     let picture = image::open(dir.join("ring.png")).expect("a PNG").to_rgba8();
     let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
@@ -764,10 +1287,18 @@ fn an_outline_draws_outside_the_box_it_belongs_to() {
     // out from there — ten pixels of ring and gap, of which the outer four are ink.
     assert_eq!(at(30, 20), [0, 0, 255, 255], "the box itself");
     assert_eq!(at(30, 2), [255, 0, 0, 255], "the ring above it");
-    assert_eq!(at(30, 6), [255, 255, 255, 255], "and the gap the stand-off asked for");
+    assert_eq!(
+        at(30, 6),
+        [255, 255, 255, 255],
+        "and the gap the stand-off asked for"
+    );
     assert_eq!(at(58, 20), [255, 0, 0, 255], "the ring beside it");
     assert_eq!(at(61, 20), [255, 255, 255, 255], "nothing past the ring");
-    assert_eq!(at(2, 42), [255, 0, 0, 255], "the corner of the ring is its own");
+    assert_eq!(
+        at(2, 42),
+        [255, 0, 0, 255],
+        "the corner of the ring is its own"
+    );
 
     // Below the box: gap, then the ring's lower edge, and the next box exactly where the
     // twenty-four pixels of this one put it. A ring that took room would have pushed it
@@ -791,7 +1322,10 @@ fn a_ring_is_drawn_over_the_content_written_after_it() {
         #c{position:absolute;left:16px;top:0;width:20px;height:20px;background:rgb(0,255,0)}</style>\
         <div id=p><div id=c></div></div>";
     let dir = workspace(&[("over.html", OVER)]);
-    let page = orb(&dir, &["render", &address(&dir, "over.html"), "-o", "over.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "over.html"), "-o", "over.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
     let picture = image::open(dir.join("over.png")).expect("a PNG").to_rgba8();
     let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
@@ -799,13 +1333,33 @@ fn a_ring_is_drawn_over_the_content_written_after_it() {
     // The box stands ten pixels in, twenty wide, and the ring four wide drawn out from there:
     // bands at six to ten and thirty to thirty-four. The child starts sixteen in and runs to
     // forty-six, so it lies over the ring's right band and past the box it sits in besides.
-    assert_eq!(at(20, 20), [255, 255, 0, 255], "the parent's own ground, where the child left it");
-    assert_eq!(at(36, 20), [0, 255, 0, 255], "the child, past the box it was written inside");
+    assert_eq!(
+        at(20, 20),
+        [255, 255, 0, 255],
+        "the parent's own ground, where the child left it"
+    );
+    assert_eq!(
+        at(36, 20),
+        [0, 255, 0, 255],
+        "the child, past the box it was written inside"
+    );
     // Where the two meet the ring is what the pixel wears; a ring drawn with its own box would be
     // under the child here, and this green would run over it.
-    assert_eq!(at(31, 20), [255, 0, 0, 255], "the ring over the child that overflowed into it");
-    assert_eq!(at(7, 20), [255, 0, 0, 255], "the band on the side nobody crossed");
-    assert_eq!(at(2, 20), [255, 255, 255, 255], "and nothing outside the ring");
+    assert_eq!(
+        at(31, 20),
+        [255, 0, 0, 255],
+        "the ring over the child that overflowed into it"
+    );
+    assert_eq!(
+        at(7, 20),
+        [255, 0, 0, 255],
+        "the band on the side nobody crossed"
+    );
+    assert_eq!(
+        at(2, 20),
+        [255, 255, 255, 255],
+        "and nothing outside the ring"
+    );
 }
 
 #[test]
@@ -824,22 +1378,43 @@ fn a_ring_is_cut_by_the_port_it_sticks_out_of() {
         <div class=port><div class=\"kid clip\"></div></div>\
         <div class=\"port clip\"><div class=kid></div></div>";
     let dir = workspace(&[("ports.html", PORTS)]);
-    let page = orb(&dir, &["render", &address(&dir, "ports.html"), "-o", "ports.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "ports.html"), "-o", "ports.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let picture = image::open(dir.join("ports.png")).expect("a PNG").to_rgba8();
+    let picture = image::open(dir.join("ports.png"))
+        .expect("a PNG")
+        .to_rgba8();
     let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
 
     // First port, unclipped: the box's own `overflow: hidden` is nobody's business but its
     // contents', so the ring that stands outside the box is drawn whole.
     assert_eq!(at(50, 20), [0, 0, 255, 255], "the box");
-    assert_eq!(at(71, 20), [255, 0, 0, 255], "its ring, past the port's own edge");
+    assert_eq!(
+        at(71, 20),
+        [255, 0, 0, 255],
+        "its ring, past the port's own edge"
+    );
 
     // Second port, forty pixels of the page further down and clipped: the ring is cut where the
     // port is, and what lies past the cut stays the page's own colour.
-    assert_eq!(at(37, 60), [255, 0, 0, 255], "the band the port leaves room for");
-    assert_eq!(at(50, 60), [0, 0, 255, 255], "the box, twelve pixels inside the cut");
+    assert_eq!(
+        at(37, 60),
+        [255, 0, 0, 255],
+        "the band the port leaves room for"
+    );
+    assert_eq!(
+        at(50, 60),
+        [0, 0, 255, 255],
+        "the box, twelve pixels inside the cut"
+    );
     assert_eq!(at(61, 60), [255, 255, 255, 255], "the cut itself");
-    assert_eq!(at(71, 60), [255, 255, 255, 255], "and no ring come back past it");
+    assert_eq!(
+        at(71, 60),
+        [255, 255, 255, 255],
+        "and no ring come back past it"
+    );
 }
 
 #[test]
@@ -853,7 +1428,11 @@ fn an_image_is_fetched_sized_from_itself_and_painted() {
     let mut pixels = Vec::new();
     for _y in 0..4u32 {
         for x in 0..6u32 {
-            pixels.extend(if x < 3 { [255u8, 0, 0, 255] } else { [0, 255, 0, 255] });
+            pixels.extend(if x < 3 {
+                [255u8, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            });
         }
     }
     let mut png = Vec::new();
@@ -865,32 +1444,74 @@ fn an_image_is_fetched_sized_from_itself_and_painted() {
     }
     std::fs::write(dir.join("half.png"), png).expect("a png on the disk");
 
-    let page = orb(&dir, &["render", &address(&dir, "half.html"), "-o", "shot-half.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "half.html"), "-o", "shot-half.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let picture = image::open(dir.join("shot-half.png")).expect("a PNG").to_rgba8();
+    let picture = image::open(dir.join("shot-half.png"))
+        .expect("a PNG")
+        .to_rgba8();
     let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
 
     // The box is the picture's own 6×4: fetched, decoded, and sized out of what the
     // decoder found. An `<img>` that was never measured would be a hole in the page.
-    assert_eq!(at(0, 0), [255, 0, 0, 255], "the first texel of the left half");
-    assert_eq!(at(2, 3), [255, 0, 0, 255], "still red at the bottom of the third column");
-    assert_eq!(at(3, 0), [0, 255, 0, 255], "green from the fourth column on");
+    assert_eq!(
+        at(0, 0),
+        [255, 0, 0, 255],
+        "the first texel of the left half"
+    );
+    assert_eq!(
+        at(2, 3),
+        [255, 0, 0, 255],
+        "still red at the bottom of the third column"
+    );
+    assert_eq!(
+        at(3, 0),
+        [0, 255, 0, 255],
+        "green from the fourth column on"
+    );
     assert_eq!(at(5, 3), [0, 255, 0, 255], "the last texel of the last row");
-    assert_eq!(at(6, 0), [255, 255, 255, 255], "nothing past the picture's own width");
+    assert_eq!(
+        at(6, 0),
+        [255, 255, 255, 255],
+        "nothing past the picture's own width"
+    );
     assert_eq!(at(0, 4), [255, 255, 255, 255], "or past its height");
 
     // The same picture four times as wide: the height follows from the 3:2 ratio the PNG
     // carries, so a box twenty-four wide is sixteen tall — the page's own height, since
     // nothing else is on it.
-    let page = orb(&dir, &["render", &address(&dir, "wide.html"), "-o", "shot-wide.png"]);
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "wide.html"), "-o", "shot-wide.png"],
+    );
     assert!(page.status.success(), "{}", err(&page));
-    let wide = image::open(dir.join("shot-wide.png")).expect("a PNG").to_rgba8();
+    let wide = image::open(dir.join("shot-wide.png"))
+        .expect("a PNG")
+        .to_rgba8();
     let at = |x: u32, y: u32| wide.get_pixel(x, y).0;
     assert_eq!(at(0, 0), [255, 0, 0, 255], "the left half, upscaled");
-    assert_eq!(at(12, 0), [0, 255, 0, 255], "and the right half, upscaled with it");
-    assert_eq!(at(23, 15), [0, 255, 0, 255], "sixteen rows down, the height the ratio asked for");
-    assert_eq!(at(24, 0), [255, 255, 255, 255], "nothing past the twenty-four the page fixed");
-    assert_eq!(at(0, 16), [255, 255, 255, 255], "or past the height it did not fix");
+    assert_eq!(
+        at(12, 0),
+        [0, 255, 0, 255],
+        "and the right half, upscaled with it"
+    );
+    assert_eq!(
+        at(23, 15),
+        [0, 255, 0, 255],
+        "sixteen rows down, the height the ratio asked for"
+    );
+    assert_eq!(
+        at(24, 0),
+        [255, 255, 255, 255],
+        "nothing past the twenty-four the page fixed"
+    );
+    assert_eq!(
+        at(0, 16),
+        [255, 255, 255, 255],
+        "or past the height it did not fix"
+    );
 }
 
 /// The two pages of [`an_image_is_fetched_sized_from_itself_and_painted`]: the picture at
@@ -927,8 +1548,11 @@ fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
     // keeps the box filled and gives up the picture's outer column. Every assertion is
     // a coordinate the fixture's own numbers put where it is, and the columns being six
     // distinct colours is what tells a crop from a stretch.
-    let (fill, contain, cover) =
-        (fitted(""), fitted(";object-fit:contain"), fitted(";object-fit:cover"));
+    let (fill, contain, cover) = (
+        fitted(""),
+        fitted(";object-fit:contain"),
+        fitted(";object-fit:cover"),
+    );
     // The two pages that take the room `contain` leaves and ask where it goes: the same
     // two rows of picture, at the top of the box and at the bottom of it.
     let (top, bottom) = (
@@ -942,8 +1566,12 @@ fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
         ("top.html", top.as_str()),
         ("bottom.html", bottom.as_str()),
     ]);
-    let (red, green, blue, white) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]);
+    let (red, green, blue, white) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 255, 255],
+    );
     let mut pixels = Vec::new();
     for _y in 0..4u32 {
         for x in 0..6u32 {
@@ -980,23 +1608,39 @@ fn a_fitted_picture_keeps_its_shape_or_loses_its_edges() {
     );
     assert_eq!(at(1, 0), red, "the fourth column");
     assert_eq!(at(2, 0), blue, "the last one");
-    assert_eq!(at(0, 3), green, "the bottom row too: nothing of the box is bare");
+    assert_eq!(
+        at(0, 3),
+        green,
+        "the bottom row too: nothing of the box is bare"
+    );
 
     // Contained: the picture keeps its ratio, which in this box costs it the top and
     // bottom rows — and gives them back to the page rather than to the picture.
     let kept = shot("contain.html", "contain.png");
     let at = |x: u32, y: u32| kept.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), white, "the room the picture would not cover is the page's own");
+    assert_eq!(
+        at(0, 0),
+        white,
+        "the room the picture would not cover is the page's own"
+    );
     assert_eq!(at(0, 3), white, "and the same room below it");
     assert_eq!(at(0, 1), green, "the picture, in the two rows it was left");
-    assert_eq!(at(1, 1), red, "uncropped: the first column is still where it was");
+    assert_eq!(
+        at(1, 1),
+        red,
+        "uncropped: the first column is still where it was"
+    );
     assert_eq!(at(2, 1), blue, "and the last one is too");
 
     // Covered: every pixel of the box is picture, and the price is the picture's own
     // edge — the sample in the first pixel is now the third column, not the first.
     let over = shot("cover.html", "cover.png");
     let at = |x: u32, y: u32| over.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), blue, "the box full, and the first column cut away from it");
+    assert_eq!(
+        at(0, 0),
+        blue,
+        "the box full, and the first column cut away from it"
+    );
     assert_eq!(at(1, 0), red, "the middle of what is left");
     assert_eq!(at(2, 0), green, "cut from this end as well");
     assert_eq!(at(0, 3), blue, "and no bare row anywhere in it");
@@ -1039,7 +1683,10 @@ fn a_rounded_picture_loses_the_corner_its_box_was_rounded_off() {
     // a pixel in from that corner is well inside the curve and keeps its red. What the
     // picture is cut by is the corner the box was given, not anything the picture asked.
     let (square, round) = (squared(""), squared(";border-radius:6px"));
-    let dir = workspace(&[("square.html", square.as_str()), ("round.html", round.as_str())]);
+    let dir = workspace(&[
+        ("square.html", square.as_str()),
+        ("round.html", round.as_str()),
+    ]);
     let mut pixels = Vec::new();
     for _ in 0..12 * 12 {
         pixels.extend([255u8, 0, 0, 255]);
@@ -1061,7 +1708,11 @@ fn a_rounded_picture_loses_the_corner_its_box_was_rounded_off() {
     let (red, white) = ([255, 0, 0, 255], [255, 255, 255, 255]);
     let plain = shot("square.html", "square.png");
     let at = |x: u32, y: u32| plain.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "square corners: the picture owns the corner it stands under");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "square corners: the picture owns the corner it stands under"
+    );
     assert_eq!(at(11, 11), red, "and the far one too");
 
     let round = shot("round.html", "round.png");
@@ -1069,9 +1720,16 @@ fn a_rounded_picture_loses_the_corner_its_box_was_rounded_off() {
     assert_eq!(at(6, 6), red, "the middle of the box is under the picture");
     assert_eq!(at(2, 2), red, "so is a corner pixel the curve runs wide of");
     for corner in [(0, 0), (11, 0), (0, 11), (11, 11)] {
-        assert_eq!(at(corner.0, corner.1), white, "the picture is cut back from {corner:?}");
+        assert_eq!(
+            at(corner.0, corner.1),
+            white,
+            "the picture is cut back from {corner:?}"
+        );
     }
-    assert!(at(6, 0)[0] > 200, "the arc runs through the middle of an edge, not inside it");
+    assert!(
+        at(6, 0)[0] > 200,
+        "the arc runs through the middle of an edge, not inside it"
+    );
     assert!(
         (100..144).contains(&inked(&round)),
         "a rounded picture is the box's minus its four corners: {} of the plain page's {}",
@@ -1092,14 +1750,31 @@ fn a_broken_image_costs_the_picture_and_not_the_page() {
         img{display:block}p{margin:0;width:40px;height:20px;background:rgb(0,0,255)}</style>\
         <img src=gone.png><p></p>";
     let dir = workspace(&[("broken.html", BROKEN)]);
-    let page = orb(&dir, &["render", &address(&dir, "broken.html"), "-o", "broken.png"]);
-    assert!(page.status.success(), "a page with a broken image still loads: {}", err(&page));
-    let picture = image::open(dir.join("broken.png")).expect("a PNG").to_rgba8();
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "broken.html"), "-o", "broken.png"],
+    );
+    assert!(
+        page.status.success(),
+        "a page with a broken image still loads: {}",
+        err(&page)
+    );
+    let picture = image::open(dir.join("broken.png"))
+        .expect("a PNG")
+        .to_rgba8();
     let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), [0, 0, 255, 255], "the box below the hole, at the top of the page");
+    assert_eq!(
+        at(0, 0),
+        [0, 0, 255, 255],
+        "the box below the hole, at the top of the page"
+    );
     assert_eq!(at(39, 19), [0, 0, 255, 255], "the whole of it");
     assert_eq!(at(0, 20), [255, 255, 255, 255], "and nothing under it");
-    assert_eq!(inked(&picture), 800, "the blue block is the only ink: no placeholder, no icon");
+    assert_eq!(
+        inked(&picture),
+        800,
+        "the blue block is the only ink: no placeholder, no icon"
+    );
 }
 
 /// A wallpaper named by a stylesheet that lives somewhere else: `../img/cells.png` written in
@@ -1111,7 +1786,10 @@ fn a_broken_image_costs_the_picture_and_not_the_page() {
 fn a_background_picture_tiles_the_box_and_comes_from_where_the_sheet_lives() {
     let dir = workspace(&[
         ("wall.html", WALL),
-        ("css/sheet.css", "#w{width:6px;height:6px;background-image:url(../img/cells.png)}"),
+        (
+            "css/sheet.css",
+            "#w{width:6px;height:6px;background-image:url(../img/cells.png)}",
+        ),
     ]);
     // Red and green across the top row, blue and yellow across the bottom: four corners no
     // single stretched copy could imitate.
@@ -1129,23 +1807,59 @@ fn a_background_picture_tiles_the_box_and_comes_from_where_the_sheet_lives() {
     std::fs::create_dir_all(dir.join("img")).expect("a directory for the picture");
     std::fs::write(dir.join("img/cells.png"), png).expect("a png on the disk");
 
-    let page = orb(&dir, &["render", &address(&dir, "wall.html"), "-o", "wall.png"]);
-    assert!(page.status.success(), "a page with a wallpaper still loads: {}", err(&page));
+    let page = orb(
+        &dir,
+        &["render", &address(&dir, "wall.html"), "-o", "wall.png"],
+    );
+    assert!(
+        page.status.success(),
+        "a page with a wallpaper still loads: {}",
+        err(&page)
+    );
     let picture = image::open(dir.join("wall.png")).expect("a PNG").to_rgba8();
     let at = |x: u32, y: u32| picture.get_pixel(x, y).0;
 
-    assert_eq!(at(0, 0), [255, 0, 0, 255], "the first copy, from its own corner");
+    assert_eq!(
+        at(0, 0),
+        [255, 0, 0, 255],
+        "the first copy, from its own corner"
+    );
     assert_eq!(at(1, 0), [0, 255, 0, 255]);
     assert_eq!(at(0, 1), [0, 0, 255, 255]);
     assert_eq!(at(1, 1), [255, 255, 0, 255]);
-    assert_eq!(at(2, 0), [255, 0, 0, 255], "the second copy starts where the first ended");
-    assert_eq!(at(3, 1), [255, 255, 0, 255], "and carries the whole picture with it");
-    assert_eq!(at(4, 4), [255, 0, 0, 255], "the third row of copies starts over too");
-    assert_eq!(at(5, 5), [255, 255, 0, 255], "the last cell of the last copy");
-    assert_eq!(at(6, 0), [255, 255, 255, 255], "nothing past the six pixels the page fixed");
+    assert_eq!(
+        at(2, 0),
+        [255, 0, 0, 255],
+        "the second copy starts where the first ended"
+    );
+    assert_eq!(
+        at(3, 1),
+        [255, 255, 0, 255],
+        "and carries the whole picture with it"
+    );
+    assert_eq!(
+        at(4, 4),
+        [255, 0, 0, 255],
+        "the third row of copies starts over too"
+    );
+    assert_eq!(
+        at(5, 5),
+        [255, 255, 0, 255],
+        "the last cell of the last copy"
+    );
+    assert_eq!(
+        at(6, 0),
+        [255, 255, 255, 255],
+        "nothing past the six pixels the page fixed"
+    );
     assert_eq!(at(0, 6), [255, 255, 255, 255], "or past their height");
     // Nine copies of four cells, and nothing else on the page.
-    assert_eq!(inked(&picture), 36, "the wallpaper is the only ink: {:?}", at(0, 0));
+    assert_eq!(
+        inked(&picture),
+        36,
+        "the wallpaper is the only ink: {:?}",
+        at(0, 0)
+    );
 }
 
 /// [`a_background_picture_tiles_the_box_and_comes_from_where_the_sheet_lives`]'s page: the
@@ -1200,26 +1914,68 @@ fn a_positioned_wallpaper_goes_where_its_rule_says() {
         image::open(dir.join(out)).expect("a PNG").to_rgba8()
     };
 
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
     let corner = shot("corner.html", "corner.png");
     let at = |x: u32, y: u32| corner.get_pixel(x, y).0;
-    assert_eq!(at(4, 4), red, "the one copy the page asked for, in the far corner");
+    assert_eq!(
+        at(4, 4),
+        red,
+        "the one copy the page asked for, in the far corner"
+    );
     assert_eq!(at(5, 4), green);
     assert_eq!(at(4, 5), blue);
     assert_eq!(at(5, 5), yellow);
-    assert_eq!(at(0, 0), [255, 255, 255, 255], "and no tiling behind it to fill the rest");
-    assert_eq!(at(3, 3), [255, 255, 255, 255], "not even where a copy would have started");
-    assert_eq!(inked(&corner), 4, "four cells, and the page's own white: {:?}", at(0, 0));
+    assert_eq!(
+        at(0, 0),
+        [255, 255, 255, 255],
+        "and no tiling behind it to fill the rest"
+    );
+    assert_eq!(
+        at(3, 3),
+        [255, 255, 255, 255],
+        "not even where a copy would have started"
+    );
+    assert_eq!(
+        inked(&corner),
+        4,
+        "four cells, and the page's own white: {:?}",
+        at(0, 0)
+    );
 
     let shift = shot("shift.html", "shift.png");
     let at = |x: u32, y: u32| shift.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), green, "the copy that began a pixel before the box, cut to it");
-    assert_eq!(at(0, 1), yellow, "which is the picture's right-hand column, both rows");
-    assert_eq!(at(1, 0), red, "and the stride carries on from where the position put it");
+    assert_eq!(
+        at(0, 0),
+        green,
+        "the copy that began a pixel before the box, cut to it"
+    );
+    assert_eq!(
+        at(0, 1),
+        yellow,
+        "which is the picture's right-hand column, both rows"
+    );
+    assert_eq!(
+        at(1, 0),
+        red,
+        "and the stride carries on from where the position put it"
+    );
     assert_eq!(at(2, 0), green);
-    assert_eq!(at(3, 1), blue, "so the phase is the shifted one all the way across");
-    assert_eq!(inked(&shift), 36, "the box is still covered wall to wall: {:?}", at(0, 0));
+    assert_eq!(
+        at(3, 1),
+        blue,
+        "so the phase is the shifted one all the way across"
+    );
+    assert_eq!(
+        inked(&shift),
+        36,
+        "the box is still covered wall to wall: {:?}",
+        at(0, 0)
+    );
 }
 
 /// The same wallpaper again, sized. Three pages, three ways a copy stops being the file's own
@@ -1272,53 +2028,119 @@ fn a_sized_wallpaper_is_drawn_at_the_size_its_rule_asks_for() {
         image::open(dir.join(out)).expect("a PNG").to_rgba8()
     };
 
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
     let bare = [255, 255, 255, 255];
 
     // A copy four pixels wide is the whole 2 × 2 picture twice over in each direction, and the
     // grid steps four along, so the second copy begins at the fourth pixel and not the third.
     let sized = shot("size.html", "size.png");
     let at = |x: u32, y: u32| sized.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "one texel of the picture over each two pixels");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "one texel of the picture over each two pixels"
+    );
     assert_eq!(at(1, 1), red);
-    assert_eq!(at(2, 0), green, "and the next texel at the half of the copy, not the end of it");
+    assert_eq!(
+        at(2, 0),
+        green,
+        "and the next texel at the half of the copy, not the end of it"
+    );
     assert_eq!(at(3, 1), green);
     assert_eq!(at(0, 2), blue);
     assert_eq!(at(1, 3), blue);
-    assert_eq!(at(2, 2), yellow, "the far corner of the copy is the far cell of the picture");
+    assert_eq!(
+        at(2, 2),
+        yellow,
+        "the far corner of the copy is the far cell of the picture"
+    );
     assert_eq!(at(3, 3), yellow);
-    assert_eq!(at(4, 0), red, "the next copy begins four pixels along, at its own corner");
-    assert_eq!(at(5, 3), blue, "and is cut by the box's edge without losing its own place");
-    assert_eq!(at(2, 4), green, "the row below starts over as the row above did");
+    assert_eq!(
+        at(4, 0),
+        red,
+        "the next copy begins four pixels along, at its own corner"
+    );
+    assert_eq!(
+        at(5, 3),
+        blue,
+        "and is cut by the box's edge without losing its own place"
+    );
+    assert_eq!(
+        at(2, 4),
+        green,
+        "the row below starts over as the row above did"
+    );
     assert_eq!(at(5, 5), red, "and so does the copy in the far corner");
-    assert_eq!(inked(&sized), 36, "copies four apart cover the box wall to wall: {:?}", at(0, 0));
+    assert_eq!(
+        inked(&sized),
+        36,
+        "copies four apart cover the box wall to wall: {:?}",
+        at(0, 0)
+    );
 
     // `cover` scales the picture until it is over the whole box — the same four cells, three
     // pixels apiece, and one copy because a copy that big needs no neighbours.
     let cover = shot("cover.html", "cover.png");
     let at = |x: u32, y: u32| cover.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "the picture grown over a box three times its size");
-    assert_eq!(at(2, 0), red, "each cell three pixels wide, so the seam is at the third");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "the picture grown over a box three times its size"
+    );
+    assert_eq!(
+        at(2, 0),
+        red,
+        "each cell three pixels wide, so the seam is at the third"
+    );
     assert_eq!(at(3, 0), green);
     assert_eq!(at(5, 1), green);
     assert_eq!(at(0, 3), blue);
     assert_eq!(at(2, 5), blue);
     assert_eq!(at(3, 3), yellow);
-    assert_eq!(at(5, 5), yellow, "and the last pixel of the box is still inside the copy");
-    assert_eq!(inked(&cover), 36, "one scaled copy is the whole wallpaper: {:?}", at(0, 0));
+    assert_eq!(
+        at(5, 5),
+        yellow,
+        "and the last pixel of the box is still inside the copy"
+    );
+    assert_eq!(
+        inked(&cover),
+        36,
+        "one scaled copy is the whole wallpaper: {:?}",
+        at(0, 0)
+    );
 
     // `contain` scales it the other way: a copy four pixels square in a box six wide, and the two
     // pixels it did not reach are the box's own colour, not a stretched remainder.
     let contain = shot("contain.html", "contain.png");
     let at = |x: u32, y: u32| contain.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "the picture kept inside a box taller and wider than it");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "the picture kept inside a box taller and wider than it"
+    );
     assert_eq!(at(1, 1), red);
-    assert_eq!(at(2, 0), green, "two pixels to a texel, as the smaller scale says");
+    assert_eq!(
+        at(2, 0),
+        green,
+        "two pixels to a texel, as the smaller scale says"
+    );
     assert_eq!(at(3, 3), yellow);
-    assert_eq!(at(4, 0), bare, "and the room the copy left is the box's, not more picture");
+    assert_eq!(
+        at(4, 0),
+        bare,
+        "and the room the copy left is the box's, not more picture"
+    );
     assert_eq!(at(5, 3), bare);
-    assert_eq!(inked(&contain), 16, "four pixels square of copy, and nothing beyond it");
+    assert_eq!(
+        inked(&contain),
+        16,
+        "four pixels square of copy, and nothing beyond it"
+    );
 }
 
 /// The same wallpaper and box again, this time with the axes told apart. Three pages: a tiling
@@ -1371,8 +2193,12 @@ fn a_repeated_wallpaper_runs_as_far_as_its_rule_asks() {
         image::open(dir.join(out)).expect("a PNG").to_rgba8()
     };
 
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
     let bare = [255, 255, 255, 255];
 
     // `repeat-x` is `repeat no-repeat`: the copies run the box's whole width and the pattern is
@@ -1380,11 +2206,24 @@ fn a_repeated_wallpaper_runs_as_far_as_its_rule_asks() {
     let along = shot("along.html", "along.png");
     let at = |x: u32, y: u32| along.get_pixel(x, y).0;
     assert_eq!(at(0, 0), red, "the first copy, at the box's own corner");
-    assert_eq!(at(2, 0), red, "the second copy starts where the first ended");
-    assert_eq!(at(5, 1), yellow, "and the third carries the whole picture with it");
+    assert_eq!(
+        at(2, 0),
+        red,
+        "the second copy starts where the first ended"
+    );
+    assert_eq!(
+        at(5, 1),
+        yellow,
+        "and the third carries the whole picture with it"
+    );
     assert_eq!(at(0, 2), bare, "the row under it is not a copy of anything");
     assert_eq!(at(5, 5), bare, "nor is the box's far corner");
-    assert_eq!(inked(&along), 12, "one row of three copies, and nothing under it: {:?}", at(0, 0));
+    assert_eq!(
+        inked(&along),
+        12,
+        "one row of three copies, and nothing under it: {:?}",
+        at(0, 0)
+    );
 
     // `space` fits two whole copies in five pixels and shares the pixel left over between the
     // box's own edges, so the first copy is against the near edge, the last against the far one,
@@ -1393,10 +2232,23 @@ fn a_repeated_wallpaper_runs_as_far_as_its_rule_asks() {
     let at = |x: u32, y: u32| spaced.get_pixel(x, y).0;
     assert_eq!(at(0, 0), red, "the first copy pinned to the near edge");
     assert_eq!(at(1, 1), yellow);
-    assert_eq!(at(2, 0), bare, "the room the copies left is shared out between them");
-    assert_eq!(at(3, 0), red, "and the second copy ends on the box's own edge");
+    assert_eq!(
+        at(2, 0),
+        bare,
+        "the room the copies left is shared out between them"
+    );
+    assert_eq!(
+        at(3, 0),
+        red,
+        "and the second copy ends on the box's own edge"
+    );
     assert_eq!(at(4, 1), yellow);
-    assert_eq!(inked(&spaced), 8, "two copies of four cells and a bare column: {:?}", at(0, 0));
+    assert_eq!(
+        inked(&spaced),
+        8,
+        "two copies of four cells and a bare column: {:?}",
+        at(0, 0)
+    );
 
     // Two four-pixel copies do not fit a six-pixel box whole — three of them do not either — so
     // `round` draws two of three pixels apiece: the box filled wall to wall, and the picture's
@@ -1404,15 +2256,36 @@ fn a_repeated_wallpaper_runs_as_far_as_its_rule_asks() {
     // the page asked for and the box has room for, is left exactly as it was.
     let rounded = shot("rounded.html", "rounded.png");
     let at = |x: u32, y: u32| rounded.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "the first copy, a pixel narrower than it was asked");
-    assert_eq!(at(1, 0), green, "its second cell arriving at the second pixel, not the fourth");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "the first copy, a pixel narrower than it was asked"
+    );
+    assert_eq!(
+        at(1, 0),
+        green,
+        "its second cell arriving at the second pixel, not the fourth"
+    );
     assert_eq!(at(2, 0), green);
     assert_eq!(at(3, 0), red, "where the second copy starts over");
     assert_eq!(at(5, 0), green, "and fills the box to its own edge");
-    assert_eq!(at(0, 2), blue, "the height was rounded to the one copy the box holds");
-    assert_eq!(at(3, 3), blue, "and the second copy carries the same picture down");
+    assert_eq!(
+        at(0, 2),
+        blue,
+        "the height was rounded to the one copy the box holds"
+    );
+    assert_eq!(
+        at(3, 3),
+        blue,
+        "and the second copy carries the same picture down"
+    );
     assert_eq!(at(5, 3), yellow, "ending on the box's own far corner");
-    assert_eq!(inked(&rounded), 24, "rounded copies leave no gap and cut nothing: {:?}", at(0, 0));
+    assert_eq!(
+        inked(&rounded),
+        24,
+        "rounded copies leave no gap and cut nothing: {:?}",
+        at(0, 0)
+    );
 }
 
 /// The same wallpaper, and rules that take parts of it back. A `background` writes a whole layer,
@@ -1460,8 +2333,12 @@ fn a_shorthand_takes_back_the_parts_its_value_leaves_out() {
         image::open(dir.join(out)).expect("a PNG").to_rgba8()
     };
 
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
     let bare = [255, 255, 255, 255];
 
     // The colour arrived first and the shorthand after it named none, so there is no blue left to
@@ -1471,20 +2348,46 @@ fn a_shorthand_takes_back_the_parts_its_value_leaves_out() {
     assert_eq!(at(0, 0), red, "the copy the shorthand did ask for");
     assert_eq!(at(1, 0), green);
     assert_eq!(at(1, 1), yellow);
-    assert_eq!(at(2, 0), bare, "and no colour of its own left beside the copy");
-    assert_eq!(at(3, 1), bare, "not even at the far edge of the box it was painted on");
-    assert_eq!(inked(&colour), 4, "one copy, and nothing else on the page: {:?}", at(0, 0));
+    assert_eq!(
+        at(2, 0),
+        bare,
+        "and no colour of its own left beside the copy"
+    );
+    assert_eq!(
+        at(3, 1),
+        bare,
+        "not even at the far edge of the box it was painted on"
+    );
+    assert_eq!(
+        inked(&colour),
+        4,
+        "one copy, and nothing else on the page: {:?}",
+        at(0, 0)
+    );
 
     // The size went the same way: four pixels wide from a longhand the shorthand came behind, and
     // drawn at the two the file is — one texel to a pixel, and the box's own room left to itself.
     let sized = shot("sized.html", "sized.png");
     let at = |x: u32, y: u32| sized.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "the copy at the size nobody asked it to be stretched to");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "the copy at the size nobody asked it to be stretched to"
+    );
     assert_eq!(at(1, 0), green);
     assert_eq!(at(0, 1), blue);
     assert_eq!(at(1, 1), yellow);
-    assert_eq!(at(2, 2), bare, "a copy of two pixels, and twelve of them left unpainted");
-    assert_eq!(inked(&sized), 4, "one copy, at the size the reset left it: {:?}", at(0, 0));
+    assert_eq!(
+        at(2, 2),
+        bare,
+        "a copy of two pixels, and twelve of them left unpainted"
+    );
+    assert_eq!(
+        inked(&sized),
+        4,
+        "one copy, at the size the reset left it: {:?}",
+        at(0, 0)
+    );
 }
 
 /// §CSS-BG-3 §3.11, at the size of a frame. Two pages, both with the UA's own `body` margin left
@@ -1527,21 +2430,42 @@ fn a_canvas_background_covers_the_frame_and_not_the_box_that_named_it() {
         assert!(page.status.success(), "{}", err(&page));
         image::open(dir.join(out)).expect("a PNG").to_rgba8()
     };
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
 
     // The frame's own corner is the first cell of the first copy, and the stride keeps the frame's
     // phase rather than the box's: the grid is anchored where the canvas starts, eight pixels of
     // margin and all.
     let wall = shot("canvas.html", "canvas.png");
     let at = |x: u32, y: u32| wall.get_pixel(x, y).0;
-    assert_eq!(at(0, 0), red, "the canvas's first copy, at the canvas's own corner");
+    assert_eq!(
+        at(0, 0),
+        red,
+        "the canvas's first copy, at the canvas's own corner"
+    );
     assert_eq!(at(1, 0), green);
     assert_eq!(at(0, 1), blue);
     assert_eq!(at(1, 1), yellow);
-    assert_eq!(at(2, 2), red, "and the copies run on from there at the picture's own stride");
-    assert_eq!(at(639, 399), yellow, "to the far corner of the frame, past any box on the page");
-    assert_eq!(inked(&wall), 192_000, "the whole frame is wallpaper: {:?}", at(0, 0));
+    assert_eq!(
+        at(2, 2),
+        red,
+        "and the copies run on from there at the picture's own stride"
+    );
+    assert_eq!(
+        at(639, 399),
+        yellow,
+        "to the far corner of the frame, past any box on the page"
+    );
+    assert_eq!(
+        inked(&wall),
+        192_000,
+        "the whole frame is wallpaper: {:?}",
+        at(0, 0)
+    );
 
     // The root's picture took the canvas, so the `body`'s blue paints over it on the body's own
     // box and nothing at all is painted outside it: what the frame shows there is the empty canvas,
@@ -1696,7 +2620,11 @@ fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
     };
     let coloured = |name: &str, extra: &str| sheet(name, "rgb(255,0,255)", extra);
     let papered = |name: &str, extra: &str| {
-        sheet(name, "rgb(255,0,255) url(cells.png) no-repeat right bottom", extra)
+        sheet(
+            name,
+            "rgb(255,0,255) url(cells.png) no-repeat right bottom",
+            extra,
+        )
     };
     let (cut_out, cut_in, cut_content) = (
         coloured("Cut out", "background-clip:border-box"),
@@ -1717,19 +2645,40 @@ fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
     };
     let at = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0;
     let (white, magenta) = ([255, 255, 255, 255], [255, 0, 255, 255]);
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
 
     // Where the colour stops is where the clip told it to: all 192 pixels of the box, then 96 with
     // the border's 2px off every side, then the 32 the content holds.
     let cut = shot("cut-out.html", "cut-out.png");
-    assert_eq!(at(&cut, 0, 0), magenta, "as far as the border goes, transparent though it is");
+    assert_eq!(
+        at(&cut, 0, 0),
+        magenta,
+        "as far as the border goes, transparent though it is"
+    );
     assert_eq!(at(&cut, 15, 11), magenta, "to the box's own far corner");
-    assert_eq!(at(&cut, 16, 11), white, "and one pixel past it the page is the page's own");
-    assert_eq!(inked(&cut), 16 * 12, "all of the border box: {:?}", at(&cut, 0, 0));
+    assert_eq!(
+        at(&cut, 16, 11),
+        white,
+        "and one pixel past it the page is the page's own"
+    );
+    assert_eq!(
+        inked(&cut),
+        16 * 12,
+        "all of the border box: {:?}",
+        at(&cut, 0, 0)
+    );
 
     let cut = shot("cut-in.html", "cut-in.png");
-    assert_eq!(at(&cut, 1, 1), white, "the border's 2px are left to the page now");
+    assert_eq!(
+        at(&cut, 1, 1),
+        white,
+        "the border's 2px are left to the page now"
+    );
     assert_eq!(at(&cut, 2, 2), magenta, "and the colour begins inside them");
     assert_eq!(at(&cut, 13, 9), magenta, "the padding box's far corner");
     assert_eq!(at(&cut, 14, 9), white);
@@ -1740,7 +2689,12 @@ fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
     assert_eq!(at(&cut, 4, 4), magenta, "where the content stands");
     assert_eq!(at(&cut, 11, 7), magenta);
     assert_eq!(at(&cut, 12, 7), white);
-    assert_eq!(inked(&cut), 8 * 4, "and 160 of them gone: {:?}", at(&cut, 0, 0));
+    assert_eq!(
+        inked(&cut),
+        8 * 4,
+        "and 160 of them gone: {:?}",
+        at(&cut, 0, 0)
+    );
 
     // One copy in a far corner, written into the same directory so the picture it asks for is the
     // one already lying beside the pages. The corner it lands on is the far corner of the area the
@@ -1750,37 +2704,76 @@ fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
         ("counted-out", "background-origin:border-box"),
         ("counted-in", "background-origin:padding-box"),
         ("counted-content", "background-origin:content-box"),
-        ("apart", "background-origin:border-box;background-clip:content-box"),
+        (
+            "apart",
+            "background-origin:border-box;background-clip:content-box",
+        ),
     ] {
         std::fs::write(dir.join(format!("{name}.html")), papered(name, extra))
             .expect("a page written");
     }
 
     let copy = shot("counted-in.html", "counted-in.png");
-    assert_eq!(at(&copy, 12, 8), red, "the padding box's corner, where a copy starts out");
+    assert_eq!(
+        at(&copy, 12, 8),
+        red,
+        "the padding box's corner, where a copy starts out"
+    );
     assert_eq!(at(&copy, 13, 8), green);
     assert_eq!(at(&copy, 12, 9), blue);
     assert_eq!(at(&copy, 13, 9), yellow);
-    assert_eq!(at(&copy, 14, 10), magenta, "the border's own corner painted and bare of a copy");
-    assert_eq!(inked(&copy), 16 * 12, "the colour goes as far as the clip, not as far as the copy");
+    assert_eq!(
+        at(&copy, 14, 10),
+        magenta,
+        "the border's own corner painted and bare of a copy"
+    );
+    assert_eq!(
+        inked(&copy),
+        16 * 12,
+        "the colour goes as far as the clip, not as far as the copy"
+    );
 
     let copy = shot("counted-out.html", "counted-out.png");
-    assert_eq!(at(&copy, 14, 10), red, "counted from all of the box, so under the border");
+    assert_eq!(
+        at(&copy, 14, 10),
+        red,
+        "counted from all of the box, so under the border"
+    );
     assert_eq!(at(&copy, 15, 11), yellow);
-    assert_eq!(at(&copy, 12, 8), magenta, "and the padding box's corner is colour only");
+    assert_eq!(
+        at(&copy, 12, 8),
+        magenta,
+        "and the padding box's corner is colour only"
+    );
 
     let copy = shot("counted-content.html", "counted-content.png");
-    assert_eq!(at(&copy, 10, 6), red, "counted from the content, six pixels further in");
+    assert_eq!(
+        at(&copy, 10, 6),
+        red,
+        "counted from the content, six pixels further in"
+    );
     assert_eq!(at(&copy, 11, 7), yellow);
-    assert_eq!(at(&copy, 13, 9), magenta, "and the paint ran past it for all that");
+    assert_eq!(
+        at(&copy, 13, 9),
+        magenta,
+        "and the paint ran past it for all that"
+    );
     assert_eq!(inked(&copy), 16 * 12);
 
     // The two boxes pointed apart at once: the copy the origin set down in the border's corner
     // stands outside the area the clip paints, so none of it reaches the picture.
     let apart = shot("apart.html", "apart.png");
-    assert_eq!(at(&apart, 14, 10), white, "no copy out where the origin put it");
+    assert_eq!(
+        at(&apart, 14, 10),
+        white,
+        "no copy out where the origin put it"
+    );
     assert_eq!(at(&apart, 15, 11), white);
-    assert_eq!(at(&apart, 4, 4), magenta, "and the colour cut to the content the page wrote");
+    assert_eq!(
+        at(&apart, 4, 4),
+        magenta,
+        "and the colour cut to the content the page wrote"
+    );
     assert_eq!(at(&apart, 11, 7), magenta);
     assert_eq!(inked(&apart), 8 * 4, "a copy painted, and cut to nothing");
 }
@@ -1822,13 +2815,18 @@ fn a_background_paints_one_layer_over_another() {
              <div id=w></div>"
         )
     };
-    let stacked =
-        page("Stacked", "url(top.png) no-repeat right bottom content-box, url(bottom.png)");
+    let stacked = page(
+        "Stacked",
+        "url(top.png) no-repeat right bottom content-box, url(bottom.png)",
+    );
     let apart = page(
         "Apart",
         "url(top.png) no-repeat right bottom border-box, url(bottom.png) content-box",
     );
-    let gapped = page("Gapped", "url(top.png) no-repeat right bottom, none, url(bottom.png)");
+    let gapped = page(
+        "Gapped",
+        "url(top.png) no-repeat right bottom, none, url(bottom.png)",
+    );
     let dir = workspace(&[
         ("stacked.html", stacked.as_str()),
         ("apart.html", apart.as_str()),
@@ -1843,39 +2841,87 @@ fn a_background_paints_one_layer_over_another() {
     };
     let at = |p: &image::RgbaImage, x: u32, y: u32| p.get_pixel(x, y).0;
     let (white, teal) = ([255, 255, 255, 255], [0, 128, 128, 255]);
-    let (red, green, blue, yellow) =
-        ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]);
+    let (red, green, blue, yellow) = (
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    );
 
     // A copy of the top layer in the content box's far corner — 10,6, where a 2 × 2 copy spends
     // the 8 × 4 the content holds — over a bottom layer tiled across the whole border box.
     let over = shot("stacked.html");
-    assert_eq!(at(&over, 10, 6), red, "the top layer's copy, in the content box's corner");
+    assert_eq!(
+        at(&over, 10, 6),
+        red,
+        "the top layer's copy, in the content box's corner"
+    );
     assert_eq!(at(&over, 11, 6), green);
     assert_eq!(at(&over, 10, 7), blue);
     assert_eq!(at(&over, 11, 7), yellow);
-    assert_eq!(at(&over, 0, 0), teal, "and the layer under it, filling all of its own area");
-    assert_eq!(at(&over, 15, 11), teal, "the border box's own far corner, border and all");
-    assert_eq!(at(&over, 16, 11), white, "one pixel past the box is the page");
-    assert_eq!(inked(&over), 16 * 12, "no colour in either layer, and the box is still full");
+    assert_eq!(
+        at(&over, 0, 0),
+        teal,
+        "and the layer under it, filling all of its own area"
+    );
+    assert_eq!(
+        at(&over, 15, 11),
+        teal,
+        "the border box's own far corner, border and all"
+    );
+    assert_eq!(
+        at(&over, 16, 11),
+        white,
+        "one pixel past the box is the page"
+    );
+    assert_eq!(
+        inked(&over),
+        16 * 12,
+        "no colour in either layer, and the box is still full"
+    );
 
     // The two layers cut to different areas: the top one painted as far as the border goes and the
     // one under it stopped at the content, which no part of a stack can do to its neighbour.
     let apart = shot("apart.html");
-    assert_eq!(at(&apart, 0, 0), white, "the bottom layer never reaches the border's band");
+    assert_eq!(
+        at(&apart, 0, 0),
+        white,
+        "the bottom layer never reaches the border's band"
+    );
     assert_eq!(at(&apart, 4, 4), teal, "it begins where its own clip says");
     assert_eq!(at(&apart, 11, 7), teal);
-    assert_eq!(at(&apart, 12, 7), white, "and stops there, whatever the layer over it does");
-    assert_eq!(at(&apart, 14, 10), red, "the top layer's copy stands at the border box's corner");
+    assert_eq!(
+        at(&apart, 12, 7),
+        white,
+        "and stops there, whatever the layer over it does"
+    );
+    assert_eq!(
+        at(&apart, 14, 10),
+        red,
+        "the top layer's copy stands at the border box's corner"
+    );
     assert_eq!(at(&apart, 15, 11), yellow);
-    assert_eq!(inked(&apart), 8 * 4 + 4, "32 pixels of one layer and the 4 of the other");
+    assert_eq!(
+        inked(&apart),
+        8 * 4 + 4,
+        "32 pixels of one layer and the 4 of the other"
+    );
 
     // A layer that names no picture paints nothing and leaves the layers under it showing, so three
     // layers can be two pictures and a gap — and the copy is still counted from the padding box,
     // which is the area the top layer was written with and no other layer's.
     let gapped = shot("gapped.html");
-    assert_eq!(at(&gapped, 12, 8), red, "the padding box's corner, the top layer's own area");
+    assert_eq!(
+        at(&gapped, 12, 8),
+        red,
+        "the padding box's corner, the top layer's own area"
+    );
     assert_eq!(at(&gapped, 13, 9), yellow);
-    assert_eq!(at(&gapped, 0, 0), teal, "the empty layer painted nothing over the tiled one");
+    assert_eq!(
+        at(&gapped, 0, 0),
+        teal,
+        "the empty layer painted nothing over the tiled one"
+    );
     assert_eq!(inked(&gapped), 16 * 12);
 }
 
@@ -1920,7 +2966,14 @@ fn a_pinned_layer_of_a_stack_is_cut_to_the_box_it_came_from() {
     let shot = |scroll: &str| {
         let frame = orb(
             &dir,
-            &["render", &address(&dir, "pinned.html"), "-o", "shot.png", "--scroll", scroll],
+            &[
+                "render",
+                &address(&dir, "pinned.html"),
+                "-o",
+                "shot.png",
+                "--scroll",
+                scroll,
+            ],
         );
         assert!(frame.status.success(), "{}", err(&frame));
         image::open(dir.join("shot.png")).expect("a PNG").to_rgba8()
@@ -1932,28 +2985,48 @@ fn a_pinned_layer_of_a_stack_is_cut_to_the_box_it_came_from() {
     // apart with: the box stands at 0,20, the copy the window was counted for lands inside it, and
     // the layer under it fills the rest of the box.
     let top = shot("0");
-    assert_eq!(at(&top, 0, 20), teal, "the box's own layer, at the corner of its box");
+    assert_eq!(
+        at(&top, 0, 20),
+        teal,
+        "the box's own layer, at the corner of its box"
+    );
     assert_eq!(
         at(&top, 0, 25),
         [255, 0, 0, 255],
         "the pinned copy, still inside the box it came from"
     );
     assert_eq!(at(&top, 1, 26), [255, 255, 0, 255]);
-    assert_eq!(inked(&top), 16 * 12, "192 pixels of box, whichever layer put them there");
+    assert_eq!(
+        inked(&top),
+        16 * 12,
+        "192 pixels of box, whichever layer put them there"
+    );
 
     // Twelve pixels up, and the box has walked out of its own pinned layer: the copy holds the
     // frame's 0,25 as it always did, and now stands on the bare page, because the box that was
     // allowed to show it is twelve higher and none the worse for it.
     let moved = shot("12");
-    assert_eq!(at(&moved, 0, 10), teal, "the box came up the frame and its own layer came with it");
+    assert_eq!(
+        at(&moved, 0, 10),
+        teal,
+        "the box came up the frame and its own layer came with it"
+    );
     assert_eq!(
         at(&moved, 0, 19),
         teal,
         "every row of the box's own layer, wherever the box got to"
     );
     assert_eq!(at(&moved, 0, 21), white, "past the box, the page");
-    assert_eq!(at(&moved, 0, 25), white, "the copy kept the frame's corner, and its box did not");
-    assert_eq!(inked(&moved), 16 * 12, "the same 192 pixels of box, twelve higher up");
+    assert_eq!(
+        at(&moved, 0, 25),
+        white,
+        "the copy kept the frame's corner, and its box did not"
+    );
+    assert_eq!(
+        inked(&moved),
+        16 * 12,
+        "the same 192 pixels of box, twelve higher up"
+    );
 }
 
 /// The same word in a box too narrow for it, twice: once left to itself, once with the page asking
@@ -2033,11 +3106,21 @@ fn a_word_cut_in_two_paints_its_pieces_where_the_line_ends() {
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
     let dir = workspace(&[("tall.html", tall.as_str())]);
-    let top = orb(&dir, &["render", &address(&dir, "tall.html"), "-o", "top.png"]);
+    let top = orb(
+        &dir,
+        &["render", &address(&dir, "tall.html"), "-o", "top.png"],
+    );
     assert!(top.status.success(), "{}", err(&top));
     let low = orb(
         &dir,
-        &["render", &address(&dir, "tall.html"), "-o", "low.png", "--scroll", "900"],
+        &[
+            "render",
+            &address(&dir, "tall.html"),
+            "-o",
+            "low.png",
+            "--scroll",
+            "900",
+        ],
     );
     assert!(low.status.success(), "{}", err(&low));
     // The report says where it painted, because a scroll that silently did nothing would look
@@ -2046,9 +3129,15 @@ fn scrolling_moves_the_page_under_the_window() {
     assert!(said.contains("scrolled 900 of"), "{said}");
     let before = std::fs::read(dir.join("top.png")).expect("the first frame");
     let after = std::fs::read(dir.join("low.png")).expect("the second frame");
-    assert_ne!(before, after, "nine hundred pixels down is not the same picture");
+    assert_ne!(
+        before, after,
+        "nine hundred pixels down is not the same picture"
+    );
     let picture = image::open(dir.join("low.png")).expect("a PNG").to_rgba8();
-    assert!(inked(&picture) > 640 * 400 / 4, "the page still fills the frame: it is forty blocks");
+    assert!(
+        inked(&picture) > 640 * 400 / 4,
+        "the page still fills the frame: it is forty blocks"
+    );
 }
 
 #[test]
@@ -2070,11 +3159,19 @@ fn a_page_that_never_arrived_says_which_one() {
     assert!(report.contains(&gone), "{report}");
     let said = err(&page);
     assert!(said.contains("No such file"), "{said}");
-    assert_eq!(said.matches(gone.as_str()).count(), 1, "the address once, not twice: {said}");
+    assert_eq!(
+        said.matches(gone.as_str()).count(),
+        1,
+        "the address once, not twice: {said}"
+    );
     // The commands that print a page refuse to print the absence of one.
     let also = orb(&dir, &["text", &gone]);
     assert_eq!(also.status.code(), Some(1));
-    assert!(out(&also).is_empty(), "nothing of a page that is not there: {}", out(&also));
+    assert!(
+        out(&also).is_empty(),
+        "nothing of a page that is not there: {}",
+        out(&also)
+    );
 }
 
 #[test]
@@ -2083,14 +3180,23 @@ fn caps_says_what_this_build_cannot_do() {
     let report = orb(&dir, &["caps"]);
     assert!(report.status.success(), "{}", err(&report));
     let text = out(&report);
-    assert!(text.contains("HTML5 parser") && text.contains("yes"), "{text}");
+    assert!(
+        text.contains("HTML5 parser") && text.contains("yes"),
+        "{text}"
+    );
     // Scripts genuinely run now, and so does everything a page leans on a script for short of writing
     // the document: a click reaches the element it landed on, and `preventDefault()` is obeyed. Saying
     // `no` about either would be a lie; the rows are only honest next to a note that says which half is
     // missing, which is the document itself — and the mouse and key states a real browser reports around
     // the two it reports here.
-    assert!(text.contains("yes  JavaScript"), "scripts run, so the report has to say so: {text}");
-    assert!(text.contains("yes  DOM events"), "and a page is told when something happens to it: {text}");
+    assert!(
+        text.contains("yes  JavaScript"),
+        "scripts run, so the report has to say so: {text}"
+    );
+    assert!(
+        text.contains("yes  DOM events"),
+        "and a page is told when something happens to it: {text}"
+    );
     assert!(
         text.contains("note:") && text.contains("cannot do is write"),
         "and has to say which part of the DOM a script is missing: {text}"
@@ -2121,17 +3227,37 @@ fn a_page_can_be_asked_for_under_another_name() {
     assert!(plain.status.success(), "{}", err(&plain));
     // The honest name is the one this build reports, and it reports it to the page as well as to the
     // site — a script that branches on the user agent sees the string that went on the wire.
-    assert!(title_of(&plain).starts_with("Mozilla/5.0 (Macintosh"), "{}", title_of(&plain));
-    assert!(title_of(&plain).contains("Orb/0.1"), "the build names itself: {}", title_of(&plain));
+    assert!(
+        title_of(&plain).starts_with("Mozilla/5.0 (Macintosh"),
+        "{}",
+        title_of(&plain)
+    );
+    assert!(
+        title_of(&plain).contains("Orb/0.1"),
+        "the build names itself: {}",
+        title_of(&plain)
+    );
 
-    let disguised = orb(&dir, &["load", &address(&dir, "standing.html"), "--user-agent", "Reader/2.0 (test)"]);
+    let disguised = orb(
+        &dir,
+        &[
+            "load",
+            &address(&dir, "standing.html"),
+            "--user-agent",
+            "Reader/2.0 (test)",
+        ],
+    );
     assert!(disguised.status.success(), "{}", err(&disguised));
     assert!(
         title_of(&disguised).starts_with("Reader/2.0 (test)"),
         "the name asked for is the name the page is answered with: {}",
         title_of(&disguised)
     );
-    assert!(!title_of(&disguised).contains("Orb/0.1"), "and the true one is not in it: {}", title_of(&disguised));
+    assert!(
+        !title_of(&disguised).contains("Orb/0.1"),
+        "and the true one is not in it: {}",
+        title_of(&disguised)
+    );
 }
 
 #[test]
@@ -2139,22 +3265,49 @@ fn a_cookie_planted_before_the_load_is_one_the_page_can_read() {
     let dir = workspace(&[("standing.html", STANDING)]);
     let planted = orb(
         &dir,
-        &["load", &address(&dir, "standing.html"), "--cookie", "sid=planted; Path=/", "--cookie", "theme=dark; Path=/"],
+        &[
+            "load",
+            &address(&dir, "standing.html"),
+            "--cookie",
+            "sid=planted; Path=/",
+            "--cookie",
+            "theme=dark; Path=/",
+        ],
     );
     assert!(planted.status.success(), "{}", err(&planted));
     let title = title_of(&planted);
-    assert!(title.contains("sid=planted") && title.contains("theme=dark"), "both cookies are the page's to read: {title}");
+    assert!(
+        title.contains("sid=planted") && title.contains("theme=dark"),
+        "both cookies are the page's to read: {title}"
+    );
     assert!(!title.contains("(no cookies)"), "{title}");
 
     // A cookie belongs to a site, and this one does not: the jar refuses it for the same reason it would
     // refuse it arriving over the wire, and says so rather than loading the page as a stranger.
     let strangers = orb(
         &dir,
-        &["load", &address(&dir, "standing.html"), "--cookie", "stolen=1; domain=example.com; Path=/"],
+        &[
+            "load",
+            &address(&dir, "standing.html"),
+            "--cookie",
+            "stolen=1; domain=example.com; Path=/",
+        ],
     );
-    assert!(strangers.status.success(), "a page still arrives: {}", err(&strangers));
-    assert!(!title_of(&strangers).contains("stolen"), "but not with somebody else's cookie: {}", title_of(&strangers));
-    assert!(err(&strangers).contains("the jar took 0 of the 1 cookie"), "{}", err(&strangers));
+    assert!(
+        strangers.status.success(),
+        "a page still arrives: {}",
+        err(&strangers)
+    );
+    assert!(
+        !title_of(&strangers).contains("stolen"),
+        "but not with somebody else's cookie: {}",
+        title_of(&strangers)
+    );
+    assert!(
+        err(&strangers).contains("the jar took 0 of the 1 cookie"),
+        "{}",
+        err(&strangers)
+    );
 }
 
 /// A profile a person keeps across sites, read by a run pointed at one of them. The lines that belong
@@ -2164,40 +3317,106 @@ fn a_cookie_planted_before_the_load_is_one_the_page_can_read() {
 #[test]
 fn a_jar_written_for_several_sites_says_which_of_its_lines_it_took() {
     let dir = workspace(&[("standing.html", STANDING)]);
-    std::fs::write(dir.join("many.txt"), "consent=yes; Path=/\nelsewhere=1; domain=other.test; Path=/\n")
-        .expect("a jar of two sites");
-    let run = orb(&dir, &["load", &address(&dir, "standing.html"), "--cookie-jar", "many.txt"]);
+    std::fs::write(
+        dir.join("many.txt"),
+        "consent=yes; Path=/\nelsewhere=1; domain=other.test; Path=/\n",
+    )
+    .expect("a jar of two sites");
+    let run = orb(
+        &dir,
+        &[
+            "load",
+            &address(&dir, "standing.html"),
+            "--cookie-jar",
+            "many.txt",
+        ],
+    );
     assert!(run.status.success(), "{}", err(&run));
     let title = title_of(&run);
-    assert!(title.contains("consent=yes"), "the line that belongs to this site is planted: {title}");
-    assert!(!title.contains("elsewhere"), "and the one that does not is refused: {title}");
+    assert!(
+        title.contains("consent=yes"),
+        "the line that belongs to this site is planted: {title}"
+    );
+    assert!(
+        !title.contains("elsewhere"),
+        "and the one that does not is refused: {title}"
+    );
     let said = err(&run);
-    assert!(said.contains("the jar took 1 of the 2 cookies"), "the count is of the lines read: {said}");
-    assert!(said.contains("another site"), "and why the other was left out is said: {said}");
+    assert!(
+        said.contains("the jar took 1 of the 2 cookies"),
+        "the count is of the lines read: {said}"
+    );
+    assert!(
+        said.contains("another site"),
+        "and why the other was left out is said: {said}"
+    );
 }
 
 #[test]
 fn a_cookie_jar_carries_a_page_from_one_run_to_the_next() {
     let dir = workspace(&[("agreed.html", AGREED), ("standing.html", STANDING)]);
     let jar = dir.join("jar.txt");
-    let first = orb(&dir, &["load", &address(&dir, "agreed.html"), "--cookie-jar", "jar.txt"]);
+    let first = orb(
+        &dir,
+        &[
+            "load",
+            &address(&dir, "agreed.html"),
+            "--cookie-jar",
+            "jar.txt",
+        ],
+    );
     assert!(first.status.success(), "{}", err(&first));
     assert!(title_of(&first).contains("agreed"), "{}", title_of(&first));
-    assert!(err(&first).contains("1 cookie kept in"), "the run says what it kept: {}", err(&first));
+    assert!(
+        err(&first).contains("1 cookie kept in"),
+        "the run says what it kept: {}",
+        err(&first)
+    );
     let saved = std::fs::read_to_string(&jar).expect("the jar the run promised to write");
-    assert!(saved.contains("consent=yes"), "the page's own cookie is in it: {saved}");
+    assert!(
+        saved.contains("consent=yes"),
+        "the page's own cookie is in it: {saved}"
+    );
     // Written as a `Set-Cookie` line, which is the shape the flag reads and a person can edit.
     assert!(saved.contains("Path=/"), "{saved}");
 
-    let second = orb(&dir, &["load", &address(&dir, "standing.html"), "--cookie-jar", "jar.txt"]);
+    let second = orb(
+        &dir,
+        &[
+            "load",
+            &address(&dir, "standing.html"),
+            "--cookie-jar",
+            "jar.txt",
+        ],
+    );
     assert!(second.status.success(), "{}", err(&second));
-    assert!(title_of(&second).contains("consent=yes"), "the next run starts where this one ended: {}", title_of(&second));
+    assert!(
+        title_of(&second).contains("consent=yes"),
+        "the next run starts where this one ended: {}",
+        title_of(&second)
+    );
 
     // A jar that has never been written is a first run rather than a failure, and the file it did not
     // read is written at the end of it.
     let fresh = dir.join("nothing-here-yet.txt");
-    let first_of_all = orb(&dir, &["load", &address(&dir, "standing.html"), "--cookie-jar", "nothing-here-yet.txt"]);
-    assert!(first_of_all.status.success(), "an unread jar does not stop the page: {}", err(&first_of_all));
-    assert!(title_of(&first_of_all).contains("(no cookies)"), "{}", title_of(&first_of_all));
+    let first_of_all = orb(
+        &dir,
+        &[
+            "load",
+            &address(&dir, "standing.html"),
+            "--cookie-jar",
+            "nothing-here-yet.txt",
+        ],
+    );
+    assert!(
+        first_of_all.status.success(),
+        "an unread jar does not stop the page: {}",
+        err(&first_of_all)
+    );
+    assert!(
+        title_of(&first_of_all).contains("(no cookies)"),
+        "{}",
+        title_of(&first_of_all)
+    );
     assert!(fresh.exists(), "and the jar is there for the next one");
 }

@@ -47,10 +47,10 @@ use objc2::rc::Retained;
 use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageView,
-    NSImageScaling, NSTextField, NSWindow, NSWindowStyleMask,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageScaling,
+    NSImageView, NSTextField, NSWindow, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFData, CGFloat, CGRect, CGPoint, CGSize};
+use objc2_core_foundation::{CFData, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
@@ -176,7 +176,9 @@ impl Tab {
             window.setTitle(&NSString::from_str("orb"));
             window.center();
         }
-        let root = window.contentView().ok_or("the window has no content view")?;
+        let root = window
+            .contentView()
+            .ok_or("the window has no content view")?;
 
         // The page is an image view rather than a layer someone hands a pointer to, because the
         // raster this build has is on the CPU: the engine paints a buffer and AppKit puts it on
@@ -189,7 +191,8 @@ impl Tab {
             );
             view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
             view.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
             view
         };
@@ -209,14 +212,14 @@ impl Tab {
             field.setFont(Some(&NSFont::systemFontOfSize(13.0)));
             field.setPlaceholderString(Some(&NSString::from_str("Address")));
             field.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewMinYMargin,
             );
             field
         };
 
         root.addSubview(&page);
         root.addSubview(&bar);
-
 
         let mut tab = Tab {
             app,
@@ -264,7 +267,11 @@ impl Tab {
             None
         };
         while !self.quit {
-            let wait = if self.engine.has_pending_work() { 0.001 } else { 0.016 };
+            let wait = if self.engine.has_pending_work() {
+                0.001
+            } else {
+                0.016
+            };
             let deadline = NSDate::dateWithTimeIntervalSinceNow(wait);
             while let Some(event) = unsafe {
                 self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
@@ -308,7 +315,11 @@ impl Tab {
                     println!(
                         "orb: {} — {} ({} request{}, {} bytes, {} boxes, {} lines, {} glyphs)",
                         info.url,
-                        if info.title.is_empty() { "(no title)" } else { &info.title },
+                        if info.title.is_empty() {
+                            "(no title)"
+                        } else {
+                            &info.title
+                        },
                         stats.requests,
                         if stats.requests == 1 { "" } else { "s" },
                         stats.bytes,
@@ -401,7 +412,9 @@ impl Tab {
     /// Where a pointer is over the page, in CSS pixels. The bar and the title are not the page, and
     /// AppKit counts from the bottom while CSS counts from the top.
     fn on_page(&self, event: &NSEvent) -> Option<(f32, f32)> {
-        let point = self.page.convertPoint_fromView(event.locationInWindow(), None);
+        let point = self
+            .page
+            .convertPoint_fromView(event.locationInWindow(), None);
         let bounds = self.page.bounds();
         if point.x < 0.0
             || point.y < 0.0
@@ -416,12 +429,20 @@ impl Tab {
     /// The wheel. The engine decides whether the page can move and says so, which is the only way
     /// to tell a scroll at the bottom of a page from one that worked.
     fn wheel(&mut self, event: &NSEvent) -> bool {
-        let Some((x, y)) = self.on_page(event) else { return false };
+        let Some((x, y)) = self.on_page(event) else {
+            return false;
+        };
         // A wheel without precise deltas moves in lines; the engine counts CSS pixels.
-        let unit = if event.hasPreciseScrollingDeltas() { 1.0 } else { 10.0 };
+        let unit = if event.hasPreciseScrollingDeltas() {
+            1.0
+        } else {
+            10.0
+        };
         let dx = event.scrollingDeltaX() as f32 * unit;
         let dy = event.scrollingDeltaY() as f32 * unit;
-        if self.engine.handle_input(&InputEvent::Wheel { x, y, dx, dy: -dy })
+        if self
+            .engine
+            .handle_input(&InputEvent::Wheel { x, y, dx, dy: -dy })
             == InputOutcome::Consumed
         {
             self.dirty = true;
@@ -430,15 +451,28 @@ impl Tab {
     }
 
     fn press(&mut self, event: &NSEvent) -> bool {
-        let Some((x, y)) = self.on_page(event) else { return false };
-        let button = if event.r#type() == NSEventType::RightMouseDown { 2 } else { 0 };
+        let Some((x, y)) = self.on_page(event) else {
+            return false;
+        };
+        let button = if event.r#type() == NSEventType::RightMouseDown {
+            2
+        } else {
+            0
+        };
         let count = event.clickCount() as u8;
-        let down = InputEvent::PointerDown { x, y, button, click_count: count };
+        let down = InputEvent::PointerDown {
+            x,
+            y,
+            button,
+            click_count: count,
+        };
         self.sent(&down)
     }
 
     fn release(&mut self, event: &NSEvent) -> bool {
-        let Some((x, y)) = self.on_page(event) else { return false };
+        let Some((x, y)) = self.on_page(event) else {
+            return false;
+        };
         self.sent(&InputEvent::PointerUp { x, y, button: 0 })
     }
 
@@ -468,7 +502,8 @@ impl Tab {
             return true;
         }
         if mods.contains(NSEventModifierFlags::Command) {
-            return match event.characters()
+            return match event
+                .characters()
                 .map(|c| c.to_string().to_lowercase())
                 .as_deref()
             {
@@ -511,7 +546,12 @@ impl Tab {
             // The page is being told about this press, so the release that follows it is the page's to hear
             // as well — which is what [`Tab::keyed`] is for.
             self.keyed = Some(code);
-            let key = InputEvent::Key { key, chars, code: physical, mods: modifiers(event) };
+            let key = InputEvent::Key {
+                key,
+                chars,
+                code: physical,
+                mods: modifiers(event),
+            };
             match self.engine.handle_input(&key) {
                 InputOutcome::Navigate(url) => {
                     self.load(&url);
@@ -555,11 +595,17 @@ impl Tab {
         }
         self.keyed = None;
         let chars = event.characters().map(|chars| chars.to_string());
-        let Some((key, physical)) = key_names(code, chars.as_deref()) else { return false };
+        let Some((key, physical)) = key_names(code, chars.as_deref()) else {
+            return false;
+        };
         // The modifiers go as AppKit reports them at this moment, which is after the key came up: the
         // release of a shift says no shift, and a page comparing against that is comparing against the
         // state after its own key rather than the one it pressed in.
-        let release = InputEvent::KeyUp { key, code: physical, mods: modifiers(event) };
+        let release = InputEvent::KeyUp {
+            key,
+            code: physical,
+            mods: modifiers(event),
+        };
         // Nothing on a release is the window's to answer for the page — no scroll, no caret — so a release
         // the page said nothing about carries straight back to AppKit, and one it took stops here.
         matches!(self.engine.handle_input(&release), InputOutcome::Consumed)
@@ -570,8 +616,7 @@ impl Tab {
         if !ignoring_cache {
             self.engine.reload();
         } else {
-            let mut request =
-                LoadRequest::new(self.url(), self.viewport.0, self.viewport.1);
+            let mut request = LoadRequest::new(self.url(), self.viewport.0, self.viewport.1);
             request.scale = self.scale;
             request.no_cache = true;
             if self.engine.load(&request).is_err() {
@@ -593,7 +638,6 @@ impl Tab {
 
     /// True while keys belong to the address bar's field editor rather than to the page.
     fn is_typing(&self) -> bool {
-
         self.window
             .firstResponder()
             .is_some_and(|r| r.isKindOfClass(objc2_app_kit::NSText::class()))
@@ -602,7 +646,11 @@ impl Tab {
     /// The address of the document on screen, or the one last asked for.
     fn url(&self) -> String {
         let url = self.engine.page_info().url;
-        if url.is_empty() { "about:blank".to_string() } else { url }
+        if url.is_empty() {
+            "about:blank".to_string()
+        } else {
+            url
+        }
     }
 
     /// Tell the engine how big the page view is now, when that has changed since last time.
@@ -671,17 +719,17 @@ impl Tab {
             None => info.url.clone(),
         };
 
-        self.window.setTitle(&NSString::from_str(if info.title.is_empty() {
-            "(no title)"
-        } else {
-            &info.title
-        }));
+        self.window
+            .setTitle(&NSString::from_str(if info.title.is_empty() {
+                "(no title)"
+            } else {
+                &info.title
+            }));
         self.window.setSubtitle(&NSString::from_str(&shown));
         // The bar belongs to whoever is reading, so it is only rewritten when nobody is typing
         // in it — a page that redirects must not overwrite an address being typed.
         if !self.is_typing() {
-            self.bar
-                .setStringValue(&NSString::from_str(&info.url));
+            self.bar.setStringValue(&NSString::from_str(&info.url));
         }
     }
 }
@@ -792,7 +840,11 @@ fn picture(frame: &PixelVec, size: CGSize) -> Option<Retained<NSImage>> {
             CGColorRenderingIntent(0),
         )
     }?;
-    Some(NSImage::initWithCGImage_size(NSImage::alloc(), &image, size))
+    Some(NSImage::initWithCGImage_size(
+        NSImage::alloc(),
+        &image,
+        size,
+    ))
 }
 
 /// The engine's frame laid onto white, exactly as `orb-cli render` does it.
@@ -832,20 +884,47 @@ mod tests {
     fn a_key_is_named_for_the_key_or_for_the_character_it_made() {
         // Named for the key itself, with a code a page can match against. `Tab` and `Escape` produce no
         // character worth reporting, which is exactly why they need a name.
-        assert_eq!(key_names(KEY_TAB, Some("\t")), Some(("Tab".into(), "Tab".into())));
-        assert_eq!(key_names(KEY_ESCAPE, Some("\u{1b}")), Some(("Escape".into(), "Escape".into())));
-        assert_eq!(key_names(KEY_DOWN, Some("\u{f701}")), Some(("ArrowDown".into(), "ArrowDown".into())));
+        assert_eq!(
+            key_names(KEY_TAB, Some("\t")),
+            Some(("Tab".into(), "Tab".into()))
+        );
+        assert_eq!(
+            key_names(KEY_ESCAPE, Some("\u{1b}")),
+            Some(("Escape".into(), "Escape".into()))
+        );
+        assert_eq!(
+            key_names(KEY_DOWN, Some("\u{f701}")),
+            Some(("ArrowDown".into(), "ArrowDown".into()))
+        );
         // The two returns are the same key to a page and a different piece of the keyboard.
-        assert_eq!(key_names(KEY_RETURN, Some("\r")), Some(("Enter".into(), "Enter".into())));
-        assert_eq!(key_names(KEY_PAD_RETURN, Some("\r")), Some(("Enter".into(), "NumpadEnter".into())));
+        assert_eq!(
+            key_names(KEY_RETURN, Some("\r")),
+            Some(("Enter".into(), "Enter".into()))
+        );
+        assert_eq!(
+            key_names(KEY_PAD_RETURN, Some("\r")),
+            Some(("Enter".into(), "NumpadEnter".into()))
+        );
         // Space is a character a page compares against *and* a key it names, and it is the only one.
-        assert_eq!(key_names(KEY_SPACE, Some(" ")), Some((" ".into(), "Space".into())));
+        assert_eq!(
+            key_names(KEY_SPACE, Some(" ")),
+            Some((" ".into(), "Space".into()))
+        );
         // A typed key is the character the layout made, and no code is claimed for it.
         assert_eq!(key_names(14, Some("e")), Some(("e".into(), String::new())));
         // A lone modifier, a dead key, a function key this shell has no use for, and a control character
         // are not keys a page is told about.
-        for (code, chars) in [(63, Some("")), (10, None), (122, Some("F1")), (104, Some("\u{1}"))] {
-            assert_eq!(key_names(code, chars), None, "keycode {code} is no key to report");
+        for (code, chars) in [
+            (63, Some("")),
+            (10, None),
+            (122, Some("F1")),
+            (104, Some("\u{1}")),
+        ] {
+            assert_eq!(
+                key_names(code, chars),
+                None,
+                "keycode {code} is no key to report"
+            );
         }
     }
 }

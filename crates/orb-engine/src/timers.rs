@@ -84,7 +84,11 @@ impl Timers {
 
     /// `setInterval`: fire every `period`, first time at `now + period`.
     pub fn interval(&mut self, now: Instant, period: Duration, task: Task) -> u32 {
-        self.insert(now + period, Some(period.max(Duration::from_micros(1))), task)
+        self.insert(
+            now + period,
+            Some(period.max(Duration::from_micros(1))),
+            task,
+        )
     }
 
     fn insert(&mut self, due: Instant, every: Option<Duration>, task: Task) -> u32 {
@@ -93,7 +97,13 @@ impl Timers {
         // somebody else's timer.
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
-        self.timers.push(Timer { id, due, every, task, dead: false });
+        self.timers.push(Timer {
+            id,
+            due,
+            every,
+            task,
+            dead: false,
+        });
         id
     }
 
@@ -116,8 +126,9 @@ impl Timers {
     /// intervals. Cancelled timers are dropped here rather than returned.
     pub fn due(&mut self, now: Instant, out: &mut Vec<(u32, Task)>) {
         self.timers.retain(|t| !t.dead);
-        let mut fired: Vec<usize> =
-            (0..self.timers.len()).filter(|&i| self.timers[i].due <= now).collect();
+        let mut fired: Vec<usize> = (0..self.timers.len())
+            .filter(|&i| self.timers[i].due <= now)
+            .collect();
         if fired.is_empty() {
             return;
         }
@@ -164,9 +175,13 @@ mod tests {
         let mut t = Timers::new();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let h = hits.clone();
-        t.timeout(t0, Duration::from_millis(50), Task::rust(move || {
-            h.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }));
+        t.timeout(
+            t0,
+            Duration::from_millis(50),
+            Task::rust(move || {
+                h.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
         let mut out = Vec::new();
         t.due(t0 + Duration::from_millis(49), &mut out);
         assert!(out.is_empty(), "not due yet");
@@ -204,12 +219,18 @@ mod tests {
         let a = t.timeout(t0, Duration::from_millis(10), Task::Js("a()".into()));
         let b = t.timeout(t0, Duration::from_millis(10), Task::Js("b()".into()));
         assert!(t.cancel(a));
-        assert!(!t.cancel(a), "cancelling twice is not an error the second time");
+        assert!(
+            !t.cancel(a),
+            "cancelling twice is not an error the second time"
+        );
         let mut out = Vec::new();
         t.due(t0 + Duration::from_millis(20), &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, b, "only the survivor fires");
-        assert!(!t.cancel(b + 1000), "an id never handed out is not cancellable");
+        assert!(
+            !t.cancel(b + 1000),
+            "an id never handed out is not cancellable"
+        );
     }
 
     #[test]
@@ -228,10 +249,13 @@ mod tests {
                 Task::Rust(_) => unreachable!(),
             })
             .collect();
-        assert_eq!(src, vec!["soon()", "late()"], "insertion order must not decide");
+        assert_eq!(
+            src,
+            vec!["soon()", "late()"],
+            "insertion order must not decide"
+        );
         assert_eq!(t.next_deadline(), None);
         t.clear();
         assert_eq!(t.len(), 0);
     }
 }
-

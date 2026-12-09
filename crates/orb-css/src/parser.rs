@@ -65,16 +65,30 @@ pub struct Keyframe {
 pub enum AtRule {
     /// `@media (min-width: 600px) { … }` — the query stays text and is
     /// evaluated per restyle by [`crate::cascade`].
-    Media { query: String, rules: Vec<CssRule> },
+    Media {
+        query: String,
+        rules: Vec<CssRule>,
+    },
     /// `@supports (display: grid) { … }` — evaluated by `features::supported`.
-    Supports { condition: String, rules: Vec<CssRule> },
+    Supports {
+        condition: String,
+        rules: Vec<CssRule>,
+    },
     FontFace(Vec<Declaration>),
-    Keyframes { name: String, frames: Vec<Keyframe> },
+    Keyframes {
+        name: String,
+        frames: Vec<Keyframe>,
+    },
     /// `@import url("x.css") print;` — the engine fetches and re-parses.
-    Import { url: String, query: String },
+    Import {
+        url: String,
+        query: String,
+    },
     /// Anything else (`@page`, `@container`, `@layer`, `@font-feature-values`):
     /// remembered so diagnostics can name it, then ignored.
-    Ignored { name: String },
+    Ignored {
+        name: String,
+    },
 }
 
 /// Any node of a stylesheet.
@@ -126,7 +140,8 @@ impl CssRule {
     pub fn style_rule_count(&self) -> usize {
         match self {
             CssRule::Style(_) => 1,
-            CssRule::At(AtRule::Media { rules, .. }) | CssRule::At(AtRule::Supports { rules, .. }) => {
+            CssRule::At(AtRule::Media { rules, .. })
+            | CssRule::At(AtRule::Supports { rules, .. }) => {
                 rules.iter().map(CssRule::style_rule_count).sum()
             }
             CssRule::At(_) => 0,
@@ -138,7 +153,8 @@ impl CssRule {
     pub fn visit<F: FnMut(&StyleRule, bool)>(&self, nested: bool, f: &mut F) {
         match self {
             CssRule::Style(s) => f(s, nested),
-            CssRule::At(AtRule::Media { rules, .. }) | CssRule::At(AtRule::Supports { rules, .. }) => {
+            CssRule::At(AtRule::Media { rules, .. })
+            | CssRule::At(AtRule::Supports { rules, .. }) => {
                 for r in rules {
                     r.visit(true, f);
                 }
@@ -152,7 +168,6 @@ impl CssRule {
 pub fn parse_declarations(src: &str) -> Vec<Declaration> {
     declarations_in(&strip_comments(src))
 }
-
 
 // ---------------------------------------------------------------------------
 // Scanner
@@ -174,7 +189,11 @@ fn is_ident_byte(c: u8) -> bool {
 
 impl<'a> SheetParser<'a> {
     fn new(src: &'a str) -> SheetParser<'a> {
-        SheetParser { s: src.as_bytes(), i: 0, src }
+        SheetParser {
+            s: src.as_bytes(),
+            i: 0,
+            src,
+        }
     }
 
     fn at_end(&self) -> bool {
@@ -312,7 +331,10 @@ impl<'a> SheetParser<'a> {
 }
 
 fn find_comment_end(s: &[u8], from: usize) -> Option<usize> {
-    s[from..].windows(2).position(|w| w == b"*/").map(|p| from + p + 2)
+    s[from..]
+        .windows(2)
+        .position(|w| w == b"*/")
+        .map(|p| from + p + 2)
 }
 
 /// Drop every comment, leaving a space (and the newlines) where it was, so that
@@ -429,7 +451,11 @@ impl<'a> SheetParser<'a> {
             "media" | "layer" | "scope" => Some(CssRule::At(AtRule::Media {
                 // `@layer`/`@scope` nesting is preserved; treating their content
                 // as always active is the honest approximation for now.
-                query: if name == "media" { prelude } else { String::new() },
+                query: if name == "media" {
+                    prelude
+                } else {
+                    String::new()
+                },
                 rules: match block {
                     Some(t) => SheetParser::new(t).rules(true),
                     None => Vec::new(),
@@ -446,13 +472,15 @@ impl<'a> SheetParser<'a> {
                 Some(t) => declarations_in(t),
                 None => Vec::new(),
             }))),
-            n if n == "keyframes" || n.ends_with("-keyframes") => Some(CssRule::At(AtRule::Keyframes {
-                name: crate::values::unquote(prelude.trim()),
-                frames: match block {
-                    Some(t) => keyframes(t),
-                    None => Vec::new(),
-                },
-            })),
+            n if n == "keyframes" || n.ends_with("-keyframes") => {
+                Some(CssRule::At(AtRule::Keyframes {
+                    name: crate::values::unquote(prelude.trim()),
+                    frames: match block {
+                        Some(t) => keyframes(t),
+                        None => Vec::new(),
+                    },
+                }))
+            }
             "import" => {
                 let (url, query) = import_parts(&prelude);
                 Some(CssRule::At(AtRule::Import { url, query }))
@@ -470,7 +498,11 @@ fn import_parts(prelude: &str) -> (String, String) {
         let end = after.find(')').unwrap_or(after.len());
         return (
             crate::values::unquote(after[..end].trim()),
-            after[end..].trim().trim_start_matches(')').trim().to_string(),
+            after[end..]
+                .trim()
+                .trim_start_matches(')')
+                .trim()
+                .to_string(),
         );
     }
     for q in ['"', '\''] {
@@ -633,8 +665,6 @@ fn last_top_level(text: &str, needle: u8) -> Option<usize> {
     found
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Media queries
 // ---------------------------------------------------------------------------
@@ -783,7 +813,11 @@ fn read_condition(s: &str) -> (Option<&str>, &str) {
 }
 
 fn feature(cond: &str, ctx: &MediaCtx) -> bool {
-    let Some(inner) = cond.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+    let Some(inner) = cond
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    else {
         // A bare ident in feature position is a misplaced media type.
         return false;
     };
@@ -821,17 +855,19 @@ fn bare_feature(name: &str, ctx: &MediaCtx) -> bool {
 /// query about a future feature simply does not apply.
 fn eval_feature(name: &str, want: &str, ctx: &MediaCtx) -> bool {
     match name {
-        "width" | "min-width" | "max-width" | "device-width" | "min-device-width" | "max-device-width" => {
-            cmp_len(name, ctx.width, want)
-        }
-        "height" | "min-height" | "max-height" | "device-height" | "min-device-height" | "max-device-height" => {
-            cmp_len(name, ctx.height, want)
-        }
-        "orientation" => {
-            want.eq_ignore_ascii_case(if ctx.width >= ctx.height { "landscape" } else { "portrait" })
-        }
+        "width" | "min-width" | "max-width" | "device-width" | "min-device-width"
+        | "max-device-width" => cmp_len(name, ctx.width, want),
+        "height" | "min-height" | "max-height" | "device-height" | "min-device-height"
+        | "max-device-height" => cmp_len(name, ctx.height, want),
+        "orientation" => want.eq_ignore_ascii_case(if ctx.width >= ctx.height {
+            "landscape"
+        } else {
+            "portrait"
+        }),
         "aspect-ratio" | "device-aspect-ratio" => cmp_ratio(name, ctx, want),
-        "prefers-color-scheme" => want.eq_ignore_ascii_case(if ctx.dark { "dark" } else { "light" }),
+        "prefers-color-scheme" => {
+            want.eq_ignore_ascii_case(if ctx.dark { "dark" } else { "light" })
+        }
         "prefers-reduced-motion" => match want.to_ascii_lowercase().as_str() {
             "reduce" => ctx.reduced_motion,
             "no-preference" => !ctx.reduced_motion,
@@ -871,8 +907,11 @@ fn eval_feature(name: &str, want: &str, ctx: &MediaCtx) -> bool {
             Some(v) => bounded(name, ctx.dppx, v),
             None => false,
         },
-        "device-pixel-ratio" | "min-device-pixel-ratio" | "max-device-pixel-ratio"
-        | "-webkit-device-pixel-ratio" | "-webkit-min-device-pixel-ratio"
+        "device-pixel-ratio"
+        | "min-device-pixel-ratio"
+        | "max-device-pixel-ratio"
+        | "-webkit-device-pixel-ratio"
+        | "-webkit-min-device-pixel-ratio"
         | "-webkit-max-device-pixel-ratio" => match values::parse_float(want) {
             Some(v) => bounded(name, ctx.dppx, v),
             None => false,
@@ -996,7 +1035,11 @@ fn split_logic<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
                 b')' => depth -= 1,
                 b' ' if depth == 0 => {
                     if let Some(rest) = strip_prefix_ci(&s[i + 1..], kw) {
-                        if rest.as_bytes().first().map_or(true, |c| c.is_ascii_whitespace()) {
+                        if rest
+                            .as_bytes()
+                            .first()
+                            .map_or(true, |c| c.is_ascii_whitespace())
+                        {
                             return Some((s[..i].trim(), rest.trim_start()));
                         }
                     }
@@ -1007,7 +1050,6 @@ fn split_logic<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
     }
     None
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1024,14 +1066,24 @@ mod tests {
 
     #[test]
     fn rules_declarations_and_important() {
-        let s = Stylesheet::parse("/* lead */ a, b > c { color: red; ; margin: 0 auto !IMPORTANT }");
+        let s =
+            Stylesheet::parse("/* lead */ a, b > c { color: red; ; margin: 0 auto !IMPORTANT }");
         assert_eq!(s.rules.len(), 1);
         let r = style_of(&s.rules);
         assert_eq!(r.selectors.len(), 2);
         assert_eq!(r.declarations.len(), 2);
-        assert_eq!((r.declarations[0].name.as_str(), r.declarations[0].value.as_str()), ("color", "red"));
+        assert_eq!(
+            (
+                r.declarations[0].name.as_str(),
+                r.declarations[0].value.as_str()
+            ),
+            ("color", "red")
+        );
         assert!(!r.declarations[0].important);
-        assert!(r.declarations[1].important, "`!important` is peeled off the value");
+        assert!(
+            r.declarations[1].important,
+            "`!important` is peeled off the value"
+        );
         assert_eq!(r.declarations[1].value, "0 auto");
     }
 
@@ -1039,12 +1091,19 @@ mod tests {
     fn a_bad_part_only_costs_itself() {
         // Empty value drops one declaration, an invalid selector drops one rule,
         // and an unterminated block still yields what it can.
-        let s = Stylesheet::parse("a { color:; font-size: 12px } b > { color: red } c { color: blue");
-        assert_eq!(s.rules.len(), 2, "the rule with the bad selector list is gone");
+        let s =
+            Stylesheet::parse("a { color:; font-size: 12px } b > { color: red } c { color: blue");
+        assert_eq!(
+            s.rules.len(),
+            2,
+            "the rule with the bad selector list is gone"
+        );
         let first = style_of(&s.rules);
         assert_eq!(first.declarations.len(), 1);
         assert_eq!(first.declarations[0].name, "font-size");
-        let CssRule::Style(last) = &s.rules[1] else { panic!("expected a style rule") };
+        let CssRule::Style(last) = &s.rules[1] else {
+            panic!("expected a style rule")
+        };
         assert_eq!(last.selectors[0].parts.len(), 1);
     }
 
@@ -1064,10 +1123,16 @@ mod tests {
         let s = Stylesheet::parse(":root { --Main-Color:  #FFF  ; --gone: ; color: RED }");
         let r = style_of(&s.rules);
         assert_eq!(r.declarations.len(), 2, "an empty custom value is dropped");
-        assert_eq!(r.declarations[0].name, "--Main-Color", "custom names are case-sensitive");
+        assert_eq!(
+            r.declarations[0].name, "--Main-Color",
+            "custom names are case-sensitive"
+        );
         assert!(r.declarations[0].is_custom());
         assert_eq!(r.declarations[0].value, "#FFF");
-        assert_eq!(r.declarations[1].name, "color", "property names are lowercased");
+        assert_eq!(
+            r.declarations[1].name, "color",
+            "property names are lowercased"
+        );
     }
 
     #[test]
@@ -1080,24 +1145,53 @@ mod tests {
 
     #[test]
     fn media_queries() {
-        let small = MediaCtx { width: 400.0, ..MediaCtx::default() };
-        let big = MediaCtx { width: 1000.0, height: 500.0, dppx: 2.0, ..MediaCtx::default() };
+        let small = MediaCtx {
+            width: 400.0,
+            ..MediaCtx::default()
+        };
+        let big = MediaCtx {
+            width: 1000.0,
+            height: 500.0,
+            dppx: 2.0,
+            ..MediaCtx::default()
+        };
         assert!(media_matches("", &small));
         assert!(media_matches("all", &small));
         assert!(!media_matches("print", &small));
         assert!(media_matches("not print", &small));
         assert!(!media_matches("screen and (min-width: 600px)", &small));
         assert!(media_matches("screen and (min-width: 600px), print", &big));
-        assert!(media_matches("(min-width: 20em)", &big), "em is 16px in a media query");
+        assert!(
+            media_matches("(min-width: 20em)", &big),
+            "em is 16px in a media query"
+        );
         assert!(!media_matches("(max-width: 20em)", &big));
-        assert!(media_matches("(min-width: 100px) and (max-width: 2000px)", &big));
-        assert!(media_matches("((min-width: 100px) and (orientation: landscape))", &big));
+        assert!(media_matches(
+            "(min-width: 100px) and (max-width: 2000px)",
+            &big
+        ));
+        assert!(media_matches(
+            "((min-width: 100px) and (orientation: landscape))",
+            &big
+        ));
         assert!(media_matches("(orientation: landscape)", &big));
         assert!(media_matches("(min-resolution: 2dppx)", &big));
         assert!(!media_matches("(prefers-color-scheme: dark)", &big));
-        assert!(media_matches("(prefers-color-scheme: dark)", &MediaCtx { dark: true, ..MediaCtx::default() }));
-        assert!(!media_matches("(some-future-feature: 1)", &big), "unknown features do not apply");
-        assert!(!media_matches("garbage (", &big), "an unbalanced query does not apply");
+        assert!(media_matches(
+            "(prefers-color-scheme: dark)",
+            &MediaCtx {
+                dark: true,
+                ..MediaCtx::default()
+            }
+        ));
+        assert!(
+            !media_matches("(some-future-feature: 1)", &big),
+            "unknown features do not apply"
+        );
+        assert!(
+            !media_matches("garbage (", &big),
+            "an unbalanced query does not apply"
+        );
     }
 
     #[test]
@@ -1110,27 +1204,43 @@ mod tests {
              @unknown-blob { b { color: red } } c { color: blue }",
         );
         assert_eq!(s.rules.len(), 7);
-        let CssRule::At(AtRule::Import { url, query }) = &s.rules[0] else { panic!("expected @import") };
+        let CssRule::At(AtRule::Import { url, query }) = &s.rules[0] else {
+            panic!("expected @import")
+        };
         assert_eq!((url.as_str(), query.as_str()), ("a.css", "screen"));
         assert!(matches!(&s.rules[1], CssRule::At(AtRule::Ignored { name }) if name == "charset"));
-        let CssRule::At(AtRule::FontFace(decls)) = &s.rules[2] else { panic!("expected @font-face") };
+        let CssRule::At(AtRule::FontFace(decls)) = &s.rules[2] else {
+            panic!("expected @font-face")
+        };
         assert_eq!(decls.len(), 2);
-        let CssRule::At(AtRule::Keyframes { name, frames }) = &s.rules[3] else { panic!("expected @keyframes") };
+        let CssRule::At(AtRule::Keyframes { name, frames }) = &s.rules[3] else {
+            panic!("expected @keyframes")
+        };
         assert_eq!(name, "spin");
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[1].offsets, vec![0.5, 0.75]);
         assert_eq!(frames[2].declarations[0].name, "transform");
-        let CssRule::At(AtRule::Media { query, rules }) = &s.rules[4] else { panic!("expected @media") };
+        let CssRule::At(AtRule::Media { query, rules }) = &s.rules[4] else {
+            panic!("expected @media")
+        };
         assert_eq!(query, "(min-width: 10px)");
         assert_eq!(rules.len(), 1, "conditional groups nest");
         assert_eq!(s.style_rule_count(), 2, "one nested rule plus `c`");
-        assert!(matches!(&s.rules[5], CssRule::At(AtRule::Ignored { name }) if name == "unknown-blob"));
-        assert_eq!(style_of(&s.rules[6..]).declarations[0].value, "blue", "the sheet keeps parsing");
+        assert!(
+            matches!(&s.rules[5], CssRule::At(AtRule::Ignored { name }) if name == "unknown-blob")
+        );
+        assert_eq!(
+            style_of(&s.rules[6..]).declarations[0].value,
+            "blue",
+            "the sheet keeps parsing"
+        );
     }
 
     #[test]
     fn supports_conditions_ask_the_engine() {
-        let s = Stylesheet::parse("@supports (display: grid) and (not (display: inline-grid)) { a { color: red } }");
+        let s = Stylesheet::parse(
+            "@supports (display: grid) and (not (display: inline-grid)) { a { color: red } }",
+        );
         let CssRule::At(AtRule::Supports { condition, rules }) = &s.rules[0] else {
             panic!("expected @supports");
         };
@@ -1139,7 +1249,9 @@ mod tests {
         assert!(supports(condition, &only_grid));
         assert!(!supports(condition, &|_: &str, _: &str| false));
         assert!(supports("(color: red) or (nonsense: 1)", &|_, _| true));
-        assert!(!supports("selector(.a > .b)", &|_, _| true), "not evaluated yet");
+        assert!(
+            !supports("selector(.a > .b)", &|_, _| true),
+            "not evaluated yet"
+        );
     }
 }
-

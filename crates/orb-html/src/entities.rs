@@ -295,17 +295,115 @@ const NAMED: &[(&str, &str)] = &[
 /// an attribute value, so that `?a=1&trade=2` stays one query parameter and not
 /// a trademark sign.
 const LEGACY: &[&str] = &[
-    "AElig", "AMP", "Aacute", "Acirc", "Agrave", "Aring", "Atilde", "Auml", "COPY", "Ccedil",
-    "ETH", "Eacute", "Ecirc", "Egrave", "Euml", "GT", "Iacute", "Icirc", "Igrave", "Iuml", "LT",
-    "Ntilde", "Oacute", "Ocirc", "Ograve", "Oslash", "Otilde", "Ouml", "QUOT", "THORN", "Uacute",
-    "Ucirc", "Ugrave", "Uuml", "Yacute", "aacute", "acirc", "acute", "aelig", "agrave", "amp",
-    "aring", "atilde", "auml", "ccedil", "cedil", "cent", "copy", "curren", "deg", "divide",
-    "eacute", "ecirc", "egrave", "eth", "euml", "frac12", "frac14", "frac34", "iacute", "icirc",
-    "iexcl", "igrave", "iquest", "isin", "iuml", "laquo", "macr", "micro", "middot", "nbsp",
-    "not", "ntilde", "oacute", "ocirc", "ograve", "ordf", "oslash", "otilde", "ouml", "para",
-    "plusmn", "pound", "quot", "raquo", "reg", "sect", "sup1", "sup2", "sup3", "szlig", "thorn",
-    "times", "uacute", "ucirc", "ugrave", "uml", "uuml", "yacute", "yen", "yuml", "DiacriticalDot",
-    "dArr", "hArr", "iArr", "lArr", "nsub", "rArr", "hslash",
+    "AElig",
+    "AMP",
+    "Aacute",
+    "Acirc",
+    "Agrave",
+    "Aring",
+    "Atilde",
+    "Auml",
+    "COPY",
+    "Ccedil",
+    "ETH",
+    "Eacute",
+    "Ecirc",
+    "Egrave",
+    "Euml",
+    "GT",
+    "Iacute",
+    "Icirc",
+    "Igrave",
+    "Iuml",
+    "LT",
+    "Ntilde",
+    "Oacute",
+    "Ocirc",
+    "Ograve",
+    "Oslash",
+    "Otilde",
+    "Ouml",
+    "QUOT",
+    "THORN",
+    "Uacute",
+    "Ucirc",
+    "Ugrave",
+    "Uuml",
+    "Yacute",
+    "aacute",
+    "acirc",
+    "acute",
+    "aelig",
+    "agrave",
+    "amp",
+    "aring",
+    "atilde",
+    "auml",
+    "ccedil",
+    "cedil",
+    "cent",
+    "copy",
+    "curren",
+    "deg",
+    "divide",
+    "eacute",
+    "ecirc",
+    "egrave",
+    "eth",
+    "euml",
+    "frac12",
+    "frac14",
+    "frac34",
+    "iacute",
+    "icirc",
+    "iexcl",
+    "igrave",
+    "iquest",
+    "isin",
+    "iuml",
+    "laquo",
+    "macr",
+    "micro",
+    "middot",
+    "nbsp",
+    "not",
+    "ntilde",
+    "oacute",
+    "ocirc",
+    "ograve",
+    "ordf",
+    "oslash",
+    "otilde",
+    "ouml",
+    "para",
+    "plusmn",
+    "pound",
+    "quot",
+    "raquo",
+    "reg",
+    "sect",
+    "sup1",
+    "sup2",
+    "sup3",
+    "szlig",
+    "thorn",
+    "times",
+    "uacute",
+    "ucirc",
+    "ugrave",
+    "uml",
+    "uuml",
+    "yacute",
+    "yen",
+    "yuml",
+    "DiacriticalDot",
+    "dArr",
+    "hArr",
+    "iArr",
+    "lArr",
+    "nsub",
+    "rArr",
+    "hslash",
 ];
 
 /// Numeric references in the C1 range mean the author double-encoded a
@@ -320,7 +418,10 @@ const C1_REMAP: [char; 32] = [
 
 /// Look a name up in [`NAMED`] (sorted, so this is `log n`).
 pub fn lookup(name: &str) -> Option<&'static str> {
-    NAMED.binary_search_by_key(&name, |(n, _)| *n).ok().map(|i| NAMED[i].1)
+    NAMED
+        .binary_search_by_key(&name, |(n, _)| *n)
+        .ok()
+        .map(|i| NAMED[i].1)
 }
 
 /// True for the names that survive without a trailing `;` in an attribute.
@@ -364,7 +465,9 @@ fn consume_numeric(rest: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     let mut value: u32 = 0;
     let mut len = 0usize;
     for &b in digits.iter().take(32) {
-        let Some(d) = (b as char).to_digit(radix) else { break };
+        let Some(d) = (b as char).to_digit(radix) else {
+            break;
+        };
         value = value.saturating_mul(radix).saturating_add(d);
         len += 1;
     }
@@ -544,7 +647,3 @@ mod tests {
         assert_eq!(dec(src, Context::Text), "héllo — wörld \u{1f600} & friends");
     }
 }
-
-
-
-

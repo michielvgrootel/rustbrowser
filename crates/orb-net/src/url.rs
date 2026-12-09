@@ -801,7 +801,10 @@ mod tests {
         ];
         let sent = u("https://e.com/s?a=1&lang=nl#frag").with_query(&pairs);
         assert_eq!(sent.query.as_deref(), Some("q=two+words&empty="));
-        assert_eq!(sent.fragment, None, "the fragment a submission did not write goes");
+        assert_eq!(
+            sent.fragment, None,
+            "the fragment a submission did not write goes"
+        );
         assert_eq!(sent.serialize(), "https://e.com/s?q=two+words&empty=");
         assert_eq!(
             u("https://e.com/s").with_query(&[]).query.as_deref(),

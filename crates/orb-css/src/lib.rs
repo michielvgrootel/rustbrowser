@@ -14,17 +14,19 @@
 //! * [`parser`] — stylesheet parsing: rules, declarations, at-rules.
 //! * [`properties`] — declaration → `ComputedStyle`, including shorthands and
 //!   the CSS-wide keywords.
+//! * [`hints`] — the HTML attributes that mean CSS, and the declarations they become.
 //! * [`cascade`] — the `StyleEngine`: origin, order, specificity, inheritance,
 //!   custom properties, and the UA stylesheet.
 
 pub mod cascade;
+pub mod hints;
 pub mod parser;
 pub mod properties;
 pub mod selector;
 pub mod values;
 
-pub use orb_core::style::{Intrinsic, Length};
 pub use cascade::{computed as computed_style, CustomVars, StyleEngine, StyleStats, UA_SHEET};
+pub use orb_core::style::{Intrinsic, Length};
 pub use parser::{
     media_matches, parse_declarations, supports, AtRule, CssRule, Declaration, Keyframe, MediaCtx,
     Origin, StyleRule, Stylesheet,
@@ -40,4 +42,3 @@ pub use selector::{
 pub use values::{
     parse_angle, parse_color, parse_length, parse_length_at, parse_url, Calc, LengthRef,
 };
-

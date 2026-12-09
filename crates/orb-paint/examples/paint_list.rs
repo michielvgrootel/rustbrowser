@@ -134,12 +134,21 @@ fn wallpaper() -> Backgrounds {
         }
     }
     let src = "//w.png";
-    let key =
-        BgImage::Url { src: src.to_string(), base: None }.key().expect("a url carries a key");
+    let key = BgImage::Url {
+        src: src.to_string(),
+        base: None,
+    }
+    .key()
+    .expect("a url carries a key");
     let mut pictures = Backgrounds::default();
     pictures.insert(
         key,
-        Arc::new(ImageBits { width, height, rgba: Arc::new(rgba), src: src.to_string() }),
+        Arc::new(ImageBits {
+            width,
+            height,
+            rgba: Arc::new(rgba),
+            src: src.to_string(),
+        }),
     );
     pictures
 }
@@ -150,13 +159,20 @@ fn describe(it: &PaintItem) -> String {
         PaintItem::Fill { rect, color, radii } => {
             format!("fill    {}{}  {color}", at(*rect), round(radii.tl))
         }
-        PaintItem::Gradient { rect, angle, stops, .. } => format!(
+        PaintItem::Gradient {
+            rect, angle, stops, ..
+        } => format!(
             "gradient{}  {angle}deg, {} stop{}",
             at(*rect),
             stops.len(),
             if stops.len() == 1 { "" } else { "s" }
         ),
-        PaintItem::Border { rect, widths, colors, .. } => format!(
+        PaintItem::Border {
+            rect,
+            widths,
+            colors,
+            ..
+        } => format!(
             "border  {}  w {} {} {} {}  {colors:?}",
             at(*rect),
             widths[0],
@@ -174,7 +190,13 @@ fn describe(it: &PaintItem) -> String {
             shadow.spread,
             shadow.color
         ),
-        PaintItem::Line { from, to, width, color, style } => format!(
+        PaintItem::Line {
+            from,
+            to,
+            width,
+            color,
+            style,
+        } => format!(
             "line    [{}, {}] to [{}, {}] w {width}  {color}{}",
             from.0,
             from.1,
@@ -194,7 +216,14 @@ fn describe(it: &PaintItem) -> String {
             plural(quads.len())
         ),
         PaintItem::Image(img) => format!("image   {}  {}", at(img.rect), img.bits.src),
-        PaintItem::Tile { area, bits, origin, size, repeat, .. } => format!(
+        PaintItem::Tile {
+            area,
+            bits,
+            origin,
+            size,
+            repeat,
+            ..
+        } => format!(
             "tile    {}  {} copy {}x{} from [{}, {}]{}",
             at(*area),
             bits.src,

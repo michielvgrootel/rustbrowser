@@ -448,7 +448,11 @@ fn paint_box(
     // value from the element it holds content for, and that element has already
     // opened the group: wrapping the same children twice would fade them twice.
     let element = b.is_element();
-    let alpha = if element { b.style.as_ref().map_or(1.0, |s| s.opacity) } else { 1.0 };
+    let alpha = if element {
+        b.style.as_ref().map_or(1.0, |s| s.opacity)
+    } else {
+        1.0
+    };
     if alpha == 0.0 {
         return;
     }
@@ -466,8 +470,11 @@ fn paint_box(
     // became the canvas counts as a context here: the backdrop already cleared the
     // frame under everything on it.
     let context = b.is_stacking_context() || bg_is_canvas;
-    let below: Vec<&LayoutBox> =
-        if negatives_taken { Vec::new() } else { b.negative_layer() };
+    let below: Vec<&LayoutBox> = if negatives_taken {
+        Vec::new()
+    } else {
+        b.negative_layer()
+    };
     // A background cut to letters cannot go down where the box's own paint would put it: the words
     // it is cut to belong to the boxes below this one, and the walk only has them once it has been
     // through them. So the box is walked with its background half held back, the letters are read off
@@ -515,7 +522,10 @@ fn paint_box(
             // the ones this box's own words and its later siblings put down. The clips it is seen
             // through are copied along, that pass having no clip of its own to borrow.
             if let Some(item) = ring_item(b, style) {
-                rings.pending.push(Ring { item, clips: rings.open.clone() });
+                rings.pending.push(Ring {
+                    item,
+                    clips: rings.open.clone(),
+                });
             }
         }
     }
@@ -565,7 +575,15 @@ fn paint_box(
         if let Some(style) = b.style.as_ref() {
             let quads = letters(&dl.items[mark..]);
             let mut back = DisplayList::new();
-            paint_backdrop(&mut back, b, style, bg_is_canvas, backgrounds, window, &quads);
+            paint_backdrop(
+                &mut back,
+                b,
+                style,
+                bg_is_canvas,
+                backgrounds,
+                window,
+                &quads,
+            );
             dl.items.splice(at..at, back.items);
         }
     }
@@ -613,7 +631,10 @@ fn paint_list(
     if list.is_empty() {
         return;
     }
-    let clip = b.scroll_port().map(|rect| Clip { rect, radii: clip_radii(b) });
+    let clip = b.scroll_port().map(|rect| Clip {
+        rect,
+        radii: clip_radii(b),
+    });
     if let Some(clip) = clip {
         dl.push(PaintItem::PushClip(clip));
         rings.open.push(clip);
@@ -654,7 +675,11 @@ fn ring_item(b: &LayoutBox, style: &ComputedStyle) -> Option<PaintItem> {
         widths: [ring.width; 4],
         styles: [ring.style; 4],
         colors: [ring.color; 4],
-        radii: if radii.any() { radii.outset(stand) } else { radii },
+        radii: if radii.any() {
+            radii.outset(stand)
+        } else {
+            radii
+        },
     })
 }
 
@@ -686,12 +711,7 @@ fn flush_rings(dl: &mut DisplayList, rings: &mut Rings) {
 /// of the trick the property is written for — the background seen through the shape of the letters.
 /// Such a word is still shaped and still goes on the list, since it is the shape that is wanted and
 /// not the ink, and a rasteriser that is handed a run with nothing in its colour draws nothing.
-fn paint_text(
-    dl: &mut DisplayList,
-    b: &LayoutBox,
-    glyphs: Option<&mut Glyphs<'_>>,
-    wanted: bool,
-) {
+fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_>>, wanted: bool) {
     let Some(glyphs) = glyphs else { return };
     if !matches!(b.kind, BoxKind::Text) || b.text.is_none() {
         return;
@@ -701,7 +721,9 @@ fn paint_text(
     // the frame. A transparent colour keeps its shape where one is wanted — and a shadow of its own
     // is one thing that wants it, since `color: transparent` over `text-shadow: 2px 2px black` is a
     // word the page shows, in its shadow if nowhere else (§CSS-TEXT-DECOR-3 §5.4).
-    let Some(style) = b.style.as_ref() else { return };
+    let Some(style) = b.style.as_ref() else {
+        return;
+    };
     let shaped = wanted || !style.text_shadow.is_empty();
     if style.visibility != Visibility::Visible || (style.color.a == 0 && !shaped) {
         return;
@@ -709,7 +731,9 @@ fn paint_text(
     // The line box carries the baseline the fragment was placed on. A box without one was laid
     // out by something that does not shape text, and has no letters to ask about.
     let Some(line) = b.lines.first() else { return };
-    let Some(words) = b.text.as_deref() else { return };
+    let Some(words) = b.text.as_deref() else {
+        return;
+    };
     let mut quads: Vec<GlyphQuad> = Vec::new();
     let rules = glyphs.run(
         words,
@@ -742,9 +766,17 @@ fn paint_text(
                 src: q.src,
             })
             .collect();
-        dl.push(PaintItem::TextShadow { color: shadow.color, blur: shadow.blur, quads });
+        dl.push(PaintItem::TextShadow {
+            color: shadow.color,
+            blur: shadow.blur,
+            quads,
+        });
     }
-    dl.push(PaintItem::Text(TextRun { color: style.color, quads, chars: words.chars().count() }));
+    dl.push(PaintItem::Text(TextRun {
+        color: style.color,
+        quads,
+        chars: words.chars().count(),
+    }));
     // A decoration paints with, and over, the text it belongs to (§CSS-TEXT-DECOR-4 §3.1). Where
     // it sits — the font's own position, the page's `text-underline-offset` already added to it —
     // and how thick its font would have it came out of the shaping above; what it looks like came
@@ -769,7 +801,10 @@ fn paint_text(
 /// on the layer every longhand reaches, which is why that layer's clip is the first one asked.
 fn cuts_to_text(style: &ComputedStyle) -> bool {
     style.background_clip.is_text()
-        || style.background_over.iter().any(|layer| layer.clip.is_text())
+        || style
+            .background_over
+            .iter()
+            .any(|layer| layer.clip.is_text())
 }
 
 /// The letters a stretch of the list paints, in the order the walk reached them: what a background
@@ -850,14 +885,22 @@ fn paint_backdrop(
     // An outset shadow sits under the background it is cast from, and is not part of it: a page that
     // cuts its background to letters keeps the shadow the same box cast (§CSS-BG-3 §4.12).
     for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
-        dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
+        dl.push(PaintItem::Shadow {
+            rect: b.rect,
+            radii,
+            shadow: *shadow,
+        });
     }
     if !bg_is_canvas && style.background_color.a != 0 {
         let cut = style.background_clip.is_text();
         if cut {
             dl.push(PaintItem::PushTextClip(quads.to_vec()));
         }
-        dl.push(PaintItem::Fill { rect: paper, color: style.background_color, radii: paper_radii });
+        dl.push(PaintItem::Fill {
+            rect: paper,
+            color: style.background_color,
+            radii: paper_radii,
+        });
         if cut {
             dl.push(PaintItem::PopTextClip);
         }
@@ -915,7 +958,11 @@ fn paint_self(
     // border that covers the same edge (§CSS-BG-3 §4.12). The outset ones belong to the background
     // half above, being under it, and so travel with it when it is held.
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
-        dl.push(PaintItem::Shadow { rect: b.rect, radii, shadow: *shadow });
+        dl.push(PaintItem::Shadow {
+            rect: b.rect,
+            radii,
+            shadow: *shadow,
+        });
     }
     // A replaced box draws its picture into the content box — over the background it was
     // given, under the border that covers the same edge. Where the picture's ratio and the
@@ -933,10 +980,18 @@ fn paint_self(
         match picture_clip(b, style, rect) {
             Some(clip) => {
                 dl.push(PaintItem::PushClip(clip));
-                dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src }));
+                dl.push(PaintItem::Image(ImageInstance {
+                    rect,
+                    bits: bits.clone(),
+                    src,
+                }));
                 dl.push(PaintItem::PopClip);
             }
-            None => dl.push(PaintItem::Image(ImageInstance { rect, bits: bits.clone(), src })),
+            None => dl.push(PaintItem::Image(ImageInstance {
+                rect,
+                bits: bits.clone(),
+                src,
+            })),
         }
     }
     let widths = painted_widths(style);
@@ -990,7 +1045,10 @@ fn paint_layer(
                 // The clip is the box's and stands on the page; only the gradient is drawn from
                 // the frame's own corner. Nesting the two is what keeps a scrolled frame showing
                 // the box where layout put it and the window's colours where the frame reaches.
-                dl.push(PaintItem::PushClip(Clip { rect: paper, radii: paper_radii }));
+                dl.push(PaintItem::PushClip(Clip {
+                    rect: paper,
+                    radii: paper_radii,
+                }));
                 dl.push(PaintItem::PushFixed);
                 dl.push(PaintItem::Gradient {
                     rect: window,
@@ -1103,7 +1161,10 @@ fn paint_tiling(
     let fixed = matches!(layer.attachment, BgAttachment::Fixed);
     let rounded = area_radii.any();
     if fixed || rounded {
-        dl.push(PaintItem::PushClip(Clip { rect: area, radii: area_radii }));
+        dl.push(PaintItem::PushClip(Clip {
+            rect: area,
+            radii: area_radii,
+        }));
     }
     if fixed {
         dl.push(PaintItem::PushFixed);
@@ -1170,8 +1231,11 @@ fn bg_size(size: BgSize, area: Rect, bits: &ImageBits) -> Sz {
             // `cover` takes the scale that gets a copy over all of the area, `contain` the one
             // that keeps it inside — and only those two of `object-fit`'s five words reach a
             // `background-size`, which has no box to fill and nothing to crop against.
-            let scale =
-                if fit == ObjectFit::Cover { fit_w.max(fit_h) } else { fit_w.min(fit_h) };
+            let scale = if fit == ObjectFit::Cover {
+                fit_w.max(fit_h)
+            } else {
+                fit_w.min(fit_h)
+            };
             Sz::new(pw * scale, ph * scale)
         }
         BgSize::Sides { w, h } => match (w.map(|o| o.at(area.w)), h.map(|o| o.at(area.h))) {
@@ -1198,12 +1262,7 @@ fn bg_size(size: BgSize, area: Rect, bits: &ImageBits) -> Sz {
 /// axis, and the two are deliberately independent — `object-position: bottom` means the
 /// same thing to a letterboxed `contain` and to a cropped `cover`, and asking the fit
 /// about it would mean answering it five times over.
-fn fit_picture(
-    fit: ObjectFit,
-    pos: ObjectPosition,
-    into: Rect,
-    bits: &ImageBits,
-) -> (Rect, Rect) {
+fn fit_picture(fit: ObjectFit, pos: ObjectPosition, into: Rect, bits: &ImageBits) -> (Rect, Rect) {
     let (pw, ph) = (bits.width as f32, bits.height as f32);
     let whole = Rect::new(0.0, 0.0, pw, ph);
     // Nothing to fit, either because there is no picture or because the box has no
@@ -1248,7 +1307,12 @@ fn fit_axis(start: f32, at: f32, span: f32, drawn: f32, full: f32) -> (f32, f32,
     // is this many of them, and the ones before it are those it slid past on the way.
     let (from, to) = (start.max(at), (start + drawn).min(at + span));
     let shown = (to - from).max(0.0);
-    (from, shown, (from - start) * full / drawn, shown * full / drawn)
+    (
+        from,
+        shown,
+        (from - start) * full / drawn,
+        shown * full / drawn,
+    )
 }
 
 /// Border widths as they actually paint, in CSS order (top, right, bottom, left):
@@ -1342,9 +1406,8 @@ fn picture_radii(b: &LayoutBox, style: &ComputedStyle) -> Corners {
 /// [top, right, bottom, left]. Orb keeps circular radii, so a corner takes the wider of
 /// the two edges it sits on.
 fn inner_radii(corners: Corners, inset: [f32; 4]) -> Corners {
-    let edge = |radius: f32, horizontal: f32, vertical: f32| {
-        (radius - horizontal.max(vertical)).max(0.0)
-    };
+    let edge =
+        |radius: f32, horizontal: f32, vertical: f32| (radius - horizontal.max(vertical)).max(0.0);
     Corners {
         tl: edge(corners.tl, inset[3], inset[0]),
         tr: edge(corners.tr, inset[1], inset[0]),
@@ -1356,7 +1419,9 @@ fn inner_radii(corners: Corners, inset: [f32; 4]) -> Corners {
 /// The radii of the corner `overflow` cuts, which sits on the padding edge: each radius
 /// shrinks by the border outside it (§CSS-BG-3 §4.4).
 fn clip_radii(b: &LayoutBox) -> Corners {
-    let Some(style) = b.style.as_ref() else { return Corners::ZERO };
+    let Some(style) = b.style.as_ref() else {
+        return Corners::ZERO;
+    };
     inner_radii(style.radii, painted_widths(style))
 }
 
@@ -1376,7 +1441,6 @@ fn paint_order(b: &LayoutBox) -> Vec<usize> {
     }
     order
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1438,7 +1502,10 @@ mod tests {
     fn wallpapers(src: &str, w: u32, h: u32) -> Backgrounds {
         let mut images = pictures(src, w, h);
         let bits = images.remove(src).expect("the store `pictures` just built");
-        let style = BgImage::Url { src: src.to_string(), base: None };
+        let style = BgImage::Url {
+            src: src.to_string(),
+            base: None,
+        };
         let mut out = Backgrounds::default();
         out.insert(style.key().expect("a url carries a key"), bits);
         out
@@ -1456,9 +1523,14 @@ mod tests {
         dl.items
             .iter()
             .find_map(|it| match it {
-                PaintItem::Tile { area, bits, origin, size, repeat, .. } => {
-                    Some((*area, *origin, *size, *repeat, bits.src.clone()))
-                }
+                PaintItem::Tile {
+                    area,
+                    bits,
+                    origin,
+                    size,
+                    repeat,
+                    ..
+                } => Some((*area, *origin, *size, *repeat, bits.src.clone())),
                 _ => None,
             })
             .expect("the page asked for a background picture")
@@ -1483,7 +1555,10 @@ mod tests {
         for src in ["top.png", "bottom.png"] {
             let mut images = pictures(src, w, h);
             let bits = images.remove(src).expect("the store `pictures` just built");
-            let style = BgImage::Url { src: src.to_string(), base: None };
+            let style = BgImage::Url {
+                src: src.to_string(),
+                base: None,
+            };
             out.insert(style.key().expect("a url carries a key"), bits);
         }
         out
@@ -1495,9 +1570,14 @@ mod tests {
         dl.items
             .iter()
             .filter_map(|it| match it {
-                PaintItem::Tile { area, pad, bits, origin, repeat, .. } => {
-                    Some((bits.src.clone(), *area, *pad, *origin, *repeat))
-                }
+                PaintItem::Tile {
+                    area,
+                    pad,
+                    bits,
+                    origin,
+                    repeat,
+                    ..
+                } => Some((bits.src.clone(), *area, *pad, *origin, *repeat)),
                 _ => None,
             })
             .collect()
@@ -1548,9 +1628,24 @@ mod tests {
             .collect()
     }
 
-    const RED: Color = Color { r: 1, g: 0, b: 0, a: 255 };
-    const GREEN: Color = Color { r: 0, g: 2, b: 0, a: 255 };
-    const BLUE: Color = Color { r: 0, g: 0, b: 3, a: 255 };
+    const RED: Color = Color {
+        r: 1,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    const GREEN: Color = Color {
+        r: 0,
+        g: 2,
+        b: 0,
+        a: 255,
+    };
+    const BLUE: Color = Color {
+        r: 0,
+        g: 0,
+        b: 3,
+        a: 255,
+    };
 
     /// The border box of the box `node` generated — tests reach a rect this way
     /// because a paint item carries geometry, not a node id.
@@ -1578,10 +1673,17 @@ mod tests {
 
     #[test]
     fn the_root_background_wins_the_canvas_and_keeps_its_own_box_unpainted() {
-        let dl =
-            display_list(&tree("", "html{background:#010000}body{background:#000200}", 400.0));
+        let dl = display_list(&tree(
+            "",
+            "html{background:#010000}body{background:#000200}",
+            400.0,
+        ));
         assert_eq!(dl.backdrop, RED);
-        assert_eq!(fills(&dl), vec![GREEN], "only the canvas source is suppressed");
+        assert_eq!(
+            fills(&dl),
+            vec![GREEN],
+            "only the canvas source is suppressed"
+        );
     }
 
     /// §CSS-BG-3 §3.11 again, this time for the part of a background that is not a colour: the
@@ -1596,8 +1698,17 @@ mod tests {
             "body{background:url(bg.png) no-repeat}#a{width:10px;height:10px;background:#000003}",
             &wallpapers("bg.png", 8, 8),
         );
-        assert_eq!(sketch(&dl), "pf", "the canvas's copy, then the box: {:?}", dl.items);
-        assert_eq!(dl.backdrop, Color::TRANSPARENT, "what propagated held no colour");
+        assert_eq!(
+            sketch(&dl),
+            "pf",
+            "the canvas's copy, then the box: {:?}",
+            dl.items
+        );
+        assert_eq!(
+            dl.backdrop,
+            Color::TRANSPARENT,
+            "what propagated held no colour"
+        );
         let (area, origin, size, _, src) = tiled(&dl);
         assert_eq!(src, "bg.png");
         assert_eq!(
@@ -1646,7 +1757,10 @@ mod tests {
         assert_eq!(positioned_over(&dl), canvas, "and are counted in all of it");
         assert_eq!(
             corner,
-            Pt { x: canvas.w - 8.0, y: canvas.h - 8.0 },
+            Pt {
+                x: canvas.w - 8.0,
+                y: canvas.h - 8.0
+            },
             "`right bottom` being the canvas's own far corner, a copy's width in"
         );
 
@@ -1660,9 +1774,21 @@ mod tests {
             "background:url(bg.png) no-repeat right bottom content-box border-box",
         ] {
             let dl = counted(extra);
-            assert_eq!(tiled(&dl).0, canvas, "the painted area stays the canvas: {extra}");
-            assert_eq!(positioned_over(&dl), canvas, "and so does the room: {extra}");
-            assert_eq!(tiled(&dl).1, corner, "and so where the copy stands: {extra}");
+            assert_eq!(
+                tiled(&dl).0,
+                canvas,
+                "the painted area stays the canvas: {extra}"
+            );
+            assert_eq!(
+                positioned_over(&dl),
+                canvas,
+                "and so does the room: {extra}"
+            );
+            assert_eq!(
+                tiled(&dl).1,
+                corner,
+                "and so where the copy stands: {extra}"
+            );
         }
     }
 
@@ -1741,10 +1867,27 @@ mod tests {
             "html{background:url(bg.png) no-repeat}body{background:#000200}#a{height:10px}",
             &wallpapers("bg.png", 4, 4),
         );
-        assert_eq!(sketch(&dl), "pf", "the canvas's copy, then the body's box: {:?}", dl.items);
-        assert_eq!(dl.backdrop, Color::TRANSPARENT, "the root's colour is still transparent");
-        assert_eq!(tiled(&dl).0, dl.layer, "the root's picture went to the canvas");
-        assert_eq!(fills(&dl), vec![GREEN], "only the canvas source is suppressed");
+        assert_eq!(
+            sketch(&dl),
+            "pf",
+            "the canvas's copy, then the body's box: {:?}",
+            dl.items
+        );
+        assert_eq!(
+            dl.backdrop,
+            Color::TRANSPARENT,
+            "the root's colour is still transparent"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            dl.layer,
+            "the root's picture went to the canvas"
+        );
+        assert_eq!(
+            fills(&dl),
+            vec![GREEN],
+            "only the canvas source is suppressed"
+        );
     }
 
     /// A gradient propagates the same way, and is the one thing a box that lost its background to
@@ -1757,10 +1900,18 @@ mod tests {
             "body{background:linear-gradient(90deg,#010000,#000200)}",
             &Backgrounds::default(),
         );
-        assert_eq!(sketch(&dl), "g", "one gradient, and it is the canvas's: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "g",
+            "one gradient, and it is the canvas's: {:?}",
+            dl.items
+        );
         match &dl.items[0] {
             PaintItem::Gradient { rect, radii, .. } => {
-                assert_eq!(*rect, dl.layer, "the gradient covers the canvas, not the body's strip");
+                assert_eq!(
+                    *rect, dl.layer,
+                    "the gradient covers the canvas, not the body's strip"
+                );
                 assert!(!radii.any(), "the canvas has no corners to be rounded with");
             }
             other => panic!("the canvas's background, not {other:?}"),
@@ -1833,9 +1984,21 @@ mod tests {
                 _ => None,
             })
             .expect("a clipping box pushes a clip");
-        assert_eq!(clip.rect, Rect::new(6.0, 6.0, 88.0, 28.0), "clipped at the padding edge");
+        assert_eq!(
+            clip.rect,
+            Rect::new(6.0, 6.0, 88.0, 28.0),
+            "clipped at the padding edge"
+        );
         // A 10px corner with 6px of border outside it leaves 4px of curve.
-        assert_eq!(clip.radii, Corners { tl: 4.0, tr: 4.0, br: 4.0, bl: 4.0 });
+        assert_eq!(
+            clip.radii,
+            Corners {
+                tl: 4.0,
+                tr: 4.0,
+                br: 4.0,
+                bl: 4.0
+            }
+        );
         let radii = dl
             .items
             .iter()
@@ -1844,7 +2007,15 @@ mod tests {
                 _ => None,
             })
             .expect("the border paints");
-        assert_eq!(radii, Corners { tl: 10.0, tr: 10.0, br: 10.0, bl: 10.0 });
+        assert_eq!(
+            radii,
+            Corners {
+                tl: 10.0,
+                tr: 10.0,
+                br: 10.0,
+                bl: 10.0
+            }
+        );
     }
 
     #[test]
@@ -1877,26 +2048,46 @@ mod tests {
         let page = |css: &str| display_list(&tree("<div></div>", css, 400.0));
         // A width with no style behind it is no ring at all — the reverse of a border,
         // whose width a missing style takes away (§CSS-UI-4 §2.1).
-        assert_eq!(sketch(&page("div{width:20px;height:20px;outline-width:4px}")), "");
+        assert_eq!(
+            sketch(&page("div{width:20px;height:20px;outline-width:4px}")),
+            ""
+        );
 
         let ringed = page(
             "div{margin:20px;width:20px;height:20px;background:#000003;outline:4px solid #010000}",
         );
-        assert_eq!(sketch(&ringed), "fb", "the box's own colour first, the ring over it");
-        let (Some(box_rect), Some(ring)) =
-            (ringed.items[0].bounds(), ringed.items[1].bounds())
+        assert_eq!(
+            sketch(&ringed),
+            "fb",
+            "the box's own colour first, the ring over it"
+        );
+        let (Some(box_rect), Some(ring)) = (ringed.items[0].bounds(), ringed.items[1].bounds())
         else {
             panic!("expected a fill and a border, got {:?}", ringed.items);
         };
-        assert_eq!(box_rect, Rect::new(20.0, 20.0, 20.0, 20.0), "the box did not move for the ring");
+        assert_eq!(
+            box_rect,
+            Rect::new(20.0, 20.0, 20.0, 20.0),
+            "the box did not move for the ring"
+        );
         // Four pixels of ring, drawn outward: the item covers the box plus the ring.
         assert_eq!(ring, Rect::new(16.0, 16.0, 28.0, 28.0));
         match &ringed.items[1] {
-            PaintItem::Border { widths, styles, colors, radii, .. } => {
+            PaintItem::Border {
+                widths,
+                styles,
+                colors,
+                radii,
+                ..
+            } => {
                 assert_eq!(widths, &[4.0; 4]);
                 assert_eq!(styles, &[BorderStyle::Solid; 4]);
                 assert_eq!(colors, &[RED; 4]);
-                assert_eq!(*radii, Corners::ZERO, "a square box keeps its square corners");
+                assert_eq!(
+                    *radii,
+                    Corners::ZERO,
+                    "a square box keeps its square corners"
+                );
             }
             other => panic!("expected a border, got {other:?}"),
         }
@@ -1913,11 +2104,24 @@ mod tests {
             400.0,
         ));
         match &dl.items[0] {
-            PaintItem::Border { rect, widths, styles, colors, .. } => {
-                assert_eq!(*rect, Rect::new(11.0, 11.0, 38.0, 38.0), "3px of ring, 6px of gap");
+            PaintItem::Border {
+                rect,
+                widths,
+                styles,
+                colors,
+                ..
+            } => {
+                assert_eq!(
+                    *rect,
+                    Rect::new(11.0, 11.0, 38.0, 38.0),
+                    "3px of ring, 6px of gap"
+                );
                 assert_eq!(widths, &[3.0; 4]);
                 assert_eq!(styles, &[BorderStyle::Dashed; 4]);
-                assert_eq!(colors, &[BLUE; 4], "the element's own colour, nobody's else's");
+                assert_eq!(
+                    colors, &[BLUE; 4],
+                    "the element's own colour, nobody's else's"
+                );
             }
             other => panic!("expected a border, got {other:?}"),
         }
@@ -1935,7 +2139,15 @@ mod tests {
         match &dl.items[0] {
             PaintItem::Border { rect, radii, .. } => {
                 assert_eq!(*rect, Rect::new(-2.0, -2.0, 24.0, 24.0));
-                assert_eq!(*radii, Corners { tl: 10.0, tr: 10.0, br: 10.0, bl: 10.0 });
+                assert_eq!(
+                    *radii,
+                    Corners {
+                        tl: 10.0,
+                        tr: 10.0,
+                        br: 10.0,
+                        bl: 10.0
+                    }
+                );
             }
             other => panic!("expected a border, got {other:?}"),
         }
@@ -1955,7 +2167,12 @@ mod tests {
              #a{left:0;outline:4px solid #010000}#b{left:16px;background:#000200}",
             400.0,
         ));
-        assert_eq!(sketch(&dl), "fb", "the ring does not ride with its own box: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "fb",
+            "the ring does not ride with its own box: {:?}",
+            dl.items
+        );
         assert_eq!(fills(&dl), vec![GREEN]);
         let last = dl.items.last().expect("a ring");
         assert_eq!(last.bounds(), Some(Rect::new(-4.0, -4.0, 28.0, 28.0)));
@@ -1976,8 +2193,16 @@ mod tests {
              #c{position:absolute;left:16px;top:0;width:20px;height:20px;background:#000200}",
             400.0,
         ));
-        assert_eq!(sketch(&dl), "fb", "the child's own colour, then the ring over it: {:?}", dl.items);
-        assert_eq!(dl.items.last().unwrap().bounds(), Some(Rect::new(-4.0, -4.0, 28.0, 28.0)));
+        assert_eq!(
+            sketch(&dl),
+            "fb",
+            "the child's own colour, then the ring over it: {:?}",
+            dl.items
+        );
+        assert_eq!(
+            dl.items.last().unwrap().bounds(),
+            Some(Rect::new(-4.0, -4.0, 28.0, 28.0))
+        );
     }
 
     #[test]
@@ -1991,11 +2216,19 @@ mod tests {
              #c{position:absolute;left:40px;top:10px;width:30px;height:20px;outline:4px solid #010000}",
             400.0,
         ));
-        assert_eq!(sketch(&dl), "[][b]", "the port's own clip, then the ring inside its copy of it");
+        assert_eq!(
+            sketch(&dl),
+            "[][b]",
+            "the port's own clip, then the ring inside its copy of it"
+        );
         // The ring's own bracket is the last three items; the port's closed two items before it.
         match (&dl.items[dl.items.len() - 3], &dl.items[dl.items.len() - 2]) {
             (PaintItem::PushClip(clip), PaintItem::Border { colors, .. }) => {
-                assert_eq!(clip.rect, Rect::new(0.0, 0.0, 60.0, 40.0), "the port, exactly");
+                assert_eq!(
+                    clip.rect,
+                    Rect::new(0.0, 0.0, 60.0, 40.0),
+                    "the port, exactly"
+                );
                 assert_eq!(colors, &[RED; 4], "and it is the ring standing there");
             }
             other => panic!("the ring should stand inside the port's clip, got {other:?}"),
@@ -2014,7 +2247,11 @@ mod tests {
             400.0,
             &images,
         ));
-        assert_eq!(sketch(&dl), "fib", "colour, then picture, then the border over its edge");
+        assert_eq!(
+            sketch(&dl),
+            "fib",
+            "colour, then picture, then the border over its edge"
+        );
         match &dl.items[1] {
             PaintItem::Image(img) => {
                 // Two pixels of border on each side of a 20×10 picture: the picture
@@ -2084,15 +2321,30 @@ mod tests {
         // which of them it is — the box's room or the picture's edges — is the whole
         // difference between the five.
         let (rect, src) = fitted("contain", 20, 10, 30.0, 10.0);
-        assert_eq!(rect, Rect::new(5.0, 0.0, 20.0, 10.0), "the picture whole, at its own ratio");
-        assert_eq!(src, Rect::new(0.0, 0.0, 20.0, 10.0), "and every texel of it still on show");
+        assert_eq!(
+            rect,
+            Rect::new(5.0, 0.0, 20.0, 10.0),
+            "the picture whole, at its own ratio"
+        );
+        assert_eq!(
+            src,
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            "and every texel of it still on show"
+        );
 
         // The same box under `cover`: the picture is worth more per texel, so it is the
         // box that fits inside it — the width is all there is room for, and the rows
         // above and below the middle are the ones that go.
         let (rect, src) = fitted("cover", 20, 10, 30.0, 10.0);
-        assert_eq!(rect, Rect::new(0.0, 0.0, 30.0, 10.0), "the whole box under the picture");
-        assert!(src.x < 1e-4 && (src.w - 20.0).abs() < 1e-4, "the width kept: {src:?}");
+        assert_eq!(
+            rect,
+            Rect::new(0.0, 0.0, 30.0, 10.0),
+            "the whole box under the picture"
+        );
+        assert!(
+            src.x < 1e-4 && (src.w - 20.0).abs() < 1e-4,
+            "the width kept: {src:?}"
+        );
         let (kept, cut) = (20.0 / 3.0, 5.0 / 3.0);
         assert!(
             (src.h - kept).abs() < 1e-4 && (src.y - cut).abs() < 1e-4,
@@ -2102,14 +2354,30 @@ mod tests {
         // `none` scales nothing at all, so a picture bigger than its box is a picture
         // with its edges cut off — on both of them, because the middle is what stays.
         let (rect, src) = fitted("none", 20, 10, 10.0, 5.0);
-        assert_eq!(rect, Rect::new(0.0, 0.0, 10.0, 5.0), "no more of the box than the box has");
-        assert_eq!(src, Rect::new(5.0, 2.5, 10.0, 5.0), "and no more of the picture than fits");
+        assert_eq!(
+            rect,
+            Rect::new(0.0, 0.0, 10.0, 5.0),
+            "no more of the box than the box has"
+        );
+        assert_eq!(
+            src,
+            Rect::new(5.0, 2.5, 10.0, 5.0),
+            "and no more of the picture than fits"
+        );
 
         // A picture smaller than its box could be blown up to fill it. `contain` would
         // be exactly that, and `scale-down` is the fit that refuses it.
         let (rect, src) = fitted("scale-down", 20, 10, 40.0, 20.0);
-        assert_eq!(rect, Rect::new(10.0, 5.0, 20.0, 10.0), "its own size, in the box's middle");
-        assert_eq!(src, Rect::new(0.0, 0.0, 20.0, 10.0), "unscaled and uncropped");
+        assert_eq!(
+            rect,
+            Rect::new(10.0, 5.0, 20.0, 10.0),
+            "its own size, in the box's middle"
+        );
+        assert_eq!(
+            src,
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            "unscaled and uncropped"
+        );
         assert_eq!(
             fitted("contain", 20, 10, 40.0, 20.0).0,
             Rect::new(0.0, 0.0, 40.0, 20.0),
@@ -2146,14 +2414,25 @@ mod tests {
         );
         // A percentage is a share of the room the picture leaves over, not of the box:
         // a quarter of the twenty spare, where a quarter of the box would have been ten.
-        assert_eq!(placed("contain", "25%", 20, 20, 40.0, 20.0).0, Rect::new(5.0, 0.0, 20.0, 20.0));
+        assert_eq!(
+            placed("contain", "25%", 20, 20, 40.0, 20.0).0,
+            Rect::new(5.0, 0.0, 20.0, 20.0)
+        );
 
         // The same pins where the fit draws the picture bigger than the box, which is the
         // other trade: the box stays exactly where it is and what moves is which part of
         // the picture survives to fill it.
         let (rect, src) = placed("cover", "top", 20, 20, 40.0, 20.0);
-        assert_eq!(rect, Rect::new(0.0, 0.0, 40.0, 20.0), "the box keeps itself, pinned or no");
-        assert_eq!(src, Rect::new(0.0, 0.0, 20.0, 10.0), "the top half of the picture");
+        assert_eq!(
+            rect,
+            Rect::new(0.0, 0.0, 40.0, 20.0),
+            "the box keeps itself, pinned or no"
+        );
+        assert_eq!(
+            src,
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            "the top half of the picture"
+        );
         assert_eq!(
             placed("cover", "bottom", 20, 20, 40.0, 20.0).1,
             Rect::new(0.0, 10.0, 20.0, 10.0),
@@ -2202,10 +2481,26 @@ mod tests {
         // behind 4px of border is a 6px cut — and at the content edge, which is as far in as
         // the picture is allowed to go.
         let framed = page("width:10px;height:10px;border:4px solid #010000;border-radius:10px");
-        assert_eq!(sketch(&framed), "[i]b", "the picture inside the clip, the border over it");
+        assert_eq!(
+            sketch(&framed),
+            "[i]b",
+            "the picture inside the clip, the border over it"
+        );
         let clip = clip_of(&framed).expect("a rounded picture pushes a clip");
-        assert_eq!(clip.rect, Rect::new(4.0, 4.0, 10.0, 10.0), "clipped to the content box");
-        assert_eq!(clip.radii, Corners { tl: 6.0, tr: 6.0, br: 6.0, bl: 6.0 });
+        assert_eq!(
+            clip.rect,
+            Rect::new(4.0, 4.0, 10.0, 10.0),
+            "clipped to the content box"
+        );
+        assert_eq!(
+            clip.radii,
+            Corners {
+                tl: 6.0,
+                tr: 6.0,
+                br: 6.0,
+                bl: 6.0
+            }
+        );
 
         // The same clip with nothing round about it, for the other way a picture ends up
         // where its box is not: `right 5px` measures five in from an edge with only two
@@ -2214,7 +2509,11 @@ mod tests {
         assert_eq!(sketch(&shoved), "[i]");
         let clip = clip_of(&shoved).expect("a picture outside its box is clipped to it");
         assert_eq!(clip.rect, Rect::new(0.0, 0.0, 10.0, 10.0));
-        assert_eq!(clip.radii, Corners::ZERO, "square corners, and no less a clip for them");
+        assert_eq!(
+            clip.radii,
+            Corners::ZERO,
+            "square corners, and no less a clip for them"
+        );
     }
 
     #[test]
@@ -2225,7 +2524,11 @@ mod tests {
                box-shadow:2px 2px 4px 1px #000200, inset 0 0 3px 0 #000003}",
             400.0,
         ));
-        assert_eq!(sketch(&dl), "sfs", "outset behind the fill, inset in front of it");
+        assert_eq!(
+            sketch(&dl),
+            "sfs",
+            "outset behind the fill, inset in front of it"
+        );
         let inset: Vec<bool> = dl
             .items
             .iter()
@@ -2260,7 +2563,12 @@ mod tests {
              background:rgb(1,0,0) url(bg.png)}",
             &wallpapers("bg.png", 8, 8),
         );
-        assert_eq!(sketch(&dl), "fpb", "colour, picture, border: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "fpb",
+            "colour, picture, border: {:?}",
+            dl.items
+        );
         let (area, origin, size, repeat, src) = tiled(&dl);
         assert_eq!(src, "bg.png");
         assert_eq!(
@@ -2268,9 +2576,21 @@ mod tests {
             Rect::new(0.0, 0.0, 48.0, 28.0),
             "the border box — the same rect the colour filled"
         );
-        assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "the copies start at the padding corner");
-        assert_eq!(size, Sz::new(8.0, 8.0), "nobody sized it, so a copy is the picture");
-        assert_eq!(repeat, BgRepeat::BOTH, "`repeat` is the initial value, and both axes take it");
+        assert_eq!(
+            origin,
+            Pt { x: 2.0, y: 2.0 },
+            "the copies start at the padding corner"
+        );
+        assert_eq!(
+            size,
+            Sz::new(8.0, 8.0),
+            "nobody sized it, so a copy is the picture"
+        );
+        assert_eq!(
+            repeat,
+            BgRepeat::BOTH,
+            "`repeat` is the initial value, and both axes take it"
+        );
     }
 
     /// `background-position` is a wallpaper's own `<position>`, and the walk answers it with the
@@ -2294,28 +2614,60 @@ mod tests {
         // The positioning area is the padding box: 44 × 24 beginning two pixels inside a
         // border box of 48 × 28. An 8 × 8 picture leaves 36 across and 16 down to be shared.
         let (area, origin, _, repeat, _) = pinned_to("no-repeat");
-        assert_eq!(area, Rect::new(0.0, 0.0, 48.0, 28.0), "positioned or not, it paints the box");
-        assert_eq!(origin, Pt { x: 2.0, y: 2.0 }, "`0% 0%` is the padding corner");
+        assert_eq!(
+            area,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "positioned or not, it paints the box"
+        );
+        assert_eq!(
+            origin,
+            Pt { x: 2.0, y: 2.0 },
+            "`0% 0%` is the padding corner"
+        );
         assert_eq!(repeat, BgRepeat::NONE);
 
         let (_, origin, _, _, _) = pinned_to("no-repeat center");
-        assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "half the room left over, on both axes");
+        assert_eq!(
+            origin,
+            Pt { x: 20.0, y: 10.0 },
+            "half the room left over, on both axes"
+        );
         let (_, origin, _, _, _) = pinned_to("no-repeat 50% 50%");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 }, "which is what `center` is");
         let (_, origin, _, _, _) = pinned_to("no-repeat right bottom");
-        assert_eq!(origin, Pt { x: 38.0, y: 18.0 }, "the whole of the room, against the far edges");
+        assert_eq!(
+            origin,
+            Pt { x: 38.0, y: 18.0 },
+            "the whole of the room, against the far edges"
+        );
         let (_, origin, _, _, _) = pinned_to("no-repeat right 10px");
-        assert_eq!(origin, Pt { x: 28.0, y: 10.0 }, "ten of the 36 back from the right edge");
+        assert_eq!(
+            origin,
+            Pt { x: 28.0, y: 10.0 },
+            "ten of the 36 back from the right edge"
+        );
         let (_, origin, _, _, _) = pinned_to("no-repeat 10px 5px");
-        assert_eq!(origin, Pt { x: 12.0, y: 7.0 }, "a distance is measured in from the near edge");
+        assert_eq!(
+            origin,
+            Pt { x: 12.0, y: 7.0 },
+            "a distance is measured in from the near edge"
+        );
         let (_, origin, _, _, _) = pinned_to("no-repeat -10px 0");
-        assert_eq!(origin, Pt { x: -8.0, y: 2.0 }, "and may pull the picture back over that edge");
+        assert_eq!(
+            origin,
+            Pt { x: -8.0, y: 2.0 },
+            "and may pull the picture back over that edge"
+        );
 
         // The rest of the copies hang off wherever the position put the first, so a positioned
         // tiling moves the whole pattern rather than leading the pattern with a gap.
         let (_, origin, _, repeat, _) = pinned_to("center");
         assert_eq!(origin, Pt { x: 20.0, y: 10.0 });
-        assert_eq!(repeat, BgRepeat::BOTH, "`repeat` is still the initial value, position and all");
+        assert_eq!(
+            repeat,
+            BgRepeat::BOTH,
+            "`repeat` is still the initial value, position and all"
+        );
     }
 
     /// `background-repeat` reaches the tiling as the two axes it is written on: `repeat-x` is
@@ -2344,14 +2696,29 @@ mod tests {
             "the room an axis fills is the padding box, inside the box it paints"
         );
 
-        assert_eq!(repeated("repeat-x").0, BgRepeat::X, "`repeat-x` is `repeat no-repeat`");
-        assert_eq!(repeated("repeat-y").0, BgRepeat::Y, "and `repeat-y` the other way round");
+        assert_eq!(
+            repeated("repeat-x").0,
+            BgRepeat::X,
+            "`repeat-x` is `repeat no-repeat`"
+        );
+        assert_eq!(
+            repeated("repeat-y").0,
+            BgRepeat::Y,
+            "and `repeat-y` the other way round"
+        );
         assert_eq!(
             repeated("space round").0,
-            BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Round },
+            BgRepeat {
+                x: RepeatAxis::Space,
+                y: RepeatAxis::Round
+            },
             "two keywords are two axes, in the order they were written"
         );
-        assert_eq!(repeated("no-repeat").0, BgRepeat::NONE, "and one keyword leaves no axis one");
+        assert_eq!(
+            repeated("no-repeat").0,
+            BgRepeat::NONE,
+            "and one keyword leaves no axis one"
+        );
     }
 
     /// `background-size` says how big a copy is drawn, and the grid's stride is that same size,
@@ -2404,8 +2771,16 @@ mod tests {
             &wallpapers("bg.png", 8, 8),
         );
         let (_, origin, size, _, _) = tiled(&dl);
-        assert_eq!(size, Sz::new(24.0, 24.0), "`/ contain` is a size, not a second place");
-        assert_eq!(origin, Pt { x: 10.0, y: 0.0 }, "and the position is settled against it");
+        assert_eq!(
+            size,
+            Sz::new(24.0, 24.0),
+            "`/ contain` is a size, not a second place"
+        );
+        assert_eq!(
+            origin,
+            Pt { x: 10.0, y: 0.0 },
+            "and the position is settled against it"
+        );
 
         // A copy as big as the area leaves a position nothing to share, so the far corner it
         // was pinned to is the corner the area starts at.
@@ -2415,7 +2790,11 @@ mod tests {
              background:url(bg.png) no-repeat right bottom;background-size:44px 24px}",
             &wallpapers("bg.png", 8, 8),
         );
-        assert_eq!(tiled(&dl).1, Pt { x: 2.0, y: 2.0 }, "no room left over, so nowhere to move");
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 2.0, y: 2.0 },
+            "no room left over, so nowhere to move"
+        );
     }
 
     /// An `auto` side is the picture's own ratio of the side the page did give, and that ratio
@@ -2620,15 +2999,30 @@ mod tests {
             "#a{width:20px;height:20px;border-radius:6px;background:url(bg.png) no-repeat}",
             &wallpapers("bg.png", 8, 8),
         );
-        assert_eq!(sketch(&dl), "[p]", "one clip, and it holds the picture alone");
+        assert_eq!(
+            sketch(&dl),
+            "[p]",
+            "one clip, and it holds the picture alone"
+        );
         let (area, origin, _, repeat, _) = tiled(&dl);
         assert_eq!(area, Rect::new(0.0, 0.0, 20.0, 20.0));
-        assert_eq!(origin, Pt { x: 0.0, y: 0.0 }, "no border and no padding to start past");
-        assert_eq!(repeat, BgRepeat::NONE, "`no-repeat` was read out of the shorthand");
+        assert_eq!(
+            origin,
+            Pt { x: 0.0, y: 0.0 },
+            "no border and no padding to start past"
+        );
+        assert_eq!(
+            repeat,
+            BgRepeat::NONE,
+            "`no-repeat` was read out of the shorthand"
+        );
         match &dl.items[0] {
             PaintItem::PushClip(clip) => {
                 assert_eq!(clip.rect, area, "the mask is the painting area");
-                assert_eq!(clip.radii.tl, 6.0, "with the box's own corner, not a smaller one");
+                assert_eq!(
+                    clip.radii.tl, 6.0,
+                    "with the box's own corner, not a smaller one"
+                );
             }
             other => panic!("expected the clip first, got {other:?}"),
         }
@@ -2670,10 +3064,26 @@ mod tests {
 
         // As it starts out: measured from inside the border, painted as far as it goes.
         let dl = papered("");
-        assert_eq!(sketch(&dl), "f[p]b", "colour, wallpaper in its corner's clip, border");
-        assert_eq!(painted(&dl), (Rect::new(0.0, 0.0, 48.0, 28.0), 6.0), "all of the box");
-        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the picture paints it too");
-        assert_eq!(cut(&dl), (Rect::new(0.0, 0.0, 48.0, 28.0), 6.0), "and the box's own corner");
+        assert_eq!(
+            sketch(&dl),
+            "f[p]b",
+            "colour, wallpaper in its corner's clip, border"
+        );
+        assert_eq!(
+            painted(&dl),
+            (Rect::new(0.0, 0.0, 48.0, 28.0), 6.0),
+            "all of the box"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "the picture paints it too"
+        );
+        assert_eq!(
+            cut(&dl),
+            (Rect::new(0.0, 0.0, 48.0, 28.0), 6.0),
+            "and the box's own corner"
+        );
 
         let dl = papered("background-clip:padding-box");
         assert_eq!(
@@ -2681,8 +3091,16 @@ mod tests {
             (Rect::new(2.0, 2.0, 44.0, 24.0), 4.0),
             "inside the border, whose 2px ate 2 of the 6px corner on the way in"
         );
-        assert_eq!(tiled(&dl).0, Rect::new(2.0, 2.0, 44.0, 24.0), "the picture is cut to it too");
-        assert_eq!(cut(&dl), (Rect::new(2.0, 2.0, 44.0, 24.0), 4.0), "mask and area agree");
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(2.0, 2.0, 44.0, 24.0),
+            "the picture is cut to it too"
+        );
+        assert_eq!(
+            cut(&dl),
+            (Rect::new(2.0, 2.0, 44.0, 24.0), 4.0),
+            "mask and area agree"
+        );
 
         let dl = papered("background-clip:content-box");
         assert_eq!(
@@ -2707,8 +3125,15 @@ mod tests {
         ));
         match &shaded.items[1] {
             PaintItem::Gradient { rect, radii, .. } => {
-                assert_eq!(rect, &Rect::new(4.0, 4.0, 36.0, 16.0), "the content box, padding in");
-                assert_eq!(radii.tl, 0.0, "which has no corner to speak of on a square box");
+                assert_eq!(
+                    rect,
+                    &Rect::new(4.0, 4.0, 36.0, 16.0),
+                    "the content box, padding in"
+                );
+                assert_eq!(
+                    radii.tl, 0.0,
+                    "which has no corner to speak of on a square box"
+                );
             }
             other => panic!("expected the gradient over the colour, got {other:?}"),
         }
@@ -2735,13 +3160,29 @@ mod tests {
 
         // The three areas the copies can be counted in, and the copy's own corner in each of them.
         let dl = papered("");
-        assert_eq!(positioned_over(&dl), Rect::new(2.0, 2.0, 44.0, 24.0), "inside the border");
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(2.0, 2.0, 44.0, 24.0),
+            "inside the border"
+        );
         assert_eq!(tiled(&dl).1, Pt { x: 2.0, y: 2.0 });
         let dl = papered("background-origin:border-box");
-        assert_eq!(positioned_over(&dl), Rect::new(0.0, 0.0, 48.0, 28.0), "all of the box");
-        assert_eq!(tiled(&dl).1, Pt { x: 0.0, y: 0.0 }, "so the copy starts under the border");
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "all of the box"
+        );
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 0.0, y: 0.0 },
+            "so the copy starts under the border"
+        );
         let dl = papered("background-origin:content-box");
-        assert_eq!(positioned_over(&dl), Rect::new(6.0, 6.0, 36.0, 16.0), "the content box");
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(6.0, 6.0, 36.0, 16.0),
+            "the content box"
+        );
         assert_eq!(tiled(&dl).1, Pt { x: 6.0, y: 6.0 });
         assert_eq!(
             tiled(&dl).0,
@@ -2752,20 +3193,48 @@ mod tests {
         // Where the room is measured decides where a share of it lands: an 8 × 8 copy leaves a
         // different amount over in each of the three areas for `right bottom` to spend.
         let dl = papered("background-origin:border-box;background-position:right bottom");
-        assert_eq!(tiled(&dl).1, Pt { x: 40.0, y: 20.0 }, "the far corner of all of the box");
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 40.0, y: 20.0 },
+            "the far corner of all of the box"
+        );
         let dl = papered("background-origin:content-box;background-position:right bottom");
-        assert_eq!(tiled(&dl).1, Pt { x: 34.0, y: 14.0 }, "the far corner of the content, 6px in");
+        assert_eq!(
+            tiled(&dl).1,
+            Pt { x: 34.0, y: 14.0 },
+            "the far corner of the content, 6px in"
+        );
         let dl = papered("background-origin:content-box;background-size:cover");
-        assert_eq!(tiled(&dl).2, Sz::new(36.0, 36.0), "a cover fills the room it stands in");
+        assert_eq!(
+            tiled(&dl).2,
+            Sz::new(36.0, 36.0),
+            "a cover fills the room it stands in"
+        );
 
         // Both boxes in one value, which is what a `background` written with two of them means.
         // A layer that names neither starts the pair back apart.
         let dl = papered("background:url(bg.png) no-repeat content-box border-box");
-        assert_eq!(positioned_over(&dl), Rect::new(6.0, 6.0, 36.0, 16.0), "the first box counts");
-        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the second paints");
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(6.0, 6.0, 36.0, 16.0),
+            "the first box counts"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "the second paints"
+        );
         let dl = papered("background:url(bg.png) no-repeat");
-        assert_eq!(positioned_over(&dl), Rect::new(2.0, 2.0, 44.0, 24.0), "counted from inside");
-        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "painted to the far side");
+        assert_eq!(
+            positioned_over(&dl),
+            Rect::new(2.0, 2.0, 44.0, 24.0),
+            "counted from inside"
+        );
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "painted to the far side"
+        );
 
         // A wallpaper pinned to the window gives up the room it is counted in: the window is the
         // room. The box it may paint over it keeps.
@@ -2780,7 +3249,11 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 800.0),
             "the window, whatever box the page counted from"
         );
-        assert_eq!(tiled(&dl).0, Rect::new(0.0, 0.0, 48.0, 28.0), "the box is still the mask");
+        assert_eq!(
+            tiled(&dl).0,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "the box is still the mask"
+        );
     }
 
     /// A `background` with commas in it is a stack, and the painter walks it bottom-up: the layer
@@ -2806,29 +3279,75 @@ mod tests {
             "background:url(top.png) no-repeat right bottom content-box, \
              url(bottom.png) border-box",
         );
-        assert_eq!(sketch(&dl), "ppb", "no colour in the stack, two wallpapers bottom-up, border");
+        assert_eq!(
+            sketch(&dl),
+            "ppb",
+            "no colour in the stack, two wallpapers bottom-up, border"
+        );
         let painted = tiles(&dl);
         assert_eq!(painted.len(), 2, "one item for every layer with a picture");
-        assert_eq!(painted[0].0, "bottom.png", "the layer listed last is painted first");
-        assert_eq!(painted[0].1, Rect::new(0.0, 0.0, 48.0, 28.0), "and it paints all of the box");
-        assert_eq!(painted[0].2, Rect::new(0.0, 0.0, 48.0, 28.0), "counted from the same");
-        assert_eq!(painted[0].4, BgRepeat::BOTH, "its repeat is its own, and left at `repeat`");
-        assert_eq!(painted[1].0, "top.png", "the layer listed first rides over it");
-        assert_eq!(painted[1].1, Rect::new(6.0, 6.0, 36.0, 16.0), "cut to its own content box");
-        assert_eq!(painted[1].2, Rect::new(6.0, 6.0, 36.0, 16.0), "and counted from it as well");
-        assert_eq!(painted[1].3, Pt { x: 34.0, y: 14.0 }, "its `right bottom` is the content's");
-        assert_eq!(painted[1].4, BgRepeat::NONE, "and its `no-repeat` is its own");
+        assert_eq!(
+            painted[0].0, "bottom.png",
+            "the layer listed last is painted first"
+        );
+        assert_eq!(
+            painted[0].1,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "and it paints all of the box"
+        );
+        assert_eq!(
+            painted[0].2,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "counted from the same"
+        );
+        assert_eq!(
+            painted[0].4,
+            BgRepeat::BOTH,
+            "its repeat is its own, and left at `repeat`"
+        );
+        assert_eq!(
+            painted[1].0, "top.png",
+            "the layer listed first rides over it"
+        );
+        assert_eq!(
+            painted[1].1,
+            Rect::new(6.0, 6.0, 36.0, 16.0),
+            "cut to its own content box"
+        );
+        assert_eq!(
+            painted[1].2,
+            Rect::new(6.0, 6.0, 36.0, 16.0),
+            "and counted from it as well"
+        );
+        assert_eq!(
+            painted[1].3,
+            Pt { x: 34.0, y: 14.0 },
+            "its `right bottom` is the content's"
+        );
+        assert_eq!(
+            painted[1].4,
+            BgRepeat::NONE,
+            "and its `no-repeat` is its own"
+        );
 
         // A layer with no picture paints nothing and lets the layers under it through, so three
         // commas' worth of layers can be two pictures and a gap between them.
         let dl = papered("background:url(top.png), none, url(bottom.png) rgb(1,0,0)");
-        assert_eq!(sketch(&dl), "fppb", "the middle layer writes no item and leaves no hole");
+        assert_eq!(
+            sketch(&dl),
+            "fppb",
+            "the middle layer writes no item and leaves no hole"
+        );
         assert_eq!(tiles(&dl).len(), 2);
 
         // The colour is the last layer's and goes where that layer's clip puts it, wherever the
         // topmost layer of the same stack is painted.
         let dl = papered("background:url(top.png) border-box, rgb(1,0,0) content-box");
-        assert_eq!(sketch(&dl), "fpb", "the bottom layer holds the colour and no picture");
+        assert_eq!(
+            sketch(&dl),
+            "fpb",
+            "the bottom layer holds the colour and no picture"
+        );
         match &dl.items[0] {
             PaintItem::Fill { rect, .. } => assert_eq!(
                 rect,
@@ -2852,15 +3371,32 @@ mod tests {
             Color::rgb(1, 0, 0),
             "the frame is cleared to the colour the last layer carries"
         );
-        assert_eq!(sketch(&dl), "ppf", "both layers on the canvas, then the box: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "ppf",
+            "both layers on the canvas, then the box: {:?}",
+            dl.items
+        );
         let painted = tiles(&dl);
-        assert_eq!(painted[0].0, "bottom.png", "bottom-up, as a box's own stack goes down");
-        assert_eq!(painted[0].1, dl.layer, "the canvas is the area a propagated layer paints");
+        assert_eq!(
+            painted[0].0, "bottom.png",
+            "bottom-up, as a box's own stack goes down"
+        );
+        assert_eq!(
+            painted[0].1, dl.layer,
+            "the canvas is the area a propagated layer paints"
+        );
         assert_eq!(painted[1].0, "top.png");
-        assert_eq!(painted[1].2, dl.layer, "and the room its copies are counted in");
+        assert_eq!(
+            painted[1].2, dl.layer,
+            "and the room its copies are counted in"
+        );
         assert_eq!(
             painted[1].3,
-            Pt { x: dl.layer.w - 8.0, y: dl.layer.h - 8.0 },
+            Pt {
+                x: dl.layer.w - 8.0,
+                y: dl.layer.h - 8.0
+            },
             "so `right bottom` is the far corner of the page and not of the body's box"
         );
     }
@@ -2898,13 +3434,26 @@ mod tests {
             "one layer in the frame's ground, the other in the page's"
         );
         let painted = tiles(&dl);
-        assert_eq!(painted[0].0, "bottom.png", "the layer under it goes down first");
+        assert_eq!(
+            painted[0].0, "bottom.png",
+            "the layer under it goes down first"
+        );
         assert_eq!(painted[0].2, padding, "counted in its own padding box");
-        assert_eq!(painted[0].3, middle, "and centered in that, which is the box's middle");
+        assert_eq!(
+            painted[0].3, middle,
+            "and centered in that, which is the box's middle"
+        );
         assert_eq!(painted[1].0, "top.png", "the pinned layer rides over it");
         assert_eq!(painted[1].2, window, "counted in the window instead");
-        assert_eq!(painted[1].3, centre_of_the_page, "and centered in the page, not in the box");
-        assert_eq!(painted[1].1, Rect::new(0.0, 0.0, 48.0, 28.0), "and painted over its own box");
+        assert_eq!(
+            painted[1].3, centre_of_the_page,
+            "and centered in the page, not in the box"
+        );
+        assert_eq!(
+            painted[1].1,
+            Rect::new(0.0, 0.0, 48.0, 28.0),
+            "and painted over its own box"
+        );
 
         // The same two layers the other way round, which is the direction that catches a walk
         // reading the attachment off the box: the layer standing still is the one painted first.
@@ -2912,13 +3461,20 @@ mod tests {
             "background:url(top.png) no-repeat center scroll, \
              url(bottom.png) no-repeat center fixed",
         );
-        assert_eq!(sketch(&dl), "[{p}]pb", "the pinned layer is the bottom one this time");
+        assert_eq!(
+            sketch(&dl),
+            "[{p}]pb",
+            "the pinned layer is the bottom one this time"
+        );
         let painted = tiles(&dl);
         assert_eq!(painted[0].0, "bottom.png");
         assert_eq!(painted[0].2, window, "pinned, so the window is its room");
         assert_eq!(painted[0].3, centre_of_the_page);
         assert_eq!(painted[1].0, "top.png");
-        assert_eq!(painted[1].2, padding, "and the layer over it still belongs to the page");
+        assert_eq!(
+            painted[1].2, padding,
+            "and the layer over it still belongs to the page"
+        );
         assert_eq!(painted[1].3, middle);
     }
 
@@ -2932,7 +3488,11 @@ mod tests {
             "#a{width:20px;height:20px;background:rgb(1,0,0) url(bg.png);border-radius:6px}",
             &Backgrounds::default(),
         );
-        assert_eq!(sketch(&dl), "f", "the colour, and nothing that needs a picture");
+        assert_eq!(
+            sketch(&dl),
+            "f",
+            "the colour, and nothing that needs a picture"
+        );
     }
 
     /// The same ask on the canvas, where it is the whole page's: a wallpaper pinned to the frame
@@ -2946,7 +3506,12 @@ mod tests {
             "body{background:url(bg.png) fixed}#a{width:20px;height:20px}",
             &Backgrounds::default(),
         );
-        assert_eq!(sketch(&dl), "", "no picture, and so no scope either: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "",
+            "no picture, and so no scope either: {:?}",
+            dl.items
+        );
     }
 
     #[test]
@@ -3084,7 +3649,11 @@ mod tests {
              #n{position:absolute;left:5px;top:5px;width:30px;height:30px;z-index:-1;background:#000200}",
             400.0,
         ));
-        assert_eq!(fills(&dl), vec![RED, GREEN], "inside a context the child stays on top");
+        assert_eq!(
+            fills(&dl),
+            vec![RED, GREEN],
+            "inside a context the child stays on top"
+        );
     }
 
     #[test]
@@ -3118,7 +3687,11 @@ mod tests {
             "#t{background:#010000}",
             400.0,
         ));
-        assert_eq!(fills(&dl), vec![RED], "one fill for the paragraph, none for its words");
+        assert_eq!(
+            fills(&dl),
+            vec![RED],
+            "one fill for the paragraph, none for its words"
+        );
     }
 
     #[test]
@@ -3134,7 +3707,11 @@ mod tests {
              #b{width:30px;height:20px;background:#000200;margin-top:-20px}",
             400.0,
         ));
-        assert_eq!(fills(&dl), vec![GREEN, RED], "`#a` has the larger `order`, so it paints last");
+        assert_eq!(
+            fills(&dl),
+            vec![GREEN, RED],
+            "`#a` has the larger `order`, so it paints last"
+        );
     }
 
     #[test]
@@ -3165,8 +3742,6 @@ mod tests {
     }
 }
 
-
-
 #[cfg(test)]
 mod glyph_tests {
     //! The other tests in this file walk a list of rectangles, which is what a list was before
@@ -3175,8 +3750,8 @@ mod glyph_tests {
     //! still come out as the rectangles it always was, and what does a property that cuts a
     //! background to the shape of the letters — `background-clip: text` — ask of a list of items.
 
-    use super::*;
     use super::tests::sketch;
+    use super::*;
     use orb_core::geometry::{Pt, Sz};
     use orb_core::style::DecoStyle;
     use orb_css::{StyleEngine, Stylesheet};
@@ -3212,7 +3787,11 @@ mod glyph_tests {
         };
         let mut glyphs = text.glyphs();
         let dl = display_list_with_glyphs(&tree, Some(&mut glyphs), &Backgrounds::default());
-        assert_eq!(dl.glyph_count, glyphs.placed(), "the list counts what the sheet placed");
+        assert_eq!(
+            dl.glyph_count,
+            glyphs.placed(),
+            "the list counts what the sheet placed"
+        );
         (dl, tree)
     }
 
@@ -3233,9 +3812,13 @@ mod glyph_tests {
         dl.items
             .iter()
             .filter_map(|item| match item {
-                PaintItem::Line { from, to, width, color, style } => {
-                    Some((from.0, from.1, to.0 - from.0, *width, *color, *style))
-                }
+                PaintItem::Line {
+                    from,
+                    to,
+                    width,
+                    color,
+                    style,
+                } => Some((from.0, from.1, to.0 - from.0, *width, *color, *style)),
                 _ => None,
             })
             .collect()
@@ -3256,7 +3839,10 @@ mod glyph_tests {
 
     #[test]
     fn a_page_of_words_becomes_runs_over_a_sheet() {
-        let dl = listed("<p>Visible words</p>", "p{color:rgb(10,20,30);font-size:24px}");
+        let dl = listed(
+            "<p>Visible words</p>",
+            "p{color:rgb(10,20,30);font-size:24px}",
+        );
         let runs = runs(&dl);
         assert_eq!(runs.len(), 2, "one run per word of the line: {runs:?}");
         assert!(runs.iter().all(|r| !r.quads.is_empty() && r.chars > 0));
@@ -3265,7 +3851,10 @@ mod glyph_tests {
             assert_eq!(run.color, Color::rgb(10, 20, 30));
         }
         let atlas = dl.atlas.clone().expect("quads that name a sheet need one");
-        assert!(atlas.rgba.iter().any(|byte| *byte > 0), "coverage was rasterised into it");
+        assert!(
+            atlas.rgba.iter().any(|byte| *byte > 0),
+            "coverage was rasterised into it"
+        );
         for run in &runs {
             for q in &run.quads {
                 assert!(
@@ -3285,7 +3874,9 @@ mod glyph_tests {
             .iter()
             .position(|item| matches!(item, PaintItem::Text(_)))
             .expect("a run was pushed");
-        assert!(dl.items[..text_at].iter().all(|item| !matches!(item, PaintItem::Text(_))));
+        assert!(dl.items[..text_at]
+            .iter()
+            .all(|item| !matches!(item, PaintItem::Text(_))));
     }
 
     #[test]
@@ -3307,12 +3898,22 @@ mod glyph_tests {
             micro: 0,
         };
         let dl = display_list(&tree);
-        assert_eq!(dl.glyph_count, 0, "nothing was shaped, so nothing is counted");
-        assert!(dl.atlas.is_none(), "a list with no atlas asks the raster for no sheet");
+        assert_eq!(
+            dl.glyph_count, 0,
+            "nothing was shaped, so nothing is counted"
+        );
+        assert!(
+            dl.atlas.is_none(),
+            "a list with no atlas asks the raster for no sheet"
+        );
         assert!(runs(&dl).is_empty(), "and no run to blit from it");
         // The rules a decoration needs come out of the same shaping the letters do, so a walk
         // with no font cannot invent them: this list is the rectangles it always was.
-        assert!(rules(&dl).is_empty(), "no font, no underline: {:?}", rules(&dl));
+        assert!(
+            rules(&dl).is_empty(),
+            "no font, no underline: {:?}",
+            rules(&dl)
+        );
     }
 
     #[test]
@@ -3328,16 +3929,35 @@ mod glyph_tests {
         let r = rules(&dl);
         assert_eq!(r.len(), 1, "one rule, for the underlined word alone: {r:?}");
         let (x, y, w, thickness, color, _) = r[0];
-        assert_eq!(color, Color::rgb(10, 20, 30), "a decoration paints in the text's colour");
-        assert!(thickness >= 1.0, "a rule is at least a device pixel: {thickness}");
+        assert_eq!(
+            color,
+            Color::rgb(10, 20, 30),
+            "a decoration paints in the text's colour"
+        );
+        assert!(
+            thickness >= 1.0,
+            "a rule is at least a device pixel: {thickness}"
+        );
         assert!(thickness < 6.0, "and not a slab at 24px: {thickness}");
         let (_, baseline, line) = words[0];
-        assert!((x - line.x).abs() < 2.0, "the rule starts where the word does: {x} vs {line:?}");
-        assert!(w > 20.0 && w < 120.0, "and spans the word, not the sentence: {w}");
+        assert!(
+            (x - line.x).abs() < 2.0,
+            "the rule starts where the word does: {x} vs {line:?}"
+        );
+        assert!(
+            w > 20.0 && w < 120.0,
+            "and spans the word, not the sentence: {w}"
+        );
         // Under the baseline the letters stand on — so the font's offset kept its sign on the way
         // to screen coordinates — and by a fraction of this size, not a fixed number of pixels.
-        assert!(y > baseline && y - baseline < 10.8, "underline at {y}, baseline at {baseline}");
-        assert!(y < line.bottom(), "and inside the line box it decorates: {y} vs {line:?}");
+        assert!(
+            y > baseline && y - baseline < 10.8,
+            "underline at {y}, baseline at {baseline}"
+        );
+        assert!(
+            y < line.bottom(),
+            "and inside the line box it decorates: {y} vs {line:?}"
+        );
     }
 
     /// One rule per decorated word, painted in reading order, and one run to go with each. Six of
@@ -3372,7 +3992,10 @@ mod glyph_tests {
                 .collect();
             assert!(!pieces.is_empty(), "{word}: no rule under it at all: {r:?}");
             for (_, y, _, thickness, _, _) in &pieces {
-                assert!(*y < line.bottom(), "{word}: rule at {y} left its line {line:?}");
+                assert!(
+                    *y < line.bottom(),
+                    "{word}: rule at {y} left its line {line:?}"
+                );
                 assert!(*thickness >= 1.0, "{word}: {thickness}");
                 // Pieces of one word's rule are one rule: the same height and the same weight, or
                 // the shaping put a second rule under a word that asked for one.
@@ -3389,18 +4012,28 @@ mod glyph_tests {
             // whole syllable: the rule broke where the ink is and not somewhere it fancied.
             for pair in pieces.windows(2) {
                 let gap = pair[1].0 - (pair[0].0 + pair[0].2);
-                assert!((0.5..20.0).contains(&gap), "{word}: not a gap a letter left: {pieces:?}");
+                assert!(
+                    (0.5..20.0).contains(&gap),
+                    "{word}: not a gap a letter left: {pieces:?}"
+                );
             }
             let last = pieces[pieces.len() - 1];
             // Painted in reading order: a rule never lands above one that came before it, so a
             // wrapped line decorates line by line rather than in a heap at the top of the page.
-            assert!(last.1 >= lowest - 0.001, "{word}: out of order at {} after {lowest}", last.1);
+            assert!(
+                last.1 >= lowest - 0.001,
+                "{word}: out of order at {} after {lowest}",
+                last.1
+            );
             lowest = last.1;
         }
         // The words are longer than this viewport is wide in total, so at least one rule had to
         // come down to a second line — the point of the walk being per fragment, not per box.
         let first_line = words[0].2.y;
-        assert!(words.iter().any(|(_, _, line)| line.y > first_line), "expected a wrap");
+        assert!(
+            words.iter().any(|(_, _, line)| line.y > first_line),
+            "expected a wrap"
+        );
     }
 
     #[test]
@@ -3413,11 +4046,18 @@ mod glyph_tests {
         assert_eq!(r.len(), 2, "one rule per decorated word: {r:?}");
         let (_, strike, _, _, _, _) = r[0];
         let (_, over, _, _, _, _) = r[1];
-        assert!(over < strike, "the overline is the higher of the two: {over} vs {strike}");
+        assert!(
+            over < strike,
+            "the overline is the higher of the two: {over} vs {strike}"
+        );
         // Both take the colour of the text they run through, and neither one spans the whole
         // paragraph: a decoration belongs to the word that asked for it.
         for (x, _, w, _, color, _) in &r {
-            assert_eq!(*color, Color::rgb(1, 2, 3), "currentColor, which is what it inherited");
+            assert_eq!(
+                *color,
+                Color::rgb(1, 2, 3),
+                "currentColor, which is what it inherited"
+            );
             assert!(*w > 20.0 && *w < 160.0, "one word wide from {x}: {w}");
         }
     }
@@ -3435,10 +4075,20 @@ mod glyph_tests {
         let r = rules(&dl);
         assert_eq!(r.len(), 1, "one rule for the one word: {r:?}");
         let (x, y, w, thickness, color, shape) = r[0];
-        assert_eq!(color, Color::rgb(200, 30, 40), "the rule's own colour, not the text's");
-        assert_eq!(thickness, 3.0, "the weight the page asked for, not the font's");
+        assert_eq!(
+            color,
+            Color::rgb(200, 30, 40),
+            "the rule's own colour, not the text's"
+        );
+        assert_eq!(
+            thickness, 3.0,
+            "the weight the page asked for, not the font's"
+        );
         assert_eq!(shape, DecoStyle::Dashed, "and the shape it asked for");
-        assert!(w > 20.0, "still one word wide, however it is drawn: {x}+{w} at {y}");
+        assert!(
+            w > 20.0,
+            "still one word wide, however it is drawn: {x}+{w} at {y}"
+        );
     }
 
     /// A rule the page gave no weight to — `auto`, or `from-font` spelled out — is drawn at the
@@ -3457,9 +4107,19 @@ mod glyph_tests {
         assert_eq!(plain.len(), 1, "and {} to compare", spelled.len());
         let (_, _, _, plain_w, _, shape) = plain[0];
         let (_, _, _, spelled_w, _, _) = spelled[0];
-        assert_eq!(plain_w, spelled_w, "`from-font` is the initial value, written out");
-        assert_eq!(shape, DecoStyle::Solid, "which is a solid rule until the page says otherwise");
-        assert!(plain_w >= 1.0 && plain_w < 6.0, "the font's own weight at 24px: {plain_w}");
+        assert_eq!(
+            plain_w, spelled_w,
+            "`from-font` is the initial value, written out"
+        );
+        assert_eq!(
+            shape,
+            DecoStyle::Solid,
+            "which is a solid rule until the page says otherwise"
+        );
+        assert!(
+            plain_w >= 1.0 && plain_w < 6.0,
+            "the font's own weight at 24px: {plain_w}"
+        );
     }
 
     /// The line and its look come down the tree together. `text-decoration-color` is not an
@@ -3475,9 +4135,17 @@ mod glyph_tests {
              .c{color:rgb(0,0,120)}",
         );
         let r = rules(&dl);
-        assert_eq!(r.len(), 2, "one rule per word of the decorated paragraph: {r:?}");
+        assert_eq!(
+            r.len(),
+            2,
+            "one rule per word of the decorated paragraph: {r:?}"
+        );
         for (_, _, _, _, color, shape) in &r {
-            assert_eq!(*color, Color::rgb(200, 0, 0), "the paragraph's red, over both words");
+            assert_eq!(
+                *color,
+                Color::rgb(200, 0, 0),
+                "the paragraph's red, over both words"
+            );
             assert_eq!(*shape, DecoStyle::Double, "and the paragraph's shape");
         }
         let inks: Vec<Color> = runs(&dl).iter().map(|run| run.color).collect();
@@ -3485,7 +4153,10 @@ mod glyph_tests {
             inks.contains(&Color::rgb(0, 0, 120)),
             "the span's letters still paint in the span's own colour: {inks:?}"
         );
-        assert!(inks.contains(&Color::rgb(10, 20, 30)), "and the paragraph's in the paragraph's");
+        assert!(
+            inks.contains(&Color::rgb(10, 20, 30)),
+            "and the paragraph's in the paragraph's"
+        );
     }
 
     /// Where a rule sits is as much the page's to say as what it looks like:
@@ -3503,21 +4174,35 @@ mod glyph_tests {
         assert_eq!(moved.len(), 1, "{moved:?}");
         let (x, y, w, thickness, color, shape) = plain[0];
         let (new_x, new_y, new_w, new_thickness, new_color, new_shape) = moved[0];
-        assert!((new_y - (y + 12.0)).abs() < 0.01, "a dozen pixels further down: {y} to {new_y}");
+        assert!(
+            (new_y - (y + 12.0)).abs() < 0.01,
+            "a dozen pixels further down: {y} to {new_y}"
+        );
         assert_eq!((new_x, new_w), (x, w), "over the same word it ruled before");
         assert_eq!(new_thickness, thickness, "of the same weight,");
-        assert_eq!((new_color, new_shape), (color, shape), "and the same rule otherwise");
+        assert_eq!(
+            (new_color, new_shape),
+            (color, shape),
+            "and the same rule otherwise"
+        );
 
         // An em is this element's own font size, and `auto` spelled out is the same distance as
         // `auto` left out: no distance of the page's, and the font's own position.
         let em = ruled(
             "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:0.5em}",
         );
-        assert!((em[0].1 - (y + 12.0)).abs() < 0.01, "half of twenty-four pixels: {:?}", em[0]);
+        assert!(
+            (em[0].1 - (y + 12.0)).abs() < 0.01,
+            "half of twenty-four pixels: {:?}",
+            em[0]
+        );
         let spelled = ruled(
             "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:auto}",
         );
-        assert_eq!(spelled, plain, "`auto` is where the font puts the rule anyway");
+        assert_eq!(
+            spelled, plain,
+            "`auto` is where the font puts the rule anyway"
+        );
 
         // A strikeout and an overline, written on the same page with the same distance on it, are
         // placed exactly where they would have been without it.
@@ -3526,7 +4211,11 @@ mod glyph_tests {
             "<p><s>Ruled</s></p>",
             "p{margin:0;font-size:24px;text-underline-offset:12px}",
         ));
-        assert_eq!(struck.len(), 1, "the UA sheet strikes `<s>` through: {struck:?}");
+        assert_eq!(
+            struck.len(),
+            1,
+            "the UA sheet strikes `<s>` through: {struck:?}"
+        );
         assert_eq!(struck, struck_off, "and a strikeout keeps its own metric");
         let crowned = ruled("p{margin:0;font-size:24px;text-decoration:overline}");
         let crowned_off =
@@ -3546,7 +4235,11 @@ mod glyph_tests {
             "p{margin:0;font-size:24px;text-decoration:underline;text-underline-offset:10px}\
              .c{color:rgb(0,0,120)}",
         ));
-        assert_eq!(words.len(), 2, "one rule per word of the decorated paragraph: {words:?}");
+        assert_eq!(
+            words.len(),
+            2,
+            "one rule per word of the decorated paragraph: {words:?}"
+        );
         assert_eq!(raised.len(), 2, "{raised:?}");
         for (off, still) in raised.iter().zip(words.iter()) {
             assert!(
@@ -3570,14 +4263,19 @@ mod glyph_tests {
             );
             let mut words = Vec::new();
             fragments(&tree.root, &mut words);
-            let words: Vec<(String, f32, Rect)> =
-                words.into_iter().map(|(w, b, l)| (w.to_string(), b, l)).collect();
+            let words: Vec<(String, f32, Rect)> = words
+                .into_iter()
+                .map(|(w, b, l)| (w.to_string(), b, l))
+                .collect();
             (rules(&dl), words)
         };
         let (auto, words) = ruled("");
         let (whole, _) = ruled(";text-decoration-skip-ink:none");
         let (everywhere, _) = ruled(";text-decoration-skip-ink:all");
-        assert_eq!(words[0].0, "type", "the underlined word comes first: {words:?}");
+        assert_eq!(
+            words[0].0, "type",
+            "the underlined word comes first: {words:?}"
+        );
         let (baseline, line) = (words[0].1, words[0].2);
         // Two fragments of one line never overlap across, so the underline of the first word is the
         // rules below its baseline and inside its extent.
@@ -3591,23 +4289,55 @@ mod glyph_tests {
                 .collect()
         };
         let (pieces, unbroken) = (under(&auto), under(&whole));
-        assert_eq!(unbroken.len(), 1, "`none` runs the rule through the letters: {unbroken:?}");
-        assert!(pieces.len() > 1, "a `y` hangs through the rule and leaves it in pieces: {pieces:?}");
+        assert_eq!(
+            unbroken.len(),
+            1,
+            "`none` runs the rule through the letters: {unbroken:?}"
+        );
+        assert!(
+            pieces.len() > 1,
+            "a `y` hangs through the rule and leaves it in pieces: {pieces:?}"
+        );
         // The same rule at the same height and weight, with room taken out of it where the ink is.
-        assert_eq!(pieces[0].1, unbroken[0].1, "the broken rule sits where the whole one sat");
-        assert_eq!(pieces[0].3, unbroken[0].3, "and at the weight it was drawn at");
+        assert_eq!(
+            pieces[0].1, unbroken[0].1,
+            "the broken rule sits where the whole one sat"
+        );
+        assert_eq!(
+            pieces[0].3, unbroken[0].3,
+            "and at the weight it was drawn at"
+        );
         let drawn: f32 = pieces.iter().map(|p| p.2).sum();
         assert!(
             drawn < unbroken[0].2 - 4.0,
             "the pieces together are narrower than the rule they came from: {drawn} of {}",
             unbroken[0].2
         );
-        assert_eq!(under(&everywhere), pieces, "`all` gives way wherever `auto` does");
+        assert_eq!(
+            under(&everywhere),
+            pieces,
+            "`all` gives way wherever `auto` does"
+        );
         // A strikeout goes through the body of the word whatever the underline does about ink.
-        let struck: Vec<_> = auto.iter().filter(|(_, y, ..)| *y < baseline).copied().collect();
-        let struck_whole: Vec<_> = whole.iter().filter(|(_, y, ..)| *y < baseline).copied().collect();
-        assert_eq!(struck.len(), 1, "one strikeout, and a whole one: {struck:?}");
-        assert_eq!(struck, struck_whole, "the same whether the underline stepped aside or not");
+        let struck: Vec<_> = auto
+            .iter()
+            .filter(|(_, y, ..)| *y < baseline)
+            .copied()
+            .collect();
+        let struck_whole: Vec<_> = whole
+            .iter()
+            .filter(|(_, y, ..)| *y < baseline)
+            .copied()
+            .collect();
+        assert_eq!(
+            struck.len(),
+            1,
+            "one strikeout, and a whole one: {struck:?}"
+        );
+        assert_eq!(
+            struck, struck_whole,
+            "the same whether the underline stepped aside or not"
+        );
     }
 
     /// A background cut to letters is bracketed by the words it was cut to, and the bracket closes
@@ -3621,16 +4351,26 @@ mod glyph_tests {
             "<p id=a>set</p>",
             "#a{margin:0;width:120px;background:rgb(1,0,0);background-clip:text}",
         );
-        assert_eq!(sketch(&dl), "<f>t", "the colour inside its letters, the letters themselves whole: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "<f>t",
+            "the colour inside its letters, the letters themselves whole: {:?}",
+            dl.items
+        );
         let cut = match &dl.items[0] {
             PaintItem::PushTextClip(quads) => quads.clone(),
             other => panic!("the background goes down inside the letters, not outside: {other:?}"),
         };
         let shown = &runs(&dl)[0].quads;
-        assert_eq!(cut.len(), shown.len(), "one word, and the cut holds exactly its letters");
+        assert_eq!(
+            cut.len(),
+            shown.len(),
+            "one word, and the cut holds exactly its letters"
+        );
         assert!(
-            cut.iter().zip(shown).all(|(cut, run)| cut.quad.dst == run.dst
-                && cut.quad.src == run.src),
+            cut.iter()
+                .zip(shown)
+                .all(|(cut, run)| cut.quad.dst == run.dst && cut.quad.src == run.src),
             "the cut is made of the very quads the words are drawn from, not a copy of their box: \
              {cut:?} against {shown:?}"
         );
@@ -3651,18 +4391,28 @@ mod glyph_tests {
             "<p id=a>set</p>",
             "#a{margin:0;color:rgb(0,0,0);text-shadow:1px 2px rgb(1,0,0),4px 8px 3px rgb(0,0,1)}",
         );
-        assert_eq!(sketch(&dl), "SSt", "two shadows, then the word that casts them: {:?}", dl.items);
+        assert_eq!(
+            sketch(&dl),
+            "SSt",
+            "two shadows, then the word that casts them: {:?}",
+            dl.items
+        );
         let cast: Vec<(Color, f32, Vec<GlyphQuad>)> = dl
             .items
             .iter()
             .filter_map(|it| match it {
-                PaintItem::TextShadow { color, blur, quads } => Some((*color, *blur, quads.clone())),
+                PaintItem::TextShadow { color, blur, quads } => {
+                    Some((*color, *blur, quads.clone()))
+                }
                 _ => None,
             })
             .collect();
         assert_eq!(cast.len(), 2, "one item for each shadow the page wrote");
         let letters = &runs(&dl)[0].quads;
-        assert!(!letters.is_empty(), "and the word itself is on the list to be cast from");
+        assert!(
+            !letters.is_empty(),
+            "and the word itself is on the list to be cast from"
+        );
         let moved = |x: f32, y: f32| -> Vec<Rect> {
             letters
                 .iter()
@@ -3670,9 +4420,21 @@ mod glyph_tests {
                 .collect()
         };
         // Painted bottom-up, so the blue the page wrote last is the one laid first.
-        assert_eq!(cast[0].0, Color::rgb(0, 0, 1), "the last written goes down under the rest");
-        assert_eq!(cast[1].0, Color::rgb(1, 0, 0), "and the first written lies on top of it");
-        assert_eq!((cast[0].1, cast[1].1), (3.0, 0.0), "each keeping its own softness");
+        assert_eq!(
+            cast[0].0,
+            Color::rgb(0, 0, 1),
+            "the last written goes down under the rest"
+        );
+        assert_eq!(
+            cast[1].0,
+            Color::rgb(1, 0, 0),
+            "and the first written lies on top of it"
+        );
+        assert_eq!(
+            (cast[0].1, cast[1].1),
+            (3.0, 0.0),
+            "each keeping its own softness"
+        );
         assert_eq!(
             cast[0].2.iter().map(|q| q.dst).collect::<Vec<Rect>>(),
             moved(4.0, 8.0),
@@ -3701,15 +4463,32 @@ mod glyph_tests {
             "<p id=a>set</p>",
             "#a{margin:0;color:transparent;text-shadow:2px 2px rgb(0,0,1)}",
         );
-        assert_eq!(sketch(&dl), "St", "the shadow, and the shape it was cast from: {:?}", dl.items);
-        assert_eq!(runs(&dl)[0].color.a, 0, "the words themselves draw nothing at all");
+        assert_eq!(
+            sketch(&dl),
+            "St",
+            "the shadow, and the shape it was cast from: {:?}",
+            dl.items
+        );
+        assert_eq!(
+            runs(&dl)[0].color.a,
+            0,
+            "the words themselves draw nothing at all"
+        );
         let cast = match &dl.items[0] {
             PaintItem::TextShadow { color, blur, quads } => (*color, *blur, quads.clone()),
             other => panic!("a shadow is laid under the words, not instead of them: {other:?}"),
         };
-        assert_eq!((cast.0, cast.1), (Color::rgb(0, 0, 1), 0.0), "the colour is the shadow's own");
+        assert_eq!(
+            (cast.0, cast.1),
+            (Color::rgb(0, 0, 1), 0.0),
+            "the colour is the shadow's own"
+        );
         let letters = &runs(&dl)[0].quads;
-        assert_eq!(cast.2.len(), letters.len(), "as many copies as there are letters");
+        assert_eq!(
+            cast.2.len(),
+            letters.len(),
+            "as many copies as there are letters"
+        );
         assert!(
             cast.2
                 .iter()
@@ -3756,12 +4535,28 @@ mod glyph_tests {
         );
         let words = runs(&dl);
         assert_eq!(words.len(), 1, "one word, and it is on the list: {words:?}");
-        assert!(!words[0].quads.is_empty(), "shaped like any other word: {:?}", words[0]);
-        assert_eq!(words[0].color, Color::TRANSPARENT, "and inked with nothing, so the cut is what shows");
+        assert!(
+            !words[0].quads.is_empty(),
+            "shaped like any other word: {:?}",
+            words[0]
+        );
+        assert_eq!(
+            words[0].color,
+            Color::TRANSPARENT,
+            "and inked with nothing, so the cut is what shows"
+        );
         // The same word, with nothing above it wanting a shape: the colourless word the page asked
         // for and no more.
-        let plain = listed("<p id=a>set</p>", "#a{margin:0;width:120px;color:transparent}");
-        assert_eq!(sketch(&plain), "", "a colourless word with no cut above it stays off: {:?}", plain.items);
+        let plain = listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;width:120px;color:transparent}",
+        );
+        assert_eq!(
+            sketch(&plain),
+            "",
+            "a colourless word with no cut above it stays off: {:?}",
+            plain.items
+        );
     }
 
     /// A background is cut to the words a page *shows*. The words of a scroll port that has rolled a
@@ -3788,14 +4583,23 @@ mod glyph_tests {
             other => panic!("the background goes down inside the letters, not outside: {other:?}"),
         };
         let words = runs(&dl);
-        assert_eq!(words.len(), 2, "one word outside the port, one inside it: {words:?}");
+        assert_eq!(
+            words.len(),
+            2,
+            "one word outside the port, one inside it: {words:?}"
+        );
         let (seen, gone) = cut.split_at(words[0].quads.len());
         assert!(
             seen.iter().all(|q| q.clip.is_none()),
             "a word nothing clips is cut as plainly as it is inked: {seen:?}"
         );
-        assert!(!gone.is_empty(), "the word inside the port was shaped all the same: {cut:?}");
-        let port = gone[0].clip.expect("a letter behind a port carries the port it stands behind");
+        assert!(
+            !gone.is_empty(),
+            "the word inside the port was shaped all the same: {cut:?}"
+        );
+        let port = gone[0]
+            .clip
+            .expect("a letter behind a port carries the port it stands behind");
         assert!(
             gone.iter().all(|q| q.clip == Some(port)),
             "one port, and the same rect for every letter of its line: {gone:?}"
@@ -3807,7 +4611,8 @@ mod glyph_tests {
             "the scroll port's own box, not the letters' extent: {port:?}"
         );
         assert!(
-            gone.iter().all(|q| q.quad.dst.bottom() > port.bottom() + 0.5),
+            gone.iter()
+                .all(|q| q.quad.dst.bottom() > port.bottom() + 0.5),
             "and the line it hides runs below it: {gone:?} against {port:?}"
         );
     }
@@ -3837,10 +4642,17 @@ mod glyph_tests {
             "<div id=a></div>",
             "#a{width:40px;height:20px;background:rgb(1,0,0);background-clip:text}",
         );
-        assert_eq!(sketch(&dl), "<f>", "the background goes down, and nothing gets through it");
+        assert_eq!(
+            sketch(&dl),
+            "<f>",
+            "the background goes down, and nothing gets through it"
+        );
         match &dl.items[0] {
             PaintItem::PushTextClip(quads) => {
-                assert!(quads.is_empty(), "no letters under the box, no letters to cut to: {quads:?}")
+                assert!(
+                    quads.is_empty(),
+                    "no letters under the box, no letters to cut to: {quads:?}"
+                )
             }
             other => panic!("expected the cut to lead the box's own paint, got {other:?}"),
         }
@@ -3854,9 +4666,21 @@ mod glyph_tests {
     /// §4.1).
     #[test]
     fn a_canvas_cut_to_letters_waits_for_the_words_of_the_whole_page() {
-        let dl = listed("<p>one</p><p>two</p>", "body{background:rgb(1,0,0);background-clip:text}");
-        assert_eq!(dl.backdrop, Color::TRANSPARENT, "a colour with letters to stand on clears no frame");
-        assert_eq!(sketch(&dl), "<f>tt", "the canvas, then the words that lend it their shape: {:?}", dl.items);
+        let dl = listed(
+            "<p>one</p><p>two</p>",
+            "body{background:rgb(1,0,0);background-clip:text}",
+        );
+        assert_eq!(
+            dl.backdrop,
+            Color::TRANSPARENT,
+            "a colour with letters to stand on clears no frame"
+        );
+        assert_eq!(
+            sketch(&dl),
+            "<f>tt",
+            "the canvas, then the words that lend it their shape: {:?}",
+            dl.items
+        );
         let cut = match &dl.items[0] {
             PaintItem::PushTextClip(quads) => quads.clone(),
             other => panic!("the canvas goes down inside the page's letters: {other:?}"),
@@ -3867,6 +4691,10 @@ mod glyph_tests {
             letters,
             "every word the page shows lends the canvas part of its shape, both paragraphs included"
         );
-        assert!(letters > 0, "and the page has words to lend: {:?}", dl.items);
+        assert!(
+            letters > 0,
+            "and the page has words to lend: {:?}",
+            dl.items
+        );
     }
 }

@@ -465,7 +465,10 @@ impl Jar {
     /// broken — a difference worth having when the reader is trying to tell "this profile is not for
     /// this site" from "this profile was written wrong".
     pub fn load(&mut self, url: &Url, lines: &[String], now: u64) -> usize {
-        lines.iter().filter(|line| self.set_from_response(url, line, true, now).is_some()).count()
+        lines
+            .iter()
+            .filter(|line| self.set_from_response(url, line, true, now).is_some())
+            .count()
     }
 }
 
@@ -664,11 +667,27 @@ mod tests {
 
         // A host-only cookie is exported without naming its site, so which line belongs to which origin
         // is what the caller knows and the file does not say: `z` came from `other.test`.
-        let ours: Vec<String> = saved.iter().filter(|l| !l.starts_with("z=")).cloned().collect();
-        let theirs: Vec<String> = saved.iter().filter(|l| l.starts_with("z=")).cloned().collect();
+        let ours: Vec<String> = saved
+            .iter()
+            .filter(|l| !l.starts_with("z="))
+            .cloned()
+            .collect();
+        let theirs: Vec<String> = saved
+            .iter()
+            .filter(|l| l.starts_with("z="))
+            .cloned()
+            .collect();
         let mut restored = Jar::new();
-        assert_eq!(restored.load(&url, &ours, NOW), ours.len(), "every line written for this site came back");
-        assert_eq!(restored.load(&u("https://other.test/"), &theirs, NOW), 1, "and so did the one written for the other");
+        assert_eq!(
+            restored.load(&url, &ours, NOW),
+            ours.len(),
+            "every line written for this site came back"
+        );
+        assert_eq!(
+            restored.load(&u("https://other.test/"), &theirs, NOW),
+            1,
+            "and so did the one written for the other"
+        );
         assert_eq!(restored.len(), 3);
         assert_eq!(restored.get(&url, "a", NOW).unwrap().value, "1");
         // The two shapes of cookie come back as the two shapes they went out as: the absence of a
@@ -690,15 +709,29 @@ mod tests {
         let mut local = Jar::new();
         local.set_from_response(&file, "seen=1; Path=/; Max-Age=600", true, NOW);
         let mut again = Jar::new();
-        assert_eq!(again.load(&file, &local.export(NOW), NOW), 1, "a line off a disk page is taken as any other");
-        assert_eq!(again.get(&file, "seen", NOW).map(|c| c.value.clone()), Some("1".to_string()));
+        assert_eq!(
+            again.load(&file, &local.export(NOW), NOW),
+            1,
+            "a line off a disk page is taken as any other"
+        );
+        assert_eq!(
+            again.get(&file, "seen", NOW).map(|c| c.value.clone()),
+            Some("1".to_string())
+        );
 
         // A profile kept across several sites is read whole by a run at one of them: the count says which
         // lines landed and which were refused for belonging elsewhere, which is the difference between a
         // profile that does not apply here and a profile that was written wrong.
-        let mixed = vec!["x=1; Domain=other.test; Path=/".to_string(), "y=2; Path=/".to_string()];
+        let mixed = vec![
+            "x=1; Domain=other.test; Path=/".to_string(),
+            "y=2; Path=/".to_string(),
+        ];
         let mut partial = Jar::new();
-        assert_eq!(partial.load(&url, &mixed, NOW), 1, "one of the two lines is for this site");
+        assert_eq!(
+            partial.load(&url, &mixed, NOW),
+            1,
+            "one of the two lines is for this site"
+        );
         assert_eq!(partial.len(), 1);
 
         // Site-wide clearing takes host-only, domain-wide and session cookies.

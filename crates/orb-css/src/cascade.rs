@@ -29,6 +29,7 @@ use orb_core::dom::{Document, NodeId, NodeKind};
 use orb_core::style::ComputedStyle;
 use rustc_hash::FxHashMap;
 
+use crate::hints::hints;
 use crate::parser::{
     media_matches, parse_declarations, supports, AtRule, CssRule, Declaration, MediaCtx, Origin,
     StyleRule, Stylesheet,
@@ -56,6 +57,22 @@ const INITIAL_FONT_SIZE: f32 = 16.0;
 /// the parser puts one around the rows of every table it is handed, the sheet had no rule for it, and a
 /// table-built page came out an empty rectangle. So every block-level element HTML has is named here,
 /// and an element missing from the sheet is a bug in the sheet.
+///
+/// One rule here says something other than `display` and is not typographic, and it is worth
+/// naming because it surprises: the table's `border-spacing: 2px`. The CSS
+/// initial value of that property is no gap at all, so the two pixels every HTML table puts between its
+/// cells — the reason every reset stylesheet ever written has a `border-spacing: 0` in it — have nowhere
+/// to come from but this sheet. They cannot live in the initial value, which is what a `display: table`
+/// written onto a `<div>` reads as well, and a table of CSS's own making comes with no gap in a browser.
+///
+/// The four table rules below it are the same kind of fact, and HTML §15.2-§15.3.8 is where they come
+/// from. `padding: 1px` on a cell and `font-weight: bold` on a header are what an HTML table asks for and
+/// CSS does not. The row's `vertical-align: middle` is the one that changes the shape of a page: CSS's
+/// initial value is `baseline`, which would stand every cell of a row on one line, while HTML puts them
+/// in the middle of it — which is why a cell with one word beside a cell of three lines shows that word
+/// at half-height in a browser, and why the `valign` attribute exists at all. It is written on the row
+/// and its groups rather than on the cell because `vertical-align` is inherited, so a cell takes the
+/// middle from its row and can still be told otherwise by [`crate::hints`] or by the page.
 pub const UA_SHEET: &str = r#"
 html { display: block }
 head, style, script, template, link, meta, title, base, basefont, param, source,
@@ -65,12 +82,14 @@ div, address, article, aside, blockquote, center, details, dialog, dd, dl, dt, f
 figcaption, figure, footer, form, header, hgroup, hr, h1, h2, h3, h4, h5, h6, legend,
 listing, main, menu, nav, ol, ul, p, pre, section, search, summary { display: block }
 li { display: list-item }
-table { display: table }
+table { display: table; border-spacing: 2px }
 thead { display: table-header-group }
 tbody { display: table-row-group }
 tfoot { display: table-footer-group }
 tr { display: table-row }
-td, th { display: table-cell }
+td, th { display: table-cell; padding: 1px }
+th { font-weight: bold }
+thead, tbody, tfoot, table > tr { vertical-align: middle }
 colgroup, col { display: none }
 caption { display: block; text-align: center }
 h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold }
@@ -150,7 +169,6 @@ pub struct RuleRec {
     pub base_url: Option<Arc<str>>,
 }
 
-
 /// One declaration as it competes for a property on one element.
 struct Match<'a> {
     /// `0` for normal, `1` for `!important`: important beats normal whatever the
@@ -180,7 +198,13 @@ impl Match<'_> {
     /// outranks every rule of its origin and group. Specificity only arbitrates
     /// between rules.
     fn rank(&self) -> (u8, u8, u8, u64, u32) {
-        (self.group, self.origin_rank, self.inline, self.specificity, self.order)
+        (
+            self.group,
+            self.origin_rank,
+            self.inline,
+            self.specificity,
+            self.order,
+        )
     }
 }
 
@@ -242,8 +266,9 @@ fn flatten_rules(
                 }
             }
             CssRule::At(AtRule::Supports { condition, rules }) => {
-                let ok =
-                    supports(condition, &|n: &str, v: &str| properties::supports_declaration(n, v));
+                let ok = supports(condition, &|n: &str, v: &str| {
+                    properties::supports_declaration(n, v)
+                });
                 if ok {
                     flatten_rules(rules, origin, base.clone(), media, out);
                 }
@@ -428,7 +453,9 @@ impl StyleEngine {
         // The root has no parent, so `rem` means 16px until the root's own size
         // is known — from then on every descendant resolves it against that.
         self.root_font_size = INITIAL_FONT_SIZE;
-        let Some(root) = doc.html_root() else { return stats };
+        let Some(root) = doc.html_root() else {
+            return stats;
+        };
         let initial = Arc::new(ComputedStyle::default());
         let mut stack: Vec<(NodeId, Arc<ComputedStyle>, CustomVars)> =
             vec![(root, initial, CustomVars::root())];
@@ -457,7 +484,6 @@ impl StyleEngine {
         stats
     }
 
-
     /// Style one element against an already-computed parent style, returning the
     /// custom properties its children must inherit.
     ///
@@ -478,7 +504,9 @@ impl StyleEngine {
     }
 
     /// The rule records matching `node`, in cascade order — the shape a devtools
-    /// "matched rules" pane wants. Inline style is not a rule and stays out.
+    /// "matched rules" pane wants. Inline style is not a rule and stays out, and neither do the
+    /// presentational hints of [`crate::hints`], which are declarations the markup makes about
+    /// itself and have no selector to show.
     pub fn matched_for(&self, doc: &Document, node: NodeId) -> Vec<&RuleRec> {
         let mut cands = self.candidates(doc, node);
         cands.sort_unstable();
@@ -552,11 +580,29 @@ impl StyleEngine {
         stats: &mut StyleStats,
     ) -> (ComputedStyle, CustomVars) {
         // Parsed before `matched` so the declarations borrow out of it.
-        let inline: Vec<Declaration> = match doc.node(node).and_then(|n| n.inline_style.as_deref()) {
+        let inline: Vec<Declaration> = match doc.node(node).and_then(|n| n.inline_style.as_deref())
+        {
             Some(raw) => parse_declarations(raw),
             None => Vec::new(),
         };
+        // Same for the HTML attributes that mean CSS, which §HTML15.2 puts in the author origin
+        // at zero specificity — and, as the pushes below show, *first* among the author's own.
+        let hinted: Vec<Declaration> = hints(doc, node);
         let mut matched: Vec<Match> = Vec::new();
+        for d in hinted.iter() {
+            matched.push(Match {
+                group: d.important as u8,
+                origin_rank: Origin::Author as u8,
+                specificity: 0,
+                inline: 0,
+                order: 0,
+                origin: Origin::Author,
+                decl: d,
+                // Written on the element, in the document, exactly like `style=""`: a `url()`
+                // inside it has no sheet to be relative to.
+                base_url: None,
+            });
+        }
         let mut cands = self.candidates(doc, node);
         // Quirks mode asks for every rule *and* the universal bucket, so an index
         // can arrive twice; matching it twice would count one rule twice.
@@ -606,7 +652,11 @@ impl StyleEngine {
             });
         }
         // Stable, so two declarations of one property inside one rule keep the
-        // order they were written in — the last tie-breaker CSS has.
+        // order they were written in — the last tie-breaker CSS has. It is also what places a
+        // presentational hint: it ties a zero-specificity rule of the first author sheet on
+        // every field of `rank`, and it was pushed first, so the page's rule is applied last
+        // and the hint loses — which is the whole of "the hints part at the start of the
+        // author cascade".
         matched.sort_by_key(|m| m.rank());
 
         // Custom properties inherit and are only ever read through `var()`, so an
@@ -619,7 +669,10 @@ impl StyleEngine {
         let own = if entries.is_empty() {
             vars.clone()
         } else {
-            CustomVars(Arc::new(CustomScope { parent: Some(vars.0.clone()), entries }))
+            CustomVars(Arc::new(CustomScope {
+                parent: Some(vars.0.clone()),
+                entries,
+            }))
         };
 
         // Initial values, then what the element inherits, then the declarations in
@@ -628,8 +681,11 @@ impl StyleEngine {
         let mut style = ComputedStyle::default();
         style.inherit_from(parent);
         let mut ctx = self.value_ctx(parent);
-        let mut sub =
-            Declaration { name: String::new(), value: String::new(), important: false };
+        let mut sub = Declaration {
+            name: String::new(),
+            value: String::new(),
+            important: false,
+        };
         for m in &matched {
             let d = m.decl;
             if d.is_custom() {
@@ -647,8 +703,7 @@ impl StyleEngine {
                 // `revert` is the one keyword that needs the origin history, and
                 // the origin history is exactly what the cascade kept: replay the
                 // lower origins and copy the property out of that.
-                let lower =
-                    origin_style(parent, &matched, m.origin, &own, self.value_ctx(parent));
+                let lower = origin_style(parent, &matched, m.origin, &own, self.value_ctx(parent));
                 let ok = if d.name == "all" {
                     properties::copy_known(&mut style, &lower)
                 } else {
@@ -697,13 +752,19 @@ fn origin_style(
 ) -> ComputedStyle {
     let mut style = ComputedStyle::default();
     style.inherit_from(parent);
-    let mut sub = Declaration { name: String::new(), value: String::new(), important: false };
+    let mut sub = Declaration {
+        name: String::new(),
+        value: String::new(),
+        important: false,
+    };
     for m in matched.iter().filter(|m| m.origin < below) {
         let d = m.decl;
         if d.is_custom() || is_revert(&d.value) {
             continue;
         }
-        let Some(value) = substitute(&d.value, vars) else { continue };
+        let Some(value) = substitute(&d.value, vars) else {
+            continue;
+        };
         let decl: &Declaration = if value.as_ref() == d.value.as_str() {
             d
         } else {
@@ -725,7 +786,6 @@ fn is_revert(value: &str) -> bool {
     let t = value.trim();
     t.eq_ignore_ascii_case("revert") || t.eq_ignore_ascii_case("revert-layer")
 }
-
 
 // ---------------------------------------------------------------------------
 // `var()`
@@ -801,7 +861,9 @@ fn substitute_deep(value: &str, vars: &CustomScope, stack: &mut Vec<String>) -> 
 /// Is a `var(` function token (case-insensitive, not the tail of a longer name)
 /// starting here?
 fn starts_var(b: &[u8], i: usize) -> bool {
-    let Some(head) = b.get(i..i + 4) else { return false };
+    let Some(head) = b.get(i..i + 4) else {
+        return false;
+    };
     if !head.eq_ignore_ascii_case(b"var(") {
         return false;
     }
@@ -876,12 +938,11 @@ fn scope_lookup<'a>(scope: &'a CustomScope, name: &str) -> Option<&'a str> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use orb_core::color::Color;
-    use orb_core::style::{Display, Length};
+    use orb_core::style::{Display, Length, TextAlign, VerticalAlign, WhiteSpace};
 
     /// Parse `html`, style it with `sheets` in the order given, hand back the
     /// document with `Document::computed` filled in.
@@ -934,15 +995,30 @@ mod tests {
         assert_eq!(of(&doc, "html").display, Display::Block);
         assert_eq!(of(&doc, "head").display, Display::None);
         assert_eq!(of(&doc, "script").display, Display::None);
-        assert_eq!(of(&doc, "style").display, Display::None, "a sheet is not content");
+        assert_eq!(
+            of(&doc, "style").display,
+            Display::None,
+            "a sheet is not content"
+        );
         let body = of(&doc, "body");
         assert_eq!(body.margin.top, Length::Px(8.0), "the 8px body margin");
-        assert_eq!(body.font.size, 16.0, "the initial size: the root said nothing");
+        assert_eq!(
+            body.font.size, 16.0,
+            "the initial size: the root said nothing"
+        );
         let h1 = of(&doc, "h1");
         assert_eq!(h1.font.size, 32.0, "2em of the body's 16px");
         assert_eq!(h1.font.weight, 700);
-        assert_eq!(of(&doc, "p").margin.top, Length::Em(1.0), "kept relative for layout");
-        assert_eq!(of(&doc, "p").margin.left, Length::Zero, "`1em 0` really is zero");
+        assert_eq!(
+            of(&doc, "p").margin.top,
+            Length::Em(1.0),
+            "kept relative for layout"
+        );
+        assert_eq!(
+            of(&doc, "p").margin.left,
+            Length::Zero,
+            "`1em 0` really is zero"
+        );
         assert_eq!(of(&doc, "li").display, Display::ListItem);
         assert_eq!(of(&doc, "ul").padding.left, Length::Px(40.0));
         let link = of(&doc, "a");
@@ -962,17 +1038,31 @@ mod tests {
             "the id outranks classes and the type"
         );
 
-        let doc = styled("<p>x</p>", &au("p { color: #ff0000 } p, .other { color: #0000ff }"));
-        assert_eq!(of(&doc, "p").color, Color::rgb(0, 0, 255), "equal specificity: later wins");
+        let doc = styled(
+            "<p>x</p>",
+            &au("p { color: #ff0000 } p, .other { color: #0000ff }"),
+        );
+        assert_eq!(
+            of(&doc, "p").color,
+            Color::rgb(0, 0, 255),
+            "equal specificity: later wins"
+        );
 
         let doc = styled("<p>x</p>", &au("p { color: #ff0000; color: #0000ff }"));
-        assert_eq!(of(&doc, "p").color, Color::rgb(0, 0, 255), "and so within one rule");
+        assert_eq!(
+            of(&doc, "p").color,
+            Color::rgb(0, 0, 255),
+            "and so within one rule"
+        );
 
         // A shorthand and its longhand are one property competing with itself, so
         // the winner is still decided by order.
         let doc = styled("<p>x</p>", &au("p { margin: 10px; margin-top: 1px }"));
         let p = of(&doc, "p");
-        assert_eq!((p.margin.top, p.margin.left), (Length::Px(1.0), Length::Px(10.0)));
+        assert_eq!(
+            (p.margin.top, p.margin.left),
+            (Length::Px(1.0), Length::Px(10.0))
+        );
         let doc = styled("<p>x</p>", &au("p { margin-top: 1px; margin: 10px }"));
         assert_eq!(of(&doc, "p").margin.top, Length::Px(10.0));
     }
@@ -980,11 +1070,21 @@ mod tests {
     #[test]
     fn origin_and_important_outrank_any_selector() {
         let sheets = vec![
-            ("div { color: #ff0000 } p { color: #ff0000 !important }", Origin::UserAgent),
-            ("div { color: #0000ff } p { color: #0000ff }", Origin::Author),
+            (
+                "div { color: #ff0000 } p { color: #ff0000 !important }",
+                Origin::UserAgent,
+            ),
+            (
+                "div { color: #0000ff } p { color: #0000ff }",
+                Origin::Author,
+            ),
         ];
         let doc = styled("<div>d</div><p>p</p>", &sheets);
-        assert_eq!(of(&doc, "div").color, Color::rgb(0, 0, 255), "author normal beats UA normal");
+        assert_eq!(
+            of(&doc, "div").color,
+            Color::rgb(0, 0, 255),
+            "author normal beats UA normal"
+        );
         assert_eq!(
             of(&doc, "p").color,
             Color::rgb(255, 0, 0),
@@ -996,7 +1096,10 @@ mod tests {
             ("div { color: #008000 }", Origin::User),
             ("div { color: #0000ff }", Origin::Author),
         ];
-        assert_eq!(of(&styled("<div>d</div>", &sheets), "div").color, Color::rgb(0, 0, 255));
+        assert_eq!(
+            of(&styled("<div>d</div>", &sheets), "div").color,
+            Color::rgb(0, 0, 255)
+        );
 
         let sheets = vec![
             ("em { color: #ff0000 !important }", Origin::UserAgent),
@@ -1012,18 +1115,29 @@ mod tests {
 
     #[test]
     fn inline_style_is_author_origin_with_the_last_word() {
-        let doc = styled("<p id=x style='color: #ff0000'>t</p>", &au("#x { color: #008000 }"));
-        assert_eq!(style_of(&doc, by_id(&doc, "x")).color, Color::rgb(255, 0, 0));
+        let doc = styled(
+            "<p id=x style='color: #ff0000'>t</p>",
+            &au("#x { color: #008000 }"),
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "x")).color,
+            Color::rgb(255, 0, 0)
+        );
 
-        let doc =
-            styled("<p id=x style='color: #ff0000'>t</p>", &au("#x { color: #008000 !important }"));
+        let doc = styled(
+            "<p id=x style='color: #ff0000'>t</p>",
+            &au("#x { color: #008000 !important }"),
+        );
         assert_eq!(
             style_of(&doc, by_id(&doc, "x")).color,
             Color::rgb(0, 128, 0),
             "`!important` in a rule outranks a plain inline declaration"
         );
 
-        let doc = styled("<p style='color: #00ff00 !important'>t</p>", &au("p { color: #ff0000 !important }"));
+        let doc = styled(
+            "<p style='color: #00ff00 !important'>t</p>",
+            &au("p { color: #ff0000 !important }"),
+        );
         assert_eq!(
             of(&doc, "p").color,
             Color::rgb(0, 255, 0),
@@ -1038,9 +1152,12 @@ mod tests {
             ("p { color: #ff0000 !important }", Origin::Author),
         ];
         let doc = styled("<p style='color: #00ff00 !important'>t</p>", &sheets);
-        assert_eq!(of(&doc, "p").color, Color::rgb(0, 0, 255), "the UA level keeps the last word");
+        assert_eq!(
+            of(&doc, "p").color,
+            Color::rgb(0, 0, 255),
+            "the UA level keeps the last word"
+        );
     }
-
 
     #[test]
     fn children_inherit_and_the_wide_keywords_step_back() {
@@ -1050,10 +1167,24 @@ mod tests {
         );
         let span = of(&doc, "span");
         assert_eq!(span.color, Color::rgb(255, 0, 0), "colour inherits");
-        assert_eq!(span.font.size, 20.0, "and so does the size `em` is measured against");
-        assert_eq!(span.padding.top, Length::Em(1.0), "kept relative for layout to fold later");
-        assert_eq!(span.text_indent, 20.0, "a px field, so it folds at this element's size");
-        assert_eq!(span.margin, ComputedStyle::default().margin, "margin does not inherit");
+        assert_eq!(
+            span.font.size, 20.0,
+            "and so does the size `em` is measured against"
+        );
+        assert_eq!(
+            span.padding.top,
+            Length::Em(1.0),
+            "kept relative for layout to fold later"
+        );
+        assert_eq!(
+            span.text_indent, 20.0,
+            "a px field, so it folds at this element's size"
+        );
+        assert_eq!(
+            span.margin,
+            ComputedStyle::default().margin,
+            "margin does not inherit"
+        );
 
         let doc = styled(
             "<div style='color:#ff0000'><p class=a>x</p><b class=b>y</b></div>",
@@ -1065,7 +1196,11 @@ mod tests {
             "`initial` ignores the parent whatever the property"
         );
         let b = of(&doc, "b");
-        assert_eq!(b.color, Color::rgb(255, 0, 0), "`unset` inherits an inherited property");
+        assert_eq!(
+            b.color,
+            Color::rgb(255, 0, 0),
+            "`unset` inherits an inherited property"
+        );
         assert_eq!(b.display, Display::Inline, "…and resets one that is not");
     }
 
@@ -1081,10 +1216,21 @@ mod tests {
                  #cycle { --x: var(--y); --y: var(--x); color: var(--x) }",
             ),
         );
-        assert_eq!(style_of(&doc, by_id(&doc, "outer")).color, Color::rgb(255, 0, 0));
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "outer")).color,
+            Color::rgb(255, 0, 0)
+        );
         let inner = style_of(&doc, by_id(&doc, "inner"));
-        assert_eq!(inner.background_color, Color::rgb(255, 0, 0), "the property reached the subtree");
-        assert_eq!(inner.border_colors[0], Color::rgb(0, 255, 0), "an undefined one takes its fallback");
+        assert_eq!(
+            inner.background_color,
+            Color::rgb(255, 0, 0),
+            "the property reached the subtree"
+        );
+        assert_eq!(
+            inner.border_colors[0],
+            Color::rgb(0, 255, 0),
+            "an undefined one takes its fallback"
+        );
         assert_eq!(
             style_of(&doc, by_id(&doc, "gone")).color,
             ComputedStyle::default().color,
@@ -1108,8 +1254,7 @@ mod tests {
         // cannot be settled from the value alone, so the pair travels with it and whoever
         // fetches is the one that joins them.
         let mut doc =
-            orb_html::parse(r#"<p id=a style="background-image: url(b.png)"></p><p id=b></p>"#)
-                .doc;
+            orb_html::parse(r#"<p id=a style="background-image: url(b.png)"></p><p id=b></p>"#).doc;
         let mut eng = StyleEngine::new();
         eng.add_sheet(Stylesheet::with_origin(
             "#b { background-image: url(bg.png) }",
@@ -1123,10 +1268,16 @@ mod tests {
         ));
         eng.restyle(&mut doc);
 
-        let won = computed(&doc, by_id(&doc, "b")).unwrap().background_image.clone();
+        let won = computed(&doc, by_id(&doc, "b"))
+            .unwrap()
+            .background_image
+            .clone();
         assert_eq!(
             won.as_ref().and_then(|i| i.url()),
-            Some(("../img/other.png", Some("https://example.com/themes/dark.css"))),
+            Some((
+                "../img/other.png",
+                Some("https://example.com/themes/dark.css")
+            )),
             "the sheet that won the cascade is the sheet the address is relative to"
         );
         assert_eq!(
@@ -1138,7 +1289,10 @@ mod tests {
 
         // `style="…"` is written in the document and has no sheet to be relative to; the
         // document base is the answer, and it is the caller's to know.
-        let inline = computed(&doc, by_id(&doc, "a")).unwrap().background_image.clone();
+        let inline = computed(&doc, by_id(&doc, "a"))
+            .unwrap()
+            .background_image
+            .clone();
         assert_eq!(inline.as_ref().and_then(|i| i.url()), Some(("b.png", None)));
     }
 
@@ -1148,14 +1302,39 @@ mod tests {
                    @media (min-width: 1000px) { p { color: #0000ff } } \
                    @supports (display: grid) { p { margin: 4px } } \
                    @supports (display: nonsense-value) { p { padding: 9px } }";
-        let small = styled_at("<p>x</p>", &au(css), MediaCtx { width: 800.0, ..Default::default() });
+        let small = styled_at(
+            "<p>x</p>",
+            &au(css),
+            MediaCtx {
+                width: 800.0,
+                ..Default::default()
+            },
+        );
         let p = of(&small, "p");
-        assert_eq!(p.color, Color::rgb(255, 0, 0), "the wide-screen rule was never added");
-        assert_eq!(p.margin.top, Length::Px(4.0), "`@supports` asked the engine, not a table");
-        assert_eq!(p.padding.top, Length::Zero, "a condition that fails contributes nothing");
+        assert_eq!(
+            p.color,
+            Color::rgb(255, 0, 0),
+            "the wide-screen rule was never added"
+        );
+        assert_eq!(
+            p.margin.top,
+            Length::Px(4.0),
+            "`@supports` asked the engine, not a table"
+        );
+        assert_eq!(
+            p.padding.top,
+            Length::Zero,
+            "a condition that fails contributes nothing"
+        );
 
-        let big =
-            styled_at("<p>x</p>", &au(css), MediaCtx { width: 1200.0, ..Default::default() });
+        let big = styled_at(
+            "<p>x</p>",
+            &au(css),
+            MediaCtx {
+                width: 1200.0,
+                ..Default::default()
+            },
+        );
         assert_eq!(of(&big, "p").color, Color::rgb(0, 0, 255));
     }
 
@@ -1165,14 +1344,33 @@ mod tests {
             "<div><p>x</p></div>",
             &au("html { font-size: 20px; text-indent: 1rem } div { font-size: 10px } p { text-indent: 1rem }"),
         );
-        assert_eq!(of(&doc, "html").text_indent, 16.0, "on the root, rem is still the initial size");
-        assert_eq!(of(&doc, "p").text_indent, 20.0, "below it, rem is the root's own size");
+        assert_eq!(
+            of(&doc, "html").text_indent,
+            16.0,
+            "on the root, rem is still the initial size"
+        );
+        assert_eq!(
+            of(&doc, "p").text_indent,
+            20.0,
+            "below it, rem is the root's own size"
+        );
         // `<div>` says nothing about text-indent, so it inherits the root's
         // computed 16 — proof the fold happened at computed-value time and not in
         // layout, which is what makes `rem` stable across the subtree.
-        assert_eq!(of(&doc, "div").text_indent, 16.0, "an inherited value carries the size it was folded at");
-        let doc = styled("<p>x</p>", &au("div { font-size: 10px } p { text-indent: 2em }"));
-        assert_eq!(of(&doc, "p").text_indent, 32.0, "em is the parent's 16px, since div is not an ancestor");
+        assert_eq!(
+            of(&doc, "div").text_indent,
+            16.0,
+            "an inherited value carries the size it was folded at"
+        );
+        let doc = styled(
+            "<p>x</p>",
+            &au("div { font-size: 10px } p { text-indent: 2em }"),
+        );
+        assert_eq!(
+            of(&doc, "p").text_indent,
+            32.0,
+            "em is the parent's 16px, since div is not an ancestor"
+        );
     }
 
     #[test]
@@ -1180,13 +1378,19 @@ mod tests {
         let mut doc = orb_html::parse("<a href=/x id=l>l</a>").doc;
         let link = by_id(&doc, "l");
         let mut eng = StyleEngine::new();
-        eng.add_sheet(Stylesheet::parse("a:hover { color: #ff0000 } a:visited { color: #00ff00 }"));
+        eng.add_sheet(Stylesheet::parse(
+            "a:hover { color: #ff0000 } a:visited { color: #00ff00 }",
+        ));
         eng.set_states(MatchCtx {
             hover: MatchCtx::hover_chain(&doc, link),
             ..MatchCtx::default()
         });
         eng.restyle(&mut doc);
-        assert_eq!(of(&doc, "a").color, Color::rgb(255, 0, 0), "the pointer is over the link's chain");
+        assert_eq!(
+            of(&doc, "a").color,
+            Color::rgb(255, 0, 0),
+            "the pointer is over the link's chain"
+        );
 
         // A class is case-sensitive until quirks mode says otherwise — and quirks
         // mode has to stop trusting the case-sensitive rule buckets.
@@ -1196,9 +1400,16 @@ mod tests {
         eng.add_sheet(Stylesheet::parse(".box { color: #ff0000 }"));
         eng.restyle(&mut doc);
         assert_ne!(style_of(&doc, div).color, Color::rgb(255, 0, 0));
-        eng.set_states(MatchCtx { quirks: true, ..MatchCtx::default() });
+        eng.set_states(MatchCtx {
+            quirks: true,
+            ..MatchCtx::default()
+        });
         eng.restyle(&mut doc);
-        assert_eq!(style_of(&doc, div).color, Color::rgb(255, 0, 0), "quirks mode ignores case");
+        assert_eq!(
+            style_of(&doc, div).color,
+            Color::rgb(255, 0, 0),
+            "quirks mode ignores case"
+        );
     }
 
     #[test]
@@ -1209,13 +1420,23 @@ mod tests {
             ("p { color: revert }", Origin::Author),
         ];
         let p = of(&styled("<p>x</p>", &sheets), "p");
-        assert_eq!(p.color, Color::rgb(0, 255, 0), "the whole author level steps out of the way");
-        assert_eq!(p.margin.top, Length::Px(5.0), "the rest of the cascade is untouched");
+        assert_eq!(
+            p.color,
+            Color::rgb(0, 255, 0),
+            "the whole author level steps out of the way"
+        );
+        assert_eq!(
+            p.margin.top,
+            Length::Px(5.0),
+            "the rest of the cascade is untouched"
+        );
 
         // An author `revert` ignores *every* author declaration, its own earlier
         // ones included — that is what makes it different from "the previous rule".
-        let doc =
-            styled("<p id=x style='color: #0000ff; color: revert'>t</p>", &au("#x { color: #ff0000 }"));
+        let doc = styled(
+            "<p id=x style='color: #0000ff; color: revert'>t</p>",
+            &au("#x { color: #ff0000 }"),
+        );
         assert_eq!(
             style_of(&doc, by_id(&doc, "x")).color,
             ComputedStyle::default().color,
@@ -1225,14 +1446,31 @@ mod tests {
         // `all: revert` steps every property back one origin at once.
         let sheets = vec![
             ("p { color: #00ff00 }", Origin::UserAgent),
-            ("p { color: #ff0000; margin: 6px; all: revert }", Origin::Author),
+            (
+                "p { color: #ff0000; margin: 6px; all: revert }",
+                Origin::Author,
+            ),
         ];
         let p = of(&styled("<p>x</p>", &sheets), "p");
-        assert_eq!(p.color, Color::rgb(0, 255, 0), "back to the UA sheet's colour");
-        assert_eq!(p.margin.top, Length::Em(1.0), "and to the UA sheet's margin, not to zero");
+        assert_eq!(
+            p.color,
+            Color::rgb(0, 255, 0),
+            "back to the UA sheet's colour"
+        );
+        assert_eq!(
+            p.margin.top,
+            Length::Em(1.0),
+            "and to the UA sheet's margin, not to zero"
+        );
 
         // At the UA level there is nothing below, so `revert` is inheritance.
-        let doc = styled("<p>x</p>", &[("p { color: #ff0000 } p { color: revert }", Origin::UserAgent)]);
+        let doc = styled(
+            "<p>x</p>",
+            &[(
+                "p { color: #ff0000 } p { color: revert }",
+                Origin::UserAgent,
+            )],
+        );
         assert_eq!(of(&doc, "p").color, ComputedStyle::default().color);
     }
 
@@ -1240,33 +1478,73 @@ mod tests {
     fn vars(pairs: &[(&str, &str)]) -> CustomVars {
         CustomVars(Arc::new(CustomScope {
             parent: None,
-            entries: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            entries: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         }))
     }
 
     #[test]
     fn var_substitution_is_textual_but_not_blind() {
-        let v = vars(&[("--c", "red"), ("--a", "var(--b)"), ("--b", "12px"), ("--loop", "var(--loop)")]);
-        assert_eq!(substitute("1px solid var(--c)", &v).as_deref(), Some("1px solid red"));
-        assert_eq!(substitute("var(--a)", &v).as_deref(), Some("12px"), "expanded through its definition");
-        assert_eq!(substitute("VAR( --c , blue )", &v).as_deref(), Some("red"), "case and spaces");
+        let v = vars(&[
+            ("--c", "red"),
+            ("--a", "var(--b)"),
+            ("--b", "12px"),
+            ("--loop", "var(--loop)"),
+        ]);
+        assert_eq!(
+            substitute("1px solid var(--c)", &v).as_deref(),
+            Some("1px solid red")
+        );
+        assert_eq!(
+            substitute("var(--a)", &v).as_deref(),
+            Some("12px"),
+            "expanded through its definition"
+        );
+        assert_eq!(
+            substitute("VAR( --c , blue )", &v).as_deref(),
+            Some("red"),
+            "case and spaces"
+        );
         assert_eq!(
             substitute("var(--nope, rgb(1, 2, 3))", &v).as_deref(),
             Some("rgb(1, 2, 3)"),
             "a fallback keeps its own commas"
         );
-        assert_eq!(substitute("var(--nope)", &v), None, "no value and no fallback");
-        assert_eq!(substitute("var(--loop)", &v), None, "a cycle is refused, not followed");
-        assert_eq!(substitute("\"var(--c)\"", &v).as_deref(), Some("\"var(--c)\""), "quoted text is content");
-        assert_eq!(substitute("altvar(--c)", &v).as_deref(), Some("altvar(--c)"), "not a `var(` token");
-        assert!(matches!(substitute("12px", &v), Some(Cow::Borrowed(_))), "nothing to do, nothing allocated");
+        assert_eq!(
+            substitute("var(--nope)", &v),
+            None,
+            "no value and no fallback"
+        );
+        assert_eq!(
+            substitute("var(--loop)", &v),
+            None,
+            "a cycle is refused, not followed"
+        );
+        assert_eq!(
+            substitute("\"var(--c)\"", &v).as_deref(),
+            Some("\"var(--c)\""),
+            "quoted text is content"
+        );
+        assert_eq!(
+            substitute("altvar(--c)", &v).as_deref(),
+            Some("altvar(--c)"),
+            "not a `var(` token"
+        );
+        assert!(
+            matches!(substitute("12px", &v), Some(Cow::Borrowed(_))),
+            "nothing to do, nothing allocated"
+        );
     }
 
     #[test]
     fn the_walk_styles_the_tree_and_reports_what_it_did() {
         let mut doc = orb_html::parse("<div id=box><p>a</p><p>b</p></div>").doc;
         let mut eng = StyleEngine::new();
-        eng.add_sheet(Stylesheet::parse("* { color: #ff0000 } #box { color: #008000 } p { color: #0000ff }"));
+        eng.add_sheet(Stylesheet::parse(
+            "* { color: #ff0000 } #box { color: #008000 } p { color: #0000ff }",
+        ));
         let stats = eng.restyle(&mut doc);
         let elements = doc
             .descendants(NodeId::ROOT)
@@ -1275,36 +1553,107 @@ mod tests {
             .count();
         assert_eq!(stats.elements, elements, "every element, and nothing else");
         assert!(stats.matched_rules > 0);
-        assert!(stats.declarations >= stats.elements, "the universal rule reaches them all");
+        assert!(
+            stats.declarations >= stats.elements,
+            "the universal rule reaches them all"
+        );
 
         let p = first(&doc, "p");
         assert_eq!(style_of(&doc, p).color, Color::rgb(0, 0, 255));
-        assert_eq!(eng.matched_for(&doc, p).len(), 4, "two author rules plus the UA sheet's two for `p`");
-        let text = doc.children(p).into_iter().next().expect("the <p> holds text");
-        assert!(computed(&doc, text).is_none(), "text paints with its parent's style");
-        assert_eq!(eng.restyle(&mut doc), stats, "a second pass replaces rather than accumulates");
+        assert_eq!(
+            eng.matched_for(&doc, p).len(),
+            4,
+            "two author rules plus the UA sheet's two for `p`"
+        );
+        let text = doc
+            .children(p)
+            .into_iter()
+            .next()
+            .expect("the <p> holds text");
+        assert!(
+            computed(&doc, text).is_none(),
+            "text paints with its parent's style"
+        );
+        assert_eq!(
+            eng.restyle(&mut doc),
+            stats,
+            "a second pass replaces rather than accumulates"
+        );
     }
 
     #[test]
     fn one_element_can_be_restyled_without_the_walk() {
         let mut doc = orb_html::parse("<div id=outer><p id=inner>x</p></div>").doc;
         let mut eng = StyleEngine::new();
-        eng.add_sheet(Stylesheet::parse("#outer { --c: #ff0000; color: #008000 } #inner { color: var(--c) }"));
+        eng.add_sheet(Stylesheet::parse(
+            "#outer { --c: #ff0000; color: #008000 } #inner { color: var(--c) }",
+        ));
         eng.restyle(&mut doc);
 
-        let (outer, outer_vars) =
-            eng.style_element(&doc, by_id(&doc, "outer"), &ComputedStyle::default(), &CustomVars::root());
+        let (outer, outer_vars) = eng.style_element(
+            &doc,
+            by_id(&doc, "outer"),
+            &ComputedStyle::default(),
+            &CustomVars::root(),
+        );
         assert_eq!(outer.color, Color::rgb(0, 128, 0));
-        assert_eq!(outer_vars.get("--c"), Some("#ff0000"), "custom properties travel down as written");
+        assert_eq!(
+            outer_vars.get("--c"),
+            Some("#ff0000"),
+            "custom properties travel down as written"
+        );
 
         let inner = by_id(&doc, "inner");
         let (style, _) = eng.style_element(&doc, inner, &outer, &outer_vars);
-        assert_eq!(style.color, Color::rgb(255, 0, 0), "read through the child's `var()`");
+        assert_eq!(
+            style.color,
+            Color::rgb(255, 0, 0),
+            "read through the child's `var()`"
+        );
 
         let style_attr = doc.intern("style");
         doc.set_attr(inner, style_attr, "color: #0000ff".into());
         let (changed, _) = eng.style_element(&doc, inner, &outer, &outer_vars);
-        assert_eq!(changed.color, Color::rgb(0, 0, 255), "`style=` outranks the rule");
+        assert_eq!(
+            changed.color,
+            Color::rgb(0, 0, 255),
+            "`style=` outranks the rule"
+        );
+    }
+
+    /// One rule of the sheet says something other than `display`: an HTML `<table>` is
+    /// gapped by 2px, which is what every browser shows a table with and what the CSS
+    /// initial value of `border-spacing` — no gap — has no part in. A `display: table` of
+    /// the page's own making reads that initial value, so its cells stay touching.
+    #[test]
+    fn the_sheet_gaps_an_html_table_by_two_pixels() {
+        let doc = styled(
+            "<table><tr><td>c</td></tr></table><div style=display:table>x</div>",
+            &[],
+        );
+        assert_eq!(
+            of(&doc, "table").border_spacing_x,
+            2.0,
+            "the gap an HTML table comes with"
+        );
+        assert_eq!(
+            of(&doc, "table").border_spacing_y,
+            2.0,
+            "on both axes at once"
+        );
+        assert_eq!(
+            of(&doc, "div").border_spacing_x,
+            0.0,
+            "a table the page made of a `<div>` keeps its cells touching"
+        );
+
+        // The page closes the gap as easily as the browser opens it, which is the one line
+        // every reset stylesheet has ever written.
+        let doc = styled(
+            "<table><tr><td>c</td></tr></table>",
+            &au("table{border-spacing:0}"),
+        );
+        assert_eq!(of(&doc, "table").border_spacing_x, 0.0);
     }
 
     /// The row group of a table is written by the parser rather than by the page, and an element the
@@ -1330,10 +1679,227 @@ mod tests {
         assert_eq!(of(&doc, "tr").display, Display::TableRow);
         assert_eq!(of(&doc, "th").display, Display::TableCell);
         assert_eq!(of(&doc, "td").display, Display::TableCell);
-        assert_eq!(of(&doc, "colgroup").display, Display::None, "a column is a sizing hint, not content");
+        assert_eq!(
+            of(&doc, "colgroup").display,
+            Display::None,
+            "a column is a sizing hint, not content"
+        );
         assert_eq!(of(&doc, "center").display, Display::Block);
         assert_eq!(of(&doc, "h1").display, Display::Block);
         assert_eq!(of(&doc, "search").display, Display::Block);
     }
-}
 
+    /// What HTML asks of a table and CSS does not: the cell's pixel of padding, the header's
+    /// bold, the two pixels between the cells, and the row that centres its cells rather than
+    /// standing every one of them on one baseline. That last is written on the row and reaches
+    /// the cell by inheritance, which is why a cell can be centred with no rule on it — and why
+    /// a `display: table` written onto a `<div>` is none of these things.
+    #[test]
+    fn a_table_arrives_as_html_leaves_it() {
+        let doc = styled("<table><tr><th>h</th><td>d</td></tr></table>", &[]);
+        let table = of(&doc, "table");
+        assert_eq!(table.border_spacing_x, 2.0, "the gap every HTML table has");
+        let cell = of(&doc, "td");
+        assert_eq!(cell.padding.top, Length::Px(1.0), "§15.3.8's cell padding");
+        assert_eq!(
+            cell.vertical_align,
+            VerticalAlign::Middle,
+            "the row's middle, taken by inheritance: CSS's own initial value is `baseline`"
+        );
+        assert_eq!(of(&doc, "tr").vertical_align, VerticalAlign::Middle);
+        assert_eq!(of(&doc, "th").font.weight, 700, "a header is bold");
+        let doc = styled("<div class=t>x</div>", &au(".t{display:table}"));
+        let div = of(&doc, "div");
+        assert_eq!(
+            div.border_spacing_x, 0.0,
+            "a table of CSS's own making has no gap"
+        );
+        assert_eq!(
+            div.padding.top,
+            Length::Zero,
+            "and its cells are not HTML's"
+        );
+        assert_eq!(div.vertical_align, VerticalAlign::Baseline);
+    }
+
+    /// §15.2 puts the hints at *"the author-level zero-specificity presentational hints part of
+    /// the CSS cascade"* — a place with three neighbours, and a test for each: above the
+    /// user-agent sheet, below every rule the page wrote (including the zero-specificity rule
+    /// written first, which is as close as a rule can come to tying a hint), and below
+    /// `style=""`, which outranks the rules of its origin whatever else it is.
+    #[test]
+    fn a_hint_outranks_the_ua_sheet_and_loses_to_the_page() {
+        let doc = styled("<table><tr><td valign=top>x</td></tr></table>", &[]);
+        assert_eq!(
+            of(&doc, "td").vertical_align,
+            VerticalAlign::Top,
+            "the markup outvotes the engine's own sheet, which had said `middle`"
+        );
+        let doc = styled(
+            "<table><tr><td valign=top>x</td></tr></table>",
+            &au("td{vertical-align:bottom}"),
+        );
+        assert_eq!(
+            of(&doc, "td").vertical_align,
+            VerticalAlign::Bottom,
+            "a page that says so outvotes it, at zero specificity and in its very first rule"
+        );
+        let doc = styled(
+            "<table><tr><td valign=top style='vertical-align:middle'>x</td></tr></table>",
+            &au("table td{vertical-align:bottom}"),
+        );
+        assert_eq!(
+            of(&doc, "td").vertical_align,
+            VerticalAlign::Middle,
+            "and the element speaking for itself outranks them both"
+        );
+    }
+
+    /// The table attributes of §15.3.8, each read into the property it is a hint for: the two
+    /// ways HTML writes a length, the colours with their `#` left off, and the one attribute
+    /// (`cellpadding`) that has to leave the element it was written on to reach the cells.
+    #[test]
+    fn a_tables_markup_is_its_style() {
+        let doc = styled(
+            "<table cellspacing=6 cellpadding=8 width=300 height=60 bgcolor='#ff0000'>\
+             <tr height=40 align=right bgcolor=00ff00>\
+             <td valign=middle align=justify nowrap width='40%' bgcolor=blue>x</td>\
+             </tr></table>",
+            &[],
+        );
+        let table = of(&doc, "table");
+        assert_eq!(
+            table.border_spacing_x, 6.0,
+            "`cellspacing` is §17.6.1's gap"
+        );
+        assert_eq!(
+            table.border_spacing_y, 6.0,
+            "one figure parts the rows as well"
+        );
+        assert_eq!(table.width, Length::Px(300.0), "a bare number is pixels");
+        assert_eq!(table.height, Length::Px(60.0));
+        assert_eq!(table.background_color, Color::rgb(255, 0, 0));
+        let row = of(&doc, "tr");
+        assert_eq!(row.height, Length::Px(40.0));
+        assert_eq!(row.text_align, TextAlign::Right);
+        assert_eq!(
+            row.background_color,
+            Color::rgb(0, 255, 0),
+            "a legacy colour may leave its `#` behind, the one spelling CSS refuses"
+        );
+        let cell = of(&doc, "td");
+        assert_eq!(cell.vertical_align, VerticalAlign::Middle);
+        assert_eq!(cell.text_align, TextAlign::Justify);
+        assert_eq!(
+            cell.white_space,
+            WhiteSpace::Nowrap,
+            "`nowrap` is read for being there, not for what it says"
+        );
+        assert_eq!(cell.width, Length::Percent(0.4), "a percentage stays one");
+        assert_eq!(cell.background_color, Color::rgb(0, 0, 255));
+        assert_eq!(
+            cell.padding.top,
+            Length::Px(8.0),
+            "`cellpadding` is written on the table and spent on its cells"
+        );
+    }
+
+    /// What HTML declines to read: a value that fails its parse rule leaves the property to
+    /// whatever else had said something, and the widths and heights marked *(ignoring zero)*
+    /// treat a `0` as no answer rather than as a width of nothing.
+    #[test]
+    fn what_html_will_not_read_as_a_number() {
+        let doc = styled(
+            "<table width=0 cellspacing='4px'><tr><td id=a width=wide height='12 points' \
+             valign=whenever>x</td><td id=b width=0 height=0>x</td></tr></table>",
+            &au("#a{width:50px;height:50px;vertical-align:top}"),
+        );
+        let a = style_of(&doc, by_id(&doc, "a"));
+        assert_eq!(
+            a.width,
+            Length::Px(50.0),
+            "`wide` is not a dimension, so the page's width is still standing"
+        );
+        assert_eq!(a.height, Length::Px(50.0), "nor is `12 points`");
+        assert_eq!(
+            a.vertical_align,
+            VerticalAlign::Top,
+            "and `whenever` is not a side"
+        );
+        let b = style_of(&doc, by_id(&doc, "b"));
+        assert_eq!(
+            b.width,
+            Length::Auto,
+            "a zero on a cell is *(ignoring zero)*"
+        );
+        assert_eq!(b.height, Length::Auto);
+        let table = of(&doc, "table");
+        assert_eq!(table.width, Length::Auto, "so it is on a table's width too");
+        assert_eq!(
+            table.border_spacing_x, 2.0,
+            "`4px` is not a non-negative integer, so the sheet's 2px survives"
+        );
+    }
+
+    /// §15.4.3: the size written on an embedded picture is a hint about its box, which is what
+    /// keeps the text under an image where it was when the pixels finally arrive. An `input`
+    /// joins in only in the Image Button state — a text field with a `width` on it is a text
+    /// field with a `width` on it, and the user-agent sheet's `18ch` stays.
+    #[test]
+    fn an_embedded_picture_is_told_its_size() {
+        let doc = styled(
+            "<img src=a width=120 height='60px'><iframe src=b width='50%'></iframe>\
+             <input id=b type=image src=c width=30><input id=t type=text width=99>",
+            &[],
+        );
+        let img = of(&doc, "img");
+        assert_eq!(img.width, Length::Px(120.0));
+        assert_eq!(
+            img.height,
+            Length::Px(60.0),
+            "and the unit is allowed but not needed"
+        );
+        assert_eq!(of(&doc, "iframe").width, Length::Percent(0.5));
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "b")).width,
+            Length::Px(30.0),
+            "an image button is an embedded picture"
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "t")).width,
+            Length::Ch(18.0),
+            "a text field's `width` is not a hint, and outlives nothing"
+        );
+    }
+
+    /// `cellpadding` belongs to the table it is written on. A cell of a nested table pays that
+    /// table and not its ancestor — which is what "any td and th that have corresponding cells
+    /// in the table corresponding to the table element" (§15.3.8) comes to once a cell has two
+    /// tables above it and has to pick one.
+    #[test]
+    fn a_cell_pays_the_table_it_is_in() {
+        let doc = styled(
+            "<table cellpadding=10><tr><td id=outer><table cellpadding=2>\
+             <tr><td id=inner>x</td></tr></table></td></tr></table>",
+            &[],
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "outer")).padding.top,
+            Length::Px(10.0)
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "inner")).padding.top,
+            Length::Px(2.0),
+            "the inner table said its own"
+        );
+        let doc = styled(
+            "<table cellpadding=10><tr><td><table><tr><td id=free>x</td></tr></table></td></tr></table>",
+            &[],
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "free")).padding.top,
+            Length::Px(1.0),
+            "and a nested table with nothing to say takes the sheet's pixel, not its ancestor's ten"
+        );
+    }
+}

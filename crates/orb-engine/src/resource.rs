@@ -30,7 +30,9 @@ pub fn decode_image(bytes: &[u8], src: &str) -> Result<Arc<ImageBits>, String> {
     if bytes.is_empty() {
         return Err(format!("{src}: empty body"));
     }
-    let rgba = image::load_from_memory(bytes).map_err(|e| format!("{src}: {e}"))?.to_rgba8();
+    let rgba = image::load_from_memory(bytes)
+        .map_err(|e| format!("{src}: {e}"))?
+        .to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
     if width == 0 || height == 0 {
         return Err(format!("{src}: zero-sized image"));
@@ -172,7 +174,9 @@ impl Resources {
         }
         self.recount();
         while self.image_bytes > self.image_budget {
-            let Some(oldest) = self.order.first().cloned() else { break };
+            let Some(oldest) = self.order.first().cloned() else {
+                break;
+            };
             self.order.remove(0);
             self.images.remove(&oldest);
             self.recount();
@@ -243,15 +247,24 @@ mod tests {
         let mut r = Resources::default();
         assert!(r.want_sheet("a.css"));
         r.mark_sheet_pending("a.css");
-        assert!(!r.want_sheet("a.css"), "in flight is not worth another request");
+        assert!(
+            !r.want_sheet("a.css"),
+            "in flight is not worth another request"
+        );
         assert!(r.put_sheet("a.css", "p{}".into()));
         assert!(!r.want_sheet("a.css"), "held is not worth a request");
-        assert!(!r.put_sheet("a.css", "p{}".into()), "the same text changed nothing");
+        assert!(
+            !r.put_sheet("a.css", "p{}".into()),
+            "the same text changed nothing"
+        );
         assert!(r.want_sheet("b.css"));
         r.fail_sheet("b.css");
         assert!(!r.want_sheet("b.css"), "a failed sheet stays failed");
         assert_eq!(r.failed_sheet_count(), 1);
-        assert!(r.put_sheet("b.css", "q{}".into()), "a reload can still replace it");
+        assert!(
+            r.put_sheet("b.css", "q{}".into()),
+            "a reload can still replace it"
+        );
         assert_eq!(r.sheet_count(), 2);
     }
 
@@ -287,8 +300,15 @@ mod tests {
         r.mark_sheet_pending("g.css");
         r.mark_image_pending("g.png");
         r.forget_pending();
-        assert_eq!(r.sheet("k.css"), Some("a{}"), "revisiting should stay cheap");
-        assert!(r.want_sheet("g.css") && r.want_image("g.png"), "a new page may ask");
+        assert_eq!(
+            r.sheet("k.css"),
+            Some("a{}"),
+            "revisiting should stay cheap"
+        );
+        assert!(
+            r.want_sheet("g.css") && r.want_image("g.png"),
+            "a new page may ask"
+        );
         r.clear();
         assert_eq!(r.sheet_count(), 0);
         assert_eq!(r.image_count(), 0);
@@ -305,4 +325,3 @@ mod tests {
         assert!(decode_image(b"", "x.png").is_err());
     }
 }
-

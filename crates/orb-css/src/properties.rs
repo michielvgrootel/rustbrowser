@@ -105,7 +105,6 @@ impl ValueCtx {
     }
 }
 
-
 /// The CSS-wide keywords, accepted by every property.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wide {
@@ -152,7 +151,11 @@ pub fn apply(
     // it names is all a prefix of this kind asks for, since the value's grammar is the property's
     // own. Everything below — the CSS-wide keywords, `@supports` — then means the same thing
     // spelled either way.
-    let name = if name == "-webkit-background-clip" { "background-clip" } else { name };
+    let name = if name == "-webkit-background-clip" {
+        "background-clip"
+    } else {
+        name
+    };
     let value = decl.value.trim();
     // `all` is tested before the CSS-wide keywords: its only values share their
     // spelling with them and mean "every property", not "this one".
@@ -204,7 +207,11 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         // Any value at all is a valid custom property value.
         return true;
     }
-    let decl = Declaration { name, value: value.to_string(), important: false };
+    let decl = Declaration {
+        name,
+        value: value.to_string(),
+        important: false,
+    };
     let mut style = ComputedStyle::default();
     let mut ctx = ValueCtx::default();
     apply(&mut style, &ComputedStyle::default(), &decl, &mut ctx)
@@ -337,6 +344,12 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "border-top-right-radius" => style.radii.tr = src.radii.tr,
         "border-bottom-right-radius" => style.radii.br = src.radii.br,
         "border-bottom-left-radius" => style.radii.bl = src.radii.bl,
+        // One property, both axes: `border-spacing` is no shorthand of a horizontal and a
+        // vertical longhand, so `inherit` and `all:` move the pair together.
+        "border-spacing" => {
+            style.border_spacing_x = src.border_spacing_x;
+            style.border_spacing_y = src.border_spacing_y;
+        }
         // ---- outline ----
         "outline" => {
             style.outline_width = src.outline_width;
@@ -458,17 +471,62 @@ pub fn copy_known(style: &mut ComputedStyle, src: &ComputedStyle) -> bool {
 /// itself: the layers a `background` value stacked over the bottom one are reached by no
 /// longhand of theirs, so `all:` has to name the shorthand to reset them with the rest.
 const KNOWN: &[&str] = &[
-    "display", "position", "top", "right", "bottom", "left", "z-index", "order", "float", "clear",
-    "overflow-x", "overflow-y", "visibility", "opacity", "box-sizing", "width", "height",
-    "min-width", "min-height", "max-width", "max-height", "aspect-ratio", "margin-top",
-    "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right",
-    "padding-bottom", "padding-left", "border-top-width", "border-right-width",
-    "border-bottom-width", "border-left-width", "border-top-style", "border-right-style",
-    "border-bottom-style", "border-left-style", "border-top-color", "border-right-color",
-    "border-bottom-color", "border-left-color", "border-top-left-radius",
-    "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
-    "outline-width", "outline-style", "outline-color", "outline-offset", "color",
-    "background", "background-color", "background-image", "background-repeat",
+    "display",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "z-index",
+    "order",
+    "float",
+    "clear",
+    "overflow-x",
+    "overflow-y",
+    "visibility",
+    "opacity",
+    "box-sizing",
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+    "aspect-ratio",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "border-spacing",
+    "outline-width",
+    "outline-style",
+    "outline-color",
+    "outline-offset",
+    "color",
+    "background",
+    "background-color",
+    "background-image",
+    "background-repeat",
     "background-position",
     "background-size",
     "background-attachment",
@@ -580,7 +638,12 @@ fn sides(ctx: &ValueCtx, t: &str, allow_auto: bool) -> Option<Sides> {
 fn edge_widths(ctx: &ValueCtx, t: &str) -> Option<Edges> {
     let widths = numbers(ctx, t)?;
     let (top, right, bottom, left) = mirror(&widths);
-    Some(Edges { top, right, bottom, left })
+    Some(Edges {
+        top,
+        right,
+        bottom,
+        left,
+    })
 }
 
 /// One to four numbers (lengths or `thin`/`medium`/`thick`), mirroring aside.
@@ -939,7 +1002,12 @@ fn set_width(style: &mut ComputedStyle, side: usize, w: f32) {
 
 /// The first `/`-free token of `10px / 20px`-style values.
 fn first_token(t: &str) -> &str {
-    t.split('/').next().unwrap_or("").split_whitespace().next().unwrap_or("")
+    t.split('/')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
 }
 
 /// `border-radius: 10px 0 / 20px`. Corner radii are plain px in this engine, so
@@ -956,7 +1024,12 @@ fn radii(ctx: &ValueCtx, t: &str) -> Option<Corners> {
         v.push(ctx.px(p)?);
     }
     let idx = index_map(v.len());
-    Some(Corners { tl: v[idx[0]], tr: v[idx[1]], br: v[idx[2]], bl: v[idx[3]] })
+    Some(Corners {
+        tl: v[idx[0]],
+        tr: v[idx[1]],
+        br: v[idx[2]],
+        bl: v[idx[3]],
+    })
 }
 
 fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
@@ -1010,6 +1083,32 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         "border-top-right-radius" => px_into(ctx, first_token(t), |p| style.radii.tr = p),
         "border-bottom-right-radius" => px_into(ctx, first_token(t), |p| style.radii.br = p),
         "border-bottom-left-radius" => px_into(ctx, first_token(t), |p| style.radii.bl = p),
+        // The gap of the separated border model (§CSS21 §17.6.1) — the only border model
+        // this engine lays out, `border-collapse` being absent. One length for both axes,
+        // or a horizontal and a vertical, and `<length>`s only: a percentage of nothing
+        // means nothing here, which `px_into` already refuses.
+        "border-spacing" => {
+            let parts = values::split_ws(t);
+            if parts.is_empty() || parts.len() > 2 {
+                return Some(false);
+            }
+            let x = match ctx.px(parts[0]) {
+                Some(x) => x,
+                None => return Some(false),
+            };
+            let y = match parts.get(1) {
+                Some(second) => match ctx.px(second) {
+                    Some(y) => y,
+                    None => return Some(false),
+                },
+                None => x,
+            };
+            // A negative gap would start a cell behind the one before it; that is read as
+            // no gap, so the layout that takes these two never has to think about it.
+            style.border_spacing_x = x.max(0.0);
+            style.border_spacing_y = y.max(0.0);
+            true
+        }
         // ---- outline ----
         // The border that takes no room, so one value of each rather than four edges, and
         // `outline-offset` beside them — which `border` has no need of, a border being
@@ -1030,8 +1129,11 @@ fn border_shorthand(style: &mut ComputedStyle, name: &str, t: &str, ctx: &ValueC
         // Nothing to paint, and no layout contribution either: a border that
         // cannot be seen must not take up room, which is what users observe.
         for i in 0..4 {
-            style.border_styles[i] =
-                if t == "none" { BorderStyle::None } else { BorderStyle::Hidden };
+            style.border_styles[i] = if t == "none" {
+                BorderStyle::None
+            } else {
+                BorderStyle::Hidden
+            };
             set_width(style, i, 0.0);
             style.border_colors[i] = ctx.current_color;
         }
@@ -1351,13 +1453,19 @@ fn bg_size_value(toks: &[&str], ctx: &ValueCtx) -> Option<BgSize> {
     let mut sides: [Option<AxisOffset>; 2] = [None, None];
     for (axis, tok) in sides.iter_mut().zip(toks) {
         let low = tok.to_ascii_lowercase();
-        *axis =
-            if low == "auto" { None } else { Some(axis_offset(&low, ctx, Negative::No)?) };
+        *axis = if low == "auto" {
+            None
+        } else {
+            Some(axis_offset(&low, ctx, Negative::No)?)
+        };
     }
     if sides[0].is_none() && sides[1].is_none() {
         return Some(BgSize::Auto);
     }
-    Some(BgSize::Sides { w: sides[0], h: sides[1] })
+    Some(BgSize::Sides {
+        w: sides[0],
+        h: sides[1],
+    })
 }
 
 /// The `<position>` both of those are written in (§CSS-VALUES-3 §position).
@@ -1391,7 +1499,10 @@ fn position(parts: &[&str], ctx: &ValueCtx, negative: Negative) -> Option<Object
                 // first axis the value has not settled.
                 let off = axis_offset(&tok, ctx, negative)?;
                 let open = axis.iter().position(Option::is_none)?;
-                axis[open] = Some(PositionAxis { pin: Pin::Start, off: Some(off) });
+                axis[open] = Some(PositionAxis {
+                    pin: Pin::Start,
+                    off: Some(off),
+                });
                 i += 1;
                 continue;
             }
@@ -1400,7 +1511,9 @@ fn position(parts: &[&str], ctx: &ValueCtx, negative: Negative) -> Option<Object
         // second value for the other one. A keyword that cannot take one — or whose
         // next token turns out to be another keyword — simply takes nothing.
         let off = match side {
-            Some(_) => parts.get(i + 1).and_then(|next| axis_offset(next, ctx, negative)),
+            Some(_) => parts
+                .get(i + 1)
+                .and_then(|next| axis_offset(next, ctx, negative)),
             None => None,
         };
         let at = match side {
@@ -1486,7 +1599,9 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     // waits beside the stack instead of riding inside a [`BgLayer`].
     let mut colour: Option<(usize, Color)> = None;
     for text in values::split_top(raw, ',') {
-        let Some((layer, painted)) = bg_layer(text, ctx) else { return false };
+        let Some((layer, painted)) = bg_layer(text, ctx) else {
+            return false;
+        };
         if let Some(c) = painted {
             colour = Some((stack.len(), c));
         }
@@ -1495,7 +1610,9 @@ fn background(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     // The last of the list is the bottom of the stack: the layer seen through all the others, and
     // the one the seven fields hold. A value that named no layer at all is no value, which is what
     // a page writing `background:` and nothing after the colon is left with.
-    let Some(bottom) = stack.pop() else { return false };
+    let Some(bottom) = stack.pop() else {
+        return false;
+    };
     // Popping leaves the bottom layer's own index behind as the list's length, so this is the
     // question of whether the colour arrived on the one layer allowed to carry it.
     if colour.is_some_and(|(layer, _)| layer != stack.len()) {
@@ -1740,7 +1857,11 @@ fn repeat_style(toks: &[&str]) -> Option<(usize, BgRepeat)> {
 
 /// `background-image: url(a.png)` or `linear-gradient(…)`, first layer only.
 fn parse_bg_image(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
-    let first = values::split_top(raw, ',').into_iter().next()?.trim().to_string();
+    let first = values::split_top(raw, ',')
+        .into_iter()
+        .next()?
+        .trim()
+        .to_string();
     if first.eq_ignore_ascii_case("none") {
         return None;
     }
@@ -1757,7 +1878,10 @@ fn parse_bg_image(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
 /// not this crate's. What is kept is enough to join it later without guessing —
 /// [`BgImage::key`] is the pair whoever paints looks a fetched picture up by.
 fn bg_url(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
-    Some(BgImage::Url { src: values::parse_url(raw)?, base: ctx.sheet_url.clone() })
+    Some(BgImage::Url {
+        src: values::parse_url(raw)?,
+        base: ctx.sheet_url.clone(),
+    })
 }
 
 /// `linear-gradient(45deg, red, #fff 50%)` — the angle is the CSS one (0 points
@@ -1801,7 +1925,11 @@ fn parse_gradient(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
         // A length offset is an absolute distance along the gradient axis, which
         // `BgImage` cannot represent; such a stop falls back to even spacing.
         let off = if with_offset {
-            match toks.last().and_then(|o| o.strip_suffix('%')).map(values::parse_float) {
+            match toks
+                .last()
+                .and_then(|o| o.strip_suffix('%'))
+                .map(values::parse_float)
+            {
                 Some(Some(p)) => Some(p / 100.0),
                 _ => None,
             }
@@ -1815,7 +1943,11 @@ fn parse_gradient(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
         .into_iter()
         .enumerate()
         .map(|(i, (off, c))| {
-            let o = off.unwrap_or(if n < 2 { 0.0 } else { i as f32 / (n as f32 - 1.0) });
+            let o = off.unwrap_or(if n < 2 {
+                0.0
+            } else {
+                i as f32 / (n as f32 - 1.0)
+            });
             (o.clamp(0.0, 1.0), c)
         })
         .collect();
@@ -1871,7 +2003,12 @@ fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
 fn text_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<TextShadow>> {
     let mut out = Vec::new();
     for part in values::split_top(raw, ',') {
-        let mut shadow = TextShadow { x: 0.0, y: 0.0, blur: 0.0, color: ctx.current_color };
+        let mut shadow = TextShadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            color: ctx.current_color,
+        };
         let mut nums: Vec<f32> = Vec::new();
         for tok in values::split_ws(part) {
             // The one word a box shadow would have taken and this one may not: `inset` makes no more
@@ -1946,8 +2083,22 @@ fn transform(raw: &str, ctx: &ValueCtx) -> Option<[f32; 6]> {
                 };
                 [1.0, y, x, 1.0, 0.0, 0.0]
             }
-            "skewx" => [1.0, 0.0, values::parse_angle(first)?.to_radians().tan(), 1.0, 0.0, 0.0],
-            "skewy" => [1.0, values::parse_angle(first)?.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+            "skewx" => [
+                1.0,
+                0.0,
+                values::parse_angle(first)?.to_radians().tan(),
+                1.0,
+                0.0,
+                0.0,
+            ],
+            "skewy" => [
+                1.0,
+                values::parse_angle(first)?.to_radians().tan(),
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+            ],
             "matrix" if parts.len() == 6 => [
                 values::parse_float(parts[0])?,
                 values::parse_float(parts[1])?,
@@ -2413,7 +2564,12 @@ impl DecoRule {
     /// Every part at its initial value, which is also the whole of what `text-decoration: none`
     /// says.
     fn initial() -> DecoRule {
-        DecoRule { lines: 0, style: DecoStyle::Solid, color: None, thickness: None }
+        DecoRule {
+            lines: 0,
+            style: DecoStyle::Solid,
+            color: None,
+            thickness: None,
+        }
     }
 
     /// Hand the finished rule to the style — every part of it, the ones the value left out
@@ -2707,7 +2863,11 @@ mod tests {
         style.inherit_from(parent);
         for line in lines {
             let decls = parse_declarations(line);
-            assert_eq!(decls.len(), 1, "`{line}` must parse as exactly one declaration");
+            assert_eq!(
+                decls.len(),
+                1,
+                "`{line}` must parse as exactly one declaration"
+            );
             assert!(
                 apply(&mut style, parent, &decls[0], &mut ctx),
                 "`{line}` should be understood"
@@ -2726,9 +2886,18 @@ mod tests {
     /// One declaration and its verdict, for the values that must be refused.
     fn verdict(line: &str) -> bool {
         let decls = parse_declarations(line);
-        assert_eq!(decls.len(), 1, "`{line}` must parse as exactly one declaration");
+        assert_eq!(
+            decls.len(),
+            1,
+            "`{line}` must parse as exactly one declaration"
+        );
         let mut style = ComputedStyle::default();
-        apply(&mut style, &ComputedStyle::default(), &decls[0], &mut ValueCtx::default())
+        apply(
+            &mut style,
+            &ComputedStyle::default(),
+            &decls[0],
+            &mut ValueCtx::default(),
+        )
     }
 
     /// `overflow-wrap` has one question to answer — which words may be cut — and the name the
@@ -2769,10 +2938,24 @@ mod tests {
         let s = applied(&["display: flex", "margin: 1px 2%", "width: calc(100% - 2em)"]);
         assert_eq!(s.display, Display::Flex);
         assert_eq!(s.margin.top, Length::Px(1.0));
-        assert_eq!(s.margin.left, Length::Percent(0.02), "the 2-value mirroring");
-        assert_eq!(s.width, Length::Calc { px: -32.0, percent: 1.0 });
+        assert_eq!(
+            s.margin.left,
+            Length::Percent(0.02),
+            "the 2-value mirroring"
+        );
+        assert_eq!(
+            s.width,
+            Length::Calc {
+                px: -32.0,
+                percent: 1.0
+            }
+        );
 
-        let s = applied(&["margin: 10px auto", "max-width: none", "overflow: hidden auto"]);
+        let s = applied(&[
+            "margin: 10px auto",
+            "max-width: none",
+            "overflow: hidden auto",
+        ]);
         assert!(s.margin.has_auto());
         assert!(s.max_width.is_auto(), "`none` means no limit");
         assert_eq!(s.overflow_x, Overflow::Hidden);
@@ -2794,20 +2977,32 @@ mod tests {
     fn inset_shorthand_is_the_four_offsets_together() {
         let s = applied(&["position: absolute", "inset: 1px 2px 3px 4px"]);
         assert_eq!(s.inset.top, Length::Px(1.0));
-        assert_eq!(s.inset.right, Length::Px(2.0), "the shorthand order is clockwise from the top");
+        assert_eq!(
+            s.inset.right,
+            Length::Px(2.0),
+            "the shorthand order is clockwise from the top"
+        );
         assert_eq!(s.inset.bottom, Length::Px(3.0));
         assert_eq!(s.inset.left, Length::Px(4.0));
 
         let s = applied(&["inset: 0"]);
         assert_eq!(s.inset.left, Length::Zero, "one value sets every edge");
-        assert_eq!(s.inset.top, Length::Zero, "and a bare `0` is an offset, not `auto`");
+        assert_eq!(
+            s.inset.top,
+            Length::Zero,
+            "and a bare `0` is an offset, not `auto`"
+        );
 
         // `auto` is the initial value of an offset, so unlike `padding: auto` this
         // shorthand has to take it — and a vertical percentage resolves against
         // the containing block's height, which is layout's job, not the parser's.
         let s = applied(&["inset: auto 10%"]);
         assert!(s.inset.top.is_auto());
-        assert_eq!(s.inset.left, Length::Percent(0.1), "the 2-value mirroring repeats top/bottom and left/right");
+        assert_eq!(
+            s.inset.left,
+            Length::Percent(0.1),
+            "the 2-value mirroring repeats top/bottom and left/right"
+        );
         assert_eq!(s.inset.right, Length::Percent(0.1));
 
         assert!(!verdict("inset: 1px 2px 3px 4px 5px"));
@@ -2816,21 +3011,45 @@ mod tests {
 
     #[test]
     fn em_and_rem_mean_different_things_per_field() {
-        let s = applied(&["font-size: 10px", "padding: 2em", "text-indent: 1em", "line-height: 1.5"]);
-        assert_eq!(s.padding.top, Length::Em(2.0), "a Length field stays relative");
-        assert_eq!(s.text_indent, 10.0, "a px field, so it folds at this element's size");
+        let s = applied(&[
+            "font-size: 10px",
+            "padding: 2em",
+            "text-indent: 1em",
+            "line-height: 1.5",
+        ]);
+        assert_eq!(
+            s.padding.top,
+            Length::Em(2.0),
+            "a Length field stays relative"
+        );
+        assert_eq!(
+            s.text_indent, 10.0,
+            "a px field, so it folds at this element's size"
+        );
         assert_eq!(s.font.line_height, Some(15.0));
         // `rem` belongs to the root, whatever this element's size is.
         let s = applied(&["font-size: 40px", "margin: 1rem"]);
-        assert_eq!(s.margin.top, Length::Rem(1.0), "layout divides by the root size later");
-        assert_eq!(s.margin.right, Length::Rem(1.0), "one value sets all four sides");
+        assert_eq!(
+            s.margin.top,
+            Length::Rem(1.0),
+            "layout divides by the root size later"
+        );
+        assert_eq!(
+            s.margin.right,
+            Length::Rem(1.0),
+            "one value sets all four sides"
+        );
     }
 
     #[test]
     fn font_shorthand_carries_every_part() {
         let s = applied(&["font: italic bold 12px/2 \"Times New Roman\", serif"]);
         assert_eq!(s.font.size, 12.0);
-        assert_eq!(s.font.line_height, Some(24.0), "the unitless number multiplies the size");
+        assert_eq!(
+            s.font.line_height,
+            Some(24.0),
+            "the unitless number multiplies the size"
+        );
         assert_eq!(s.font.weight, 700);
         assert_eq!(s.font.style, FontStyle::Italic);
         assert_eq!(s.font.families[0], "Times New Roman");
@@ -2850,7 +3069,10 @@ mod tests {
         ] {
             let line = format!("object-fit: {text}");
             let s = applied(&[line.as_str()]);
-            assert_eq!(s.object_fit, want, "`{text}` is one of the five the property takes");
+            assert_eq!(
+                s.object_fit, want,
+                "`{text}` is one of the five the property takes"
+            );
         }
 
         // `stretch` is a keyword of `resize` and `image-set`, not of this property, and
@@ -2862,14 +3084,21 @@ mod tests {
         // with the font: a `<p>` that sets a fit leaves the `<img>`s below it alone.
         let parent = applied(&["object-fit: cover"]);
         let child = ComputedStyle::generated_from(&parent);
-        assert_eq!(child.object_fit, ObjectFit::Fill, "not an inherited property");
+        assert_eq!(
+            child.object_fit,
+            ObjectFit::Fill,
+            "not an inherited property"
+        );
     }
 
     /// One axis of the `object-position` a value ought to settle to: which edge it pins
     /// the picture to, and how far in from it. `None` is the edge itself; a `(px, share)`
     /// is the length and the share of the room the picture leaves over.
     fn pinned(pin: Pin, off: Option<(f32, f32)>) -> PositionAxis {
-        PositionAxis { pin, off: off.map(|(px, share)| AxisOffset { px, share }) }
+        PositionAxis {
+            pin,
+            off: off.map(|(px, share)| AxisOffset { px, share }),
+        }
     }
 
     /// `object-position` is a `<position>`, which says the same place in more than one
@@ -2882,30 +3111,52 @@ mod tests {
 
         // One keyword settles one axis and leaves the other the middle, which is what
         // makes a lone `top` mean across the box and down against its edge.
-        assert_eq!(at("center"), ObjectPosition { x: middle, y: middle });
+        assert_eq!(
+            at("center"),
+            ObjectPosition {
+                x: middle,
+                y: middle
+            }
+        );
         assert_eq!(
             at("top"),
-            ObjectPosition { x: middle, y: pinned(Pin::Start, None) },
+            ObjectPosition {
+                x: middle,
+                y: pinned(Pin::Start, None)
+            },
             "the whole horizontal middle, and the top edge"
         );
         assert_eq!(
             at("left bottom"),
-            ObjectPosition { x: pinned(Pin::Start, None), y: pinned(Pin::End, None) }
+            ObjectPosition {
+                x: pinned(Pin::Start, None),
+                y: pinned(Pin::End, None)
+            }
         );
 
         // A distance belongs to the edge written in front of it, which is all that tells
         // `left 10px` from `top 10px` — ten across against ten down.
         assert_eq!(
             at("left 10px"),
-            ObjectPosition { x: pinned(Pin::Start, Some((10.0, 0.0))), y: middle }
+            ObjectPosition {
+                x: pinned(Pin::Start, Some((10.0, 0.0))),
+                y: middle
+            }
         );
         assert_eq!(
             at("top 10px"),
-            ObjectPosition { x: middle, y: pinned(Pin::Start, Some((10.0, 0.0))) }
+            ObjectPosition {
+                x: middle,
+                y: pinned(Pin::Start, Some((10.0, 0.0)))
+            }
         );
         // `center` is a place rather than an edge a distance could be measured from, so
         // the distance after it is the other axis's — which is what `center 10px` means.
-        assert_eq!(at("center 10px"), at("top 10px"), "the middle takes no distance");
+        assert_eq!(
+            at("center 10px"),
+            at("top 10px"),
+            "the middle takes no distance"
+        );
         // Both edges with a distance of their own, and the value that says nothing about
         // edges at all: each axis measured in from its own start.
         assert_eq!(
@@ -2935,17 +3186,36 @@ mod tests {
 
         // The refusals: an axis pinned to two edges, a distance the property does not
         // take, and a word that is a keyword of some other property.
-        assert!(!verdict("object-position: left right"), "one edge or the other, not both");
+        assert!(
+            !verdict("object-position: left right"),
+            "one edge or the other, not both"
+        );
         assert!(!verdict("object-position: top bottom"));
-        assert!(!verdict("object-position: -5px"), "a distance in from an edge is not negative");
-        assert!(!verdict("object-position: middle"), "there is no `middle`; there is `center`");
-        assert!(!verdict("object-position: 10px 10px 10px"), "three lengths are not a position");
-        assert!(verdict("object-position: center"), "the initial value is still a value");
+        assert!(
+            !verdict("object-position: -5px"),
+            "a distance in from an edge is not negative"
+        );
+        assert!(
+            !verdict("object-position: middle"),
+            "there is no `middle`; there is `center`"
+        );
+        assert!(
+            !verdict("object-position: 10px 10px 10px"),
+            "three lengths are not a position"
+        );
+        assert!(
+            verdict("object-position: center"),
+            "the initial value is still a value"
+        );
 
         // And, like the fit beside it, it belongs to the one picture it was written for.
         let parent = applied(&["object-position: right bottom"]);
         let child = ComputedStyle::generated_from(&parent);
-        assert_eq!(child.object_position, ObjectPosition::default(), "not an inherited property");
+        assert_eq!(
+            child.object_position,
+            ObjectPosition::default(),
+            "not an inherited property"
+        );
     }
 
     /// `background-position` is the same `<position>` written out again, so most of what the
@@ -2954,22 +3224,30 @@ mod tests {
     /// is quite allowed to hang over the edge, which is the whole point of a negative offset.
     #[test]
     fn a_wallpaper_goes_where_the_page_puts_it() {
-        let at = |text: &str| {
-            applied(&[&format!("background-position: {text}")]).background_position
-        };
+        let at =
+            |text: &str| applied(&[&format!("background-position: {text}")]).background_position;
         let middle = pinned(Pin::Center, None);
 
         assert_eq!(
             at("right bottom"),
-            ObjectPosition { x: pinned(Pin::End, None), y: pinned(Pin::End, None) }
+            ObjectPosition {
+                x: pinned(Pin::End, None),
+                y: pinned(Pin::End, None)
+            }
         );
         assert_eq!(
             at("right 10px bottom"),
-            ObjectPosition { x: pinned(Pin::End, Some((10.0, 0.0))), y: pinned(Pin::End, None) }
+            ObjectPosition {
+                x: pinned(Pin::End, Some((10.0, 0.0))),
+                y: pinned(Pin::End, None)
+            }
         );
         // The initial value is the corner — `0% 0%`, a share of the room left over being
         // nothing — and emphatically not the middle `object-position` starts at.
-        assert_eq!(ComputedStyle::default().background_position, ObjectPosition::CORNER);
+        assert_eq!(
+            ComputedStyle::default().background_position,
+            ObjectPosition::CORNER
+        );
 
         // The distance the neighbouring property refuses.
         assert_eq!(
@@ -2980,24 +3258,48 @@ mod tests {
             },
             "a picture pulled back over the edge it was measured from"
         );
-        assert!(!verdict("object-position: -10px"), "and an `<img>`'s picture stays put");
-        assert!(!verdict("background-position: left right"), "one edge or the other");
-        assert!(!verdict("background-position: middle"), "there is no `middle`; there is `center`");
+        assert!(
+            !verdict("object-position: -10px"),
+            "and an `<img>`'s picture stays put"
+        );
+        assert!(
+            !verdict("background-position: left right"),
+            "one edge or the other"
+        );
+        assert!(
+            !verdict("background-position: middle"),
+            "there is no `middle`; there is `center`"
+        );
 
         // The shorthand, which is where a position is usually written. The size on the far side
         // of the `/` is kept alongside it now — glued to the position or standing on its own,
         // either way — and what it is kept for is the next test.
-        let at = |text: &str| {
-            applied(&[&format!("background: url(a.png) {text}")]).background_position
-        };
-        assert_eq!(at("center"), ObjectPosition { x: middle, y: middle }, "one token");
+        let at =
+            |text: &str| applied(&[&format!("background: url(a.png) {text}")]).background_position;
+        assert_eq!(
+            at("center"),
+            ObjectPosition {
+                x: middle,
+                y: middle
+            },
+            "one token"
+        );
         assert_eq!(
             at("right bottom no-repeat"),
-            ObjectPosition { x: pinned(Pin::End, None), y: pinned(Pin::End, None) },
+            ObjectPosition {
+                x: pinned(Pin::End, None),
+                y: pinned(Pin::End, None)
+            },
             "two tokens, and the `no-repeat` behind them is not a third"
         );
         let s = applied(&["background: url(a.png) no-repeat center / cover"]);
-        assert_eq!(s.background_position, ObjectPosition { x: middle, y: middle });
+        assert_eq!(
+            s.background_position,
+            ObjectPosition {
+                x: middle,
+                y: middle
+            }
+        );
         assert_eq!(
             s.background_repeat,
             BgRepeat::NONE,
@@ -3010,19 +3312,31 @@ mod tests {
         );
         assert_eq!(
             applied(&["background: url(a.png) center/cover"]).background_position,
-            ObjectPosition { x: middle, y: middle },
+            ObjectPosition {
+                x: middle,
+                y: middle
+            },
             "the same value with the `/` glued to it"
         );
         assert_eq!(
             applied(&["background: url(a.png) 25% / 50% 20px"]).background_position,
-            ObjectPosition { x: pinned(Pin::Start, Some((0.0, 0.25))), y: middle },
+            ObjectPosition {
+                x: pinned(Pin::Start, Some((0.0, 0.25))),
+                y: middle
+            },
             "one token of position, then the slash, then two of size"
         );
         assert_eq!(
             applied(&["background: url(a.png) 25% / 50% 20px"]).background_size,
             BgSize::Sides {
-                w: Some(AxisOffset { px: 0.0, share: 0.5 }),
-                h: Some(AxisOffset { px: 20.0, share: 0.0 })
+                w: Some(AxisOffset {
+                    px: 0.0,
+                    share: 0.5
+                }),
+                h: Some(AxisOffset {
+                    px: 20.0,
+                    share: 0.0
+                })
             },
             "and the two size tokens are read as one pair, not as two answers"
         );
@@ -3038,16 +3352,26 @@ mod tests {
             "a `background` that names no size says `auto`, rather than saying nothing"
         );
         let s = applied(&["background-size: cover", "background: none"]);
-        assert_eq!(s.background_size, BgSize::Auto, "and `none` says the same, with no picture");
+        assert_eq!(
+            s.background_size,
+            BgSize::Auto,
+            "and `none` says the same, with no picture"
+        );
 
         // A lone distance in a shorthand is a position — which it always was in CSS and was
         // not here, where `50%` matched none of the words the loop knew and failed the rule.
         assert_eq!(
             applied(&["background: url(a.png) 50%"]).background_position,
-            ObjectPosition { x: pinned(Pin::Start, Some((0.0, 0.5))), y: middle },
+            ObjectPosition {
+                x: pinned(Pin::Start, Some((0.0, 0.5))),
+                y: middle
+            },
             "across the box at half its room, down at the middle of it"
         );
-        assert!(verdict("background: cover"), "and a size with no slash is still a known word");
+        assert!(
+            verdict("background: cover"),
+            "and a size with no slash is still a known word"
+        );
         assert_eq!(
             applied(&["background: url(a.png) cover"]).background_size,
             BgSize::Auto,
@@ -3068,38 +3392,77 @@ mod tests {
         assert_eq!(ComputedStyle::default().background_size, BgSize::Auto);
         assert_eq!(size("cover"), BgSize::Fit(ObjectFit::Cover));
         assert_eq!(size("contain"), BgSize::Fit(ObjectFit::Contain));
-        assert_eq!(size("COVER"), BgSize::Fit(ObjectFit::Cover), "a keyword like any other");
+        assert_eq!(
+            size("COVER"),
+            BgSize::Fit(ObjectFit::Cover),
+            "a keyword like any other"
+        );
         assert_eq!(
             size("20px 40%"),
-            BgSize::Sides { w: Some(off(20.0, 0.0)), h: Some(off(0.0, 0.4)) },
+            BgSize::Sides {
+                w: Some(off(20.0, 0.0)),
+                h: Some(off(0.0, 0.4))
+            },
             "a distance and a share, the share of the area's own side rather than of spare room"
         );
         assert_eq!(
             size("50%"),
-            BgSize::Sides { w: Some(off(0.0, 0.5)), h: None },
+            BgSize::Sides {
+                w: Some(off(0.0, 0.5)),
+                h: None
+            },
             "an axis nobody wrote is `auto`, and the ratio fills it in later"
         );
-        assert_eq!(size("auto 10px"), BgSize::Sides { w: None, h: Some(off(10.0, 0.0)) });
-        assert_eq!(size("auto auto"), BgSize::Auto, "which is what nobody sizing anything said");
+        assert_eq!(
+            size("auto 10px"),
+            BgSize::Sides {
+                w: None,
+                h: Some(off(10.0, 0.0))
+            }
+        );
+        assert_eq!(
+            size("auto auto"),
+            BgSize::Auto,
+            "which is what nobody sizing anything said"
+        );
         assert_eq!(
             size("0px"),
-            BgSize::Sides { w: Some(off(0.0, 0.0)), h: None },
+            BgSize::Sides {
+                w: Some(off(0.0, 0.0)),
+                h: None
+            },
             "zero is a size, and one the painter paints nothing for"
         );
 
         // What it refuses: a copy of negative width (`<length-percentage [0,∞]>`), a third axis,
         // and the keywords that are whole values rather than one side of a pair.
-        assert!(!verdict("background-size: -10px"), "a copy has no negative width");
+        assert!(
+            !verdict("background-size: -10px"),
+            "a copy has no negative width"
+        );
         assert!(!verdict("background-size: 10px -20px"));
-        assert!(!verdict("background-size: 10px 20px 30px"), "two axes at most");
-        assert!(!verdict("background-size: cover 20px"), "`cover` is a whole value, not an axis");
-        assert!(!verdict("background-size: fill"), "`fill` is an `object-fit` word, not a size");
+        assert!(
+            !verdict("background-size: 10px 20px 30px"),
+            "two axes at most"
+        );
+        assert!(
+            !verdict("background-size: cover 20px"),
+            "`cover` is a whole value, not an axis"
+        );
+        assert!(
+            !verdict("background-size: fill"),
+            "`fill` is an `object-fit` word, not a size"
+        );
         assert!(!verdict("background-size: auto auto auto"));
 
         // Like its neighbour, it belongs to the one box it was written for.
         let parent = applied(&["background-size: cover"]);
         let child = ComputedStyle::generated_from(&parent);
-        assert_eq!(child.background_size, BgSize::Auto, "not an inherited property");
+        assert_eq!(
+            child.background_size,
+            BgSize::Auto,
+            "not an inherited property"
+        );
 
         // The shorthand, which reaches the same answer by way of its slash — one token, a pair,
         // glued to the position or spaced from it.
@@ -3109,12 +3472,18 @@ mod tests {
         );
         assert_eq!(
             applied(&["background: url(a.png) 10px / 25% auto"]).background_size,
-            BgSize::Sides { w: Some(off(0.0, 0.25)), h: None },
+            BgSize::Sides {
+                w: Some(off(0.0, 0.25)),
+                h: None
+            },
             "the pair read together, with the `auto` on the far side of it"
         );
         assert_eq!(
             applied(&["background: url(a.png) center/50%"]).background_size,
-            BgSize::Sides { w: Some(off(0.0, 0.5)), h: None },
+            BgSize::Sides {
+                w: Some(off(0.0, 0.5)),
+                h: None
+            },
             "glued to the position is the same slash"
         );
         assert_eq!(
@@ -3139,32 +3508,61 @@ mod tests {
         assert_eq!(repeated("no-repeat"), BgRepeat::NONE);
         assert_eq!(
             repeated("space"),
-            BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Space },
+            BgRepeat {
+                x: RepeatAxis::Space,
+                y: RepeatAxis::Space
+            },
             "one keyword is both axes taking it"
         );
-        assert_eq!(repeated("ROUND"), BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Round });
-        assert_eq!(repeated("repeat-x"), BgRepeat::X, "`repeat-x` is `repeat no-repeat`");
-        assert_eq!(repeated("repeat-y"), BgRepeat::Y, "and `repeat-y` the other way round");
+        assert_eq!(
+            repeated("ROUND"),
+            BgRepeat {
+                x: RepeatAxis::Round,
+                y: RepeatAxis::Round
+            }
+        );
+        assert_eq!(
+            repeated("repeat-x"),
+            BgRepeat::X,
+            "`repeat-x` is `repeat no-repeat`"
+        );
+        assert_eq!(
+            repeated("repeat-y"),
+            BgRepeat::Y,
+            "and `repeat-y` the other way round"
+        );
         assert_eq!(
             repeated("no-repeat round"),
-            BgRepeat { x: RepeatAxis::NoRepeat, y: RepeatAxis::Round },
+            BgRepeat {
+                x: RepeatAxis::NoRepeat,
+                y: RepeatAxis::Round
+            },
             "two keywords are two axes, in the order they were written"
         );
         assert_eq!(
             repeated("round space"),
-            BgRepeat { x: RepeatAxis::Round, y: RepeatAxis::Space },
+            BgRepeat {
+                x: RepeatAxis::Round,
+                y: RepeatAxis::Space
+            },
             "and the order is part of the answer, not the pair of words"
         );
 
         // What it refuses: a third axis, a word that names none, and the one pair of keywords that
         // each already answer both axes on their own.
-        assert!(!verdict("background-repeat: repeat repeat repeat"), "two axes at most");
+        assert!(
+            !verdict("background-repeat: repeat repeat repeat"),
+            "two axes at most"
+        );
         assert!(!verdict("background-repeat: space no-repeat round"));
         assert!(
             !verdict("background-repeat: repeat-x repeat-y"),
             "neither of the two-axis keywords can stand behind another"
         );
-        assert!(!verdict("background-repeat: repeat stretch"), "`stretch` is nobody's repeat");
+        assert!(
+            !verdict("background-repeat: repeat stretch"),
+            "`stretch` is nobody's repeat"
+        );
 
         // The shorthand reaches the same answer, and takes the pair wherever in the layer the page
         // put it — the token behind being an axis and nothing else, since a layer carries a
@@ -3176,7 +3574,10 @@ mod tests {
         );
         assert_eq!(
             applied(&["background: url(a.png) space round center"]).background_repeat,
-            BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Round },
+            BgRepeat {
+                x: RepeatAxis::Space,
+                y: RepeatAxis::Round
+            },
             "a pair, with the position behind it still a position"
         );
         assert_eq!(
@@ -3192,9 +3593,16 @@ mod tests {
         // `background: none` puts the tiling back where it started, and the property belongs to
         // the one box it was written for.
         let s = applied(&["background-repeat: space", "background: none"]);
-        assert_eq!(s.background_repeat, BgRepeat::BOTH, "every part of the layer starts over");
+        assert_eq!(
+            s.background_repeat,
+            BgRepeat::BOTH,
+            "every part of the layer starts over"
+        );
         let parent = applied(&["background-repeat: round"]);
-        assert_eq!(ComputedStyle::generated_from(&parent).background_repeat, BgRepeat::BOTH);
+        assert_eq!(
+            ComputedStyle::generated_from(&parent).background_repeat,
+            BgRepeat::BOTH
+        );
     }
 
     /// `background-attachment` says what a wallpaper is pinned to, and three keywords answer it
@@ -3297,10 +3705,20 @@ mod tests {
         assert_eq!(from("border-box"), BgBox::BorderBox);
         assert_eq!(from("padding-box"), BgBox::PaddingBox);
         assert_eq!(from("content-box"), BgBox::ContentBox);
-        assert_eq!(from("CONTENT-BOX"), BgBox::ContentBox, "the keyword is caseless like the rest");
-        assert!(!verdict("background-origin: text"), "`text` is a clip's answer, not an origin's");
+        assert_eq!(
+            from("CONTENT-BOX"),
+            BgBox::ContentBox,
+            "the keyword is caseless like the rest"
+        );
+        assert!(
+            !verdict("background-origin: text"),
+            "`text` is a clip's answer, not an origin's"
+        );
         assert!(!verdict("background-origin: 3px"), "no length names a box");
-        assert!(!verdict("background-origin: padding-box border-box"), "one box to a declaration");
+        assert!(
+            !verdict("background-origin: padding-box border-box"),
+            "one box to a declaration"
+        );
         assert!(
             !verdict("background-origin: padding-box padding-box"),
             "and the same box twice is the two the shorthand has, not the one it does not"
@@ -3316,11 +3734,23 @@ mod tests {
     #[test]
     fn a_background_is_cut_to_the_box_the_page_asks() {
         let to = |text: &str| applied(&[&format!("background-clip: {text}")]).background_clip;
-        assert_eq!(to("border-box"), BgBox::BorderBox, "and that is where it starts out too");
+        assert_eq!(
+            to("border-box"),
+            BgBox::BorderBox,
+            "and that is where it starts out too"
+        );
         assert_eq!(to("padding-box"), BgBox::PaddingBox);
         assert_eq!(to("content-box"), BgBox::ContentBox);
-        assert_eq!(to("PADDING-BOX"), BgBox::PaddingBox, "the keyword is caseless like the rest");
-        assert_eq!(to("text"), BgBox::Text, "the fourth box is no box, and no origin's answer");
+        assert_eq!(
+            to("PADDING-BOX"),
+            BgBox::PaddingBox,
+            "the keyword is caseless like the rest"
+        );
+        assert_eq!(
+            to("text"),
+            BgBox::Text,
+            "the fourth box is no box, and no origin's answer"
+        );
         assert_eq!(to("TEXT"), BgBox::Text, "caseless like the three beside it");
         assert!(
             to("text").is_text() && !to("border-box").is_text(),
@@ -3332,15 +3762,24 @@ mod tests {
             "the pages that write this property at all write it under the name they shipped it with"
         );
         assert!(!verdict("background-clip: 3px"), "no length names a box");
-        assert!(!verdict("background-clip: padding-box border-box"), "one box to a declaration");
+        assert!(
+            !verdict("background-clip: padding-box border-box"),
+            "one box to a declaration"
+        );
 
         // The two boxes are a pair a background starts apart and a page writes together; neither
         // travels to the boxes inside it.
-        let s = applied(&["background-origin: content-box", "background-clip: content-box"]);
+        let s = applied(&[
+            "background-origin: content-box",
+            "background-clip: content-box",
+        ]);
         assert_eq!(s.background_origin, BgBox::ContentBox);
         assert_eq!(s.background_clip, BgBox::ContentBox);
         for name in ["background-origin", "background-clip"] {
-            assert!(!is_inherited(name), "a background is the box's own, and `{name}` says so");
+            assert!(
+                !is_inherited(name),
+                "a background is the box's own, and `{name}` says so"
+            );
         }
         let parent = applied(&["background-clip: content-box"]);
         assert_eq!(
@@ -3361,9 +3800,10 @@ mod tests {
         assert_eq!(s.background_clip, BgBox::Text, "the clip took the word");
         assert_eq!(s.background_origin, BgBox::ORIGIN, "and the origin did not");
 
-        for written in
-            ["background: url(a.png) content-box text", "background: url(a.png) text content-box"]
-        {
+        for written in [
+            "background: url(a.png) content-box text",
+            "background: url(a.png) text content-box",
+        ] {
             let s = applied(&[written]);
             assert_eq!(
                 s.background_origin,
@@ -3377,16 +3817,31 @@ mod tests {
             );
         }
 
-        assert!(!verdict("background: url(a.png) text text"), "one layer has one clip to give it");
+        assert!(
+            !verdict("background: url(a.png) text text"),
+            "one layer has one clip to give it"
+        );
         assert!(
             !verdict("background: url(a.png) content-box padding-box text"),
             "and three boxes are still more than a layer has room for"
         );
 
         let s = applied(&["background: linear-gradient(red, blue) text, url(b.png)"]);
-        assert_eq!(s.background_over.len(), 1, "the cut rides with the layer that was written with it");
-        assert_eq!(s.background_over[0].clip, BgBox::Text, "the top layer was the one asked");
-        assert_eq!(s.background_clip, BgBox::CLIP, "and the one under it keeps the box's own edges");
+        assert_eq!(
+            s.background_over.len(),
+            1,
+            "the cut rides with the layer that was written with it"
+        );
+        assert_eq!(
+            s.background_over[0].clip,
+            BgBox::Text,
+            "the top layer was the one asked"
+        );
+        assert_eq!(
+            s.background_clip,
+            BgBox::CLIP,
+            "and the one under it keeps the box's own edges"
+        );
     }
 
     /// A `background` writes a layer, and a layer has eight parts whether the value named them or
@@ -3397,8 +3852,16 @@ mod tests {
     /// half a layer is no declaration, and a bad token at the end of a line does not empty a box.
     #[test]
     fn a_background_writes_the_whole_layer() {
-        let url = |src: &str| Some(BgImage::Url { src: src.into(), base: None });
-        let space = BgRepeat { x: RepeatAxis::Space, y: RepeatAxis::Space };
+        let url = |src: &str| {
+            Some(BgImage::Url {
+                src: src.into(),
+                base: None,
+            })
+        };
+        let space = BgRepeat {
+            x: RepeatAxis::Space,
+            y: RepeatAxis::Space,
+        };
 
         // The one part the value named, and the seven it did not: all eight land, and those seven
         // did not land where CSS starts a layer.
@@ -3447,22 +3910,41 @@ mod tests {
             BgBox::ORIGIN,
             "back to counting copies from inside the border"
         );
-        assert_eq!(s.background_clip, BgBox::CLIP, "back to painting as far as the border goes");
+        assert_eq!(
+            s.background_clip,
+            BgBox::CLIP,
+            "back to painting as far as the border goes"
+        );
 
         // A box the shorthand names is the pair both ways round: one box answers the two together,
         // and a second comes after the origin already filled and says what to cut back to.
         let s = applied(&["background: url(a.png) content-box"]);
-        assert_eq!(s.background_origin, BgBox::ContentBox, "counted from where the content stands");
-        assert_eq!(s.background_clip, BgBox::ContentBox, "and cut back to the same");
+        assert_eq!(
+            s.background_origin,
+            BgBox::ContentBox,
+            "counted from where the content stands"
+        );
+        assert_eq!(
+            s.background_clip,
+            BgBox::ContentBox,
+            "and cut back to the same"
+        );
         let s = applied(&["background: url(a.png) content-box border-box"]);
-        assert_eq!(s.background_origin, BgBox::ContentBox, "the first box is the one to count");
+        assert_eq!(
+            s.background_origin,
+            BgBox::ContentBox,
+            "the first box is the one to count"
+        );
         assert_eq!(
             s.background_clip,
             BgBox::BorderBox,
             "the second is the one to paint to, and it may well be the whole box"
         );
         // The two boxes the grammar has, and no more.
-        let s = applied(&["background: url(a.png) padding-box", "background-clip: content-box"]);
+        let s = applied(&[
+            "background: url(a.png) padding-box",
+            "background-clip: content-box",
+        ]);
         assert_eq!(
             s.background_origin,
             BgBox::PaddingBox,
@@ -3477,25 +3959,37 @@ mod tests {
         // Two shorthands in a row, and the second starts a layer rather than patching the first.
         let s = applied(&["background: url(a.png) round", "background: url(b.png)"]);
         assert_eq!(s.background_image, url("b.png"));
-        assert_eq!(s.background_repeat, BgRepeat::BOTH, "the `round` went back with the picture");
+        assert_eq!(
+            s.background_repeat,
+            BgRepeat::BOTH,
+            "the `round` went back with the picture"
+        );
 
         // A reset is not an override: a longhand written behind the shorthand is a later
         // declaration, and wins the way any later declaration does.
         let s = applied(&["background: url(a.png)", "background-size: cover"]);
         assert_eq!(s.background_size, BgSize::Fit(ObjectFit::Cover));
-        assert_eq!(s.background_image, url("a.png"), "and the picture the shorthand put stands");
+        assert_eq!(
+            s.background_image,
+            url("a.png"),
+            "and the picture the shorthand put stands"
+        );
 
         // What a value that is no value leaves behind: nothing, its own half-read tokens and the
         // reset waiting behind them both included.
         let mut s = applied(&["background-color: rgb(1, 2, 3)", "background-repeat: space"]);
         let bad = parse_declarations("background: url(a.png) round nonsense");
         assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
-        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
+        assert!(!apply(
+            &mut s,
+            &ComputedStyle::default(),
+            &bad[0],
+            &mut ValueCtx::default()
+        ));
         assert_eq!(s.background_color, Color::rgb(1, 2, 3));
         assert_eq!(s.background_repeat, space);
         assert_eq!(
-            s.background_image,
-            None,
+            s.background_image, None,
             "and the picture named before the bad token is no more painted than the rest"
         );
 
@@ -3503,7 +3997,11 @@ mod tests {
         // them — it was the one part they left behind.
         let parent = applied(&["background: url(a.png) right bottom / cover repeat-x content-box"]);
         let s = applied_from(&parent, &["background-size: cover", "background: initial"]);
-        assert_eq!(s.background_size, BgSize::Auto, "`initial` resets the size with the rest");
+        assert_eq!(
+            s.background_size,
+            BgSize::Auto,
+            "`initial` resets the size with the rest"
+        );
         assert_eq!(
             s.background_origin,
             BgBox::ORIGIN,
@@ -3529,7 +4027,12 @@ mod tests {
     /// written for it and for no other layer (§CSS-BG-3 §3.10).
     #[test]
     fn a_background_value_lists_a_stack_of_layers() {
-        let url = |src: &str| Some(BgImage::Url { src: src.into(), base: None });
+        let url = |src: &str| {
+            Some(BgImage::Url {
+                src: src.into(),
+                base: None,
+            })
+        };
         fn src(image: &Option<BgImage>) -> Option<&str> {
             image.as_ref().and_then(|i| i.url()).map(|(s, _)| s)
         }
@@ -3537,7 +4040,10 @@ mod tests {
 
         // A value with no comma in it is a stack of one, and that one layer is the seven fields.
         let s = applied(&["background: url(a.png) red"]);
-        assert!(s.background_over.is_empty(), "no commas, no layer over the bottom one");
+        assert!(
+            s.background_over.is_empty(),
+            "no commas, no layer over the bottom one"
+        );
         assert_eq!(s.background_image, url("a.png"));
         assert_eq!(s.background_color, Color::rgb(255, 0, 0));
 
@@ -3545,18 +4051,45 @@ mod tests {
         // over the second, which is the layer the fields hold.
         let two = "background: url(top.png) no-repeat right bottom, url(bottom.png) #f00";
         let s = applied(&[two]);
-        assert_eq!(src(&s.background_image), Some("bottom.png"), "the last layer is the bottom");
-        assert_eq!(s.background_color, Color::rgb(255, 0, 0), "and the colour belongs to it");
-        assert_eq!(s.background_over.len(), 1, "one layer written over that one");
+        assert_eq!(
+            src(&s.background_image),
+            Some("bottom.png"),
+            "the last layer is the bottom"
+        );
+        assert_eq!(
+            s.background_color,
+            Color::rgb(255, 0, 0),
+            "and the colour belongs to it"
+        );
+        assert_eq!(
+            s.background_over.len(),
+            1,
+            "one layer written over that one"
+        );
         assert_eq!(src(&s.background_over[0].image), Some("top.png"));
-        assert_eq!(s.background_over[0].repeat, BgRepeat::NONE, "the repeat that layer carried");
+        assert_eq!(
+            s.background_over[0].repeat,
+            BgRepeat::NONE,
+            "the repeat that layer carried"
+        );
         assert_eq!(
             s.background_over[0].position,
-            ObjectPosition { x: pinned(Pin::End), y: pinned(Pin::End) },
+            ObjectPosition {
+                x: pinned(Pin::End),
+                y: pinned(Pin::End)
+            },
             "and the `right bottom` it carried with it"
         );
-        assert_eq!(s.background_repeat, BgRepeat::BOTH, "the bottom layer keeps its own repeat");
-        assert_eq!(s.background_size, BgSize::Auto, "and its own size, and its own boxes");
+        assert_eq!(
+            s.background_repeat,
+            BgRepeat::BOTH,
+            "the bottom layer keeps its own repeat"
+        );
+        assert_eq!(
+            s.background_size,
+            BgSize::Auto,
+            "and its own size, and its own boxes"
+        );
         assert_eq!(s.background_origin, BgBox::ORIGIN);
         assert_eq!(s.background_clip, BgBox::CLIP);
 
@@ -3565,12 +4098,28 @@ mod tests {
         let three = "background: url(a.png) content-box, url(b.png) padding-box border-box, \
                      url(c.png) fixed";
         let s = applied(&[three]);
-        assert_eq!(s.background_over.len(), 2, "two layers over the one the fields hold");
-        assert_eq!(src(&s.background_over[0].image), Some("a.png"), "topmost first, as listed");
+        assert_eq!(
+            s.background_over.len(),
+            2,
+            "two layers over the one the fields hold"
+        );
+        assert_eq!(
+            src(&s.background_over[0].image),
+            Some("a.png"),
+            "topmost first, as listed"
+        );
         assert_eq!(s.background_over[0].origin, BgBox::ContentBox);
-        assert_eq!(s.background_over[0].clip, BgBox::ContentBox, "one box answers both questions");
+        assert_eq!(
+            s.background_over[0].clip,
+            BgBox::ContentBox,
+            "one box answers both questions"
+        );
         assert_eq!(s.background_over[1].origin, BgBox::PaddingBox);
-        assert_eq!(s.background_over[1].clip, BgBox::BorderBox, "two answer them apart");
+        assert_eq!(
+            s.background_over[1].clip,
+            BgBox::BorderBox,
+            "two answer them apart"
+        );
         assert_eq!(src(&s.background_image), Some("c.png"));
         assert_eq!(
             s.background_attachment,
@@ -3586,24 +4135,44 @@ mod tests {
         // A colour belongs to the last layer of the list and to none before it — CSS's grammar
         // calls that last one `<final-bg-layer>` — and a colour in the wrong place is no value at
         // all, which costs the whole background rather than the layer it happened to be on.
-        assert!(!verdict("background: red, url(a.png)"), "a colour with a layer under it");
-        assert!(verdict("background: url(a.png), red"), "the same colour last of them is ordinary");
+        assert!(
+            !verdict("background: red, url(a.png)"),
+            "a colour with a layer under it"
+        );
+        assert!(
+            verdict("background: url(a.png), red"),
+            "the same colour last of them is ordinary"
+        );
         // One layer this engine cannot read takes the layers that read cleanly down with it.
-        assert!(!verdict("background: url(a.png), url(b.png) content-box padding-box border-box"));
+        assert!(!verdict(
+            "background: url(a.png), url(b.png) content-box padding-box border-box"
+        ));
 
         // The CSS-wide keywords of the shorthand carry the stack with the rest of its parts.
         let parent = applied(&["background: url(a.png) content-box, url(b.png)"]);
         let s = applied_from(&parent, &["background: inherit"]);
-        assert_eq!(s.background_over.len(), 1, "`inherit` brings the parent's whole stack down");
+        assert_eq!(
+            s.background_over.len(),
+            1,
+            "`inherit` brings the parent's whole stack down"
+        );
         assert_eq!(s.background_over[0].origin, BgBox::ContentBox);
         let s = applied_from(&parent, &["background: initial"]);
-        assert!(s.background_over.is_empty(), "`initial` is the one layer every box starts with");
+        assert!(
+            s.background_over.is_empty(),
+            "`initial` is the one layer every box starts with"
+        );
 
         // `all:` carries the stack too, and only by way of the shorthand: no longhand of the
         // background's reaches a layer written over the one those longhands own.
         let mut s = applied(&["background: url(a.png), url(b.png)"]);
         let all = parse_declarations("all: initial");
-        assert!(apply(&mut s, &ComputedStyle::default(), &all[0], &mut ValueCtx::default()));
+        assert!(apply(
+            &mut s,
+            &ComputedStyle::default(),
+            &all[0],
+            &mut ValueCtx::default()
+        ));
         assert!(
             s.background_over.is_empty(),
             "`all: initial` clears the layers no longhand of its own resets"
@@ -3611,16 +4180,63 @@ mod tests {
 
         // A second shorthand speaks for the whole background, so a one-layer value arriving over a
         // stack leaves nothing of the layers the earlier one stacked up.
-        let s = applied(&["background: url(a.png), url(b.png)", "background: url(c.png)"]);
-        assert!(s.background_over.is_empty(), "a later shorthand clears the stack with the rest");
+        let s = applied(&[
+            "background: url(a.png), url(b.png)",
+            "background: url(c.png)",
+        ]);
+        assert!(
+            s.background_over.is_empty(),
+            "a later shorthand clears the stack with the rest"
+        );
         assert_eq!(s.background_image, url("c.png"));
 
         // A longhand behind a stack writes the bottom layer and leaves the layers over it standing,
         // since it has one value and no way of naming the layer it was meant for.
-        let s = applied(&["background: url(a.png), url(b.png)", "background-size: cover"]);
-        assert_eq!(s.background_over.len(), 1, "the longhand reaches the bottom layer only");
+        let s = applied(&[
+            "background: url(a.png), url(b.png)",
+            "background-size: cover",
+        ]);
+        assert_eq!(
+            s.background_over.len(),
+            1,
+            "the longhand reaches the bottom layer only"
+        );
         assert_eq!(s.background_size, BgSize::Fit(ObjectFit::Cover));
-        assert_eq!(s.background_over[0].size, BgSize::Auto, "and nothing of the layer over it");
+        assert_eq!(
+            s.background_over[0].size,
+            BgSize::Auto,
+            "and nothing of the layer over it"
+        );
+    }
+
+    /// `border-spacing` (§CSS21 §17.6.1) is the gap of the separated border model, and one
+    /// property rather than two: a single length parts the cells on both axes, a second
+    /// gives the rows a gap of their own. Lengths only, since a share of nothing settles
+    /// nothing; and a negative one is read as no gap rather than as an overlap.
+    #[test]
+    fn border_spacing_folds_one_or_two_lengths_into_two_axes() {
+        let s = applied(&["border-spacing: 6px"]);
+        assert_eq!(s.border_spacing_x, 6.0);
+        assert_eq!(s.border_spacing_y, 6.0, "one length sets both axes");
+
+        let s = applied(&["border-spacing: 6px 2px"]);
+        assert_eq!(s.border_spacing_x, 6.0);
+        assert_eq!(s.border_spacing_y, 2.0, "the second belongs to the rows");
+
+        // A keyword, a share, and an axis too many: none a value, so none a declaration.
+        assert!(!verdict("border-spacing: medium"));
+        assert!(!verdict("border-spacing: 10%"));
+        assert!(!verdict("border-spacing: 4px 4px 4px"));
+
+        // No gap rather than a negative one, which would start a cell behind its neighbour.
+        let s = applied(&["border-spacing: -8px"]);
+        assert_eq!(s.border_spacing_x, 0.0);
+        assert_eq!(s.border_spacing_y, 0.0);
+
+        // `all:` reaches it, which is what the one entry among the known properties buys.
+        let s = applied(&["border-spacing: 6px", "all: initial"]);
+        assert_eq!(s.border_spacing_x, 0.0);
+        assert_eq!(s.border_spacing_y, 0.0);
     }
 
     #[test]
@@ -3633,16 +4249,28 @@ mod tests {
         // Each of the three is optional, and the two the shorthand leaves out go back to
         // where CSS starts out instead of carrying over from the declaration before it.
         let s = applied(&["outline-width: 8px", "outline: solid"]);
-        assert_eq!(s.outline_width, 3.0, "`outline: solid` resets the width to `medium`");
+        assert_eq!(
+            s.outline_width, 3.0,
+            "`outline: solid` resets the width to `medium`"
+        );
         assert_eq!(s.outline_style, BorderStyle::Solid);
-        assert_eq!(s.outline_color, None, "and the colour back to `currentColor`");
+        assert_eq!(
+            s.outline_color, None,
+            "and the colour back to `currentColor`"
+        );
 
         // The four longhands, the stand-off among them.
         let s = applied(&["outline: 1px dotted", "outline-offset: -4px"]);
         assert_eq!(s.outline_style, BorderStyle::Dotted);
-        assert_eq!(s.outline_offset, -4.0, "a ring may be pulled inside the box");
-        let s =
-            applied(&["outline-style: double", "outline-color: rgb(0, 2, 0)", "outline-width: thick"]);
+        assert_eq!(
+            s.outline_offset, -4.0,
+            "a ring may be pulled inside the box"
+        );
+        let s = applied(&[
+            "outline-style: double",
+            "outline-color: rgb(0, 2, 0)",
+            "outline-width: thick",
+        ]);
         assert_eq!(s.outline_width, 5.0, "`thick` is a width like any other");
         assert_eq!(s.outline_color, Some(Color::rgb(0, 2, 0)));
 
@@ -3650,11 +4278,18 @@ mod tests {
         // the ring away without disturbing the stand-off, which is not its to own.
         let s = applied(&["color: #000200", "outline: currentcolor solid"]);
         assert_eq!(s.outline_color, Some(Color::rgb(0, 2, 0)));
-        let s = applied(&["outline-offset: 6px", "outline: 4px solid #ff0000", "outline: none"]);
+        let s = applied(&[
+            "outline-offset: 6px",
+            "outline: 4px solid #ff0000",
+            "outline: none",
+        ]);
         assert_eq!(s.outline_style, BorderStyle::None);
         assert_eq!(s.outline_width, 3.0);
         assert_eq!(s.outline_color, None);
-        assert_eq!(s.outline_offset, 6.0, "the shorthand says nothing about the stand-off");
+        assert_eq!(
+            s.outline_offset, 6.0,
+            "the shorthand says nothing about the stand-off"
+        );
 
         // Refused, and the whole declaration with it: a style this engine has not got —
         // the focus ring a user agent draws is the user agent's — a shape that is nobody's,
@@ -3685,27 +4320,64 @@ mod tests {
             "text-decoration: overline line-through",
         ]);
         assert_eq!(s.text_decoration, DECO_OVERLINE | DECO_THROUGH);
-        assert_eq!(s.text_decoration_color, None, "`currentColor` is the initial colour");
-        assert_eq!(s.text_decoration_thickness, None, "and `auto` the initial weight");
-        assert_eq!(s.text_decoration_style, DecoStyle::Solid, "as `solid` is the initial shape");
+        assert_eq!(
+            s.text_decoration_color, None,
+            "`currentColor` is the initial colour"
+        );
+        assert_eq!(
+            s.text_decoration_thickness, None,
+            "and `auto` the initial weight"
+        );
+        assert_eq!(
+            s.text_decoration_style,
+            DecoStyle::Solid,
+            "as `solid` is the initial shape"
+        );
 
         // A reset is not an override: a longhand written behind the shorthand is a later
         // declaration, and wins the way any later declaration does.
-        let s = applied(&["text-decoration: underline", "text-decoration-color: rgb(0, 0, 200)"]);
+        let s = applied(&[
+            "text-decoration: underline",
+            "text-decoration-color: rgb(0, 0, 200)",
+        ]);
         assert_eq!(s.text_decoration_color, Some(Color::rgb(0, 0, 200)));
-        assert_eq!(s.text_decoration, DECO_UNDERLINE, "and the line the shorthand put stands");
-        let s = applied(&["text-decoration: underline wavy", "text-decoration-line: line-through"]);
+        assert_eq!(
+            s.text_decoration, DECO_UNDERLINE,
+            "and the line the shorthand put stands"
+        );
+        let s = applied(&[
+            "text-decoration: underline wavy",
+            "text-decoration-line: line-through",
+        ]);
         assert_eq!(s.text_decoration, DECO_THROUGH);
-        assert_eq!(s.text_decoration_style, DecoStyle::Wavy, "a line says nothing about a shape");
+        assert_eq!(
+            s.text_decoration_style,
+            DecoStyle::Wavy,
+            "a line says nothing about a shape"
+        );
 
         // The weight is a length of a kind of its own: a percentage is a share of the element's
         // font size, and `from-font` is the metric the font carries, spelled out.
         let s = applied(&["font-size: 20px", "text-decoration-thickness: 10%"]);
-        assert_eq!(s.text_decoration_thickness, Some(2.0), "ten percent of twenty pixels");
+        assert_eq!(
+            s.text_decoration_thickness,
+            Some(2.0),
+            "ten percent of twenty pixels"
+        );
         let s = applied(&["font-size: 20px", "text-decoration-thickness: 0.25em"]);
-        assert_eq!(s.text_decoration_thickness, Some(5.0), "an em is this element's own size");
-        let s = applied(&["text-decoration-thickness: 6px", "text-decoration-thickness: from-font"]);
-        assert_eq!(s.text_decoration_thickness, None, "`from-font` asks the font, not the page");
+        assert_eq!(
+            s.text_decoration_thickness,
+            Some(5.0),
+            "an em is this element's own size"
+        );
+        let s = applied(&[
+            "text-decoration-thickness: 6px",
+            "text-decoration-thickness: from-font",
+        ]);
+        assert_eq!(
+            s.text_decoration_thickness, None,
+            "`from-font` asks the font, not the page"
+        );
 
         // `currentColor` is a colour here as anywhere else, and answers to the element's own.
         let s = applied(&["color: rgb(1, 2, 3)", "text-decoration-color: currentColor"]);
@@ -3718,7 +4390,11 @@ mod tests {
         assert_eq!(s.text_decoration, DECO_UNDERLINE);
         assert_eq!(s.text_decoration_style, DecoStyle::Dotted);
         assert_eq!(s.text_decoration_color, Some(Color::rgb(0, 200, 0)));
-        assert_eq!(s.text_decoration_thickness, Some(2.0), "the weight with the rest of it");
+        assert_eq!(
+            s.text_decoration_thickness,
+            Some(2.0),
+            "the weight with the rest of it"
+        );
 
         // Refused, and the whole declaration with it: a shape that is nobody's, a weight that is
         // neither a keyword nor a length, and a shape written where only a line is read.
@@ -3729,13 +4405,24 @@ mod tests {
 
         // What a value that is no value leaves behind: nothing, its own half-read parts and the
         // reset waiting behind them both included.
-        let mut s = applied(&["text-decoration: underline solid", "text-decoration-color: red"]);
+        let mut s = applied(&[
+            "text-decoration: underline solid",
+            "text-decoration-color: red",
+        ]);
         let bad = parse_declarations("text-decoration: underline wavy nonsense");
         assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
-        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
+        assert!(!apply(
+            &mut s,
+            &ComputedStyle::default(),
+            &bad[0],
+            &mut ValueCtx::default()
+        ));
         assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
         assert_eq!(s.text_decoration_style, DecoStyle::Solid);
-        assert_eq!(s.text_decoration, DECO_UNDERLINE, "and the line before the bad token stands");
+        assert_eq!(
+            s.text_decoration, DECO_UNDERLINE,
+            "and the line before the bad token stands"
+        );
     }
 
     /// `text-underline-offset` — the one part of where a rule sits that the page gets to say, and
@@ -3749,37 +4436,77 @@ mod tests {
         let s = applied(&["text-underline-offset: 6px"]);
         assert_eq!(s.text_underline_offset, Some(6.0));
         let s = applied(&["text-underline-offset: -2px"]);
-        assert_eq!(s.text_underline_offset, Some(-2.0), "a rule drawn back into the descenders");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(-2.0),
+            "a rule drawn back into the descenders"
+        );
         let s = applied(&["font-size: 20px", "text-underline-offset: 10%"]);
-        assert_eq!(s.text_underline_offset, Some(2.0), "ten percent of twenty pixels");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(2.0),
+            "ten percent of twenty pixels"
+        );
         let s = applied(&["font-size: 20px", "text-underline-offset: 0.5em"]);
-        assert_eq!(s.text_underline_offset, Some(10.0), "an em is this element's own size");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(10.0),
+            "an em is this element's own size"
+        );
         let s = applied(&["font-size: 20px", "text-underline-offset: calc(1em + 2px)"]);
-        assert_eq!(s.text_underline_offset, Some(22.0), "and a calc of the two adds up");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(22.0),
+            "and a calc of the two adds up"
+        );
 
         // `auto` is the initial value: understood, and asking for the position the font already
         // gave rather than a distance of the page's.
         let s = applied(&["text-underline-offset: 6px", "text-underline-offset: auto"]);
-        assert_eq!(s.text_underline_offset, None, "`auto` is no distance written down");
+        assert_eq!(
+            s.text_underline_offset, None,
+            "`auto` is no distance written down"
+        );
 
         // Not one of the shorthand's four: `text-decoration` writes neither this nor its reset, so
         // a page can set a stand-off once and rule with the shorthand after it.
-        let s = applied(&["text-underline-offset: 4px", "text-decoration: underline red 2px"]);
-        assert_eq!(s.text_decoration, DECO_UNDERLINE, "the shorthand wrote what it covers");
+        let s = applied(&[
+            "text-underline-offset: 4px",
+            "text-decoration: underline red 2px",
+        ]);
+        assert_eq!(
+            s.text_decoration, DECO_UNDERLINE,
+            "the shorthand wrote what it covers"
+        );
         assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
         assert_eq!(s.text_decoration_thickness, Some(2.0));
-        assert_eq!(s.text_underline_offset, Some(4.0), "and left the stand-off where it was");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(4.0),
+            "and left the stand-off where it was"
+        );
 
         // The distance belongs to the box that drew the rule and travels with it, the way the
         // colour, the weight and the shape do.
         let parent = applied(&["text-decoration: underline", "text-underline-offset: 8px"]);
         let s = applied_from(&parent, &[]);
         assert_eq!(s.text_decoration, DECO_UNDERLINE);
-        assert_eq!(s.text_underline_offset, Some(8.0), "the rule runs on over its descendants");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(8.0),
+            "the rule runs on over its descendants"
+        );
         let s = applied_from(&parent, &["text-underline-offset: auto"]);
-        assert_eq!(s.text_underline_offset, None, "until one of them says otherwise");
+        assert_eq!(
+            s.text_underline_offset, None,
+            "until one of them says otherwise"
+        );
         let s = applied_from(&parent, &["text-underline-offset: unset"]);
-        assert_eq!(s.text_underline_offset, Some(8.0), "and `unset` agrees with what it inherited");
+        assert_eq!(
+            s.text_underline_offset,
+            Some(8.0),
+            "and `unset` agrees with what it inherited"
+        );
 
         // Refused, with the whole declaration after them: a keyword that is not `auto`, a number
         // with no unit on it, and a keyword belonging to a sibling property.
@@ -3791,8 +4518,17 @@ mod tests {
         let mut s = applied(&["text-underline-offset: 5px"]);
         let bad = parse_declarations("text-underline-offset: thick");
         assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
-        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
-        assert_eq!(s.text_underline_offset, Some(5.0), "a refused value writes nothing");
+        assert!(!apply(
+            &mut s,
+            &ComputedStyle::default(),
+            &bad[0],
+            &mut ValueCtx::default()
+        ));
+        assert_eq!(
+            s.text_underline_offset,
+            Some(5.0),
+            "a refused value writes nothing"
+        );
     }
 
     /// `text-decoration-skip-ink`: three keywords, none of them a length, and — like the stand-off
@@ -3806,34 +4542,76 @@ mod tests {
             SkipInk::Auto,
             "`auto` is the value a page gets for writing nothing"
         );
-        let asked = [("auto", SkipInk::Auto), ("none", SkipInk::None), ("all", SkipInk::All)];
+        let asked = [
+            ("auto", SkipInk::Auto),
+            ("none", SkipInk::None),
+            ("all", SkipInk::All),
+        ];
         for (value, wanted) in asked {
             let decl = format!("text-decoration-skip-ink: {value}");
             let s = applied(&[decl.as_str()]);
-            assert_eq!(s.text_decoration_skip_ink, wanted, "`{value}` is the word for it");
+            assert_eq!(
+                s.text_decoration_skip_ink, wanted,
+                "`{value}` is the word for it"
+            );
         }
         let s = applied(&["text-decoration-skip-ink: NONE"]);
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "a keyword is a keyword uppercased");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::None,
+            "a keyword is a keyword uppercased"
+        );
 
         // Not one of the shorthand's: a rule written after this says nothing about where it breaks.
-        let s = applied(&["text-decoration-skip-ink: none", "text-decoration: underline red 2px"]);
-        assert_eq!(s.text_decoration, DECO_UNDERLINE, "the shorthand wrote what it covers");
+        let s = applied(&[
+            "text-decoration-skip-ink: none",
+            "text-decoration: underline red 2px",
+        ]);
+        assert_eq!(
+            s.text_decoration, DECO_UNDERLINE,
+            "the shorthand wrote what it covers"
+        );
         assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "and left the giving-way alone");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::None,
+            "and left the giving-way alone"
+        );
         // The other way round reads the same: this property names no line, so it leaves the line
         // the shorthand drew standing as it was.
-        let s = applied(&["text-decoration: underline", "text-decoration-skip-ink: none"]);
-        assert_eq!(s.text_decoration, DECO_UNDERLINE, "the rule the shorthand drew stands");
+        let s = applied(&[
+            "text-decoration: underline",
+            "text-decoration-skip-ink: none",
+        ]);
+        assert_eq!(
+            s.text_decoration, DECO_UNDERLINE,
+            "the rule the shorthand drew stands"
+        );
         assert_eq!(s.text_decoration_skip_ink, SkipInk::None);
 
         // Where the rule goes, its giving-way goes with it.
-        let parent = applied(&["text-decoration: underline", "text-decoration-skip-ink: none"]);
+        let parent = applied(&[
+            "text-decoration: underline",
+            "text-decoration-skip-ink: none",
+        ]);
         let s = applied_from(&parent, &[]);
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "the rule runs on over its descendants");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::None,
+            "the rule runs on over its descendants"
+        );
         let s = applied_from(&parent, &["text-decoration-skip-ink: all"]);
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::All, "until one of them says otherwise");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::All,
+            "until one of them says otherwise"
+        );
         let s = applied_from(&parent, &["text-decoration-skip-ink: unset"]);
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "and `unset` agrees with the rule");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::None,
+            "and `unset` agrees with the rule"
+        );
         let s = applied_from(
             &ComputedStyle::default(),
             &[
@@ -3858,10 +4636,23 @@ mod tests {
         let mut s = applied(&["text-decoration-skip-ink: none"]);
         let bad = parse_declarations("text-decoration-skip-ink: everywhere");
         assert_eq!(bad.len(), 1, "one declaration, whatever it is worth");
-        assert!(!apply(&mut s, &ComputedStyle::default(), &bad[0], &mut ValueCtx::default()));
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::None, "a refused value writes nothing");
+        assert!(!apply(
+            &mut s,
+            &ComputedStyle::default(),
+            &bad[0],
+            &mut ValueCtx::default()
+        ));
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::None,
+            "a refused value writes nothing"
+        );
         let s = applied(&["text-decoration-skip-ink: none", "all: initial"]);
-        assert_eq!(s.text_decoration_skip_ink, SkipInk::Auto, "reset with every other longhand");
+        assert_eq!(
+            s.text_decoration_skip_ink,
+            SkipInk::Auto,
+            "reset with every other longhand"
+        );
     }
 
     #[test]
@@ -3869,7 +4660,11 @@ mod tests {
         let s = applied(&["border: 2px solid rgb(1, 2, 3)", "border-top: dotted"]);
         assert_eq!(s.border_widths.top, 2.0);
         assert_eq!(s.border_styles[0], BorderStyle::Dotted);
-        assert_eq!(s.border_styles[1], BorderStyle::Solid, "other edges keep their style");
+        assert_eq!(
+            s.border_styles[1],
+            BorderStyle::Solid,
+            "other edges keep their style"
+        );
         assert_eq!(s.border_colors[2], Color::rgb(1, 2, 3));
         assert!(s.has_border());
 
@@ -3880,7 +4675,15 @@ mod tests {
         let s = applied(&["border-width: thin 10px", "border-radius: 4px 8px"]);
         assert_eq!(s.border_widths.top, 1.0);
         assert_eq!(s.border_widths.left, 10.0);
-        assert_eq!(s.radii, Corners { tl: 4.0, tr: 8.0, br: 4.0, bl: 8.0 });
+        assert_eq!(
+            s.radii,
+            Corners {
+                tl: 4.0,
+                tr: 8.0,
+                br: 4.0,
+                bl: 8.0
+            }
+        );
     }
 
     #[test]
@@ -3889,7 +4692,10 @@ mod tests {
         assert_eq!(s.background_color, Color::rgb(255, 255, 255));
         assert_eq!(
             s.background_image,
-            Some(BgImage::Url { src: "a.png".into(), base: None }),
+            Some(BgImage::Url {
+                src: "a.png".into(),
+                base: None
+            }),
             "no sheet to be relative to, so nothing is kept alongside it"
         );
         assert_eq!(
@@ -3921,7 +4727,11 @@ mod tests {
 
         let s = applied(&["transform: translate(10px, 5px) scale(2)"]);
         let m = s.transform.expect("a matrix");
-        assert_eq!(m, [2.0, 0.0, 0.0, 2.0, 10.0, 5.0], "scale does not scale the offset");
+        assert_eq!(
+            m,
+            [2.0, 0.0, 0.0, 2.0, 10.0, 5.0],
+            "scale does not scale the offset"
+        );
     }
 
     /// `text-shadow` takes a box shadow's shape and none of its edges: two offsets, an optional
@@ -3932,33 +4742,77 @@ mod tests {
     #[test]
     fn a_word_casts_the_shadows_the_page_wrote() {
         let s = applied(&["text-shadow: 1px 2px 3px rgb(255,0,0), 0 0 red"]);
-        assert_eq!(s.text_shadow.len(), 2, "the list is read whole, not just its first shadow");
-        assert_eq!((s.text_shadow[0].x, s.text_shadow[0].y, s.text_shadow[0].blur), (1.0, 2.0, 3.0));
+        assert_eq!(
+            s.text_shadow.len(),
+            2,
+            "the list is read whole, not just its first shadow"
+        );
+        assert_eq!(
+            (
+                s.text_shadow[0].x,
+                s.text_shadow[0].y,
+                s.text_shadow[0].blur
+            ),
+            (1.0, 2.0, 3.0)
+        );
         assert_eq!(s.text_shadow[0].color, Color::rgb(255, 0, 0));
         assert_eq!(s.text_shadow[1].blur, 0.0, "no third length, no softening");
 
         // No colour written is `currentColor`, which is the colour the words themselves are inked in.
-        let parent = ComputedStyle { color: Color::rgb(0, 0, 255), ..ComputedStyle::default() };
+        let parent = ComputedStyle {
+            color: Color::rgb(0, 0, 255),
+            ..ComputedStyle::default()
+        };
         let s = applied_from(&parent, &["text-shadow: 2px 2px"]);
-        assert_eq!(s.text_shadow[0].color, Color::rgb(0, 0, 255), "the shadow takes the words' colour");
+        assert_eq!(
+            s.text_shadow[0].color,
+            Color::rgb(0, 0, 255),
+            "the shadow takes the words' colour"
+        );
 
         // Inherited, because a paragraph's shadow belongs to the words of the `<em>` inside it.
         let parent = ComputedStyle {
-            text_shadow: vec![TextShadow { x: 1.0, y: 2.0, blur: 0.0, color: Color::rgb(1, 2, 3) }],
+            text_shadow: vec![TextShadow {
+                x: 1.0,
+                y: 2.0,
+                blur: 0.0,
+                color: Color::rgb(1, 2, 3),
+            }],
             ..ComputedStyle::default()
         };
-        assert!(is_inherited("text-shadow"), "the property is inherited, and the copy table knows it");
+        assert!(
+            is_inherited("text-shadow"),
+            "the property is inherited, and the copy table knows it"
+        );
         let s = applied_from(&parent, &["color: rgb(0,0,0)"]);
-        assert_eq!(s.text_shadow, parent.text_shadow, "and it travels down the tree with the words");
+        assert_eq!(
+            s.text_shadow, parent.text_shadow,
+            "and it travels down the tree with the words"
+        );
 
-        assert!(verdict("text-shadow: none"), "the initial value is a list with nothing in it");
+        assert!(
+            verdict("text-shadow: none"),
+            "the initial value is a list with nothing in it"
+        );
         let s = applied(&["text-shadow: 1px 1px red", "text-shadow: none"]);
-        assert!(s.text_shadow.is_empty(), "`none` empties what was written before it");
+        assert!(
+            s.text_shadow.is_empty(),
+            "`none` empties what was written before it"
+        );
 
         assert!(!verdict("text-shadow: 4px"), "one length is not a shadow");
-        assert!(!verdict("text-shadow: inset 0 0"), "a copy of letters has no inside to cast to");
-        assert!(!verdict("text-shadow: 0 0 1px 2px"), "nor an edge to spread");
-        assert!(!verdict("text-shadow: 0 0 -1px"), "and no softness can be un-softened");
+        assert!(
+            !verdict("text-shadow: inset 0 0"),
+            "a copy of letters has no inside to cast to"
+        );
+        assert!(
+            !verdict("text-shadow: 0 0 1px 2px"),
+            "nor an edge to spread"
+        );
+        assert!(
+            !verdict("text-shadow: 0 0 -1px"),
+            "and no softness can be un-softened"
+        );
     }
 
     #[test]
@@ -3989,7 +4843,11 @@ mod tests {
         // `unset` follows the property's own inheritance.
         let s = applied_from(&parent, &["color: unset", "display: unset"]);
         assert_eq!(s.color, parent.color, "color inherits, so unset inherits");
-        assert_eq!(s.display, Display::Inline, "display does not, so unset resets");
+        assert_eq!(
+            s.display,
+            Display::Inline,
+            "display does not, so unset resets"
+        );
         // `revert` would need the origin history; the declaration is dropped.
         assert!(!verdict("color: revert"));
     }
@@ -3999,7 +4857,12 @@ mod tests {
         let parent = applied(&["color: red", "display: flex", "margin: 8px"]);
         let s = applied_from(
             &parent,
-            &["margin: 3px", "width: 40px", "font-size: 11px", "all: initial"],
+            &[
+                "margin: 3px",
+                "width: 40px",
+                "font-size: 11px",
+                "all: initial",
+            ],
         );
         assert_eq!(s.color, ComputedStyle::default().color);
         assert_eq!(s.display, Display::Inline);
@@ -4023,12 +4886,21 @@ mod tests {
         assert_eq!(s.gap, (8.0, 8.0));
 
         let s = applied(&["flex: 1"]);
-        assert_eq!((s.flex_grow, s.flex_shrink, s.flex_basis), (1.0, 1.0, Length::Zero));
+        assert_eq!(
+            (s.flex_grow, s.flex_shrink, s.flex_basis),
+            (1.0, 1.0, Length::Zero)
+        );
         let s = applied(&["flex: none"]);
         assert_eq!(s.flex_basis, Length::Auto);
         assert!(!verdict("flex: -1"));
-        assert_eq!(applied(&["flex-direction: column"]).flex_direction, FlexDirection::Column);
-        assert_eq!(applied(&["justify-content: space-between"]).justify_content, Align::SpaceBetween);
+        assert_eq!(
+            applied(&["flex-direction: column"]).flex_direction,
+            FlexDirection::Column
+        );
+        assert_eq!(
+            applied(&["justify-content: space-between"]).justify_content,
+            Align::SpaceBetween
+        );
         assert_eq!(applied(&["align-self: end"]).align_self, Align::End);
     }
 
@@ -4040,6 +4912,5 @@ mod tests {
         assert!(!supports_declaration("display", "table-column-x"));
         assert!(!supports_declaration("not-a-property", "1px"));
         assert!(!supports_declaration("color", ""));
-
     }
 }

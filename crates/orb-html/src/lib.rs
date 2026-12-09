@@ -16,4 +16,3 @@ pub use serialize::{serialize, serialize_fragment};
 pub use stream::{decode_html, Charset, HtmlStream};
 pub use tokenizer::{Attribute, Doctype, RawTag, Token, Tokenizer};
 pub use tree::{parse, parse_with, ParseError, ParseOptions, ParseResult, Parser};
-

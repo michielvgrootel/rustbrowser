@@ -4,7 +4,15 @@ use orb_core::dom::{Document, NodeId, NodeKind};
 
 /// Elements whose content is markup-free: escaping their text would corrupt
 /// CSS and JavaScript (`a > b`, `i < n`).
-const RAW_TEXT: &[&str] = &["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext"];
+const RAW_TEXT: &[&str] = &[
+    "style",
+    "script",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "plaintext",
+];
 
 /// Serialize a node and everything under it — `innerHTML` for `root`'s children
 /// would be [`serialize_fragment`].
@@ -85,17 +93,26 @@ mod tests {
     #[test]
     fn round_trips_a_simple_tree() {
         assert_eq!(body_html("<p class=a>x</p>"), r#"<p class="a">x</p>"#);
-        assert_eq!(body_html("<ul><li>one<li>two</ul>"), "<ul><li>one</li><li>two</li></ul>");
+        assert_eq!(
+            body_html("<ul><li>one<li>two</ul>"),
+            "<ul><li>one</li><li>two</li></ul>"
+        );
     }
 
     #[test]
     fn void_elements_have_no_end_tag() {
-        assert_eq!(body_html("<p><br><img src=x>"), r#"<p><br><img src="x"></p>"#);
+        assert_eq!(
+            body_html("<p><br><img src=x>"),
+            r#"<p><br><img src="x"></p>"#
+        );
     }
 
     #[test]
     fn text_is_escaped_but_code_is_not() {
-        assert_eq!(body_html("<p>a &lt; b &amp; c</p>"), "<p>a &lt; b &amp; c</p>");
+        assert_eq!(
+            body_html("<p>a &lt; b &amp; c</p>"),
+            "<p>a &lt; b &amp; c</p>"
+        );
         // A leading `<script>` belongs to the head, so start a body first.
         assert_eq!(
             body_html("<p>x<script>if (a < b && c) {}</script>"),

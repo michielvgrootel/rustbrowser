@@ -23,8 +23,19 @@ use orb_js::{Effect, Element, Event, Outcome, Page, Runtime, NO_NODE};
 /// ```
 fn document() -> Vec<Element> {
     vec![
-        Element { node: 1, tag: "html".into(), parent: orb_js::NO_NODE, children: vec![2, 3], ..Default::default() },
-        Element { node: 2, tag: "head".into(), parent: 1, ..Default::default() },
+        Element {
+            node: 1,
+            tag: "html".into(),
+            parent: orb_js::NO_NODE,
+            children: vec![2, 3],
+            ..Default::default()
+        },
+        Element {
+            node: 2,
+            tag: "head".into(),
+            parent: 1,
+            ..Default::default()
+        },
         Element {
             node: 3,
             tag: "body".into(),
@@ -43,11 +54,20 @@ fn document() -> Vec<Element> {
             children: vec![5],
             id: "headline".into(),
             classes: vec!["big".into(), "lead".into()],
-            attrs: vec![("id".into(), "headline".into()), ("class".into(), "big lead".into())],
+            attrs: vec![
+                ("id".into(), "headline".into()),
+                ("class".into(), "big lead".into()),
+            ],
             text: "Hello world".into(),
             ..Default::default()
         },
-        Element { node: 5, tag: "em".into(), parent: 4, text: "world".into(), ..Default::default() },
+        Element {
+            node: 5,
+            tag: "em".into(),
+            parent: 4,
+            text: "world".into(),
+            ..Default::default()
+        },
         Element {
             node: 7,
             tag: "ul".into(),
@@ -80,7 +100,10 @@ fn document() -> Vec<Element> {
             node: 10,
             tag: "a".into(),
             parent: 3,
-            attrs: vec![("href".into(), "/two.html".into()), ("rel".into(), "next".into())],
+            attrs: vec![
+                ("href".into(), "/two.html".into()),
+                ("rel".into(), "next".into()),
+            ],
             text: "two".into(),
             ..Default::default()
         },
@@ -109,7 +132,12 @@ fn opened() -> Runtime {
 
 /// The one effect a script should have produced, or the list it produced instead.
 fn one(outcome: &orb_js::Outcome) -> &Effect {
-    assert_eq!(outcome.effects.len(), 1, "expected exactly one effect, got {:?}", outcome.effects);
+    assert_eq!(
+        outcome.effects.len(),
+        1,
+        "expected exactly one effect, got {:?}",
+        outcome.effects
+    );
     &outcome.effects[0]
 }
 
@@ -122,14 +150,26 @@ fn fire(runtime: &mut Runtime, id: u32) -> orb_js::Outcome {
 #[test]
 fn console_lines_come_back_as_effects() {
     let mut runtime = opened();
-    let out = runtime.run("console.log('hello', 1 + 1); console.warn('careful'); console.error('bad');", &page());
+    let out = runtime.run(
+        "console.log('hello', 1 + 1); console.warn('careful'); console.error('bad');",
+        &page(),
+    );
     assert_eq!(out.error, None);
     assert_eq!(
         out.effects,
         vec![
-            Effect::Console { level: ConsoleLevel::Log, text: "hello 2".to_string() },
-            Effect::Console { level: ConsoleLevel::Warn, text: "careful".to_string() },
-            Effect::Console { level: ConsoleLevel::Error, text: "bad".to_string() },
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "hello 2".to_string()
+            },
+            Effect::Console {
+                level: ConsoleLevel::Warn,
+                text: "careful".to_string()
+            },
+            Effect::Console {
+                level: ConsoleLevel::Error,
+                text: "bad".to_string()
+            },
         ],
         "the level is kept and the arguments joined with a space"
     );
@@ -172,9 +212,16 @@ fn every_way_a_page_leaves_is_a_navigation() {
         ("location = 'https://other.test/'", "https://other.test/"),
     ] {
         let out = runtime.run(source, &page());
-        assert_eq!(out.effects, vec![Effect::Navigate(expected.to_string())], "`{source}` said {out:?}");
+        assert_eq!(
+            out.effects,
+            vec![Effect::Navigate(expected.to_string())],
+            "`{source}` said {out:?}"
+        );
     }
-    assert_eq!(runtime.run("location.reload()", &page()).effects, vec![Effect::Reload]);
+    assert_eq!(
+        runtime.run("location.reload()", &page()).effects,
+        vec![Effect::Reload]
+    );
 }
 
 #[test]
@@ -183,27 +230,52 @@ fn rewriting_part_of_the_address_sends_the_whole_thing() {
     // The page writes a fragment; what the engine has to resolve is an address, because that is all
     // a navigation can be.
     let out = runtime.run("location.hash = '#top'", &page());
-    assert_eq!(out.effects, vec![Effect::Navigate("https://example.test:8443/a/b?q=1#top".to_string())]);
+    assert_eq!(
+        out.effects,
+        vec![Effect::Navigate(
+            "https://example.test:8443/a/b?q=1#top".to_string()
+        )]
+    );
     let out = runtime.run("location.pathname = '/elsewhere'", &page());
-    assert_eq!(out.effects, vec![Effect::Navigate("https://example.test:8443/elsewhere?q=1#frag".to_string())]);
+    assert_eq!(
+        out.effects,
+        vec![Effect::Navigate(
+            "https://example.test:8443/elsewhere?q=1#frag".to_string()
+        )]
+    );
 }
 
 #[test]
 fn a_cookie_read_is_the_pages_and_a_write_is_an_effect() {
     let mut runtime = opened();
-    assert_eq!(runtime.evaluate("document.cookie", &page()).value, "sid=1; theme=dark");
-    let out = runtime.run("document.cookie = 'consent=yes; path=/; max-age=60'", &page());
-    assert_eq!(one(&out), &Effect::Cookie("consent=yes; path=/; max-age=60".to_string()));
+    assert_eq!(
+        runtime.evaluate("document.cookie", &page()).value,
+        "sid=1; theme=dark"
+    );
+    let out = runtime.run(
+        "document.cookie = 'consent=yes; path=/; max-age=60'",
+        &page(),
+    );
+    assert_eq!(
+        one(&out),
+        &Effect::Cookie("consent=yes; path=/; max-age=60".to_string())
+    );
     // Reading it back is the engine's business: the jar has to say yes first, so a *later* call
     // answers with whatever the host hands in — a realm that remembered on its own would tell a
     // page about a cookie the jar refused.
-    assert_eq!(runtime.evaluate("document.cookie", &page()).value, "sid=1; theme=dark");
+    assert_eq!(
+        runtime.evaluate("document.cookie", &page()).value,
+        "sid=1; theme=dark"
+    );
 }
 
 #[test]
 fn a_cookie_written_is_read_back_by_the_script_that_wrote_it() {
     let mut runtime = opened();
-    let out = runtime.run("document.cookie = 'consent=yes; path=/'; console.log(document.cookie);", &page());
+    let out = runtime.run(
+        "document.cookie = 'consent=yes; path=/'; console.log(document.cookie);",
+        &page(),
+    );
     // The effect is what the engine hands to the jar; the console line is the realm's own answer,
     // read on the line after the write. A page that sets a consent flag and reads the jar straight
     // back is the shape almost every consent banner has, and answering it with the cookies from
@@ -221,12 +293,18 @@ fn a_cookie_written_is_read_back_by_the_script_that_wrote_it() {
     );
 
     // The same name is a replacement rather than a second cookie, which is what a jar is.
-    let out = runtime.run("document.cookie = 'theme=light'; console.log(document.cookie);", &page());
+    let out = runtime.run(
+        "document.cookie = 'theme=light'; console.log(document.cookie);",
+        &page(),
+    );
     assert_eq!(read_back(&out), "sid=1; theme=light");
 
     // `Max-Age=0` is how a page deletes one, and a page that deletes its session id should not be
     // told the session id is still there.
-    let out = runtime.run("document.cookie = 'sid=; max-age=0'; console.log(document.cookie);", &page());
+    let out = runtime.run(
+        "document.cookie = 'sid=; max-age=0'; console.log(document.cookie);",
+        &page(),
+    );
     assert_eq!(read_back(&out), "theme=dark");
 }
 
@@ -245,7 +323,13 @@ fn read_back(outcome: &orb_js::Outcome) -> String {
 fn a_timer_is_armed_and_fired_by_the_engine() {
     let mut runtime = opened();
     let out = runtime.run("var ticks = 0; var id = setTimeout(function () { ticks += 1; console.log('tick ' + ticks); }, 250);", &page());
-    let Effect::Arm { id, delay_ms, every, source } = one(&out) else {
+    let Effect::Arm {
+        id,
+        delay_ms,
+        every,
+        source,
+    } = one(&out)
+    else {
         panic!("arming a timer should be the effect, got {out:?}");
     };
     assert_eq!(*delay_ms, 250);
@@ -253,21 +337,38 @@ fn a_timer_is_armed_and_fired_by_the_engine() {
     assert_eq!(source, &format!("__orbFire({id})"));
 
     let fired = fire(&mut runtime, *id);
-    assert_eq!(fired.effects, vec![Effect::Console { level: ConsoleLevel::Log, text: "tick 1".to_string() }]);
-    assert!(fire(&mut runtime, *id).effects.is_empty(), "a timeout that has fired does not fire twice");
+    assert_eq!(
+        fired.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "tick 1".to_string()
+        }]
+    );
+    assert!(
+        fire(&mut runtime, *id).effects.is_empty(),
+        "a timeout that has fired does not fire twice"
+    );
 }
 
 #[test]
 fn an_interval_keeps_going_until_the_page_calls_it_off() {
     let mut runtime = opened();
     let out = runtime.run("var beats = 0; var id = setInterval(function () { beats += 1; console.log('beat ' + beats); }, 10);", &page());
-    let Effect::Arm { id, every, .. } = one(&out) else { panic!("expected an Arm, got {out:?}") };
+    let Effect::Arm { id, every, .. } = one(&out) else {
+        panic!("expected an Arm, got {out:?}")
+    };
     assert!(every, "setInterval is the one that re-arms");
     let id = *id;
 
     assert_eq!(fire(&mut runtime, id).effects.len(), 1);
     let second = fire(&mut runtime, id);
-    assert_eq!(second.effects, vec![Effect::Console { level: ConsoleLevel::Log, text: "beat 2".to_string() }]);
+    assert_eq!(
+        second.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "beat 2".to_string()
+        }]
+    );
 
     let out = runtime.run("clearInterval(id)", &page());
     assert_eq!(one(&out), &Effect::Cancel(id));
@@ -279,18 +380,32 @@ fn an_interval_keeps_going_until_the_page_calls_it_off() {
 #[test]
 fn a_timer_written_as_source_runs_as_global_code() {
     let mut runtime = opened();
-    let out = runtime.run("var hits = 0; setTimeout('hits += 1; console.log(\"hit \" + hits);', 5);", &page());
-    let Effect::Arm { id, delay_ms, .. } = one(&out) else { panic!("expected an Arm, got {out:?}") };
+    let out = runtime.run(
+        "var hits = 0; setTimeout('hits += 1; console.log(\"hit \" + hits);', 5);",
+        &page(),
+    );
+    let Effect::Arm { id, delay_ms, .. } = one(&out) else {
+        panic!("expected an Arm, got {out:?}")
+    };
     assert_eq!(*delay_ms, 5);
     let fired = fire(&mut runtime, *id);
-    assert_eq!(fired.effects, vec![Effect::Console { level: ConsoleLevel::Log, text: "hit 1".to_string() }]);
+    assert_eq!(
+        fired.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "hit 1".to_string()
+        }]
+    );
 }
 
 #[test]
 fn a_broken_script_is_reported_and_the_realm_survives_it() {
     let mut runtime = opened();
     let out = runtime.run("this is not javascript", &page());
-    assert!(out.error.is_some(), "a syntax error has to be said out loud");
+    assert!(
+        out.error.is_some(),
+        "a syntax error has to be said out loud"
+    );
     assert!(out.effects.is_empty());
     // The next script on the same page runs as if nothing had happened.
     assert_eq!(runtime.evaluate("1 + 1", &page()).value, "2");
@@ -299,17 +414,35 @@ fn a_broken_script_is_reported_and_the_realm_survives_it() {
 #[test]
 fn a_thrown_value_is_the_pages_own_problem() {
     let mut runtime = opened();
-    let out = runtime.run("console.log('before'); nothingLikeThis(); console.log('after');", &page());
+    let out = runtime.run(
+        "console.log('before'); nothingLikeThis(); console.log('after');",
+        &page(),
+    );
     let error = out.error.unwrap_or_default();
-    assert!(error.contains("nothingLikeThis"), "the error should name what was missing: {error}");
-    assert_eq!(out.effects, vec![Effect::Console { level: ConsoleLevel::Log, text: "before".to_string() }]);
+    assert!(
+        error.contains("nothingLikeThis"),
+        "the error should name what was missing: {error}"
+    );
+    assert_eq!(
+        out.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "before".to_string()
+        }]
+    );
 }
 
 #[test]
 fn effects_before_a_failure_are_not_lost_with_it() {
     let mut runtime = opened();
-    let out = runtime.run("document.cookie = 'kept=1'; throw new Error('stopped here');", &page());
-    assert!(out.effects.contains(&Effect::Cookie("kept=1".to_string())), "the cookie was set before the throw: {out:?}");
+    let out = runtime.run(
+        "document.cookie = 'kept=1'; throw new Error('stopped here');",
+        &page(),
+    );
+    assert!(
+        out.effects.contains(&Effect::Cookie("kept=1".to_string())),
+        "the cookie was set before the throw: {out:?}"
+    );
     assert!(out.error.unwrap_or_default().contains("stopped here"));
 }
 
@@ -324,7 +457,10 @@ fn a_script_can_read_the_document_but_not_write_it() {
          typeof document.body.appendChild, typeof document.body.classList.add].join(',')",
         &page(),
     );
-    assert_eq!(out.value, "undefined,undefined,undefined,undefined", "no half of a DOM pretends to exist");
+    assert_eq!(
+        out.value, "undefined,undefined,undefined,undefined",
+        "no half of a DOM pretends to exist"
+    );
 
     // Listening is the exception, and the only exception: an element takes a listener because there
     // is an engine to bring events to it, which is a great deal less than pretending to be a tree a
@@ -337,11 +473,19 @@ fn a_script_can_read_the_document_but_not_write_it() {
 
     // The three properties a page would normally write are the other exception: they are there to be
     // read, so writing one answers with the reason rather than doing nothing at all.
-    let out = runtime.run("document.getElementById('headline').textContent = 'Goodbye'", &page());
+    let out = runtime.run(
+        "document.getElementById('headline').textContent = 'Goodbye'",
+        &page(),
+    );
     let error = out.error.unwrap_or_default();
-    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
     assert_eq!(
-        runtime.evaluate("document.getElementById('headline').textContent", &page()).value,
+        runtime
+            .evaluate("document.getElementById('headline').textContent", &page())
+            .value,
         "Hello world",
         "and the refusal means it, in this script and in the next"
     );
@@ -353,8 +497,15 @@ fn a_selector_this_engine_cannot_read_is_an_error_not_an_empty_list() {
     // Every one of these is a selector that *means* something, in a grammar this engine does not
     // read. Answering with no matches would tell the page that nothing on it is hovered, adjacent
     // or first, which is a claim about the page rather than about the engine.
-    for selector in ["a:hover", "ul > li", "li + li", "li ~ li", "li:nth-child(1)", "#headline em(", ""]
-    {
+    for selector in [
+        "a:hover",
+        "ul > li",
+        "li + li",
+        "li ~ li",
+        "li:nth-child(1)",
+        "#headline em(",
+        "",
+    ] {
         let source = format!("document.querySelectorAll({selector:?})");
         let out = runtime.evaluate(&source, &page());
         let error = out.error.unwrap_or_default();
@@ -362,17 +513,28 @@ fn a_selector_this_engine_cannot_read_is_an_error_not_an_empty_list() {
             error.contains("this engine cannot read the selector"),
             "{selector:?} should be refused by name, got: {error}"
         );
-        assert!(error.contains(selector), "{selector:?} should appear in the message: {error}");
+        assert!(
+            error.contains(selector),
+            "{selector:?} should appear in the message: {error}"
+        );
     }
     // What is read is read properly, so a page that stays inside the grammar is never told it
     // cannot do something it just did.
-    assert_eq!(runtime.evaluate("document.querySelectorAll('ul .item').length", &page()).value, "2");
+    assert_eq!(
+        runtime
+            .evaluate("document.querySelectorAll('ul .item').length", &page())
+            .value,
+        "2"
+    );
 }
 
 #[test]
 fn the_document_is_only_ready_when_the_engine_says_it_is() {
     let mut runtime = opened();
-    assert_eq!(runtime.evaluate("document.readyState", &page()).value, "loading");
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "loading"
+    );
     runtime.run(
         "document.addEventListener('DOMContentLoaded', function () { console.log('ready ' + document.readyState); }); \
          window.addEventListener('load', function () { console.log('loaded ' + document.readyState); });",
@@ -381,17 +543,29 @@ fn the_document_is_only_ready_when_the_engine_says_it_is() {
     let out = runtime.run("__orbReady()", &page());
     assert_eq!(
         out.effects,
-        vec![Effect::Console { level: ConsoleLevel::Log, text: "ready interactive".to_string() }],
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "ready interactive".to_string()
+        }],
         "the scripts having run is DOMContentLoaded and nothing more: the page's images are still \
          out there, and `load` waits for them"
     );
-    assert_eq!(runtime.evaluate("document.readyState", &page()).value, "interactive");
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "interactive"
+    );
     let out = runtime.run("__orbLoad()", &page());
     assert_eq!(
         out.effects,
-        vec![Effect::Console { level: ConsoleLevel::Log, text: "loaded complete".to_string() }]
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "loaded complete".to_string()
+        }]
     );
-    assert_eq!(runtime.evaluate("document.readyState", &page()).value, "complete");
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "complete"
+    );
 }
 
 #[test]
@@ -404,8 +578,14 @@ fn a_promises_body_runs_before_the_answer_comes_back() {
     assert_eq!(
         out.effects,
         vec![
-            Effect::Console { level: ConsoleLevel::Log, text: "now".to_string() },
-            Effect::Console { level: ConsoleLevel::Log, text: "later".to_string() },
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "now".to_string()
+            },
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "later".to_string()
+            },
         ],
         "the microtask queue is drained before the script is answered"
     );
@@ -414,7 +594,10 @@ fn a_promises_body_runs_before_the_answer_comes_back() {
 #[test]
 fn a_title_change_reaches_the_tab() {
     let mut runtime = opened();
-    assert_eq!(one(&runtime.run("document.title = 'New name'", &page())), &Effect::Title("New name".to_string()));
+    assert_eq!(
+        one(&runtime.run("document.title = 'New name'", &page())),
+        &Effect::Title("New name".to_string())
+    );
 }
 
 #[test]
@@ -426,7 +609,10 @@ fn calling_the_host_wrongly_does_not_take_the_realm_down() {
         &page(),
     );
     assert!(runtime.is_alive(), "none of that is fatal: {out:?}");
-    assert_eq!(runtime.evaluate("'still here'", &page()).value, "still here");
+    assert_eq!(
+        runtime.evaluate("'still here'", &page()).value,
+        "still here"
+    );
 }
 
 #[test]
@@ -439,12 +625,19 @@ fn a_realm_does_not_outlive_the_document_it_was_made_for() {
     elsewhere.url = "https://other.test/".to_string();
     runtime.open(&elsewhere);
     assert_eq!(
-        runtime.evaluate("[typeof secret, location.href].join(' ')", &elsewhere).value,
+        runtime
+            .evaluate("[typeof secret, location.href].join(' ')", &elsewhere)
+            .value,
         "undefined https://other.test/"
     );
     // The new document's own elements come back with it: the realm that forgot the last page forgot
     // its table too, and asked for this one again.
-    assert_eq!(runtime.evaluate("document.getElementById('headline').id", &elsewhere).value, "headline");
+    assert_eq!(
+        runtime
+            .evaluate("document.getElementById('headline').id", &elsewhere)
+            .value,
+        "headline"
+    );
 }
 
 // -- the document ----------------------------------------------------------------------------
@@ -591,13 +784,19 @@ fn a_document_with_nothing_in_it_still_answers() {
          document.getElementsByTagName('p').length, document.readyState].join('|')",
         &blank,
     );
-    assert_eq!(out.error, None, "an empty document is not an error: {out:?}");
+    assert_eq!(
+        out.error, None,
+        "an empty document is not an error: {out:?}"
+    );
     assert_eq!(out.value, "true|true|true|true|0|0|loading");
     // And it stays answerable afterwards: reaching into a missing element is the page's own mistake,
     // the same as anywhere else, and no more fatal than that.
     let out = runtime.run("document.body.id = 'nope'", &blank);
     let error = out.error.unwrap_or_default();
-    assert!(error.starts_with("TypeError"), "a missing element fails the script that reached for it: {error}");
+    assert!(
+        error.starts_with("TypeError"),
+        "a missing element fails the script that reached for it: {error}"
+    );
     assert!(runtime.is_alive(), "and not the realm with it");
 }
 
@@ -610,18 +809,42 @@ fn a_document_with_nothing_in_it_still_answers() {
 /// A press as the engine reports one: the button went down at this point, whoever had the keyboard and
 /// wherever the pointer had been a moment before.
 fn press(re: &mut Runtime, node: u32) -> Outcome {
-    re.dispatch(&Event::MouseDown { target: node, x: 40.0, y: 24.0, button: 0 }, &page())
+    re.dispatch(
+        &Event::MouseDown {
+            target: node,
+            x: 40.0,
+            y: 24.0,
+            button: 0,
+        },
+        &page(),
+    )
 }
 
 /// A release, at that same point, with the button already let go of.
 fn release(re: &mut Runtime, node: u32) -> Outcome {
-    re.dispatch(&Event::MouseUp { target: node, x: 40.0, y: 24.0, button: 0 }, &page())
+    re.dispatch(
+        &Event::MouseUp {
+            target: node,
+            x: 40.0,
+            y: 24.0,
+            button: 0,
+        },
+        &page(),
+    )
 }
 
 /// A click as the engine reports one: a press and a release on the same element, at a point in the
 /// window's own coordinates.
 fn click(re: &mut Runtime, node: u32) -> Outcome {
-    re.dispatch(&Event::Click { target: node, x: 40.0, y: 24.0, button: 0 }, &page())
+    re.dispatch(
+        &Event::Click {
+            target: node,
+            x: 40.0,
+            y: 24.0,
+            button: 0,
+        },
+        &page(),
+    )
 }
 
 /// A key the engine says was pressed while `node` had the keyboard.
@@ -631,7 +854,12 @@ fn key(re: &mut Runtime, node: u32, name: &str) -> Outcome {
             target: node,
             key: name.to_string(),
             code: format!("Key{name}"),
-            mods: Modifiers { shift: false, ctrl: false, alt: true, meta: false },
+            mods: Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: true,
+                meta: false,
+            },
         },
         &page(),
     )
@@ -684,9 +912,19 @@ fn a_click_travels_from_the_element_it_hit_out_to_the_document() {
     // them is told it is *passing* rather than arrived at, since the element it hit is elsewhere: the
     // phase a listener reads is 3, and only a listener on the `<em>` itself would have read 2.
     let out = click(&mut runtime, 5);
-    assert_eq!(out.error, None, "the dispatch itself should not fail: {out:?}");
-    assert!(out.effects.is_empty(), "nobody said anything, so nothing came back: {:?}", out.effects);
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "h1/headline/3 | body/page | document/EM");
+    assert_eq!(
+        out.error, None,
+        "the dispatch itself should not fail: {out:?}"
+    );
+    assert!(
+        out.effects.is_empty(),
+        "nobody said anything, so nothing came back: {:?}",
+        out.effects
+    );
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "h1/headline/3 | body/page | document/EM"
+    );
 }
 
 #[test]
@@ -706,7 +944,10 @@ fn a_capture_listener_hears_it_before_the_element_it_was_heading_for() {
     click(&mut runtime, 4);
     // Down first and up afterwards, which is the whole of what `capture` has ever meant — and the
     // document's own capture listeners first of all, there being nothing outside it to hear before.
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "document first | body capture/1 | h1 at last");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document first | body capture/1 | h1 at last"
+    );
 }
 
 #[test]
@@ -771,7 +1012,11 @@ fn an_element_hears_its_own_type_at_its_own_element() {
     // A `mousedown` the engine never reports stays unfired rather than being answered with the nearest
     // event it does have, and the second `<li>` is not the first one's listener's business.
     let out = click(&mut runtime, 8);
-    assert_eq!(read(&mut runtime, "heard.length"), "0", "nothing on that path was listening: {out:?}");
+    assert_eq!(
+        read(&mut runtime, "heard.length"),
+        "0",
+        "nothing on that path was listening: {out:?}"
+    );
     click(&mut runtime, 9);
     assert_eq!(read(&mut runtime, "heard.join(' | ')"), "sel");
 }
@@ -788,7 +1033,10 @@ fn a_listener_can_be_taken_back_and_another_can_be_asked_for_once() {
     );
     click(&mut runtime, 5);
     assert_eq!(read(&mut runtime, "heard.join(' | ')"), "knock | knock");
-    runtime.run("document.body.removeEventListener('click', window.knock)", &page());
+    runtime.run(
+        "document.body.removeEventListener('click', window.knock)",
+        &page(),
+    );
     // The `once` listener went away with its one knock and the body's was taken back, so a third click
     // is a click nobody was told about.
     click(&mut runtime, 5);
@@ -806,12 +1054,22 @@ fn a_handler_that_throws_does_not_silence_the_one_written_behind_it() {
     let out = click(&mut runtime, 5);
     let lines = said(&out);
     assert_eq!(lines.len(), 2, "both handlers had their turn: {lines:?}");
-    assert!(lines[0].contains("the handler broke"), "the page's own error, in the console: {:?}", lines[0]);
+    assert!(
+        lines[0].contains("the handler broke"),
+        "the page's own error, in the console: {:?}",
+        lines[0]
+    );
     assert_eq!(lines[1], "still told");
-    assert_eq!(out.error, None, "one handler's throw is not the run's end: {out:?}");
+    assert_eq!(
+        out.error, None,
+        "one handler's throw is not the run's end: {out:?}"
+    );
     // The realm is still itself afterwards, and the same listener still hears the next click.
     assert!(runtime.is_alive());
-    assert_eq!(said(&click(&mut runtime, 5)).last().map(String::as_str), Some("still told"));
+    assert_eq!(
+        said(&click(&mut runtime, 5)).last().map(String::as_str),
+        Some("still told")
+    );
 }
 
 #[test]
@@ -823,7 +1081,10 @@ fn an_object_with_handle_event_is_a_listener_too() {
          });",
         &page(),
     );
-    assert_eq!(said(&click(&mut runtime, 5)), vec!["object on top".to_string()]);
+    assert_eq!(
+        said(&click(&mut runtime, 5)),
+        vec!["object on top".to_string()]
+    );
 }
 
 #[test]
@@ -845,7 +1106,10 @@ fn stop_propagation_keeps_an_event_off_the_elements_above_it() {
     // The stopping belonged to that event and not to the listener: the other `<li>`, which never said
     // hush, still reaches the list and the document.
     click(&mut runtime, 9);
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "li | ul | document");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "li | ul | document"
+    );
 }
 
 #[test]
@@ -867,7 +1131,10 @@ fn a_stopped_event_still_answers_to_the_listeners_behind_it() {
     assert_eq!(read(&mut runtime, "heard.join(' | ')"), "first | second");
     // And the stopping belonged to that event alone: clicked again, the same pair answers the same way.
     click(&mut runtime, 8);
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "first | second | first | second");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "first | second | first | second"
+    );
 }
 
 #[test]
@@ -895,7 +1162,10 @@ fn a_key_reaches_the_element_that_had_the_keyboard() {
     );
     key(&mut runtime, 3, "a");
     assert_eq!(
-        read(&mut runtime, "[typeof seen.clientX, typeof seen.button, seen.key, seen.repeat].join('|')"),
+        read(
+            &mut runtime,
+            "[typeof seen.clientX, typeof seen.button, seen.key, seen.repeat].join('|')"
+        ),
         "undefined|undefined|a|false"
     );
 }
@@ -914,7 +1184,10 @@ fn a_key_with_nothing_focused_belongs_to_the_document() {
     // The document is the outermost thing here and the target when nothing else was, and this realm has
     // always kept the window's listeners and the document's in one list — so the target it hands over is
     // the object both of them were hung on.
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "phase 2 window true document false");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "phase 2 window true document false"
+    );
 }
 
 /// A press and a release are each told in their own name, and a click answers to neither of them: a page
@@ -932,7 +1205,10 @@ fn a_press_is_a_mousedown_and_a_release_is_a_mouseup() {
         &page(),
     );
     press(&mut runtime, 10);
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "mousedown on A at 40,24");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "mousedown on A at 40,24"
+    );
     release(&mut runtime, 10);
     click(&mut runtime, 10);
     // The click is a third telling rather than the second half of the first: nothing was carried over from
@@ -959,12 +1235,31 @@ fn a_press_reports_the_button_it_left_held() {
          });",
         &page(),
     );
-    runtime.dispatch(&Event::MouseDown { target: 10, x: 40.0, y: 24.0, button: 2 }, &page());
-    runtime.dispatch(&Event::MouseUp { target: 10, x: 40.0, y: 24.0, button: 2 }, &page());
+    runtime.dispatch(
+        &Event::MouseDown {
+            target: 10,
+            x: 40.0,
+            y: 24.0,
+            button: 2,
+        },
+        &page(),
+    );
+    runtime.dispatch(
+        &Event::MouseUp {
+            target: 10,
+            x: 40.0,
+            y: 24.0,
+            button: 2,
+        },
+        &page(),
+    );
     // The shell's numbering — `2` the right button — becomes the bit a page compares against (`2` again,
     // left being `1` and middle `4`), and the release reports nothing left held. A pointer's event still
     // has no `key` invented for it, which is what the third field of the first line is checking.
-    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "down 2/2 key undefined | up 2/0");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "down 2/2 key undefined | up 2/0"
+    );
 }
 
 /// The keyboard is told twice about one key, the way the pointer is: the press and the release are separate
@@ -1032,8 +1327,20 @@ fn the_keyboard_changing_hands_names_whoever_stands_on_either_side() {
     );
     // The keyboard passing from `<body id=top>` to the `<h1 id=headline>` inside it, the way the engine
     // does it: the one that loses it first, and each of the two naming the other.
-    let gone = runtime.dispatch(&Event::Blur { target: 3, related: 4 }, &page());
-    let come = runtime.dispatch(&Event::Focus { target: 4, related: 3 }, &page());
+    let gone = runtime.dispatch(
+        &Event::Blur {
+            target: 3,
+            related: 4,
+        },
+        &page(),
+    );
+    let come = runtime.dispatch(
+        &Event::Focus {
+            target: 4,
+            related: 3,
+        },
+        &page(),
+    );
     assert_eq!(
         read(&mut runtime, "heard.join(' | ')"),
         "document saw blur phase 1 \
@@ -1045,13 +1352,20 @@ fn the_keyboard_changing_hands_names_whoever_stands_on_either_side() {
     // A page cannot refuse either of them, and does not get to pretend it has: the move is not on the
     // table any more by the time the page hears of it, so `preventDefault()` finds nothing to hold off.
     assert!(
-        !gone.effects.contains(&Effect::PreventDefault) && !come.effects.contains(&Effect::PreventDefault),
+        !gone.effects.contains(&Effect::PreventDefault)
+            && !come.effects.contains(&Effect::PreventDefault),
         "the keyboard moving is not a thing a page can refuse: {gone:?} {come:?}"
     );
     // And a keyboard handed back with nothing to take it is told as nobody rather than as the document,
     // the window or any other element the engine would have to invent to fill the field.
     runtime.run("heard = []", &page());
-    runtime.dispatch(&Event::Blur { target: 4, related: NO_NODE }, &page());
+    runtime.dispatch(
+        &Event::Blur {
+            target: 4,
+            related: NO_NODE,
+        },
+        &page(),
+    );
     assert_eq!(
         read(&mut runtime, "heard.join(' | ')"),
         "document saw blur phase 1 | left headline for nobody",
@@ -1096,7 +1410,13 @@ fn an_event_tells_the_page_what_happened_and_to_which_element() {
     );
     // An event's moment is its own: read twice it is the same moment, and it is reckoned from the same
     // start as `performance.now()`, so a page can subtract one from the other and get an age.
-    assert_eq!(read(&mut runtime, "[seen.timeStamp === seen.timeStamp, seen.timeStamp < 1e10].join('|')"), "true|true");
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[seen.timeStamp === seen.timeStamp, seen.timeStamp < 1e10].join('|')"
+        ),
+        "true|true"
+    );
 }
 
 #[test]
@@ -1117,7 +1437,10 @@ fn a_pages_own_event_is_refused_only_when_it_was_written_to_be() {
     // for the event whose listener objected, `true` for the one that was never refusing anything — the
     // same answer a browser gives, which is the only reason a page bothers to look at it.
     assert_eq!(
-        read(&mut runtime, "[heard[0], heard[1], cancelled, plain, notype].join('|')"),
+        read(
+            &mut runtime,
+            "[heard[0], heard[1], cancelled, plain, notype].join('|')"
+        ),
         "ping cancelable=true prevented=true|ping cancelable=false prevented=false|false|true|true"
     );
 }
@@ -1139,7 +1462,10 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
     let out = runtime.run("__orbReady()", &page());
     assert_eq!(
         said(&out),
-        vec!["DOMContentLoaded cancelable=false prevented=false ready=interactive target=true".to_string()]
+        vec![
+            "DOMContentLoaded cancelable=false prevented=false ready=interactive target=true"
+                .to_string()
+        ]
     );
     assert!(
         !out.effects.contains(&Effect::PreventDefault),
@@ -1174,7 +1500,13 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
 fn fields() -> Page {
     Page {
         elements: vec![
-            Element { node: 1, tag: "html".into(), parent: NO_NODE, children: vec![2], ..Default::default() },
+            Element {
+                node: 1,
+                tag: "html".into(),
+                parent: NO_NODE,
+                children: vec![2],
+                ..Default::default()
+            },
             Element {
                 node: 2,
                 tag: "body".into(),
@@ -1236,7 +1568,11 @@ fn fields() -> Page {
                 tag: "input".into(),
                 parent: 2,
                 id: "box".into(),
-                attrs: vec![("id".into(), "box".into()), ("type".into(), "checkbox".into()), ("value".into(), "on".into())],
+                attrs: vec![
+                    ("id".into(), "box".into()),
+                    ("type".into(), "checkbox".into()),
+                    ("value".into(), "on".into()),
+                ],
                 ..Default::default()
             },
             // Two answers to one question, written with the same `name`: the engine keeps the mark on one
@@ -1279,7 +1615,10 @@ fn field_holding(words: &str) -> Page {
     let mut page = fields();
     for element in page.elements.iter_mut() {
         if element.node == 3 {
-            element.attrs = vec![("id".into(), "q".into()), ("value".into(), words.to_string())];
+            element.attrs = vec![
+                ("id".into(), "q".into()),
+                ("value".into(), words.to_string()),
+            ];
         }
     }
     page
@@ -1311,13 +1650,22 @@ fn what_a_field_holds_is_read_as_value_and_a_paragraph_has_no_such_thing() {
     );
     // On a paragraph there is no such thing. Answering `''` there would tell a page it was looking at an
     // empty field, which is a claim about the element rather than the truth about it.
-    assert_eq!(read_fields(&mut runtime, "String(document.getElementById('plain').value)"), "undefined");
+    assert_eq!(
+        read_fields(
+            &mut runtime,
+            "String(document.getElementById('plain').value)"
+        ),
+        "undefined"
+    );
 
     // Writing one is refused the same way the three read-only properties are: the reader changes a field
     // with a keyboard, and a script has no channel for it here.
     let out = runtime.run("document.getElementById('q').value = 'typed'", &fields());
     let error = out.error.unwrap_or_default();
-    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
     assert_eq!(
         read_fields(&mut runtime, "document.getElementById('q').value"),
         "search",
@@ -1395,9 +1743,16 @@ fn what_a_box_stands_settled_at_is_read_as_checked_and_a_field_has_no_such_thing
     // refused out loud, the way writing a field's words is refused, and the refusal holds afterwards.
     let out = runtime.run("document.getElementById('box').checked = true", &unmarked);
     let error = out.error.unwrap_or_default();
-    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
     assert_eq!(
-        read_boxes(&mut runtime, &unmarked, "document.getElementById('box').checked"),
+        read_boxes(
+            &mut runtime,
+            &unmarked,
+            "document.getElementById('box').checked"
+        ),
         "false",
         "and the refusal means it, in this script and in the next"
     );
@@ -1427,7 +1782,10 @@ fn a_box_the_reader_settles_tells_a_page_the_mark_it_now_wears() {
          });",
         &chosen,
     );
-    assert_eq!(installed.error, None, "listeners install cleanly: {installed:?}");
+    assert_eq!(
+        installed.error, None,
+        "listeners install cleanly: {installed:?}"
+    );
 
     // The reader ticks the box: the mark was written into the document before the page was told, so both
     // looks — out of the event and back out of the document — say true.
@@ -1522,7 +1880,13 @@ fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
     // And handing the keyboard back is not an edit: a page listening for `input` is told one time the
     // field's words change and nothing at all when the keyboard merely leaves the field.
     runtime.run("heard = []", &fields());
-    let moved = runtime.dispatch(&Event::Blur { target: 3, related: NO_NODE }, &fields());
+    let moved = runtime.dispatch(
+        &Event::Blur {
+            target: 3,
+            related: NO_NODE,
+        },
+        &fields(),
+    );
     assert_eq!(
         read_fields(&mut runtime, "heard.length"),
         "0",
@@ -1557,7 +1921,14 @@ fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
 
 /// One `<option>` row: its `id`, its `value` where the page wrote one, its words, and the `selected` mark
 /// where this document leaves the select standing.
-fn option(node: u32, parent: u32, id: &str, value: Option<&str>, words: &str, marked: bool) -> Element {
+fn option(
+    node: u32,
+    parent: u32,
+    id: &str,
+    value: Option<&str>,
+    words: &str,
+    marked: bool,
+) -> Element {
     let mut attrs = vec![("id".to_string(), id.to_string())];
     if let Some(value) = value {
         attrs.push(("value".to_string(), value.to_string()));
@@ -1565,13 +1936,27 @@ fn option(node: u32, parent: u32, id: &str, value: Option<&str>, words: &str, ma
     if marked {
         attrs.push(("selected".to_string(), String::new()));
     }
-    Element { node, tag: "option".into(), parent, id: id.into(), attrs, text: words.into(), ..Default::default() }
+    Element {
+        node,
+        tag: "option".into(),
+        parent,
+        id: id.into(),
+        attrs,
+        text: words.into(),
+        ..Default::default()
+    }
 }
 
 fn selects() -> Page {
     Page {
         elements: vec![
-            Element { node: 1, tag: "html".into(), parent: NO_NODE, children: vec![2], ..Default::default() },
+            Element {
+                node: 1,
+                tag: "html".into(),
+                parent: NO_NODE,
+                children: vec![2],
+                ..Default::default()
+            },
             Element {
                 node: 2,
                 tag: "body".into(),
@@ -1585,7 +1970,10 @@ fn selects() -> Page {
                 parent: 2,
                 children: vec![4, 5, 6],
                 id: "marked".into(),
-                attrs: vec![("id".into(), "marked".into()), ("name".into(), "size".into())],
+                attrs: vec![
+                    ("id".into(), "marked".into()),
+                    ("name".into(), "size".into()),
+                ],
                 text: "AlphaBetaGamma".into(),
                 ..Default::default()
             },
@@ -1606,7 +1994,6 @@ fn selects() -> Page {
             },
             option(9, 8, "u-a", None, "  First  ", false),
             option(10, 8, "u-b", None, "Second", false),
-
             // The options of an `<optgroup>` are the select's own as much as the ones written beside it.
             Element {
                 node: 12,
@@ -1735,7 +2122,10 @@ fn a_select_tells_a_script_the_option_it_stands_at() {
     // document it is only allowed to read: the reader chooses with a pointer or the keyboard.
     let out = runtime.run("document.getElementById('marked').value = 'c'", &selects());
     let error = out.error.unwrap_or_default();
-    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
     assert_eq!(
         read_selects(&mut runtime, "document.getElementById('marked').value"),
         "b",
@@ -1888,10 +2278,15 @@ fn a_select_shows_a_script_the_list_it_stands_in() {
 
     // Choosing from a script is refused out loud, like every other way a page might try to move the
     // document it is only allowed to read: the reader chooses, with a pointer or the keyboard.
-    for (id, write) in
-        [("marked", "selectedIndex = 2"), ("marked", "options = []"), ("m-b", "selected = true")]
-    {
-        let out = runtime.run(&format!("document.getElementById('{id}').{write}"), &selects());
+    for (id, write) in [
+        ("marked", "selectedIndex = 2"),
+        ("marked", "options = []"),
+        ("m-b", "selected = true"),
+    ] {
+        let out = runtime.run(
+            &format!("document.getElementById('{id}').{write}"),
+            &selects(),
+        );
         let error = out.error.unwrap_or_default();
         assert!(
             error.contains("cannot change this document"),
@@ -1899,7 +2294,10 @@ fn a_select_shows_a_script_the_list_it_stands_in() {
         );
     }
     assert_eq!(
-        read_selects(&mut runtime, "document.getElementById('marked').selectedIndex"),
+        read_selects(
+            &mut runtime,
+            "document.getElementById('marked').selectedIndex"
+        ),
         "1",
         "and the refusal means it, in this script and in the next"
     );
@@ -1936,7 +2334,6 @@ fn the_list_a_page_reads_moves_with_the_choice_the_reader_made() {
          together: {told:?}"
     );
 }
-
 
 // -- where the reader stands in a field -----------------------------------------------------------
 //
@@ -2021,7 +2418,10 @@ fn a_page_reads_where_the_reader_stands_in_a_field() {
          var s = q.selectionStart, e = q.selectionEnd;\n\
          [s, e, q.value.slice(s, e)].join('|')",
     );
-    assert_eq!(chosen, "3|6|rch", "the words between the two ends are the ones chosen");
+    assert_eq!(
+        chosen, "3|6|rch",
+        "the words between the two ends are the ones chosen"
+    );
 
     // The two ends standing on one place is the engine's own way of saying nothing is chosen, and the
     // engine narrows a choice back to that the moment the reader moves without shift held.
@@ -2031,7 +2431,10 @@ fn a_page_reads_where_the_reader_stands_in_a_field() {
          [q.selectionStart, q.selectionEnd,\n\
           q.value.slice(q.selectionStart, q.selectionEnd) === ''].join('|')",
     );
-    assert_eq!(standing, "2|2|true", "standing somewhere is not choosing anything");
+    assert_eq!(
+        standing, "2|2|true",
+        "standing somewhere is not choosing anything"
+    );
 
     // A place is read and not written, like the rest of the document: the reader puts their own, with the
     // pointer or the keys, and a page that reaches for the writer's side of it is told so out loud.
@@ -2039,9 +2442,11 @@ fn a_page_reads_where_the_reader_stands_in_a_field() {
     runtime.open(&fields());
     let out = runtime.run("document.getElementById('q').selectionStart = 0", &fields());
     let error = out.error.unwrap_or_default();
-    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
 }
-
 
 /// …and holding those words into the bargain, which is what a keystroke does: the words change and the
 /// reader's place moves with them, both of them before the page hears a word about it.
@@ -2060,7 +2465,10 @@ fn the_two_ends_are_counted_out_of_the_verysame_words_a_page_reads() {
     // Which words a field holds and where among them the reader stands have to be counted out of one
     // string, or a page slicing the first with the second gets at nothing.
     assert_eq!(
-        read_places(&field_with_place(6, [2, 5]), &["note.selectionStart", "note.selectionEnd"]),
+        read_places(
+            &field_with_place(6, [2, 5]),
+            &["note.selectionStart", "note.selectionEnd"]
+        ),
         "2|5",
         "a `<textarea>`'s words are the text written inside it, and the pair counts among those"
     );
@@ -2076,7 +2484,11 @@ fn the_two_ends_are_counted_out_of_the_verysame_words_a_page_reads() {
     assert_eq!(
         read_places(
             &field_with_place(8, [0, 2]),
-            &["box.selectionStart", "box.selectionEnd", "plain.selectionStart"]
+            &[
+                "box.selectionStart",
+                "box.selectionEnd",
+                "plain.selectionStart"
+            ]
         ),
         "undefined|undefined|undefined",
         "a checkbox has words the form will send and nowhere among them for a reader to stand"
@@ -2085,7 +2497,10 @@ fn the_two_ends_are_counted_out_of_the_verysame_words_a_page_reads() {
     // Counted in characters, which is how the engine counts the words it paints, rather than in the pairs
     // a screen spells one emoji with — those would put the place a step along from where it is drawn.
     assert_eq!(
-        read_places(&field_holding("a\u{1F600}b"), &["q.selectionStart", "q.selectionEnd"]),
+        read_places(
+            &field_holding("a\u{1F600}b"),
+            &["q.selectionStart", "q.selectionEnd"]
+        ),
         "3|3",
         "three characters, whichever way the bytes of them are counted"
     );
@@ -2108,7 +2523,10 @@ fn a_page_reads_the_place_the_reader_moved_to_rather_than_the_one_they_left() {
         &fields(),
     );
 
-    let chose = runtime.dispatch(&Event::Input { target: 3 }, &field_holding_place("search terms", [0, 3]));
+    let chose = runtime.dispatch(
+        &Event::Input { target: 3 },
+        &field_holding_place("search terms", [0, 3]),
+    );
     assert_eq!(
         chose.effects,
         vec![Effect::Console {
@@ -2119,7 +2537,10 @@ fn a_page_reads_the_place_the_reader_moved_to_rather_than_the_one_they_left() {
          through the element it looks the field out again: {chose:?}"
     );
 
-    let moved = runtime.dispatch(&Event::Input { target: 3 }, &field_holding_place("search terms", [7, 10]));
+    let moved = runtime.dispatch(
+        &Event::Input { target: 3 },
+        &field_holding_place("search terms", [7, 10]),
+    );
     assert_eq!(
         moved.effects,
         vec![Effect::Console {
@@ -2130,7 +2551,6 @@ fn a_page_reads_the_place_the_reader_moved_to_rather_than_the_one_they_left() {
          when the page first looked: {moved:?}"
     );
 }
-
 
 // ---------------------------------------------------------------------------
 // An address a page can hold in its hand: `URL` and `URLSearchParams`
@@ -2215,10 +2635,12 @@ fn a_page_breaks_an_address_into_its_pieces() {
     for bad in ["'not an address'", "'https://example.com:99999/'", "''"] {
         let out = runtime.run(&format!("new URL({bad});"), &page());
         let error = out.error.unwrap_or_default();
-        assert!(error.contains("invalid URL"), "{bad} is not an address and has to be refused: {error}");
+        assert!(
+            error.contains("invalid URL"),
+            "{bad} is not an address and has to be refused: {error}"
+        );
     }
 }
-
 
 /// The relative forms are what a page actually writes, and they are also what a consent gate, a search
 /// box and a `?callbackUrl=` are built out of. Each is read against a base the page names — as it is in
@@ -2245,7 +2667,10 @@ fn a_relative_address_is_read_against_the_base_a_page_names() {
     // A `URL` is a base just as the string of one is, which is what lets a page build an address out of
     // another page's address without string surgery.
     assert_eq!(
-        ask(&page(), "new URL('callback', new URL('https://policies.test/consent/')).href"),
+        ask(
+            &page(),
+            "new URL('callback', new URL('https://policies.test/consent/')).href"
+        ),
         "https://policies.test/consent/callback",
         "a `URL` stands in for its own string where a base is wanted"
     );
@@ -2256,12 +2681,21 @@ fn a_relative_address_is_read_against_the_base_a_page_names() {
     runtime.open(&page());
     for (what, why) in [
         ("new URL('x/y')", "a relative address with no base named"),
-        ("new URL('x', 'about:blank')", "an address with no path of its own is no base"),
-        ("new URL('x', 'mailto:someone@example.com')", "nor is an address that is one opaque path"),
+        (
+            "new URL('x', 'about:blank')",
+            "an address with no path of its own is no base",
+        ),
+        (
+            "new URL('x', 'mailto:someone@example.com')",
+            "nor is an address that is one opaque path",
+        ),
     ] {
         let out = runtime.run(&format!("{what};"), &page());
         let error = out.error.unwrap_or_default();
-        assert!(error.contains("invalid URL"), "{why} has to be said out loud, not answered: {error}");
+        assert!(
+            error.contains("invalid URL"),
+            "{why} has to be said out loud, not answered: {error}"
+        );
     }
 
     // And the question of a page that is only sniffing for a usable address: the constructor's rule,
@@ -2276,7 +2710,6 @@ fn a_relative_address_is_read_against_the_base_a_page_names() {
         "`canParse` answers `false` where the constructor throws"
     );
 }
-
 
 /// A page writes one piece of an address and reads the whole of it back. Every piece is read out of the
 /// one table of pieces the address was parsed into, so there is nowhere for an `href` to fall behind the
@@ -2356,12 +2789,14 @@ fn a_page_writes_one_piece_of_an_address_and_reads_the_whole() {
         "a `mailto:` has no host and no origin, and everything after its scheme is one path"
     );
     assert_eq!(
-        ask(&page(), "var u = new URL('mailto:post@example.com'); u.pathname = '/nope'; u.href"),
+        ask(
+            &page(),
+            "var u = new URL('mailto:post@example.com'); u.pathname = '/nope'; u.href"
+        ),
         "mailto:post@example.com",
         "and writing a piece of an address that has no pieces changes nothing at all"
     );
 }
-
 
 /// `URLSearchParams` is a query read as pairs rather than as a string, which is how a page gets one
 /// value out of an address and how it writes one back. The codings are the form's own: `+` for a space,
@@ -2411,7 +2846,10 @@ fn a_page_reads_a_query_as_pairs_and_writes_it_back() {
     // Sorted by name, and stable within one name: the order a page wrote two values in is the order it
     // reads them back in.
     assert_eq!(
-        ask(&page(), "var q = new URLSearchParams('b=1&a=2&b=3&a=4'); q.sort(); q.toString()"),
+        ask(
+            &page(),
+            "var q = new URLSearchParams('b=1&a=2&b=3&a=4'); q.sort(); q.toString()"
+        ),
         "a=2&a=4&b=1&b=3",
         "the sort is by name, and one name's pairs keep the order they were written in"
     );
@@ -2444,7 +2882,6 @@ fn a_page_reads_a_query_as_pairs_and_writes_it_back() {
          nothing written makes none"
     );
 }
-
 
 /// The pairs a `URL` hands out are not a copy of its query. That is the whole reason a page can hold
 /// `url.searchParams` in a variable, set one pair, and navigate to a new `url.href` on the line after —
@@ -2495,6 +2932,12 @@ fn an_addresses_pairs_are_its_query_and_not_a_copy_of_it() {
         &page(),
     );
     assert_eq!(out.error, None, "the script should not fail: {out:?}");
-    assert!(out.effects.is_empty(), "an address a page is only holding asks the engine for nothing: {out:?}");
-    assert_eq!(out.value, "https://elsewhere.test/away?a=1&back=https%3A%2F%2Felsewhere.test%2Faway");
+    assert!(
+        out.effects.is_empty(),
+        "an address a page is only holding asks the engine for nothing: {out:?}"
+    );
+    assert_eq!(
+        out.value,
+        "https://elsewhere.test/away?a=1&back=https%3A%2F%2Felsewhere.test%2Faway"
+    );
 }

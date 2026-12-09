@@ -66,7 +66,14 @@ impl TextMeasurer {
         // `Buffer` rejects a zero line height; this instance is only a scratch
         // space and every measurement resets the metrics first.
         let buf = Buffer::new_empty(Metrics::new(16.0, 16.0));
-        Self { fonts, buf, cache: FxHashMap::default(), hits: 0, misses: 0, sheet: Sheet::new() }
+        Self {
+            fonts,
+            buf,
+            cache: FxHashMap::default(),
+            hits: 0,
+            misses: 0,
+            sheet: Sheet::new(),
+        }
     }
 
     /// The glyph sheet, open for a session: shape words into it with [`Glyphs::run`] and hand
@@ -136,12 +143,7 @@ impl TextMeasurer {
     /// The cut is taken between characters, which is where the line breaker
     /// takes it too; with no cluster table, a mark and the letter it belongs to
     /// are measured apart here, the same approximation the breaker works under.
-    pub fn min_content_width(
-        &mut self,
-        text: &str,
-        font: &FontSpec,
-        break_anywhere: bool,
-    ) -> f32 {
+    pub fn min_content_width(&mut self, text: &str, font: &FontSpec, break_anywhere: bool) -> f32 {
         let mut max = 0.0f32;
         let mut buf = [0u8; 4];
         for piece in text.split(char::is_whitespace) {
@@ -196,7 +198,8 @@ impl TextMeasurer {
         self.buf.set_metrics(Metrics::new(size, line_h));
         self.buf.set_size(None, None);
         self.buf.set_wrap(Wrap::None);
-        self.buf.set_text(text, &attrs(font), Shaping::Advanced, None);
+        self.buf
+            .set_text(text, &attrs(font), Shaping::Advanced, None);
         self.buf.shape_until_scroll(&mut self.fonts, false);
 
         let mut out = FragMetrics::default();
@@ -268,7 +271,10 @@ mod tests {
     use super::*;
 
     fn font(size: f32) -> FontSpec {
-        FontSpec { size, ..FontSpec::default() }
+        FontSpec {
+            size,
+            ..FontSpec::default()
+        }
     }
 
     #[test]
@@ -284,7 +290,10 @@ mod tests {
             big.w
         );
         assert!(small.ascent > 0.0 && small.descent > 0.0);
-        assert!((small.height - 16.0 * 1.2).abs() < 0.01, "line-height: normal is 1.2em");
+        assert!(
+            (small.height - 16.0 * 1.2).abs() < 0.01,
+            "line-height: normal is 1.2em"
+        );
     }
 
     #[test]
@@ -313,11 +322,19 @@ mod tests {
         let regular = m.measure("Typography", &f);
         f.weight = 700;
         let bold = m.measure("Typography", &f);
-        assert!(bold.w > regular.w, "bold has to be wider: {} vs {}", regular.w, bold.w);
+        assert!(
+            bold.w > regular.w,
+            "bold has to be wider: {} vs {}",
+            regular.w,
+            bold.w
+        );
         f.weight = 400;
         f.style = CssFontStyle::Italic;
         let italic = m.measure("Typography", &f);
-        assert_ne!(italic.w, regular.w, "italic must not hash-collide with regular");
+        assert_ne!(
+            italic.w, regular.w,
+            "italic must not hash-collide with regular"
+        );
     }
 
     #[test]
@@ -340,7 +357,10 @@ mod tests {
         let a = m.width("repeat", &f);
         let b = m.width("repeat", &f);
         assert_eq!(a, b);
-        assert!(m.cache_stats().0 >= 1, "the second measure has to hit the cache");
+        assert!(
+            m.cache_stats().0 >= 1,
+            "the second measure has to hit the cache"
+        );
         assert_eq!(m.cache_len(), 1);
         m.flush_cache();
         assert_eq!(m.cache_len(), 0);

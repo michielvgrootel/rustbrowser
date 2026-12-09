@@ -70,7 +70,10 @@ pub fn hit_test(tree: &LayoutTree, doc: &Document, x: f32, y: f32) -> Option<Hit
         // makes one climb per hit the whole of this walk.
         let mut id = hit;
         while doc.tag_of(id).is_none() {
-            id = doc.ancestors(id).into_iter().find(|a| doc.tag_of(*a).is_some())?;
+            id = doc
+                .ancestors(id)
+                .into_iter()
+                .find(|a| doc.tag_of(*a).is_some())?;
         }
         if chain.last() != Some(&id) {
             chain.push(id);
@@ -182,14 +185,29 @@ mod tests {
         let a = tag(&doc, "a");
         // Where the link actually ended up, rather than a guessed coordinate.
         let rect = box_of(&tree.root, a).expect("the <a> got a box").rect;
-        let hit = hit_test(&tree, &doc, rect.x + 2.0, rect.y + 2.0).expect("paintable, so hittable");
-        assert!(doc.tag_of(hit.node).is_some(), "the head of the chain is an element, never text");
-        assert!(hit.chain.contains(&a), "the <a> is in the chain the click looks along");
-        assert_eq!(hit.href(&doc), Some("/next"), "and the click knows where to go");
+        let hit =
+            hit_test(&tree, &doc, rect.x + 2.0, rect.y + 2.0).expect("paintable, so hittable");
+        assert!(
+            doc.tag_of(hit.node).is_some(),
+            "the head of the chain is an element, never text"
+        );
+        assert!(
+            hit.chain.contains(&a),
+            "the <a> is in the chain the click looks along"
+        );
+        assert_eq!(
+            hit.href(&doc),
+            Some("/next"),
+            "and the click knows where to go"
+        );
 
         let plain = hit_test(&tree, &doc, rect.x + 2.0, rect.y - 10.0).unwrap();
         assert_ne!(plain.node, a);
-        assert_eq!(plain.href(&doc), None, "a click on a paragraph goes nowhere");
+        assert_eq!(
+            plain.href(&doc),
+            None,
+            "a click on a paragraph goes nowhere"
+        );
     }
 
     #[test]
@@ -200,24 +218,50 @@ mod tests {
 
     #[test]
     fn tab_walks_the_page_and_wraps_at_both_ends() {
-        let (doc, _) = laid_out("<a href=1>one</a><a href=2>two</a><input><button>b</button>", "", 300.0);
+        let (doc, _) = laid_out(
+            "<a href=1>one</a><a href=2>two</a><input><button>b</button>",
+            "",
+            300.0,
+        );
         let order = crate::extract::extract(&doc).focusable;
         assert_eq!(order.len(), 4, "two links, an input and a button");
 
         // Nothing focused yet: the first Tab out of the browser's own chrome.
-        assert_eq!(move_focus(&order, None, FocusDirection::Forward), order.first().copied());
-        assert_eq!(move_focus(&order, None, FocusDirection::Backward), order.last().copied());
+        assert_eq!(
+            move_focus(&order, None, FocusDirection::Forward),
+            order.first().copied()
+        );
+        assert_eq!(
+            move_focus(&order, None, FocusDirection::Backward),
+            order.last().copied()
+        );
 
         let mut at = move_focus(&order, None, FocusDirection::Forward);
         for expected in &order[1..] {
             at = move_focus(&order, at, FocusDirection::Forward);
             assert_eq!(at, Some(*expected));
         }
-        assert_eq!(move_focus(&order, at, FocusDirection::Forward), order.first().copied());
-        assert_eq!(move_focus(&order, at, FocusDirection::Backward), order.get(2).copied());
-        assert_eq!(move_focus(&order, Some(order[0]), FocusDirection::Backward), order.last().copied());
-        assert_eq!(move_focus(&[], None, FocusDirection::Forward), None, "a page with no controls");
-        assert_eq!(move_focus(&[], Some(order[0]), FocusDirection::Backward), None);
+        assert_eq!(
+            move_focus(&order, at, FocusDirection::Forward),
+            order.first().copied()
+        );
+        assert_eq!(
+            move_focus(&order, at, FocusDirection::Backward),
+            order.get(2).copied()
+        );
+        assert_eq!(
+            move_focus(&order, Some(order[0]), FocusDirection::Backward),
+            order.last().copied()
+        );
+        assert_eq!(
+            move_focus(&[], None, FocusDirection::Forward),
+            None,
+            "a page with no controls"
+        );
+        assert_eq!(
+            move_focus(&[], Some(order[0]), FocusDirection::Backward),
+            None
+        );
     }
 
     #[test]
@@ -225,8 +269,14 @@ mod tests {
         let (doc, _) = laid_out("<a href=1>one</a><a href=2>two</a>", "", 300.0);
         let order = crate::extract::extract(&doc).focusable;
         let gone = NodeId(u32::MAX - 1);
-        assert_eq!(move_focus(&order, Some(gone), FocusDirection::Forward), order.first().copied());
-        assert_eq!(move_focus(&order, Some(gone), FocusDirection::Backward), order.last().copied());
+        assert_eq!(
+            move_focus(&order, Some(gone), FocusDirection::Forward),
+            order.first().copied()
+        );
+        assert_eq!(
+            move_focus(&order, Some(gone), FocusDirection::Backward),
+            order.last().copied()
+        );
     }
 
     #[test]
@@ -236,8 +286,16 @@ mod tests {
         let a = tag(&doc, "a");
         let rect = box_of(&tree.root, a).unwrap().rect;
         let hit = hit_test(&tree, &doc, rect.x + 1.0, rect.y + 1.0).unwrap();
-        assert_eq!(hit.nearest(&order), Some(a), "clicking the text focuses the link");
+        assert_eq!(
+            hit.nearest(&order),
+            Some(a),
+            "clicking the text focuses the link"
+        );
         let para = hit_test(&tree, &doc, rect.x - 10.0, rect.y + 1.0).unwrap();
-        assert_eq!(para.nearest(&order), None, "clicking the paragraph takes focus away");
+        assert_eq!(
+            para.nearest(&order),
+            None,
+            "clicking the paragraph takes focus away"
+        );
     }
 }

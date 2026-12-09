@@ -55,8 +55,9 @@ fn main() {
     let read = |i: usize, fallback: &str| -> String {
         match args.get(i) {
             // `-` is the built-in page, so a later argument can be named without a file.
-            Some(path) if path != "-" => std::fs::read_to_string(path)
-                .unwrap_or_else(|e| panic!("cannot read {path}: {e}")),
+            Some(path) if path != "-" => {
+                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
+            }
             _ => fallback.to_string(),
         }
     };
@@ -90,11 +91,16 @@ fn main() {
     let dl = display_list(&tree);
     // The frame covers the whole layer, so a page taller than the viewport is painted
     // all of rather than cut at the fold. Scrolling would be `tree.scroll` as `origin`.
-    let (w, h) = (dl.layer.w.ceil().max(1.0) as u32, dl.layer.h.ceil().max(1.0) as u32);
+    let (w, h) = (
+        dl.layer.w.ceil().max(1.0) as u32,
+        dl.layer.h.ceil().max(1.0) as u32,
+    );
     let frame = render_scaled(&dl, tree.scroll, w, h, scale);
     let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
         .expect("the frame's bytes match its size");
-    image.save(&out).unwrap_or_else(|e| panic!("cannot write {out}: {e}"));
+    image
+        .save(&out)
+        .unwrap_or_else(|e| panic!("cannot write {out}: {e}"));
     println!(
         "{out}: {w}x{h} at {scale}x, {} items, {} glyphs, {} images",
         dl.items.len(),

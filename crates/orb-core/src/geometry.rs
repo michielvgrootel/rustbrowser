@@ -48,7 +48,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub const ZERO: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    pub const ZERO: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
 
     #[inline]
     pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
@@ -56,11 +61,21 @@ impl Rect {
     }
     #[inline]
     pub const fn from_size(size: Sz) -> Self {
-        Self { x: 0.0, y: 0.0, w: size.w, h: size.h }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: size.w,
+            h: size.h,
+        }
     }
     #[inline]
     pub const fn from_ltrb(l: f32, t: f32, r: f32, b: f32) -> Self {
-        Self { x: l, y: t, w: r - l, h: b - t }
+        Self {
+            x: l,
+            y: t,
+            w: r - l,
+            h: b - t,
+        }
     }
     #[inline]
     pub const fn left(&self) -> f32 {
@@ -124,7 +139,12 @@ impl Rect {
     /// outside the border box it belongs to. The reverse of [`Rect::shrink`].
     #[inline]
     pub fn outset(&self, by: f32) -> Rect {
-        Rect::from_ltrb(self.x - by, self.y - by, self.right() + by, self.bottom() + by)
+        Rect::from_ltrb(
+            self.x - by,
+            self.y - by,
+            self.right() + by,
+            self.bottom() + by,
+        )
     }
 
     /// Largest rectangle contained in both, or `None` when disjoint.
@@ -180,20 +200,45 @@ pub struct Edges {
 }
 
 impl Edges {
-    pub const ZERO: Edges = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 };
+    pub const ZERO: Edges = Edges {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
 
     #[inline]
     pub const fn all(v: f32) -> Self {
-        Self { top: v, right: v, bottom: v, left: v }
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
     }
 
     /// CSS `margin: a` / `a b` / `a b c` / `a b c d` shorthand.
     pub fn from_1_4(vals: &[f32]) -> Self {
         match vals.len() {
             1 => Self::all(vals[0]),
-            2 => Self { top: vals[0], right: vals[1], bottom: vals[0], left: vals[1] },
-            3 => Self { top: vals[0], right: vals[1], bottom: vals[2], left: vals[1] },
-            4 => Self { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] },
+            2 => Self {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[0],
+                left: vals[1],
+            },
+            3 => Self {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[2],
+                left: vals[1],
+            },
+            4 => Self {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[2],
+                left: vals[3],
+            },
             _ => Self::ZERO,
         }
     }
@@ -247,7 +292,12 @@ mod tests {
 
     #[test]
     fn shrink_and_snap() {
-        let pad = Edges { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 };
+        let pad = Edges {
+            top: 4.0,
+            right: 8.0,
+            bottom: 4.0,
+            left: 8.0,
+        };
         assert_eq!(
             Rect::new(0.0, 0.0, 100.0, 40.0).shrink(&pad),
             Rect::new(8.0, 4.0, 84.0, 32.0)
@@ -255,4 +305,3 @@ mod tests {
         assert_eq!(Rect::new(1.2, 1.2, 3.3, 3.3).snap(2.0).x, 1.0);
     }
 }
-

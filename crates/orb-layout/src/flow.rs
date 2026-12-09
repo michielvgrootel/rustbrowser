@@ -39,13 +39,17 @@
 //!
 //! ## Not here yet
 //!
-//! Table layout, `word-break: break-all`, hyphenation and `vertical-align` beyond
-//! `baseline`/`top`/`bottom`. Each is marked where it would go. A word too wide for its line does
+//! `word-break: break-all`, hyphenation and `vertical-align` on anything but a table cell:
+//! an inline set to `sub`, `super` or a length rides the baseline its line was given, and
+//! only a cell reads `top`, `middle` and `bottom`. Each is marked where it would go. A table's rows and
+//! columns are laid out (§17.4-17.5), but without `colspan`/`rowspan`, `<col>` widths or
+//! border collapsing (§17.6), each marked in the table section. A word too wide for its line does
 //! break where `overflow-wrap` says it may, and the cut falls between characters: no cluster table
 //! backs it, so a combining mark can be left off the letter it belongs to.
 //! Of the replaced boxes a page writes, the formatter reads the picture's own size and
-//! nothing else: `width` and `height` attributes are HTML's presentational hints rather
-//! than style, and `srcset` and `<picture>` decide *which* picture a box holds, which is
+//! the `width` and `height` the page asked for — and it reads those two only because
+//! [`orb_css::hints`] turns them into the properties they are hints for (§HTML15.4.3), so no size
+//! here comes off an attribute. `srcset` and `<picture>` decide *which* picture a box holds, which is
 //! a question an attribute-reading pass answers. *How* the picture a box holds fills the
 //! box it was measured into is `object-fit`, and that is the painter's to answer.
 //! Painting is a separate stage (`orb-paint`) but follows this crate:
@@ -62,7 +66,7 @@ use orb_core::layout::{BoxKind, LayoutBox, LineBox};
 use orb_core::paint::ImageBits;
 use orb_core::style::{
     Clear, ComputedStyle, Display, Float as CssFloat, FontSpec, Length, OverflowWrap, Position,
-    ResolveCtx, TextAlign, WhiteSpace,
+    ResolveCtx, TextAlign, VerticalAlign, WhiteSpace,
 };
 use rustc_hash::FxHashMap;
 
@@ -295,7 +299,11 @@ struct Flow<'a> {
 ///
 /// No picture is in hand: every replaced box on the page sizes itself as though its
 /// image had not arrived, which is what [`layout_flow_with_images`] is for once it has.
-pub fn layout_flow(doc: &Document, viewport: Sz, text: &mut TextMeasurer) -> (LayoutBox, FlowStats) {
+pub fn layout_flow(
+    doc: &Document,
+    viewport: Sz,
+    text: &mut TextMeasurer,
+) -> (LayoutBox, FlowStats) {
     layout_flow_with_images(doc, viewport, text, &Images::default())
 }
 
@@ -344,7 +352,10 @@ pub fn layout_flow_with_images(
     for i in 0..tree.roots.len() {
         let id = tree.roots[i];
         if tree.node(id).out_of_flow {
-            pending.push(Pending { id, static_pt: Pt::new(icb.x, cursor) });
+            pending.push(Pending {
+                id,
+                static_pt: Pt::new(icb.x, cursor),
+            });
             continue;
         }
         let top = collapse(prev_margin, flow.collapsed_top(id, icb.w));
@@ -383,10 +394,13 @@ fn finish(doc: &Document, viewport: Sz, mut roots: Vec<Placed>) -> (LayoutBox, F
     let root = if roots.len() == 1 {
         roots.pop().unwrap().node
     } else {
-        let union = roots
-            .iter()
-            .map(|p| p.rect)
-            .fold(Rect::ZERO, |a, r| if a.is_empty() { r } else { a.union(&r) });
+        let union = roots.iter().map(|p| p.rect).fold(Rect::ZERO, |a, r| {
+            if a.is_empty() {
+                r
+            } else {
+                a.union(&r)
+            }
+        });
         let mut b = LayoutBox::new(
             BoxKind::Block,
             Rect::new(0.0, 0.0, viewport.w.max(0.0), viewport.h.max(0.0)),
@@ -470,14 +484,10 @@ impl Flow<'_> {
     }
 
     fn last_block_child(&self, n: &FlowNode) -> Option<usize> {
-        n.children
-            .iter()
-            .copied()
-            .rev()
-            .find(|&c| {
-                let k = self.node(c);
-                k.is_block_level() && !k.out_of_flow && !k.floats
-            })
+        n.children.iter().copied().rev().find(|&c| {
+            let k = self.node(c);
+            k.is_block_level() && !k.out_of_flow && !k.floats
+        })
     }
 
     /// A box's margin box top edge is not `own margin-top`: with nothing
@@ -486,7 +496,17 @@ impl Flow<'_> {
     /// whole page because it propagates all the way to the viewport.
     fn collapsed_top(&self, id: usize, cbw: f32) -> f32 {
         let n = self.node(id);
-        let own = self.margin_of(&n.style, CB { x: 0.0, y: 0.0, w: cbw, h: None }).top;
+        let own = self
+            .margin_of(
+                &n.style,
+                CB {
+                    x: 0.0,
+                    y: 0.0,
+                    w: cbw,
+                    h: None,
+                },
+            )
+            .top;
         if !self.propagates_top(n) {
             return own;
         }
@@ -500,7 +520,12 @@ impl Flow<'_> {
     fn collapsed_bottom(&self, id: usize, cbw: f32) -> f32 {
         let n = self.node(id);
         let st = &n.style;
-        let cb = CB { x: 0.0, y: 0.0, w: cbw, h: None };
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: cbw,
+            h: None,
+        };
         let own = st.margin.bottom.resolve(&self.ctx(st, cb)).unwrap_or(0.0);
         if !self.propagates_bottom(n) {
             return own;
@@ -549,7 +574,12 @@ impl Flow<'_> {
     /// horizontal padding, border and margin.
     fn content_w_of(&self, n: &FlowNode, cbw: f32) -> f32 {
         let st = &n.style;
-        let cb = CB { x: 0.0, y: 0.0, w: cbw, h: None };
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: cbw,
+            h: None,
+        };
         let extra = self.padding_of(st, cb).horizontal()
             + painted_borders(st).horizontal()
             + self.margin_of(st, cb).horizontal();
@@ -631,7 +661,10 @@ impl Flow<'_> {
             if node.out_of_flow {
                 // Its position only settles once an ancestor's rect does; the
                 // static position is where it would have sat here.
-                pending.push(Pending { id, static_pt: Pt::new(cb.x, cursor) });
+                pending.push(Pending {
+                    id,
+                    static_pt: Pt::new(cb.x, cursor),
+                });
                 i += 1;
                 continue;
             }
@@ -756,7 +789,7 @@ impl Flow<'_> {
     /// the auto margins, size the content box from the children, then hang the
     /// out-of-flow descendants this box anchors.
     #[allow(clippy::too_many_arguments)] // the containing block, the solved size and
-    // the placement all travel together to every box in the block flow
+                                         // the placement all travel together to every box in the block flow
     fn block_box(
         &mut self,
         text: &mut TextMeasurer,
@@ -785,7 +818,9 @@ impl Flow<'_> {
         // A solved size has already had the margins and the insets taken out of the
         // containing block up in `place_oof`, so it *is* that space — charging the
         // margins again here would shrink the box a second time.
-        let avail = solved.0.unwrap_or_else(|| (cb.w - margin.horizontal()).max(0.0));
+        let avail = solved
+            .0
+            .unwrap_or_else(|| (cb.w - margin.horizontal()).max(0.0));
 
         // --- width -----------------------------------------------------------
         let spec_w = st.width.resolve(&ctx);
@@ -793,8 +828,13 @@ impl Flow<'_> {
         // it first: §CSS21 §10.3.2 gives a replaced box whichever dimension the page
         // left `auto` from the other one, through the picture's ratio — so `{height:
         // 4px}` on a 2:1 picture is an 8px-wide box, not a natural-size one.
-        let fixed_h = len_v(&st.height, &ctx)
-            .map(|h| if border_box { (h - v_extra).max(0.0) } else { h.max(0.0) });
+        let fixed_h = len_v(&st.height, &ctx).map(|h| {
+            if border_box {
+                (h - v_extra).max(0.0)
+            } else {
+                h.max(0.0)
+            }
+        });
         // The width the picture implies: its own, or that width scaled to a height the
         // page did fix. `None` says there is no picture to ask, which is the state a
         // box is in until its image arrives — or for the whole life of a box that is
@@ -819,6 +859,16 @@ impl Flow<'_> {
             // image wider than the block it was written in overflows that block, which
             // is what CSS does with one and what `max-width: 100%` is for.
             None if picture_w.is_some() => picture_w.unwrap_or(0.0),
+            // A table whose width the page left `auto` is sized by its columns rather
+            // than by the block it was written in: §17.5 asks for the same figure
+            // §10.3.5 works out for a float — as wide as its columns want, no wider
+            // than the space it has, and never narrower than the words inside it. The
+            // measure comes from `content_widths`, which answers for a table, so one
+            // column pass covers a table in the flow, in a float, in an atomic inline
+            // and inside another table's cell.
+            None if self.is_table(id) => {
+                (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail)
+            }
             // Shrink-to-fit (§10.3.5): floats, atomic inlines and absolutely
             // positioned boxes wrap their content instead of filling the line.
             None if atomic => (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail),
@@ -831,8 +881,12 @@ impl Flow<'_> {
         // box with the decorations too (§10.4).
         let content_w = clamp(
             content_w,
-            st.min_width.resolve(&ctx).map(|w| bound(w, h_extra, border_box)),
-            st.max_width.resolve(&ctx).map(|w| bound(w, h_extra, border_box)),
+            st.min_width
+                .resolve(&ctx)
+                .map(|w| bound(w, h_extra, border_box)),
+            st.max_width
+                .resolve(&ctx)
+                .map(|w| bound(w, h_extra, border_box)),
         );
 
         // Used horizontal margins: an `auto` absorbs the leftover, which is how
@@ -862,7 +916,11 @@ impl Flow<'_> {
             x: x + border.left + padding.left,
             y: border_y + border.top + padding.top,
             w: content_w,
-            h: if content_h.is_nan() { None } else { Some(content_h) },
+            h: if content_h.is_nan() {
+                None
+            } else {
+                Some(content_h)
+            },
         };
         // --- children --------------------------------------------------------
         // A flex or grid container keeps its own vocabulary: handed to
@@ -872,9 +930,17 @@ impl Flow<'_> {
         // own lines aside, but must not reach out and move the lines of an outer
         // context (§9.4.1). A BFC root therefore starts a fresh list, which its
         // own height then goes on to contain.
-        let mut nested = Floats::default();
-        let inner_floats = if node.bfc_root { &mut nested } else { floats };
-        let mut run = self.block_children(text, id, child_cb, inner_floats, pending);
+        let mut run = if self.is_table(id) {
+            // A table's children are a grid rather than a stack: the columns are
+            // measured over every row before the first cell is placed. Its cells are
+            // formatting contexts of their own (§9.4.1), so this list has nothing to
+            // hold — see `table_children`.
+            self.table_children(text, id, child_cb, pending)
+        } else {
+            let mut nested = Floats::default();
+            let inner_floats = if node.bfc_root { &mut nested } else { floats };
+            self.block_children(text, id, child_cb, inner_floats, pending)
+        };
         if !self.propagates_bottom(node) {
             // Nothing lets the last child's margin escape, so it lands inside us.
             run.height += run.last_bottom;
@@ -962,9 +1028,19 @@ impl Flow<'_> {
         Placed {
             rect: flow_rect,
             content,
-            baseline: run.baseline.map(|b0| border.top + padding.top + b0 - border_y),
-            max_bottom: if st.clips() { rect.bottom() } else { rect.bottom().max(run.max_bottom) },
-            max_right: if st.clips() { rect.right() } else { rect.right().max(run.max_right) },
+            baseline: run
+                .baseline
+                .map(|b0| border.top + padding.top + b0 - border_y),
+            max_bottom: if st.clips() {
+                rect.bottom()
+            } else {
+                rect.bottom().max(run.max_bottom)
+            },
+            max_right: if st.clips() {
+                rect.right()
+            } else {
+                rect.right().max(run.max_right)
+            },
             node: b,
         }
     }
@@ -1021,9 +1097,10 @@ impl Flow<'_> {
     /// The picture a replaced box asked for by `src`, when it has arrived.
     ///
     /// The lookup is the raw attribute, so it answers for exactly the boxes the page
-    /// wrote: a `src` that is empty, or absent, or not in the store is no picture.
-    /// Nothing here reads `width`/`height` attributes — HTML treats those as
-    /// presentational hints, and this engine has no attribute-driven style.
+    /// wrote: a `src` that is empty, or absent, or not in the store is no picture. What a
+    /// `width` or `height` attribute asks for is not this function's business: HTML §15.4.3
+    /// makes those hints, and [`orb_css::hints`] has already turned them into the properties
+    /// by the time a box is measured.
     fn picture(&self, id: usize) -> Option<&Arc<ImageBits>> {
         let node = self.tree.node(id);
         if !node.replaced {
@@ -1219,7 +1296,9 @@ impl Flow<'_> {
         let node = self.tree.node(id);
         let st = &node.style;
         if node.is_text() {
-            let Some(raw) = node.text.as_ref() else { return };
+            let Some(raw) = node.text.as_ref() else {
+                return;
+            };
             self.tokenize(raw, st, id, chain, text, out);
             return;
         }
@@ -1364,7 +1443,11 @@ struct Frame {
 
 impl Frame {
     fn new(id: usize) -> Frame {
-        Frame { id, rect: None, children: Vec::new() }
+        Frame {
+            id,
+            rect: None,
+            children: Vec::new(),
+        }
     }
 
     fn absorb(&mut self, r: Rect) {
@@ -1477,7 +1560,10 @@ impl Flow<'_> {
         let mut chain: Vec<usize> = Vec::new();
         for &kid in kids {
             if self.tree.node(kid).out_of_flow {
-                pending.push(Pending { id: kid, static_pt: Pt::new(cb.x, y) });
+                pending.push(Pending {
+                    id: kid,
+                    static_pt: Pt::new(cb.x, y),
+                });
                 continue;
             }
             self.atomize(text, kid, &mut chain, &mut atoms);
@@ -1505,7 +1591,10 @@ impl Flow<'_> {
         // breaker has had it, and an empty line box would be a strut-tall gap with
         // no glyph in it — so no line box is generated at all (§9.4.2). A preserved
         // space, a forced break, an atomic box or a word all make the line real.
-        if atoms.iter().all(|a| matches!(a, Atom::Space { hard: false, .. })) {
+        if atoms
+            .iter()
+            .all(|a| matches!(a, Atom::Space { hard: false, .. }))
+        {
             return Run {
                 boxes,
                 lines,
@@ -1552,7 +1641,13 @@ impl Flow<'_> {
                         }
                         i += 1;
                     }
-                    Atom::Word { owner, w, asc: a, desc: d, .. } => {
+                    Atom::Word {
+                        owner,
+                        w,
+                        asc: a,
+                        desc: d,
+                        ..
+                    } => {
                         let (w, a, d, owner) = (*w, *a, *d, *owner);
                         let too_wide = x + w > line_x + line_w + 0.5;
                         // Which word `overflow-wrap` lets be cut here. `break-word` cuts only a
@@ -1599,7 +1694,14 @@ impl Flow<'_> {
                         }
                         // Nothing here will cut it: the word rides over the edge of the line,
                         // which is what `overflow-wrap: normal` asks for.
-                        frags.push(Frag { atom: i, x, w, asc: a, desc: d, atomic: None });
+                        frags.push(Frag {
+                            atom: i,
+                            x,
+                            w,
+                            asc: a,
+                            desc: d,
+                            atomic: None,
+                        });
                         asc = asc.max(a);
                         desc = desc.max(d);
                         x += w;
@@ -1607,8 +1709,12 @@ impl Flow<'_> {
                     }
                     Atom::Atomic { owner, .. } => {
                         let owner = *owner;
-                        let (w, h, base) =
-                            self.measure_atomic(text, owner, (line_x + line_w - x).max(0.0), pending);
+                        let (w, h, base) = self.measure_atomic(
+                            text,
+                            owner,
+                            (line_x + line_w - x).max(0.0),
+                            pending,
+                        );
                         let b = base.unwrap_or(h);
                         if x + w > line_x + line_w + 0.5 && wraps && !frags.is_empty() {
                             break;
@@ -1635,7 +1741,11 @@ impl Flow<'_> {
                         // here without writing over it and drops to the next line;
                         // on a line it has to itself it takes this one and the text
                         // flows around it. Either way it adds no height of its own.
-                        let fy = if frags.is_empty() { cursor } else { cursor + asc + desc };
+                        let fy = if frags.is_empty() {
+                            cursor
+                        } else {
+                            cursor + asc + desc
+                        };
                         let placed = self.float_box(text, id, cb, fy, floats, pending);
                         max_bottom = max_bottom.max(placed.max_bottom);
                         max_right = max_right.max(placed.max_right);
@@ -1659,7 +1769,10 @@ impl Flow<'_> {
                     Atom::Oof(id) => {
                         // Not the line's business at all. Its static position is
                         // where the cursor stood when it was reached (§9.3.2).
-                        pending.push(Pending { id: *id, static_pt: Pt::new(x, cursor) });
+                        pending.push(Pending {
+                            id: *id,
+                            static_pt: Pt::new(x, cursor),
+                        });
                         i += 1;
                     }
                 }
@@ -1746,8 +1859,6 @@ impl Flow<'_> {
             if consumed_all {
                 break;
             }
-
-
         }
 
         Run {
@@ -1766,7 +1877,9 @@ impl Flow<'_> {
     /// break instead.
     fn is_break(&self, id: usize) -> bool {
         let node = self.tree.node(id);
-        let Some(&nid) = node.node.as_ref() else { return false };
+        let Some(&nid) = node.node.as_ref() else {
+            return false;
+        };
         match self.doc.tag_of(nid) {
             Some(tag) => self.doc.atom(tag) == "br",
             None => false,
@@ -1830,7 +1943,12 @@ impl Flow<'_> {
         let w = self.intrinsic_width(text, id, avail_w);
         let mut floats = Floats::default();
         let mark = pending.len();
-        let cb = CB { x: 0.0, y: 0.0, w, h: None };
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h: None,
+        };
         let p = self.block_box(text, id, cb, UNSOLVED, 0.0, &mut floats, pending);
         // Out-of-flow descendants resolved inside the copy being thrown away
         // belong to the real pass, not to this measurement.
@@ -1849,7 +1967,12 @@ impl Flow<'_> {
         floats: &mut Floats,
         pending: &mut Vec<Pending>,
     ) -> LayoutBox {
-        let cb = CB { x: target.x, y: target.y, w: target.w, h: None };
+        let cb = CB {
+            x: target.x,
+            y: target.y,
+            w: target.w,
+            h: None,
+        };
         let mut p = self.block_box(text, id, cb, UNSOLVED, target.y, floats, pending);
         let (dx, dy) = (target.x - p.rect.x, target.y - p.rect.y);
         if dx != 0.0 || dy != 0.0 {
@@ -1883,8 +2006,15 @@ impl Flow<'_> {
         // A float's `auto` margins resolve to 0, and `block_box` knows that from
         // `atomic`, so the width and the x it picks are already the ones we
         // want — the walk below only moves the box, never resizes it.
-        let mut p =
-            self.block_box(text, id, cb, UNSOLVED, y + m.top, &mut Floats::default(), pending);
+        let mut p = self.block_box(
+            text,
+            id,
+            cb,
+            UNSOLVED,
+            y + m.top,
+            &mut Floats::default(),
+            pending,
+        );
         let left = !matches!(st.float, CssFloat::Right | CssFloat::InlineEnd);
         let mut top = p.rect.y;
         // What the rest of the context has to keep off is this float's *margin*
@@ -1900,7 +2030,11 @@ impl Flow<'_> {
         let dx = loop {
             let l = floats.left_inset(cb.x, mb, hh);
             let r = floats.right_inset(cb.x + cb.w, mb, hh);
-            let x = if left { cb.x + l + m.left } else { cb.x + cb.w - r - p.rect.w - m.right };
+            let x = if left {
+                cb.x + l + m.left
+            } else {
+                cb.x + cb.w - r - p.rect.w - m.right
+            };
             if mw <= cb.w - l - r + 0.5 || x == p.rect.x {
                 break x - p.rect.x;
             }
@@ -1922,7 +2056,14 @@ impl Flow<'_> {
         // Line boxes break around the margin, a float dropped below lands under it,
         // and `clear` descends below it — all three read the margin box (§9.5).
         let claimed = Rect::new(p.rect.x - m.left, p.rect.y - m.top, mw, mh);
-        floats.push(if left { CssFloat::Left } else { CssFloat::Right }, claimed);
+        floats.push(
+            if left {
+                CssFloat::Left
+            } else {
+                CssFloat::Right
+            },
+            claimed,
+        );
         p
     }
 
@@ -1987,7 +2128,12 @@ impl Flow<'_> {
         let mut p = self.block_box(
             text,
             id,
-            CB { x: 0.0, y: 0.0, w: cb.w, h: cb.h },
+            CB {
+                x: 0.0,
+                y: 0.0,
+                w: cb.w,
+                h: cb.h,
+            },
             solved,
             0.0,
             &mut Floats::default(),
@@ -2086,9 +2232,14 @@ impl Flow<'_> {
     fn intrinsic_width(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> f32 {
         let (min_c, max_c) = self.content_widths(text, id, avail);
         let node = self.tree.node(id);
-        let cb = CB { x: 0.0, y: 0.0, w: avail, h: None };
-        let deco =
-            self.padding_of(&node.style, cb).horizontal() + painted_borders(&node.style).horizontal();
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: avail,
+            h: None,
+        };
+        let deco = self.padding_of(&node.style, cb).horizontal()
+            + painted_borders(&node.style).horizontal();
         ((min_c + deco).max(avail)).min(max_c + deco).max(0.0)
     }
 
@@ -2117,7 +2268,12 @@ impl Flow<'_> {
             let min = text.min_content_width(raw, &st.font, anywhere);
             return (min.min(full), full);
         }
-        let cb = CB { x: 0.0, y: 0.0, w: avail, h: None };
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: avail,
+            h: None,
+        };
         if let Some(w) = st.width.resolve(&self.ctx(st, cb)) {
             return (w, w);
         }
@@ -2137,12 +2293,34 @@ impl Flow<'_> {
             let border_box = st.box_sizing == orb_core::style::BoxSizing::BorderBox;
             let w = clamp(
                 w,
-                st.min_width.resolve(&ctx).map(|v| bound(v, extra, border_box)),
-                st.max_width.resolve(&ctx).map(|v| bound(v, extra, border_box)),
+                st.min_width
+                    .resolve(&ctx)
+                    .map(|v| bound(v, extra, border_box)),
+                st.max_width
+                    .resolve(&ctx)
+                    .map(|v| bound(v, extra, border_box)),
             );
             return (w, w);
         }
         let deco = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
+        // A table's content is a grid, not a stack, so the pair of widths it asks for
+        // is the sum of its columns' (§17.5) rather than the widest of its children.
+        // Answering here is what lets a table be measured from the outside — inside a
+        // float, an atomic inline, or the cell of another table — by the one question
+        // those all ask.
+        if st.display == Display::Table {
+            let (sx, _) = border_spacing(st);
+            let grid = self.table_grid(text, id, avail);
+            // The gaps a table puts between its cells are part of the width it asks for as
+            // much as the columns are: one between every pair and one along each outside
+            // edge (§17.6.1), so three columns and a 6px gap want 24px more than the three
+            // columns together.
+            let gap = grid.gap_x(sx);
+            return (
+                (grid.min_width() + deco + gap).max(0.0),
+                (grid.max_width() + deco + gap).max(0.0),
+            );
+        }
         let (mut block_min, mut block_max) = (0.0f32, 0.0f32);
         let (mut inline_min, mut inline_max) = (0.0f32, 0.0f32);
         for i in 0..node.children.len() {
@@ -2166,13 +2344,812 @@ impl Flow<'_> {
                 inline_max += cmax + extra;
             }
         }
-        ((block_min.max(inline_min) + deco).max(0.0), (block_max.max(inline_max) + deco).max(0.0))
+        (
+            (block_min.max(inline_min) + deco).max(0.0),
+            (block_max.max(inline_max) + deco).max(0.0),
+        )
     }
 }
 
+// ---------------------------------------------------------------------------
+// tables
+// ---------------------------------------------------------------------------
+//
+// A table is the one box in this file whose children are not a stack. CSS 2.1
+// §17.4-17.5 lays it out in two passes — measure every column against every cell in
+// it, then place the rows down the page and the cells of one row across it — and both
+// passes are here, hanging off `block_box` rather than beside it: a table's own width
+// comes out of the same column measure (`content_widths` answers for a table), so a
+// table inside a float, an atomic inline or another table's cell asks the one question
+// every shrink-to-fit box asks.
+//
+// Not here, and each said so where it would be missed: `colspan` and `rowspan` (a cell
+// takes exactly the one column it was written in), `<col>` and `<colgroup>` widths (a
+// column is measured, never told), `table-layout: fixed`, the difference between the
+// three row groups (a `<tfoot>`'s rows stay where they were written, where a browser
+// lifts them above the body), the collapsed border model (§17.6.2 — every cell paints its
+// own border and the table paints its own, `border-spacing` and the gap it asks for
+// between them, which is §17.6.1's separated model, the only one here), and two readings of
+// a cell's `vertical-align` that come out as the `baseline` it is written with by default:
+// `sub`, `super` and a length, which CSS sets *beside* that baseline rather than on it, and
+// the taller row §17.5.2.2 grows when a cell cannot reach the baseline it was told to ride.
+//
+// Two of these leave a mark on the page rather than only on the spec. A cell the page
+// told a width narrower than its column fills the column, as §17.5.2.1 asks, but keeps
+// the line breaks it worked out at the width it was told: the box, its background and
+// the pointer reach the next column, the words stop short of it. And a `<caption>` is
+// laid out as a block the width of the table above the rows, which is where §17.5.2 puts
+// a `table-caption` box, but without `caption-side`, and no such display type reaches
+// this engine from the parser: the caption arrives as an inline and is wrapped in a block
+// like any stray word written between the tags.
 
+/// The gap a table leaves between its cells, and between its cells and its own border:
+/// §17.6.1's separated border model, and the only one this engine has. The property is one
+/// length or two (`border-spacing: 6px 2px`), which the cascade has already folded into
+/// the pair.
+///
+/// Both are read as no less than nothing: a negative gap would start a cell behind the one
+/// before it, and [`orb_css::properties`] already refuses to store one. The initial value
+/// is zero, so a `display: table` written onto a `<div>` is gapless until asked; an HTML
+/// `<table>` gets its two pixels from the user-agent sheet.
+fn border_spacing(st: &ComputedStyle) -> (f32, f32) {
+    (st.border_spacing_x.max(0.0), st.border_spacing_y.max(0.0))
+}
 
+/// The parts a table's children sort into, in the order the document wrote them.
+///
+/// A table's children are not its rows. The parser wraps the rows of every table in a
+/// `<tbody>` no page wrote; the page may add a `<thead>` and a `<tfoot>` around them;
+/// and a `<caption>`, or a word written in the wrong place, turns up among them. The
+/// formatter walks these instead, which is all this engine knows of the difference
+/// between the three row groups and the table itself.
+enum TablePart {
+    /// A row group — `tbody`, `thead` or `tfoot` — and the rows it holds.
+    Group { group: usize, rows: Vec<usize> },
+    /// A `display: table-row` box written straight into the table.
+    Row(usize),
+    /// Anything else: a `<caption>`, or words written between the rows. It gets the
+    /// whole width as a block of its own, which is where a browser puts a caption and
+    /// roughly where nothing at all puts the rest.
+    Block(usize),
+}
 
+/// What a table's columns ask for, before the table's own width has been settled.
+///
+/// A row's cells do not decide their own widths: every cell of a column wants a share
+/// of the same column, so the widest measure in the column wins, and that measure has
+/// to be taken over every row before the first cell is placed. It is the one thing a
+/// stack of blocks cannot do, and the whole reason a table needs a pass of its own.
+struct TableGrid {
+    /// The narrowest each column may come out at: the widest min-content box in it.
+    min: Vec<f32>,
+    /// The widest each column wants: the widest max-content box in it. Both are the *cell's
+    /// box* rather than the words inside it ([`box_widths`]), since the column has to hold the
+    /// cell's padding and border along with its content.
+    max: Vec<f32>,
+    /// Whether the page told a cell of this column how wide to be. Such a column has
+    /// already said all it has to say about its width, so the room a wider table has to
+    /// spare goes to the columns that were left to their content.
+    told: Vec<bool>,
+    /// The narrowest and widest of the parts of the table that are not rows — a
+    /// caption, words written between the rows — which stretch across every column
+    /// and so set a floor and a ceiling of their own on the table's width.
+    stray_min: f32,
+    stray_max: f32,
+}
+
+impl TableGrid {
+    /// §17.5's minimum table width: every column at its narrowest at once.
+    fn min_width(&self) -> f32 {
+        self.min.iter().sum::<f32>().max(self.stray_min)
+    }
+
+    /// §17.5's preferred table width: every column as wide as it asked for.
+    fn max_width(&self) -> f32 {
+        self.max.iter().sum::<f32>().max(self.stray_max)
+    }
+
+    /// The width the gaps of the separated border model take up: one between every pair of
+    /// columns and one along each outside edge of the table (§17.6.1), so a table is `h`
+    /// wider per column than one that only counted the spaces between them. A table with
+    /// no columns has no cells to part, and takes no gap at all.
+    fn gap_x(&self, h: f32) -> f32 {
+        if self.min.is_empty() {
+            0.0
+        } else {
+            (self.min.len() as f32 + 1.0) * h
+        }
+    }
+
+    /// The width each column comes out at, for a table whose content box is `target`
+    /// wide.
+    ///
+    /// A column never goes below its min-content: a word is not cut to fit a column,
+    /// and a table with no room for its own words overflows the block it was written in
+    /// rather than crushing them. Above that floor the room is divided up — a column
+    /// gets more in proportion to how much more than its floor it asked for, which is
+    /// what keeps a narrow column narrow and leaves a column the page gave a `width` at
+    /// the width it was given — and once every column has what it wanted, what is left
+    /// of the width goes to the columns that were left to their content, which is how one
+    /// `width: 60px` cell and one free cell come out 62 and the rest in a table told to be
+    /// 400 wide: the free column takes what the told column, the cells' own padding and the
+    /// gaps of §17.6.1 leave, and the told column keeps the 60 it was promised plus the pixel
+    /// of padding on each side of it.
+    fn distribute(&self, target: f32) -> Vec<f32> {
+        let n = self.min.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let (mut sum_min, mut sum_max) = (0.0f32, 0.0f32);
+        for w in &self.min {
+            sum_min += w;
+        }
+        for w in &self.max {
+            sum_max += w;
+        }
+        if target <= sum_min {
+            return self.min.clone();
+        }
+        if target >= sum_max {
+            let mut out = self.max.clone();
+            let free = self.told.iter().filter(|t| !**t).count();
+            // Every column told how wide to be: none of them asked for more than they
+            // were told, so the rest of the width is spread over them all.
+            let share = (target - sum_max) / if free > 0 { free as f32 } else { n as f32 };
+            for (w, told) in out.iter_mut().zip(self.told.iter()) {
+                if free == 0 || !told {
+                    *w += share;
+                }
+            }
+            return out;
+        }
+        // Between the two: the slack is divided by how much more than its floor each
+        // column asked for. A column the page gave a `width` asked for nothing beyond
+        // it — its floor and its ceiling are the same figure — so none of the slack is
+        // its business.
+        let (slack, wanted) = (target - sum_min, (sum_max - sum_min).max(f32::EPSILON));
+        self.min
+            .iter()
+            .zip(self.max.iter())
+            .map(|(mn, mx)| mn + slack * (mx - mn) / wanted)
+            .collect()
+    }
+}
+
+/// Where a table's columns came out, for the pass that places its rows.
+///
+/// The measuring pass has settled both how wide each column is and how far apart the
+/// columns and the rows sit, so a row is only told: one entry per column, and the gap its
+/// siblings are parted by.
+#[derive(Clone, Copy)]
+struct TablePlace<'a> {
+    /// For each column: where its cells start, and how wide they are.
+    columns: &'a [(f32, f32)],
+    /// The gap between one row of the table and the next (§17.6.1).
+    v: f32,
+}
+
+impl Flow<'_> {
+    /// True for the box a `display: table` generates — the one box here whose children
+    /// are laid out by columns rather than stacked.
+    fn is_table(&self, id: usize) -> bool {
+        let n = self.tree.node(id);
+        !n.is_text() && n.style.display == Display::Table
+    }
+
+    /// True for a `display: table-row` box. A text box borrows the style of the element
+    /// it was written in, which is how a text node inside a row could answer
+    /// `table-row` without being one.
+    fn is_row(&self, id: usize) -> bool {
+        let n = self.tree.node(id);
+        !n.is_text() && !n.out_of_flow && n.style.display == Display::TableRow
+    }
+
+    /// True for a cell — including the anonymous one the box tree invents around words
+    /// written between the cells, which is a cell in every way this asks about (see
+    /// `BoxTree::wrap_cells`).
+    fn is_cell(&self, id: usize) -> bool {
+        let n = self.tree.node(id);
+        !n.is_text() && !n.out_of_flow && n.style.display == Display::TableCell
+    }
+
+    /// The rows of a table and the groups they were written in, plus the parts of the
+    /// table that are not rows, in the order the document put them there.
+    fn table_parts(&self, id: usize) -> Vec<TablePart> {
+        let mut parts: Vec<TablePart> = Vec::new();
+        for kid in self.tree.node(id).children.iter().copied() {
+            let n = self.tree.node(kid);
+            if n.out_of_flow || n.is_text() {
+                continue;
+            }
+            match n.style.display {
+                Display::TableRowGroup => {
+                    let rows = n
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|r| self.is_row(*r))
+                        .collect();
+                    parts.push(TablePart::Group { group: kid, rows });
+                }
+                Display::TableRow => parts.push(TablePart::Row(kid)),
+                _ => parts.push(TablePart::Block(kid)),
+            }
+        }
+        parts
+    }
+
+    /// The cells of one row, in order.
+    ///
+    /// Everything else the row held has already been dealt with by the box tree: a run
+    /// of non-cells was wrapped into an anonymous cell, the whitespace between the tags
+    /// collapsed away, and what has left the flow belongs to the positioning pass.
+    fn table_cells(&self, row: usize) -> Vec<usize> {
+        self.tree
+            .node(row)
+            .children
+            .iter()
+            .copied()
+            .filter(|c| self.is_cell(*c))
+            .collect()
+    }
+
+    /// The two widths one cell asks its column for, its own padding and border
+    /// included, and whether the page told the cell a width at all.
+    ///
+    /// `content_widths` counts a box's decorations already, so this is the cell's outer
+    /// width — which is also exactly the width the cell is handed when its row is
+    /// placed, `block_box` taking those decorations back out to get at the content
+    /// again. A cell the page gave a `width` answers with that width, which is why a
+    /// column asks for as much as its widest cell was told to be.
+    fn cell_widths(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> (f32, f32, bool) {
+        let (mn, mx) = self.box_widths(text, id, avail);
+        let n = self.tree.node(id);
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: avail,
+            h: None,
+        };
+        let m = self.margin_of(&n.style, cb).horizontal();
+        let told = n.style.width.resolve(&self.ctx(&n.style, cb)).is_some();
+        ((mn + m).max(0.0), (mx + m).max(0.0), told)
+    }
+
+    /// The min-content and max-content widths of a box's **border** box — the pair a table
+    /// column is measured in, because what a column has to hold is the cell's painted box and
+    /// not the words left inside its padding.
+    ///
+    /// [`content_widths`] answers in the content box, which is what shrink-to-fit wants and
+    /// why `intrinsic_width` adds the same frame here; a column measured without it puts its
+    /// cells past their own edges, and a table whose cells have any padding at all — which,
+    /// since HTML's `td, th { padding: 1px }`, is every HTML table — then adds up wider than
+    /// the sum of its columns.
+    fn box_widths(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> (f32, f32) {
+        let (mn, mx) = self.content_widths(text, id, avail);
+        let node = self.tree.node(id);
+        let st = &node.style;
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: avail,
+            h: None,
+        };
+        // A replaced box with no width of its own has already folded its padding and border
+        // into what `content_widths` answered, so it is not framed a second time.
+        if node.replaced && st.width.resolve(&self.ctx(st, cb)).is_none() {
+            return (mn, mx);
+        }
+        let deco = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
+        ((mn + deco).max(0.0), (mx + deco).max(0.0))
+    }
+
+    /// Measure the columns of a table against every cell of every row it holds.
+    ///
+    /// A row with fewer cells than its neighbour is not padded out: a column exists only
+    /// where a cell was written in it, so a short row leaves its columns to the rows
+    /// that have them, which is what a table with a short last row looks like.
+    fn table_grid(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> TableGrid {
+        let mut grid = TableGrid {
+            min: Vec::new(),
+            max: Vec::new(),
+            told: Vec::new(),
+            stray_min: 0.0,
+            stray_max: 0.0,
+        };
+        for part in self.table_parts(id) {
+            let rows: &[usize] = match &part {
+                TablePart::Group { rows, .. } => rows,
+                TablePart::Row(row) => std::slice::from_ref(row),
+                TablePart::Block(block) => {
+                    // A caption spans every column, so its own measure is a floor and a
+                    // ceiling for the table as a whole.
+                    let n = self.tree.node(*block);
+                    let m = self
+                        .margin_of(
+                            &n.style,
+                            CB {
+                                x: 0.0,
+                                y: 0.0,
+                                w: avail,
+                                h: None,
+                            },
+                        )
+                        .horizontal();
+                    let (mn, mx) = self.box_widths(text, *block, avail);
+                    grid.stray_min = grid.stray_min.max(mn + m);
+                    grid.stray_max = grid.stray_max.max(mx + m);
+                    continue;
+                }
+            };
+            for row in rows {
+                for (i, cell) in self.table_cells(*row).iter().enumerate() {
+                    let (mn, mx, told) = self.cell_widths(text, *cell, avail);
+                    if grid.min.len() <= i {
+                        grid.min.push(0.0);
+                        grid.max.push(0.0);
+                        grid.told.push(false);
+                    }
+                    grid.min[i] = grid.min[i].max(mn);
+                    grid.max[i] = grid.max[i].max(mx);
+                    // One cell in the column being told its width is enough: the column
+                    // has been told, whatever the rest of it was left to work out.
+                    grid.told[i] |= told;
+                }
+            }
+        }
+        grid
+    }
+}
+
+impl Flow<'_> {
+    /// Lay a table's children out: the rows down the page, the cells of one row across
+    /// it, every column the width the widest cell in it asked for.
+    ///
+    /// The columns come from [`table_grid`](Self::table_grid), measured over every row
+    /// before the first cell is placed, and they are then the containing box of the
+    /// cells that ride them: each cell is laid out by `block_box` with its column's
+    /// width as the width it was given, which is how a cell comes to hold a paragraph, a
+    /// nested table, a float or a line of words without anything here knowing the
+    /// difference.
+    ///
+    /// `cb` is the table's *content* box, which `block_box` has already settled — a
+    /// table whose width the page left `auto` gets the width these same columns ask for,
+    /// so the measure and the width handed out agree by construction.
+    fn table_children(
+        &mut self,
+        text: &mut TextMeasurer,
+        table: usize,
+        cb: CB,
+        pending: &mut Vec<Pending>,
+    ) -> Run {
+        let parts = self.table_parts(table);
+        let (sx, sy) = border_spacing(&self.tree.node(table).style);
+        let grid = self.table_grid(text, table, cb.w);
+        // The columns and the gaps between them share the table's content box, so it is
+        // what the gaps leave that gets divided between the columns (§17.6.1 asks for a
+        // gap between every pair of columns and one along each outside edge).
+        let cols = grid.distribute((cb.w - grid.gap_x(sx)).max(0.0));
+        // Where each column's cells start and how wide they are: what stops the last cell
+        // of a table being squeezed into whatever the earlier ones left, and what keeps
+        // the outer gap outside the last column rather than inside it.
+        let mut columns: Vec<(f32, f32)> = Vec::with_capacity(cols.len());
+        let mut edge = cb.x + sx;
+        for w in &cols {
+            columns.push((edge, *w));
+            edge += w + sx;
+        }
+        let place = TablePlace {
+            columns: &columns,
+            v: sy,
+        };
+        // A box out of flow straight out of the table — an absolutely positioned
+        // caption — has no part in the grid; it waits for the positioning pass.
+        self.table_oof(table, Pt::new(cb.x, cb.y), pending);
+        let mut boxes: Vec<LayoutBox> = Vec::new();
+        // The parts of a table are parted from each other, and from the table's own top
+        // and bottom edge, by the same gap's vertical half (§17.6.1). A table with nothing
+        // in it has nothing to part, and takes no gap at all.
+        let gap_y = if parts.is_empty() { 0.0 } else { sy };
+        let (mut cursor, mut max_bottom, mut max_right) = (cb.y + gap_y, cb.y, cb.x);
+        for part in &parts {
+            let (node, h, mb, mr) = match part {
+                TablePart::Block(id) => {
+                    // A caption, or words written between the rows: the whole width of the
+                    // table's columns, as a block of its own — inside the outer gaps, which
+                    // part the columns from the table's border and not from this.
+                    let p = self.block_box(
+                        text,
+                        *id,
+                        CB {
+                            x: cb.x + sx,
+                            w: (cb.w - 2.0 * sx).max(0.0),
+                            ..cb
+                        },
+                        UNSOLVED,
+                        cursor,
+                        &mut Floats::default(),
+                        pending,
+                    );
+                    (p.node, p.rect.h, p.max_bottom, p.max_right)
+                }
+                TablePart::Row(row) => {
+                    self.place_row(text, *row, place, CB { y: cursor, ..cb }, pending)
+                }
+                TablePart::Group { group, rows } => {
+                    self.place_group(text, *group, rows, place, CB { y: cursor, ..cb }, pending)
+                }
+            };
+            max_bottom = max_bottom.max(mb);
+            max_right = max_right.max(mr);
+            cursor += h + gap_y;
+            boxes.push(node);
+        }
+        Run {
+            boxes,
+            lines: Vec::new(),
+            height: (cursor - cb.y).max(0.0),
+            first_top: 0.0,
+            last_bottom: 0.0,
+            baseline: None,
+            max_bottom: max_bottom.max(cursor),
+            max_right,
+        }
+    }
+
+    /// Lay the rows of one row group down the page, and wrap them in the box the group
+    /// generates.
+    ///
+    /// A `<tbody>` gets a rectangle of its own even though nothing about one is visible
+    /// by default: `tbody { background: … }` is painted, an `overflow` on one clips what
+    /// it holds, and a DOM walk over the layout tree expects the element to be somewhere
+    /// on the page.
+    fn place_group(
+        &mut self,
+        text: &mut TextMeasurer,
+        group: usize,
+        rows: &[usize],
+        place: TablePlace,
+        cb: CB,
+        pending: &mut Vec<Pending>,
+    ) -> (LayoutBox, f32, f32, f32) {
+        // The table's containing block, with `y` already moved down to the top this
+        // group starts at; `h` is the table's, so it is not a group's.
+        let y = cb.y;
+        let st = self.tree.node(group).style.clone();
+        let margin = self.margin_of(&st, cb);
+        let padding = self.padding_of(&st, cb);
+        let border = painted_borders(&st);
+        let top = y + margin.top;
+        let mut kids: Vec<LayoutBox> = Vec::with_capacity(rows.len());
+        let (mut cursor, mut max_bottom, mut max_right) = (top, top, cb.x);
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                // The rows of a group are parted from each other like the rows of the
+                // table itself. The gap at the group's own ends is the table's business,
+                // which counts it once — a `<tbody>` takes no room of its own beyond the
+                // rows and the gaps between them (§17.6.1).
+                cursor += place.v;
+            }
+            let (node, h, mb, mr) =
+                self.place_row(text, *row, place, CB { y: cursor, ..cb }, pending);
+            max_bottom = max_bottom.max(mb);
+            max_right = max_right.max(mr);
+            cursor += h;
+            kids.push(node);
+        }
+        let content_h = (cursor - top).max(0.0);
+        let rect = Rect::new(
+            cb.x + margin.left + border.left + padding.left,
+            top,
+            cb.w,
+            content_h + padding.vertical() + border.vertical(),
+        );
+        self.table_oof(group, Pt::new(rect.x, rect.y), pending);
+        max_bottom = max_bottom.max(rect.bottom());
+        max_right = max_right.max(rect.right());
+        let content = Rect::new(
+            rect.x + border.left + padding.left,
+            rect.y + border.top + padding.top,
+            (rect.w - border.horizontal()).max(0.0),
+            content_h,
+        );
+        // Rows take no vertical margin, so what the group occupies is what its rows took.
+        let h = (rect.h + margin.bottom - margin.top).max(0.0);
+        let node = table_wrapper(self.tree.node(group).node, st, rect, content, border, kids);
+        (node, h, max_bottom, max_right)
+    }
+
+    /// Lay one row's cells across the columns, and wrap them in the box the row
+    /// generates.
+    ///
+    /// A row is as tall as its tallest cell (§17.5.2.2), so the row's height is only
+    /// known once every cell of it has been laid out — the same reason the columns had
+    /// to be measured over every row before any cell was placed. Each cell is then
+    /// *told* that height: CSS asks for the tallest box of a row to give its height to
+    /// all the rest, and doing it here, where the row's height is still in hand, is why
+    /// a cell's own background covers the whole of the row instead of just the words
+    /// inside it. It is the content height that is handed out — the same figure
+    /// `block_box` measures a cell's content at — so one cell's padding stays its own.
+    ///
+    /// Across, each cell is handed the width of its column and starts where the last one
+    /// stopped, the table's gap between them; a cell that came back narrower than the
+    /// column — one the page gave a `width` to — is grown to it, the way a cell is grown to
+    /// the row's height.
+    ///
+    /// Down, a cell whose words leave the row taller than they do moves them inside its own
+    /// box to wherever its `vertical-align` asks for: the top for `top`, the middle of the
+    /// room for `middle`, the bottom for `bottom`, and the row's one baseline for a `baseline`
+    /// cell (§17.6.2). CSS writes `baseline` on every cell; HTML's user-agent sheet gives the
+    /// row `middle` instead, so a cell of an ordinary page is divided its room unless the page
+    /// or a `valign` says otherwise. The box itself stays where the row put it, so the
+    /// background, the border and the pointer keep filling it.
+    ///
+    /// Returns the row's box, the height it takes in the table, and how far down and
+    /// across its content reached.
+    fn place_row(
+        &mut self,
+        text: &mut TextMeasurer,
+        row: usize,
+        place: TablePlace,
+        cb: CB,
+        pending: &mut Vec<Pending>,
+    ) -> (LayoutBox, f32, f32, f32) {
+        // The table's containing block, with `y` moved down to the top this row starts
+        // at; `h` is the table's, so it is not a row's.
+        let y = cb.y;
+        let cells = self.table_cells(row);
+        self.table_oof(row, Pt::new(cb.x, y), pending);
+        let mut boxes: Vec<LayoutBox> = Vec::with_capacity(cells.len());
+        let mut contents: Vec<Rect> = Vec::with_capacity(cells.len());
+        let mut cols: Vec<f32> = Vec::with_capacity(cells.len());
+        let (mut max_bottom, mut max_right) = (y, cb.x);
+        for (i, cell) in cells.iter().enumerate() {
+            // A cell written past the last column the table has rides on the end of the
+            // row at zero width, where a browser would have found a column for it.
+            let col = i.min(place.columns.len().saturating_sub(1));
+            let (x, w) = place.columns.get(col).copied().unwrap_or((cb.x, 0.0));
+            cols.push(w);
+            // A cell is a formatting context of its own (§9.4.1), so the floats inside
+            // it stay inside it — and the row learns the height one of them asked for.
+            let mut outer = Floats::default();
+            let p = self.block_box(
+                text,
+                *cell,
+                CB { x, y, w, h: None },
+                UNSOLVED,
+                y,
+                &mut outer,
+                pending,
+            );
+            max_bottom = max_bottom.max(p.max_bottom);
+            max_right = max_right.max(p.max_right);
+            contents.push(p.content);
+            boxes.push(p.node);
+        }
+        // Stretch every cell into the room the grid measured out for it: down to the
+        // row's height (§17.5.2.2) and across to its column's width (§17.5.2.1). Neither
+        // is a thing `block_box` can do on its own — it honours a `width` or a `height`
+        // the page wrote on the cell, and that figure sized the *column* rather than
+        // filling it — so the box is grown afterwards. What grows is the box, its
+        // background and borders, and the pointer's idea of the cell; the words inside
+        // keep the shape they worked out at the width the cell was told, so a cell told
+        // to be narrower than its column breaks its lines early and lets its background
+        // reach its neighbour all the same.
+        let height = contents.iter().map(|r| r.h).fold(0.0f32, f32::max);
+        let count = boxes.len();
+        for (i, b) in boxes.iter_mut().enumerate() {
+            let st = self.tree.node(cells[i]).style.clone();
+            let m = self.margin_of(&st, cb);
+            let spare = (cols[i] - m.horizontal()).max(0.0);
+            if b.rect.w < spare {
+                // `padding` is the content box and `painted` the border box, as
+                // everywhere in a laid-out box; each takes the whole of the extra.
+                let extra = spare - b.rect.w;
+                b.rect.w += extra;
+                b.padding.w += extra;
+                b.painted.w += extra;
+            }
+            if height == 0.0 || count < 2 || b.padding.h >= height {
+                continue;
+            }
+            // A cell the page gave a height keeps the one it was told to have.
+            if len_v(&st.height, &self.ctx(&st, cb)).is_some() {
+                continue;
+            }
+            // What the row hands out is a *content* height, so the box regains what the cell's
+            // own padding and border took off it at both ends. Only the top end shows in
+            // `padding.y - rect.y`; the bottom end is what the cell's own box had beyond its
+            // content, without which every padded cell stops a little short of the row it fills
+            // and paints a background with a seam along the bottom of it.
+            let top = b.padding.y - b.rect.y;
+            let bottom = b.rect.bottom() - b.padding.bottom();
+            b.rect.h = height + top + bottom + m.bottom;
+        }
+        // §17.6.2: the words of a cell that leaves its row taller than they do are where its
+        // `vertical-align` puts them. What moves is the content and not the box — a cell's
+        // rectangle fills the row, and with it its background, its border and the pointer —
+        // which is why `valign=bottom` still paints a background the height of the row.
+        //
+        // The cells that asked to ride the row's baseline ride the deepest first line of
+        // them: a cell is never lifted out of the row it stands in, so the one baseline they
+        // share has to sit under every one of them (§17.5.2.2). A cell with no words anywhere
+        // in it has no baseline to ride and is not asked, and neither is one that asked for
+        // `top`, `middle` or `bottom` instead.
+        let row_base = cells
+            .iter()
+            .zip(boxes.iter())
+            .filter(|(c, _)| self.tree.node(**c).style.vertical_align == VerticalAlign::Baseline)
+            .filter_map(|(_, cell)| first_baseline(cell))
+            .reduce(f32::max);
+        for (i, cell) in boxes.iter_mut().enumerate() {
+            let st = self.tree.node(cells[i]).style.clone();
+            // The room the alignment divides is inside the cell's own box, under the words it
+            // holds: the row's height for a cell that was stretched to it, and the height it
+            // was told to keep for a cell that was not.
+            let room = match content_bottom(cell) {
+                Some(ink) => (cell.rect.bottom()
+                    - painted_borders(&st).bottom
+                    - self.padding_of(&st, cb).bottom
+                    - ink)
+                    .max(0.0),
+                // A cell with nothing in it has nothing to move.
+                None => 0.0,
+            };
+            let dy = match st.vertical_align {
+                // Where the line breaker left them.
+                VerticalAlign::Top => 0.0,
+                // Half the room above them and half below. CSS puts the middle of a cell on
+                // the row's baseline plus half its `x-height`, which for a cell stretched over
+                // its row is where the middle of the room lands.
+                VerticalAlign::Middle => room / 2.0,
+                VerticalAlign::Bottom => room,
+                // On the row's baseline, and no further down than the room allows — §17.5.2.2
+                // grows the row when a cell cannot reach it, which is not asked of it here.
+                // `sub`, `super` and a length are set *beside* the baseline by CSS and are read
+                // here as though they had been written on it.
+                _ => row_base.map_or(0.0, |base| {
+                    first_baseline(cell).map_or(0.0, |first| (base - first).clamp(0.0, room))
+                }),
+            };
+            if dy > 0.0 {
+                shift_content(cell, dy);
+            }
+        }
+        let bottom = boxes.iter().map(|b| b.rect.bottom()).fold(y, f32::max);
+        let right = boxes.iter().map(|b| b.rect.right()).fold(cb.x, f32::max);
+        max_bottom = max_bottom.max(bottom);
+        max_right = max_right.max(right);
+        let rect = Rect::new(cb.x, y, (right - cb.x).max(0.0), (bottom - y).max(0.0));
+        let n = self.tree.node(row);
+        let node = table_wrapper(n.node, n.style.clone(), rect, rect, Edges::ZERO, boxes);
+        (node, rect.h, max_bottom, max_right)
+    }
+
+    /// Hand the boxes that have left the flow — between a table, a row group or a row
+    /// and their in-flow siblings — to the positioning pass. What a *cell* holds out of
+    /// flow is `block_box`'s business, as it is for any other block.
+    fn table_oof(&self, id: usize, at: Pt, pending: &mut Vec<Pending>) {
+        for kid in self.tree.node(id).children.iter().copied() {
+            if self.tree.node(kid).out_of_flow {
+                pending.push(Pending {
+                    id: kid,
+                    static_pt: at,
+                });
+            }
+        }
+    }
+}
+
+/// Wrap the rows of a table — a row, or the rows of one group — in the box the element
+/// generates.
+///
+/// Neither takes part much in the CSS box model: the `width`, `height` and vertical
+/// `margin` of a row are ignored outright (§17.5.2.2, and a browser agrees), and a group
+/// adds nothing of its own beyond what its rows took. Both still get a real rectangle,
+/// because a `tbody` with a background paints one, and because a walk over the laid-out
+/// tree — hit testing, a DOM inspector, a test that asks where the second row landed —
+/// expects the element the page wrote to be somewhere on the page.
+fn table_wrapper(
+    node: Option<NodeId>,
+    st: Arc<ComputedStyle>,
+    rect: Rect,
+    content: Rect,
+    border: Edges,
+    kids: Vec<LayoutBox>,
+) -> LayoutBox {
+    let mut b = LayoutBox::new(BoxKind::Block, rect);
+    b.node = node;
+    b.style = Some(st);
+    // The names are the laid-out box's: `padding` holds the content box, `border` the
+    // box inside the border — the padding box (§CSS-Overflow-3 §1.2 calls it the scroll
+    // port, and nothing here clips a row).
+    b.padding = content;
+    b.border = Rect::new(
+        rect.x + border.left,
+        rect.y + border.top,
+        (rect.w - border.horizontal()).max(0.0),
+        (rect.h - border.vertical()).max(0.0),
+    );
+    b.children = kids;
+    for c in &b.children {
+        b.painted = b.painted.union(&c.painted);
+    }
+    b
+}
+
+/// Whether a box was placed by the positioning pass rather than by the flow it was written
+/// in — the ones a cell's measure, baseline and content extent take no notice of, since they
+/// belong to what stands in the row and not to a box drawn over it.
+fn out_of_flow(b: &LayoutBox) -> bool {
+    matches!(
+        b.style.as_ref().map(|s| s.position),
+        Some(Position::Absolute | Position::Fixed)
+    )
+}
+
+/// The line the first of a box's words are written on, in the document's coordinates: the
+/// baseline a cell rides when its row is asked to align it on one (§17.6.2). A box with no
+/// words anywhere under it answers with nothing at all, having no baseline of its own; the
+/// order the content was written in is the order the lines are in, so the first line box
+/// met on the way down is the first line.
+fn first_baseline(b: &LayoutBox) -> Option<f32> {
+    if let Some(line) = b.lines.first() {
+        return Some(line.rect.y + line.baseline);
+    }
+    for c in &b.children {
+        if out_of_flow(c) {
+            continue;
+        }
+        if let Some(y) = first_baseline(c) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// How far down the words and boxes a box holds reach, as against how far down the box
+/// itself reaches. The difference between the two is the room a cell's `vertical-align`
+/// divides, and it is there whenever a box came out taller than what it was written to hold
+/// — a cell stretched over its row, or one the page gave a height to.
+fn content_bottom(b: &LayoutBox) -> Option<f32> {
+    let mut bottom = f32::NEG_INFINITY;
+    for line in &b.lines {
+        bottom = bottom.max(line.rect.bottom());
+    }
+    for c in &b.children {
+        if out_of_flow(c) {
+            continue;
+        }
+        bottom = bottom.max(c.rect.bottom());
+        if let Some(inner) = content_bottom(c) {
+            bottom = bottom.max(inner);
+        }
+    }
+    (bottom != f32::NEG_INFINITY).then_some(bottom)
+}
+
+/// Move what a box holds down inside itself, leaving the box where it stands. The rectangle,
+/// the background, the border and the pointer belong to the cell as its row made it, and
+/// `vertical-align` moves only the words within that (§17.6.2). A box the positioning pass
+/// placed does not ride along, for the same reason [`shift_children`] leaves one alone
+/// inside a relatively offset block.
+fn shift_content(b: &mut LayoutBox, dy: f32) {
+    for line in &mut b.lines {
+        line.rect = line.rect.translate(0.0, dy);
+    }
+    shift_children(&mut b.children, 0.0, dy);
+    // What the subtree paints came down with it. `painted` is a bound rather than a fit, so
+    // it grows to hold both where the words were and where they now stand.
+    let mut painted = b.painted;
+    for line in &b.lines {
+        painted = painted.union(&line.rect);
+    }
+    for c in &b.children {
+        painted = painted.union(&c.painted);
+    }
+    b.painted = painted;
+}
 
 // ---------------------------------------------------------------------------
 // tests
@@ -2184,7 +3161,19 @@ mod tests {
 
     /// The reset every test wants: none of the UA sheet's margins or padding in
     /// the way, so the numbers below are the formatting model's doing alone.
-    const RESET: &str = "html,body,div,p,span,pre{margin:0;padding:0;border:0}";
+    /// What every test in here starts from: the margins, padding and borders the
+    /// user-agent sheet owes the common elements, and the 2px gap it owes a `<table>`,
+    /// all taken back out. What a test is about is what its own sheet says, and a test
+    /// that is about the gap asks for one — or, in the cascade's own tests, reads the
+    /// 2px straight off the sheet.
+    ///
+    /// The cell's `padding: 1px` is deliberately *not* taken back out. A table laid out with
+    /// no cell padding at all is a table no page writes, and leaving it in is what caught two
+    /// mistakes here: a row that stretched its cells to the row's *content* height and so left
+    /// every padded cell a pixel short of the row it painted, and columns measured in the
+    /// cells' content box, which let each cell lean 2px past its own edge.
+    const RESET: &str =
+        "html,body,div,p,span,pre{margin:0;padding:0;border:0}table{border-spacing:0}";
 
     /// Parse, style and lay out `html` in a viewport `w` wide.
     fn layout(html: &str, css: &str, w: f32) -> (Document, LayoutBox, FlowStats) {
@@ -2267,7 +3256,8 @@ mod tests {
         let want = node_of(doc, id);
         let mut out = Vec::new();
         root.hit_test(x, y, &mut out);
-        out.iter().position(|n| *n == want)
+        out.iter()
+            .position(|n| *n == want)
             .unwrap_or_else(|| panic!("#{id} took no click at ({x}, {y}): {out:?}"))
     }
 
@@ -2291,8 +3281,16 @@ mod tests {
         let box_ = by_id(&root, &doc, "box");
         assert_eq!((f.rect.x, f.rect.w, f.rect.h), (0.0, 40.0, 40.0));
         assert_eq!(box_.rect.y, 0.0, "a float does not push the block down");
-        assert_eq!(depth(&root, &doc, "f", 10.0, 10.0), 0, "the float is what is on top");
-        assert_eq!(depth(&root, &doc, "box", 10.0, 10.0), 1, "the block is behind it");
+        assert_eq!(
+            depth(&root, &doc, "f", 10.0, 10.0),
+            0,
+            "the float is what is on top"
+        );
+        assert_eq!(
+            depth(&root, &doc, "box", 10.0, 10.0),
+            1,
+            "the block is behind it"
+        );
         // Past the float's edge the block is the only thing there.
         assert_eq!(depth(&root, &doc, "box", 300.0, 10.0), 0);
     }
@@ -2309,7 +3307,11 @@ mod tests {
         );
         let (f, rel) = (by_id(&root, &doc, "f"), by_id(&root, &doc, "rel"));
         assert_eq!((f.rect.y, rel.rect.y, rel.rect.h), (0.0, 0.0, 60.0));
-        assert_eq!(depth(&root, &doc, "rel", 10.0, 10.0), 0, "the positioned box is on top");
+        assert_eq!(
+            depth(&root, &doc, "rel", 10.0, 10.0),
+            0,
+            "the positioned box is on top"
+        );
         assert_eq!(depth(&root, &doc, "f", 10.0, 10.0), 1);
     }
 
@@ -2325,8 +3327,15 @@ mod tests {
         );
         let l = by_id(&root, &doc, "l");
         let f = by_id(&root, &doc, "f");
-        assert_eq!(l.rect, f.rect, "the float was pulled up over the inline box");
-        assert_eq!(depth(&root, &doc, "l", 10.0, 5.0), 0, "the inline is over the float");
+        assert_eq!(
+            l.rect, f.rect,
+            "the float was pulled up over the inline box"
+        );
+        assert_eq!(
+            depth(&root, &doc, "l", 10.0, 5.0),
+            0,
+            "the inline is over the float"
+        );
         assert_eq!(depth(&root, &doc, "f", 10.0, 5.0), 1);
     }
 
@@ -2341,7 +3350,11 @@ mod tests {
             400.0,
         );
         assert_eq!(by_id(&root, &doc, "a").rect, by_id(&root, &doc, "b").rect);
-        assert_eq!(depth(&root, &doc, "a", 10.0, 10.0), 0, "`#a` wins despite being first");
+        assert_eq!(
+            depth(&root, &doc, "a", 10.0, 10.0),
+            0,
+            "`#a` wins despite being first"
+        );
         assert_eq!(depth(&root, &doc, "b", 10.0, 10.0), 1);
     }
 
@@ -2358,8 +3371,15 @@ mod tests {
             by_id(&root, &doc, "neg").rect.contains(10.0, 10.0),
             "both boxes cover the point"
         );
-        assert_eq!(depth(&root, &doc, "box", 10.0, 10.0), 0, "the flow is over the negative box");
-        assert!(depth(&root, &doc, "neg", 10.0, 10.0) > 0, "`#neg` sits at the back");
+        assert_eq!(
+            depth(&root, &doc, "box", 10.0, 10.0),
+            0,
+            "the flow is over the negative box"
+        );
+        assert!(
+            depth(&root, &doc, "neg", 10.0, 10.0) > 0,
+            "`#neg` sits at the back"
+        );
     }
 
     #[test]
@@ -2377,8 +3397,15 @@ mod tests {
             by_id(&root, &doc, "neg").rect.contains(10.0, 10.0),
             "the point is inside the child, not just the parent"
         );
-        assert_eq!(depth(&root, &doc, "box", 10.0, 10.0), 0, "the parent paints over its own negative child");
-        assert!(depth(&root, &doc, "neg", 10.0, 10.0) > 1, "`#neg` is behind everything that paints over it");
+        assert_eq!(
+            depth(&root, &doc, "box", 10.0, 10.0),
+            0,
+            "the parent paints over its own negative child"
+        );
+        assert!(
+            depth(&root, &doc, "neg", 10.0, 10.0) > 1,
+            "`#neg` is behind everything that paints over it"
+        );
     }
 
     #[test]
@@ -2392,7 +3419,11 @@ mod tests {
              #neg{position:absolute;left:5px;top:5px;width:20px;height:20px;z-index:-1}",
             400.0,
         );
-        assert_eq!(depth(&root, &doc, "neg", 10.0, 10.0), 0, "`#neg` is what the click lands on");
+        assert_eq!(
+            depth(&root, &doc, "neg", 10.0, 10.0),
+            0,
+            "`#neg` is what the click lands on"
+        );
         assert_eq!(depth(&root, &doc, "box", 10.0, 10.0), 1);
     }
 
@@ -2407,8 +3438,15 @@ mod tests {
              #neg{position:absolute;left:5px;top:5px;width:20px;height:20px;z-index:-1}#x{height:10px}",
             400.0,
         );
-        assert_eq!(depth(&root, &doc, "box", 10.0, 10.0), 0, "the wrapper takes the click it paints over");
-        assert!(depth(&root, &doc, "neg", 10.0, 10.0) > 1, "`#neg` is behind the wrapper it sank under");
+        assert_eq!(
+            depth(&root, &doc, "box", 10.0, 10.0),
+            0,
+            "the wrapper takes the click it paints over"
+        );
+        assert!(
+            depth(&root, &doc, "neg", 10.0, 10.0) > 1,
+            "`#neg` is behind the wrapper it sank under"
+        );
     }
 
     #[test]
@@ -2428,7 +3466,11 @@ mod tests {
             by_id(&root, &doc, "b").rect,
             "both items cover the same ground"
         );
-        assert_eq!(depth(&root, &doc, "a", 10.0, 10.0), 0, "the larger `order` is on top");
+        assert_eq!(
+            depth(&root, &doc, "a", 10.0, 10.0),
+            0,
+            "the larger `order` is on top"
+        );
         assert_eq!(depth(&root, &doc, "b", 10.0, 10.0), 1);
     }
 
@@ -2442,7 +3484,11 @@ mod tests {
              #a{width:30px;height:20px;z-index:1}#b{width:30px;height:20px;margin-top:-20px}",
             400.0,
         );
-        assert_eq!(depth(&root, &doc, "a", 10.0, 10.0), 0, "`z-index` stacked the static item");
+        assert_eq!(
+            depth(&root, &doc, "a", 10.0, 10.0),
+            0,
+            "`z-index` stacked the static item"
+        );
         assert_eq!(depth(&root, &doc, "b", 10.0, 10.0), 1);
     }
 
@@ -2465,8 +3511,11 @@ mod tests {
 
     #[test]
     fn adjacent_siblings_collapse_their_margins() {
-        let (doc, root, _) =
-            layout("<p id=a></p><p id=b></p>", "#a,#b{height:10px;margin:20px 0}", 400.0);
+        let (doc, root, _) = layout(
+            "<p id=a></p><p id=b></p>",
+            "#a,#b{height:10px;margin:20px 0}",
+            400.0,
+        );
         let a = by_id(&root, &doc, "a");
         let b = by_id(&root, &doc, "b");
         // The first box's own 20px escapes through `<p>`, `<body>` and `<html>`
@@ -2592,8 +3641,11 @@ mod tests {
 
     #[test]
     fn padding_and_border_grow_the_border_box() {
-        let (doc, root, _) =
-            layout("<div id=a>x</div>", "#a{width:100px;padding:10px;border:5px solid black}", 400.0);
+        let (doc, root, _) = layout(
+            "<div id=a>x</div>",
+            "#a{width:100px;padding:10px;border:5px solid black}",
+            400.0,
+        );
         let a = by_id(&root, &doc, "a");
         assert_eq!((a.rect.x, a.rect.w), (0.0, 130.0));
         // `border` is the box inside the painted edges, `padding` the content box.
@@ -2653,7 +3705,10 @@ mod tests {
         // `#o` is positioned, and still ignored: the initial containing block is
         // the viewport, which starts at the page origin.
         assert_eq!(
-            (by_id(&root, &doc, "i").rect.x, by_id(&root, &doc, "i").rect.y),
+            (
+                by_id(&root, &doc, "i").rect.x,
+                by_id(&root, &doc, "i").rect.y
+            ),
             (30.0, 20.0)
         );
     }
@@ -2668,7 +3723,10 @@ mod tests {
         );
         // No offsets at all: stay exactly where the flow would have put us.
         assert_eq!(
-            (by_id(&root, &doc, "i").rect.x, by_id(&root, &doc, "i").rect.y),
+            (
+                by_id(&root, &doc, "i").rect.x,
+                by_id(&root, &doc, "i").rect.y
+            ),
             (10.0, 10.0)
         );
     }
@@ -2778,7 +3836,11 @@ mod tests {
         // Every line is one strut tall, and the lines tile downwards from the top.
         for (i, line) in d.lines.iter().enumerate() {
             assert_eq!((line.rect.y, line.rect.h), (20.0 * i as f32, 20.0));
-            assert!(line.rect.w <= 60.0, "line overflows its box: {:?}", line.rect);
+            assert!(
+                line.rect.w <= 60.0,
+                "line overflows its box: {:?}",
+                line.rect
+            );
         }
         assert_eq!(d.rect.h, 20.0 * d.lines.len() as f32);
         // Each word fragment also carries the line it landed on, so the pass
@@ -2913,7 +3975,13 @@ mod tests {
         // it does not force the text around it into two anonymous blocks.
         assert_eq!(b.lines.len(), 1);
         assert_eq!(b.rect.h, 20.0);
-        assert_eq!((by_id(&root, &doc, "a").rect.x, by_id(&root, &doc, "a").rect.y), (50.0, 200.0));
+        assert_eq!(
+            (
+                by_id(&root, &doc, "a").rect.x,
+                by_id(&root, &doc, "a").rect.y
+            ),
+            (50.0, 200.0)
+        );
     }
 
     #[test]
@@ -2940,7 +4008,11 @@ mod tests {
             .filter(|c| c.node.is_none())
             .map(|c| c.rect)
             .collect();
-        assert!(made_up.is_empty(), "generated boxes among {:?}", box_tags(o));
+        assert!(
+            made_up.is_empty(),
+            "generated boxes among {:?}",
+            box_tags(o)
+        );
         // Anchored to `#o`'s *padding* box: inside its 5px border, one step outside
         // the content box its in-flow children get (§10.3.7).
         let a = by_id(&root, &doc, "a");
@@ -2970,8 +4042,15 @@ mod tests {
             .iter()
             .find(|c| c.node.is_none())
             .expect("an anonymous block for the text run");
-        assert_eq!(anon.kind, BoxKind::Anonymous, "generated, not merely unlabelled");
-        assert!(!anon.is_element(), "and so nothing to paint, clip or stack of its own");
+        assert_eq!(
+            anon.kind,
+            BoxKind::Anonymous,
+            "generated, not merely unlabelled"
+        );
+        assert!(
+            !anon.is_element(),
+            "and so nothing to paint, clip or stack of its own"
+        );
         assert_eq!((anon.rect.x, anon.rect.y, anon.rect.w), (55.0, 85.0, 300.0));
         let p = by_id(&root, &doc, "p");
         assert_eq!((p.rect.x, p.rect.w), (55.0, 300.0));
@@ -2995,7 +4074,11 @@ mod tests {
             .iter()
             .find(|c| c.node.is_none())
             .expect("expected the text run to be wrapped");
-        assert_eq!(wrapper.kind, BoxKind::Anonymous, "generated, not merely unlabelled");
+        assert_eq!(
+            wrapper.kind,
+            BoxKind::Anonymous,
+            "generated, not merely unlabelled"
+        );
         let a = by_id(&root, &doc, "a");
         assert_eq!((a.rect.x, a.rect.y), (45.0, 75.0));
     }
@@ -3245,7 +4328,10 @@ mod tests {
         };
 
         let word_w = width_of(word);
-        assert!(word_w > 60.0, "the word must not fit the box it is written in");
+        assert!(
+            word_w > 60.0,
+            "the word must not fit the box it is written in"
+        );
 
         let (whole_word, whole_word_lines) = wrapped("break-word");
         let (left_alone, left_alone_lines) = wrapped("normal");
@@ -3258,7 +4344,10 @@ mod tests {
             (whole_word - word_w).abs() < 0.01,
             "break-word sizes to the word: {whole_word} vs {word_w}"
         );
-        assert_eq!(whole_word_lines, 1, "nothing cut in a box as wide as its word");
+        assert_eq!(
+            whole_word_lines, 1,
+            "nothing cut in a box as wide as its word"
+        );
         assert!(
             (left_alone - whole_word).abs() < 0.01,
             "`normal` sizes to the word too: {left_alone} vs {whole_word}"
@@ -3275,7 +4364,10 @@ mod tests {
             one_letter + 0.01 < whole_word,
             "the box shrank: {one_letter} vs {whole_word}"
         );
-        assert!(one_letter_lines > 1, "the word is cut inside it: {one_letter_lines} lines");
+        assert!(
+            one_letter_lines > 1,
+            "the word is cut inside it: {one_letter_lines} lines"
+        );
     }
 
     /// A word longer than one line keeps being cut until it runs out: `break-word` is not one
@@ -3367,7 +4459,10 @@ mod tests {
         assert_eq!((r.rect.x, r.rect.y), (340.0, 0.0));
         // The line runs in the gap between them.
         let lines = line_owner(by_id(&root, &doc, "b")).expect("line boxes");
-        assert_eq!((lines.lines[0].rect.x, lines.lines[0].rect.w), (50.0, 290.0));
+        assert_eq!(
+            (lines.lines[0].rect.x, lines.lines[0].rect.w),
+            (50.0, 290.0)
+        );
     }
 
     #[test]
@@ -3424,7 +4519,10 @@ mod tests {
             400.0,
         );
         let f = by_id(&root, &doc, "f");
-        assert_eq!((f.rect.x, f.rect.y, f.rect.w, f.rect.h), (0.0, 20.0, 40.0, 30.0));
+        assert_eq!(
+            (f.rect.x, f.rect.y, f.rect.w, f.rect.h),
+            (0.0, 20.0, 40.0, 30.0)
+        );
         let d = by_id(&root, &doc, "d");
         // "one" keeps the first line to itself; from the second line on the text
         // starts beside the float.
@@ -3477,7 +4575,10 @@ mod tests {
             400.0,
         );
         let a = by_id(&root, &doc, "a");
-        assert_eq!((a.rect.x, a.rect.y, a.rect.w, a.rect.h), (120.0, 60.0, 30.0, 10.0));
+        assert_eq!(
+            (a.rect.x, a.rect.y, a.rect.w, a.rect.h),
+            (120.0, 60.0, 30.0, 10.0)
+        );
         // The run it sat in is untouched: one line, no hole where it was.
         assert_eq!(by_id(&root, &doc, "d").rect.h, 20.0);
     }
@@ -3582,7 +4683,10 @@ mod tests {
         texts(i, &mut run);
         assert_eq!(run.len(), 2, "fragments: {run:?}");
         assert_eq!(run[0].y, run[1].y, "the box is wide enough for both words");
-        assert!((i.rect.right() - (run[1].x + run[1].w)).abs() < 0.01, "{run:?}");
+        assert!(
+            (i.rect.right() - (run[1].x + run[1].w)).abs() < 0.01,
+            "{run:?}"
+        );
         assert!(i.rect.w < 60.0, "{:?}", i.rect);
         assert_eq!(line_owner(d).expect("line boxes").lines.len(), 1);
     }
@@ -3754,7 +4858,10 @@ mod tests {
         let i = by_id(&root, &doc, "i");
         // `inset: 0` is the padding box, border excluded, with both sizes solved
         // out of the edges since neither `width` nor `height` was given.
-        assert_eq!((i.rect.x, i.rect.y, i.rect.w, i.rect.h), (5.0, 5.0, 220.0, 120.0));
+        assert_eq!(
+            (i.rect.x, i.rect.y, i.rect.w, i.rect.h),
+            (5.0, 5.0, 220.0, 120.0)
+        );
     }
 
     #[test]
@@ -3901,7 +5008,11 @@ mod tests {
             "#z{height:5px}#a{height:10px;margin-top:20px;margin-bottom:15px}#b{height:10px}",
             400.0,
         );
-        let (p, a, b) = (by_id(&root, &doc, "p"), by_id(&root, &doc, "a"), by_id(&root, &doc, "b"));
+        let (p, a, b) = (
+            by_id(&root, &doc, "p"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
         // Neither `#p` nor `#q` has a border, padding or a BFC to stop them, so
         // `#a`'s margins escape two levels up: `#p` is only as tall as its child,
         // and the gaps appear outside it.
@@ -3952,7 +5063,10 @@ mod tests {
         assert_eq!((r.rect.x, r.rect.w), (250.0, 50.0));
         // The line runs between the two *margin* boxes: 75 to 235.
         let lines = line_owner(d).expect("line boxes");
-        assert_eq!((lines.lines[0].rect.x, lines.lines[0].rect.w), (75.0, 160.0));
+        assert_eq!(
+            (lines.lines[0].rect.x, lines.lines[0].rect.w),
+            (75.0, 160.0)
+        );
         let mut run = Vec::new();
         texts(d, &mut run);
         assert!(
@@ -4064,7 +5178,6 @@ mod tests {
         assert_eq!(by_id(&root, &doc, "b").rect.h, 80.0);
     }
 
-
     #[test]
     fn clipped_overflow_does_not_grow_the_page() {
         // What a scroll container hides is that container's own business: the page
@@ -4153,7 +5266,10 @@ mod tests {
         );
         assert!(clicked(&root, &doc, "l", 10.0, 40.0));
         assert!(clicked(&root, &doc, "l", 10.0, 10.0));
-        assert!(!clicked(&root, &doc, "w", 10.0, 40.0), "the parent does not reach that far");
+        assert!(
+            !clicked(&root, &doc, "w", 10.0, 40.0),
+            "the parent does not reach that far"
+        );
     }
 
     #[test]
@@ -4169,8 +5285,14 @@ mod tests {
         let p = by_id(&root, &doc, "p");
         assert_eq!((p.rect.h, p.border.h), (40.0, 20.0));
         assert!(clicked(&root, &doc, "l", 10.0, 15.0), "inside the port");
-        assert!(!clicked(&root, &doc, "l", 10.0, 35.0), "hidden past the port");
-        assert!(clicked(&root, &doc, "p", 10.0, 35.0), "its border still takes the click");
+        assert!(
+            !clicked(&root, &doc, "l", 10.0, 35.0),
+            "hidden past the port"
+        );
+        assert!(
+            clicked(&root, &doc, "p", 10.0, 35.0),
+            "its border still takes the click"
+        );
     }
 
     #[test]
@@ -4184,12 +5306,18 @@ mod tests {
             400.0,
         );
         assert!(clicked(&root, &doc, "l", 10.0, 10.0), "inside both ports");
-        assert!(!clicked(&root, &doc, "l", 10.0, 30.0), "past the inner port");
+        assert!(
+            !clicked(&root, &doc, "l", 10.0, 30.0),
+            "past the inner port"
+        );
         assert!(
             !clicked(&root, &doc, "q", 10.0, 30.0),
             "`#q` ends at 20; only `#p` is painted at 30"
         );
-        assert!(clicked(&root, &doc, "p", 10.0, 30.0), "and `#p` is painted there");
+        assert!(
+            clicked(&root, &doc, "p", 10.0, 30.0),
+            "and `#p` is painted there"
+        );
     }
 
     #[test]
@@ -4223,8 +5351,11 @@ mod tests {
                 "#i{{width:200px;overflow:{overflow}}}#f{{float:left;width:50px;height:50px}}\
                  #n{{height:10px}}"
             );
-            let (doc, root, _) =
-                layout("<div id=i><div id=f></div></div><div id=n></div>", &css, 400.0);
+            let (doc, root, _) = layout(
+                "<div id=i><div id=f></div></div><div id=n></div>",
+                &css,
+                400.0,
+            );
             let i = by_id(&root, &doc, "i");
             assert_eq!(i.rect.h, 50.0, "`overflow: {overflow}` must wrap its float");
             assert_eq!(
@@ -4304,7 +5435,10 @@ mod tests {
         let f = by_id(&root, &doc, "f");
         assert_eq!(f.kind, BoxKind::Block, "the floated span stayed inline");
         assert_eq!((f.rect.x, f.rect.w, f.rect.h), (0.0, 60.0, 20.0));
-        assert_eq!(f.rect.y, 20.0, "the float did not drop below the line it came from");
+        assert_eq!(
+            f.rect.y, 20.0,
+            "the float did not drop below the line it came from"
+        );
     }
 
     #[test]
@@ -4342,11 +5476,17 @@ mod tests {
         // plain inline stays an inline box, and `overflow` — which §11.1.1 does not
         // apply to a non-replaced inline — neither makes it a scroll container nor
         // lets it wrap anything.
-        let (doc, root, _) =
-            layout("<div id=c><span id=s>one</span></div>", "#s{overflow:hidden}", 400.0);
+        let (doc, root, _) = layout(
+            "<div id=c><span id=s>one</span></div>",
+            "#s{overflow:hidden}",
+            400.0,
+        );
         let s = by_id(&root, &doc, "s");
         assert_eq!(s.kind, BoxKind::Inline);
-        assert_eq!(s.scroll_height, 0.0, "a plain inline is not a scroll container");
+        assert_eq!(
+            s.scroll_height, 0.0,
+            "a plain inline is not a scroll container"
+        );
     }
 
     #[test]
@@ -4378,8 +5518,16 @@ mod tests {
              #h{height:200px;position:relative}#a{position:absolute;left:calc(25%);top:calc(50% - 5px);width:10px;height:10px}",
             400.0,
         );
-        assert_eq!(by_id(&root, &doc, "w").rect.w, 210.0, "`calc(50% + 10px)` of 400");
-        assert_eq!(by_id(&root, &doc, "m").rect.x, 190.0, "`calc(50% - 10px)` of 400");
+        assert_eq!(
+            by_id(&root, &doc, "w").rect.w,
+            210.0,
+            "`calc(50% + 10px)` of 400"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "m").rect.x,
+            190.0,
+            "`calc(50% - 10px)` of 400"
+        );
         // `#h` holds the two 5px boxes above it, so its padding box starts at 10.
         let a = by_id(&root, &doc, "a");
         assert_eq!((a.rect.x, a.rect.y), (100.0, 105.0));
@@ -4430,17 +5578,29 @@ mod tests {
         let i = by_id(&with.1, &with.0, "i");
         assert_eq!((i.rect.w, i.rect.h), (20.0, 10.0), "the picture's own size");
         assert_eq!(i.kind, BoxKind::Replaced);
-        assert!(i.image.is_some(), "and the bits travel with the box that painted them");
+        assert!(
+            i.image.is_some(),
+            "and the bits travel with the box that painted them"
+        );
 
         // The same page before the picture arrives: no size to take, and nothing
         // invented for the sake of filling the space.
         let waiting = laid_out("<p><img id=i src=p.png></p>", "", 400.0, &Images::default());
         let i = by_id(&waiting.1, &waiting.0, "i");
-        assert_eq!((i.rect.w, i.rect.h), (0.0, 0.0), "a picture on the wire is no size");
+        assert_eq!(
+            (i.rect.w, i.rect.h),
+            (0.0, 0.0),
+            "a picture on the wire is no size"
+        );
         assert!(i.image.is_none());
 
         // A `src` the store has nothing for — a 404, a typo — is the same empty box.
-        let missing = laid_out("<p><img id=i src=gone.png></p>", "", 400.0, &picture(20, 10));
+        let missing = laid_out(
+            "<p><img id=i src=gone.png></p>",
+            "",
+            400.0,
+            &picture(20, 10),
+        );
         assert_eq!(by_id(&missing.1, &missing.0, "i").rect.w, 0.0);
     }
 
@@ -4467,7 +5627,11 @@ mod tests {
             &picture(20, 10),
         );
         let i = by_id(&root, &doc, "i");
-        assert_eq!((i.rect.w, i.rect.h), (24.0, 14.0), "the picture plus its padding");
+        assert_eq!(
+            (i.rect.w, i.rect.h),
+            (24.0, 14.0),
+            "the picture plus its padding"
+        );
         assert_eq!((i.content().w, i.content().h), (20.0, 10.0), "the picture");
     }
 
@@ -4481,8 +5645,15 @@ mod tests {
         let (doc, root, stats) =
             laid_out_tall("<p><img id=i src=p.png></p>", "", 6.0, &picture(20, 10));
         let i = by_id(&root, &doc, "i");
-        assert_eq!((i.rect.w, i.rect.h), (20.0, 10.0), "the picture's size, not the paragraph's");
-        assert_eq!(stats.scroll.w, 20.0, "the page grew to what it holds, so it can scroll");
+        assert_eq!(
+            (i.rect.w, i.rect.h),
+            (20.0, 10.0),
+            "the picture's size, not the paragraph's"
+        );
+        assert_eq!(
+            stats.scroll.w, 20.0,
+            "the page grew to what it holds, so it can scroll"
+        );
     }
 
     #[test]
@@ -4498,7 +5669,11 @@ mod tests {
             &picture(20, 10),
         );
         let i = by_id(&root, &doc, "i");
-        assert_eq!((i.rect.w, i.rect.h), (6.0, 3.0), "the block's width, the picture's 2:1");
+        assert_eq!(
+            (i.rect.w, i.rect.h),
+            (6.0, 3.0),
+            "the block's width, the picture's 2:1"
+        );
 
         // The other end of the same clamp, so a picture smaller than the room it was
         // written in can be pulled up to it without losing the ratio.
@@ -4509,17 +5684,28 @@ mod tests {
             &picture(20, 10),
         );
         let i = by_id(&root, &doc, "i");
-        assert_eq!((i.rect.w, i.rect.h), (30.0, 15.0), "the floor the page set, the ratio kept");
+        assert_eq!(
+            (i.rect.w, i.rect.h),
+            (30.0, 15.0),
+            "the floor the page set, the ratio kept"
+        );
 
         // Both of them on an *inline* picture, which is the usual case and the one the
         // line breaker measures: it asks for the picture's intrinsic width, so the
         // bounds have to be inside that answer or the box is placed past them and
         // clamped only afterwards.
-        for (css, want) in [("max-width:100%", (6.0, 3.0)), ("min-width:30px", (30.0, 15.0))] {
+        for (css, want) in [
+            ("max-width:100%", (6.0, 3.0)),
+            ("min-width:30px", (30.0, 15.0)),
+        ] {
             let html = format!("<p><img id=i src=p.png style=\"{css}\"></p>");
             let (doc, root) = laid_out(&html, "", 6.0, &picture(20, 10));
             let i = by_id(&root, &doc, "i");
-            assert_eq!((i.rect.w, i.rect.h), want, "the same clamp, on the line: {css}");
+            assert_eq!(
+                (i.rect.w, i.rect.h),
+                want,
+                "the same clamp, on the line: {css}"
+            );
         }
     }
 
@@ -4555,12 +5741,27 @@ mod tests {
             "",
             600.0,
         );
-        assert_eq!(shown_words(&root, &doc, "f"), ["typed", "in"], "the value is written in the field");
-        assert_eq!(shown_words(&root, &doc, "b"), ["Go"], "a button says what it is for");
-        assert_eq!(shown_words(&root, &doc, "t"), ["a", "note"], "a textarea shows the note it holds");
+        assert_eq!(
+            shown_words(&root, &doc, "f"),
+            ["typed", "in"],
+            "the value is written in the field"
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "b"),
+            ["Go"],
+            "a button says what it is for"
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "t"),
+            ["a", "note"],
+            "a textarea shows the note it holds"
+        );
         for id in ["f", "b", "t"] {
             let b = by_id(&root, &doc, id);
-            assert!(b.rect.w > 0.0 && b.rect.h > 0.0, "#{id} is a box the reader can see");
+            assert!(
+                b.rect.w > 0.0 && b.rect.h > 0.0,
+                "#{id} is a box the reader can see"
+            );
         }
     }
 
@@ -4573,7 +5774,10 @@ mod tests {
         let (doc, root, _) = layout("<input id=p type=password value=hunter2>", "", 400.0);
         let words = shown(&root, &doc, "p");
         assert_eq!(words.chars().count(), 7, "as many bullets as characters");
-        assert!(!words.contains('h') && !words.contains('2'), "never the word itself: {words}");
+        assert!(
+            !words.contains('h') && !words.contains('2'),
+            "never the word itself: {words}"
+        );
     }
 
     /// A `type` is a keyword rather than a name: written in any case it means the same control, and
@@ -4587,9 +5791,21 @@ mod tests {
             "",
             600.0,
         );
-        assert_eq!(shown_words(&root, &doc, "a"), ["one"], "no `type` written is a text field");
-        assert_eq!(shown_words(&root, &doc, "b"), ["two"], "an empty `type` is that field again");
-        assert_eq!(shown_words(&root, &doc, "c"), ["three"], "`TEXT` is the keyword, not a new name");
+        assert_eq!(
+            shown_words(&root, &doc, "a"),
+            ["one"],
+            "no `type` written is a text field"
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "b"),
+            ["two"],
+            "an empty `type` is that field again"
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "c"),
+            ["three"],
+            "`TEXT` is the keyword, not a new name"
+        );
     }
 
     /// The values a form carries to a server are not words for the page: a checkbox's `value` is
@@ -4602,29 +5818,40 @@ mod tests {
             "",
             600.0,
         );
-        assert_eq!(shown(&root, &doc, "c"), "", "a checkbox holds a tick, not the word `on`");
-        assert_eq!(shown(&root, &doc, "r"), "", "nor does a radio print which group it is in");
+        assert_eq!(
+            shown(&root, &doc, "c"),
+            "",
+            "a checkbox holds a tick, not the word `on`"
+        );
+        assert_eq!(
+            shown(&root, &doc, "r"),
+            "",
+            "nor does a radio print which group it is in"
+        );
         let c = by_id(&root, &doc, "c");
-        assert!(c.rect.w > 0.0 && c.rect.h > 0.0, "and it is still a box the reader can see");
+        assert!(
+            c.rect.w > 0.0 && c.rect.h > 0.0,
+            "and it is still a box the reader can see"
+        );
         assert!(
             find(&root, node_of(&doc, "h")).is_none(),
             "a hidden field generates no box for a press or a ring to land on"
         );
     }
 
-    /// Everything inside a table used to reach this engine as nothing at all. The rows of a table are
-    /// wrapped in a `<tbody>` the parser writes rather than one the page wrote, and the user-agent sheet
-    /// had no rule for it, so it computed the initial `display: inline` — and a block inside an inline is
-    /// something no formatting context takes, which cost the subtree under it every word it had. There is
-    /// still no table layout: a row group, a row and a cell are each laid out as a block, so the cells of
-    /// one row come out under each other. What this holds onto is the part that matters — the words are
-    /// on the page, and where they are stacked is a thing a later engine can change.
+    // --- tables ---------------------------------------------------------------
+
+    /// The cells of a row ride across the page rather than down it: the second begins
+    /// where the first ends, at the same height, and an auto-width table comes out as
+    /// wide as its two columns together and no wider. Every word is on the page, which
+    /// is the part a table used to lose — the implied `<tbody>` the parser writes
+    /// swallowed the rows whole until the display types reached the layout tree.
     #[test]
-    fn a_table_lays_its_cells_out_as_the_stack_it_falls_back_to() {
+    fn a_row_lays_its_cells_across_rather_than_down() {
         let (doc, root, _) = layout(
             "<table id=t><tr><td id=a>first</td><td id=b>second</td></tr><tr><td id=c>below</td></tr></table>",
             "",
-            200.0,
+            400.0,
         );
         assert_eq!(shown(&root, &doc, "a"), "first");
         assert_eq!(shown(&root, &doc, "b"), "second");
@@ -4633,13 +5860,499 @@ mod tests {
         let a = by_id(&root, &doc, "a").rect;
         let b = by_id(&root, &doc, "b").rect;
         let c = by_id(&root, &doc, "c").rect;
-        assert!(b.y >= a.y + a.h, "the cells of one row stack, nothing having measured the columns: {a:?} {b:?}");
-        assert!(c.y >= b.y + b.h, "the next row is under the first: {b:?} {c:?}");
-        assert_eq!((a.x, a.w), (0.0, 200.0), "a cell with no column to fit is as wide as the table");
+        assert_eq!(a.y, b.y, "one row, one line of cells: {a:?} {b:?}");
+        assert_eq!(
+            b.x,
+            a.x + a.w,
+            "the second cell begins where the first ends: {a:?} {b:?}"
+        );
         assert!(
-            by_id(&root, &doc, "t").rect.h >= a.h + b.h + c.h,
-            "and the table is as tall as the stack it holds"
+            b.w > a.w,
+            "`second` is the longer word, and its column knows it: {a:?} {b:?}"
+        );
+        assert!(
+            c.y >= a.y + a.h,
+            "the next row is under the first: {a:?} {c:?}"
+        );
+        assert_eq!(c.x, a.x, "and back at the first column");
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(
+            t.w,
+            a.w + b.w,
+            "an auto table is as wide as its columns: {t:?} {a:?} {b:?}"
+        );
+        assert!(
+            t.w < 400.0,
+            "and no wider — a table fills nothing until it is asked"
         );
     }
 
+    /// §17.5.2.2: the tallest box of a row gives the row its height, and every other
+    /// cell is told that height too, so the background of a one-word cell covers the
+    /// whole of a row a paragraph made tall. What stays the cell's own is its content —
+    /// the short cell's words stay on their one line at the top of the room.
+    #[test]
+    fn a_row_is_as_tall_as_its_tallest_cell() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a>one<br>two<br>three</td><td id=b>short</td></tr></table>",
+            "#a,#b{width:60px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert!(a.rect.h > 40.0, "three lines tall: {:?}", a.rect);
+        assert_eq!(
+            b.rect.h, a.rect.h,
+            "the short cell was given the row's height: {:?} {:?}",
+            a.rect, b.rect
+        );
+        assert!(
+            b.padding.h < a.padding.h,
+            "and its own words stayed on one line"
+        );
+        assert_eq!(
+            b.padding.y, a.padding.y,
+            "at the top of the room it was given"
+        );
+    }
+
+    /// The measure of a column is taken over every row before the first cell is placed,
+    /// so a wide phrase in the *second* row widens the cell in the first one. Nothing
+    /// about a stack of blocks can do this, which is the whole reason a table needs a
+    /// pass of its own.
+    #[test]
+    fn a_column_is_as_wide_as_its_widest_cell_in_any_row() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a1>no</td><td id=b1>x</td></tr>\
+             <tr><td id=a2>a phrase wide enough to matter</td><td id=b2>y</td></tr></table>",
+            "",
+            900.0,
+        );
+        let a1 = by_id(&root, &doc, "a1").rect;
+        let a2 = by_id(&root, &doc, "a2").rect;
+        let b1 = by_id(&root, &doc, "b1").rect;
+        let b2 = by_id(&root, &doc, "b2").rect;
+        assert_eq!(
+            a1.w, a2.w,
+            "one column, one width, whatever either row says: {a1:?} {a2:?}"
+        );
+        assert!(
+            a2.w > 100.0,
+            "the first row's cell grew for the second's words: {a2:?}"
+        );
+        assert_eq!(
+            b1.x, b2.x,
+            "the second column starts in the same place in both rows"
+        );
+        assert_eq!(b1.x, a1.x + a1.w);
+    }
+
+    /// A table the page told a width shares the room its columns did not ask for with
+    /// the columns that were left to work it out: the cell told `60px` keeps it, and the
+    /// one nobody spoke for takes the rest.
+    #[test]
+    fn a_told_table_width_goes_to_the_columns_that_were_asked() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>narrow</td><td id=b>wide</td></tr></table>",
+            "#t{width:400px}#a{width:60px}",
+            900.0,
+        );
+        assert_eq!(by_id(&root, &doc, "t").rect.w, 400.0);
+        // The cell was told 60 of *content*; its box is that plus HTML's pixel of padding at
+        // each end, and the box is what a column is measured in.
+        assert_eq!(
+            by_id(&root, &doc, "a").rect.w,
+            62.0,
+            "a told column keeps what it was told"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "b").rect.w,
+            338.0,
+            "the rest goes where it was not"
+        );
+    }
+
+    /// §17.5.2.1: a cell's used width is its column's, whatever width the cell itself
+    /// was told. Where a later row makes the column wider than the cell above it asked
+    /// to be, that cell's box — its background, its borders and the pointer's idea of it
+    /// — reaches across the gap to its neighbour.
+    #[test]
+    fn a_cell_fills_the_column_another_row_made_wider() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr><tr><td id=c>a cell much wider than sixty</td><td id=d>four</td></tr></table>",
+            "#a{width:60px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        assert!(c.w > 60.0, "the column grew for the second row: {c:?}");
+        assert_eq!(
+            a.w, c.w,
+            "and the told cell fills it instead of leaving the rest empty: {a:?} {c:?}"
+        );
+        assert_eq!(
+            b.x,
+            a.x + a.w,
+            "with nothing left to one side of the next column"
+        );
+    }
+
+    /// Less room than its words need does not cut them up: the columns keep their
+    /// min-content and the table overflows the block it was written in, which is what a
+    /// wide table inside a narrow column looks like.
+    #[test]
+    fn a_narrow_table_overflows_rather_than_cutting_its_words() {
+        let (doc, root, _) = layout(
+            "<div id=w><table><tr><td id=a>unbreakableword</td><td id=b>anotherlongword</td></tr></table></div>",
+            "#w{width:80px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            a.w + b.w > 80.0,
+            "two whole words have no room in 80px: {a:?} {b:?}"
+        );
+        assert_eq!(b.x, a.x + a.w, "and they still ride out beside each other");
+    }
+
+    /// A caption is a part of the table that is not a row, and the table is written
+    /// around it: it takes the table's width rather than a column's, and the rows start
+    /// below where it ends.
+    #[test]
+    fn a_caption_takes_the_table_width_above_the_rows() {
+        let (doc, root, _) = layout(
+            "<table><caption id=c>a caption of some length</caption><tr><td id=a>x</td><td id=b>y</td></tr></table>",
+            "",
+            400.0,
+        );
+        assert_eq!(
+            shown_words(&root, &doc, "c").join(" "),
+            "a caption of some length"
+        );
+        let c = by_id(&root, &doc, "c").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            c.y + c.h <= a.y + 0.01,
+            "the rows start under the caption: {c:?} {a:?}"
+        );
+        assert_eq!((a.y, b.y), (c.y + c.h, c.y + c.h), "and side by side");
+        assert!(
+            c.w >= a.w + b.w,
+            "a caption spans every column: {c:?} {a:?} {b:?}"
+        );
+    }
+
+    /// A row group is not just a way of spelling a row: a `<tbody>` is a box of its own,
+    /// and a page that gives it a background, a border or a place to click expects a box
+    /// that covers the rows it holds rather than nothing at all.
+    #[test]
+    fn a_row_group_is_a_box_over_the_rows_it_holds() {
+        let (doc, root, _) = layout(
+            "<table><tbody id=g><tr><td id=a>one</td><td id=b>two</td></tr><tr><td id=c>three</td></tr></tbody></table>",
+            "#g{background:#eee}",
+            400.0,
+        );
+        let g = by_id(&root, &doc, "g").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        assert_eq!(
+            (g.x, g.y),
+            (a.x, a.y),
+            "a group starts where its first row does"
+        );
+        assert!(
+            g.y + g.h >= c.y + c.h,
+            "and reaches past its last: {g:?} {c:?}"
+        );
+        assert_eq!(g.w, a.w + b.w, "across every column");
+    }
+
+    /// A cell the page gave a height is not told the row's: §17.5.2.2 stretches the
+    /// cells that were left to themselves, and a cell that knows its own height keeps
+    /// it. The row is still as tall as the tallest of them.
+    #[test]
+    fn a_cell_told_its_height_keeps_it() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a>one<br>two<br>three</td><td id=b>short</td></tr></table>",
+            "#a,#b{width:60px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        // The height a page writes on a cell is the height of the room its words get; the box
+        // around that room is HTML's two pixels of cell padding wider (§15.3.8).
+        assert_eq!(
+            b.h, 22.0,
+            "the height the page asked for, inside its padding"
+        );
+        assert!(a.h > b.h, "in a row a taller cell set: {a:?} {b:?}");
+        assert_eq!(a.y, b.y, "both from the top of the row");
+    }
+
+    /// §17.6.2: the words of a cell that leaves its row taller than they do are not held to
+    /// the top of it. `vertical-align` moves them *inside* the cell's box, which the row has
+    /// already filled — so the background, the border and the pointer keep the row's height
+    /// while the words go to the top of it, the middle of it or the bottom.
+    ///
+    /// `#quiet` is asked for nothing, which is its own test: HTML §15.3.8 gives a table row
+    /// `vertical-align: middle` where CSS's initial value is `baseline`, so a cell left alone
+    /// belongs with the cell that was told `middle` and not with the one told `top`.
+    #[test]
+    fn a_cell_puts_its_words_where_it_asks_in_its_row() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=tall>one<br>two<br>three</td><td id=top>top</td>\
+             <td id=mid>mid</td><td id=low>low</td><td id=quiet>quiet</td></tr></table>",
+            "#tall,#top,#mid,#low,#quiet{width:60px}\
+             #top{vertical-align:top}#mid{vertical-align:middle}#low{vertical-align:bottom}",
+            400.0,
+        );
+        // Where the highest of a cell's words came out.
+        let first_word = |id: &str| {
+            let mut words = Vec::new();
+            texts(by_id(&root, &doc, id), &mut words);
+            words.into_iter().map(|r| r.y).fold(f32::MAX, f32::min)
+        };
+        let (tall, top) = (first_word("tall"), first_word("top"));
+        let (mid, low) = (first_word("mid"), first_word("low"));
+        let quiet = first_word("quiet");
+        assert!(
+            (top - tall).abs() < 0.01,
+            "a cell told `top` keeps the top of the row: {top} {tall}"
+        );
+        assert!(
+            (quiet - mid).abs() < 0.01,
+            "a cell told nothing takes its row's middle, which is HTML's default and not CSS's: \
+             {quiet} {mid}"
+        );
+        assert!(
+            low > mid && mid > top,
+            "the middle of the three sits between the other two: {top} {mid} {low}"
+        );
+        assert!(
+            ((low - mid) - (mid - top)).abs() < 0.01,
+            "and in the middle of the room the row left, not of the words: {top} {mid} {low}"
+        );
+        let row = by_id(&root, &doc, "tall").rect;
+        for id in ["top", "mid", "low", "quiet"] {
+            let c = by_id(&root, &doc, id).rect;
+            assert!(
+                (c.y - row.y).abs() < 0.01 && (c.bottom() - row.bottom()).abs() < 0.01,
+                "the box of #{id} fills the row whose words it moved: {c:?} {row:?}"
+            );
+        }
+    }
+
+    /// The value CSS writes on a cell is `baseline` and HTML overwrites it with `middle`, so
+    /// this row asks for the baseline back — and then means it: the words of its cells are
+    /// written on one line, so the smaller of two sizes sits lower in the row than the top of
+    /// the row would have left it. The row is told rather than each cell, because
+    /// `vertical-align` is inherited and a cell takes the row's answer.
+    #[test]
+    fn a_row_writes_its_cells_on_one_baseline() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=big>big</td><td id=small>small</td></tr></table>",
+            "tr{vertical-align:baseline}#big{font-size:32px}#small{font-size:12px}",
+            400.0,
+        );
+        let line = |id: &str| {
+            by_id(&root, &doc, id)
+                .lines
+                .first()
+                .copied()
+                .expect("a cell of one word has a line of its own")
+        };
+        let (big, small) = (line("big"), line("small"));
+        assert!(
+            ((big.rect.y + big.baseline) - (small.rect.y + small.baseline)).abs() < 0.01,
+            "both cells ride the row's one baseline: {big:?} {small:?}"
+        );
+        assert!(
+            small.rect.y > big.rect.y,
+            "which is how the smaller words came to be brought down: {big:?} {small:?}"
+        );
+    }
+
+    /// The room a cell's `vertical-align` divides is the room inside the cell's *own* box,
+    /// which for a cell the page gave a height to is that height rather than the row's
+    /// (`a_cell_told_its_height_keeps_it`): its words go to the bottom of the height it was
+    /// told to be, and stop there.
+    #[test]
+    fn a_cell_told_its_height_aligns_its_words_within_it() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=tall>one<br>two<br>three</td><td id=low>low</td></tr></table>",
+            "#tall,#low{width:60px}#low{height:40px;vertical-align:bottom}",
+            400.0,
+        );
+        let low = by_id(&root, &doc, "low");
+        let mut words = Vec::new();
+        texts(low, &mut words);
+        let ink = words.iter().map(|r| r.bottom()).fold(0.0f32, f32::max);
+        assert_eq!(
+            low.rect.h, 42.0,
+            "the height the page asked the cell to keep, inside its padding"
+        );
+        assert!(
+            (low.rect.bottom() - ink - 1.0).abs() < 0.01,
+            "and the words brought down to the bottom of it, one pixel of cell padding between: \
+             {low:?} {words:?}"
+        );
+        assert!(
+            low.rect.bottom() < by_id(&root, &doc, "tall").rect.bottom(),
+            "which is above the bottom of the taller row it stands in"
+        );
+    }
+
+    /// A row built out of `<div>`s by way of the display types gets what the markup
+    /// would have given it: words written loose in the row, where a cell ought to be,
+    /// are wrapped in a cell of their own and join the columns, rather than being laid
+    /// out across the row's whole width as if the row were a plain block.
+    #[test]
+    fn words_loose_in_a_row_become_a_cell_of_their_own() {
+        let (doc, root, _) = layout(
+            "<div id=t><div id=r><div id=a>first</div><div id=b>second</div>and a stray word</div></div>",
+            "#t{display:table}#r{display:table-row}#a,#b{display:table-cell}",
+            400.0,
+        );
+        assert_eq!(shown_words(&root, &doc, "a").join(" "), "first");
+        assert_eq!(shown_words(&root, &doc, "b").join(" "), "second");
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert_eq!(a.y, b.y, "a row of divs is a row: {a:?} {b:?}");
+        assert_eq!(b.x, a.x + a.w, "and its cells ride across it");
+
+        let mut words = Vec::new();
+        texts(by_id(&root, &doc, "t"), &mut words);
+        let stray = words
+            .iter()
+            .filter(|r| (r.y - a.y).abs() < 0.01 && r.x >= b.x + b.w - 0.01)
+            .count();
+        assert!(
+            stray >= 2,
+            "the words outside any cell were given one to live in: {words:?}"
+        );
+    }
+
+    /// A table inside another table's cell is measured by the same question a float, an
+    /// atomic inline or a shrink-to-fit block asks — `content_widths` — which is what
+    /// lets the inner table come out as wide as its own columns and no wider, and lets
+    /// the outer cell grow to hold it.
+    #[test]
+    fn a_table_inside_a_cell_is_measured_by_its_own_columns() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=out><table id=in><tr><td id=a>one</td><td id=b>two</td></tr></table></td>\
+             <td id=side>side</td></tr></table>",
+            "",
+            900.0,
+        );
+        let inner = by_id(&root, &doc, "in").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert_eq!(a.y, b.y, "the inner table kept its own row: {a:?} {b:?}");
+        assert_eq!(
+            inner.w,
+            a.w + b.w,
+            "and took the width of its columns: {inner:?} {a:?} {b:?}"
+        );
+        assert!(
+            inner.w < 900.0,
+            "the outer table's width is not its business"
+        );
+        let out = by_id(&root, &doc, "out").rect;
+        assert!(
+            out.w >= inner.w,
+            "the cell that holds a table grows to it: {out:?} {inner:?}"
+        );
+    }
+
+    /// The commonest width a page writes on a table is `100%`: the columns take what
+    /// they asked for, and what the table has left over is shared out between them, so
+    /// two cells of one row divide the page up without either of them being told to.
+    #[test]
+    fn a_table_told_to_fill_its_block_divides_between_its_columns() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>a longer word</td></tr></table>",
+            "#t{width:100%}",
+            400.0,
+        );
+        let t = by_id(&root, &doc, "t").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            t.w > 300.0,
+            "the table took the block it was written in: {t:?}"
+        );
+        assert_eq!(
+            a.w + b.w,
+            t.w,
+            "and its columns between them: {t:?} {a:?} {b:?}"
+        );
+        assert!(
+            b.w > a.w,
+            "`a longer word` asked for more before the sharing: {a:?} {b:?}"
+        );
+    }
+
+    /// §17.6.1: the separated border model — the only one this engine has — parts
+    /// neighbouring cells by `border-spacing`, and parts the outermost ones from the
+    /// table's own border by the same figure. A table of two columns and a 6px gap is
+    /// therefore three gaps wider than the columns it holds, and its first cell starts
+    /// 6px in from the table's edge rather than on it.
+    #[test]
+    fn a_table_gaps_its_cells_and_its_own_edges() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#t{border-spacing:6px}",
+            400.0,
+        );
+        let t = by_id(&root, &doc, "t").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            (a.x - 6.0).abs() < 0.01,
+            "the gap along the table's own edge comes first: {a:?}"
+        );
+        assert!(
+            (b.x - (a.x + a.w + 6.0)).abs() < 0.01,
+            "and the same gap lies between the cells: {a:?} {b:?}"
+        );
+        let columns = a.w + b.w + 3.0 * 6.0;
+        assert!(
+            (t.w - columns).abs() < 0.01,
+            "the gaps of a two-column table are part of the width it asks for: {t:?} {columns}"
+        );
+    }
+
+    /// The other half of the same property, asked for separately (`border-spacing: h v`):
+    /// rows are parted from each other — here across the boundary between the row group
+    /// the page wrote and the `<tbody>` the parser wrote — and from the table's own top
+    /// and bottom edge, so a two-row table stands three gaps taller than its rows.
+    #[test]
+    fn a_table_parts_its_rows_by_its_vertical_spacing() {
+        let (doc, root, _) = layout(
+            "<table id=t><thead><tr id=r1><td>a</td></tr></thead>\
+             <tr id=r2><td>b</td></tr></table>",
+            "#t{border-spacing:4px 10px}",
+            400.0,
+        );
+        let t = by_id(&root, &doc, "t").rect;
+        let r1 = by_id(&root, &doc, "r1").rect;
+        let r2 = by_id(&root, &doc, "r2").rect;
+        assert!(
+            (r1.y - t.y - 10.0).abs() < 0.01,
+            "the gap above the first row: {t:?} {r1:?}"
+        );
+        assert!(
+            (r2.y - (r1.y + r1.h) - 10.0).abs() < 0.01,
+            "and the gap across the group boundary: {r1:?} {r2:?}"
+        );
+        let rows = r1.h + r2.h + 3.0 * 10.0;
+        assert!(
+            (t.h - rows).abs() < 0.01,
+            "the gaps of a two-row table are part of its height: {t:?} {rows}"
+        );
+    }
 }

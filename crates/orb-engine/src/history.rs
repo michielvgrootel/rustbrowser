@@ -29,7 +29,11 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(url: impl Into<String>) -> Self {
-        Self { url: url.into(), title: String::new(), scroll_y: 0.0 }
+        Self {
+            url: url.into(),
+            title: String::new(),
+            scroll_y: 0.0,
+        }
     }
 }
 
@@ -197,12 +201,18 @@ mod tests {
         h.set_scroll(240.0);
         h.back();
         h.push(Entry::new("b"));
-        assert_eq!(h.entries()[0].scroll_y, 240.0, "the offset we left a page at");
+        assert_eq!(
+            h.entries()[0].scroll_y,
+            240.0,
+            "the offset we left a page at"
+        );
         assert!(h.set_title("B"));
-        assert!(!h.set_title("B"), "retitling to the same name changes nothing");
+        assert!(
+            !h.set_title("B"),
+            "retitling to the same name changes nothing"
+        );
         assert_eq!(h.current().unwrap().title, "B");
         h.clear();
         assert!(h.is_empty() && h.current().is_none());
     }
 }
-

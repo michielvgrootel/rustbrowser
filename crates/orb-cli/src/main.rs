@@ -41,9 +41,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use orb_core::dom::{Document, NodeId};
-use orb_core::engine::{
-    EngineBackend, EngineStats, FrameTarget, LoadRequest, NavEvent, PixelVec,
-};
+use orb_core::engine::{EngineBackend, EngineStats, FrameTarget, LoadRequest, NavEvent, PixelVec};
 use orb_engine::Engine;
 use orb_net::Url;
 
@@ -290,8 +288,6 @@ impl Tab {
         self.stats = self.engine.stats();
     }
 
-
-
     /// The reason this tab is not a page, if it is not one.
     ///
     /// The last word decides. A `Failed` followed by a `Finished` is a redirect that went
@@ -329,7 +325,11 @@ impl Tab {
 
     /// The one-page summary `load` prints: what happened, what it cost, what was counted.
     fn report(&self) {
-        let title = if self.title.is_empty() { "(no title)" } else { self.title.as_str() };
+        let title = if self.title.is_empty() {
+            "(no title)"
+        } else {
+            self.title.as_str()
+        };
         println!("{title}");
         println!("  address  {}", self.url);
         println!("  events   {}", self.event_line());
@@ -393,8 +393,6 @@ impl Tab {
     }
 }
 
-
-
 // ---------------------------------------------------------------------------
 // The standing a page is asked for with
 // ---------------------------------------------------------------------------
@@ -427,7 +425,12 @@ fn plant_cookies(engine: &Engine, url: &str, view: &View) -> Result<(), String> 
     if let Some(path) = &view.jar {
         match std::fs::read_to_string(path) {
             Ok(read) => {
-                lines.extend(read.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+                lines.extend(
+                    read.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string),
+                );
             }
             // A jar that has never been written is the first run of a command rather than a failure of
             // this one: there is nothing to start from, and the file is written back at the end. A file
@@ -465,7 +468,11 @@ fn plant_cookies(engine: &Engine, url: &str, view: &View) -> Result<(), String> 
 fn keep_cookies(engine: &Engine, view: &View) -> Result<(), String> {
     let Some(path) = &view.jar else { return Ok(()) };
     let saved = engine.client().jar().export(now_secs());
-    let body = if saved.is_empty() { String::new() } else { format!("{}\n", saved.join("\n")) };
+    let body = if saved.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", saved.join("\n"))
+    };
     std::fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     eprintln!(
         "orb-cli: {} cookie{} kept in {}",
@@ -487,10 +494,45 @@ const SILENT: &[&str] = &["head", "script", "style", "title", "template", "noscr
 /// Tags that start a line. This is by tag rather than by computed `display` on purpose: what a
 /// text dump is for is seeing where the page was broken up, and that is what these are.
 const BLOCK: &[&str] = &[
-    "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article",
-    "header", "footer", "nav", "main", "aside", "ul", "ol", "li", "dl", "dt", "dd", "table",
-    "thead", "tbody", "tfoot", "tr", "td", "th", "form", "fieldset", "legend", "blockquote",
-    "pre", "figure", "figcaption", "address", "hr",
+    "html",
+    "body",
+    "div",
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "nav",
+    "main",
+    "aside",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "form",
+    "fieldset",
+    "legend",
+    "blockquote",
+    "pre",
+    "figure",
+    "figcaption",
+    "address",
+    "hr",
 ];
 
 /// The page as a person reads it: the text, in the order the document gives it, one block per
@@ -559,7 +601,9 @@ fn links(tab: &Tab) -> String {
         if tag_of(doc, id) != "a" {
             continue;
         }
-        let Some(raw) = key.and_then(|name| doc.attr(id, name)) else { continue };
+        let Some(raw) = key.and_then(|name| doc.attr(id, name)) else {
+            continue;
+        };
         let target = match Url::parse_relative(raw, Some(&page.url)) {
             Ok(url) => url.serialize(),
             // An address that will not parse still gets listed: a broken href is a fact about
@@ -567,7 +611,11 @@ fn links(tab: &Tab) -> String {
             Err(_) => raw.to_string(),
         };
         let words = squeeze(&doc.text_content(id));
-        let label = if words.is_empty() { "(no text)" } else { words.as_str() };
+        let label = if words.is_empty() {
+            "(no text)"
+        } else {
+            words.as_str()
+        };
         out.push_str(&format!("  {label}\n      {target}\n"));
         counted += 1;
     }
@@ -631,7 +679,9 @@ fn render(tab: &mut Tab, out: Option<&std::path::Path>, view: &View) -> Result<(
         .snapshot(FrameTarget::Cpu(buffer))
         .map_err(|e| format!("cannot paint: {e}"))?;
     let pixels = frame.pixels.ok_or("a CPU target answered with no pixels")?;
-    let path = out.map(PathBuf::from).unwrap_or_else(|| suggested(&tab.url));
+    let path = out
+        .map(PathBuf::from)
+        .unwrap_or_else(|| suggested(&tab.url));
     image::save_buffer(
         &path,
         &flatten(&pixels),
@@ -687,7 +737,10 @@ fn suggested(url: &str) -> PathBuf {
     let tail = url.split(['?', '#']).next().unwrap_or(url);
     let last = tail.rsplit('/').next().unwrap_or("");
     let stem = last.split('.').next().unwrap_or("");
-    PathBuf::from(format!("{}.png", if stem.is_empty() { "page" } else { stem }))
+    PathBuf::from(format!(
+        "{}.png",
+        if stem.is_empty() { "page" } else { stem }
+    ))
 }
 
 /// The capability report, printed as the engine wrote it — including the parts it cannot do,

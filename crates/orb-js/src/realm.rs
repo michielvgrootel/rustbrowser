@@ -55,13 +55,21 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
                 realm = Some(new_realm(&page));
                 Outcome::default()
             }
-            Request::Run { source, page } | Request::Evaluate { source, page } => match &mut realm {
-                Some(context) => evaluate(context, &source, &page),
-                None => Outcome { error: Some(NO_PAGE.to_string()), ..Default::default() },
-            },
+            Request::Run { source, page } | Request::Evaluate { source, page } => {
+                match &mut realm {
+                    Some(context) => evaluate(context, &source, &page),
+                    None => Outcome {
+                        error: Some(NO_PAGE.to_string()),
+                        ..Default::default()
+                    },
+                }
+            }
             Request::Dispatch { event, page } => match &mut realm {
                 Some(context) => dispatch(context, &event, &page),
-                None => Outcome { error: Some(NO_PAGE.to_string()), ..Default::default() },
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
             },
         };
         if replies.send(reply).is_err() {
@@ -93,9 +101,15 @@ type Native = fn(&JsValue, &[JsValue], &mut Context) -> Result<JsValue, JsError>
 /// A realm for one document: the natives, then the objects built out of them.
 fn new_realm(page: &Page) -> Context {
     let mut context = Context::default();
-    context.insert_data(RefCell::new(Host { page: page.clone(), effects: Vec::new() }));
+    context.insert_data(RefCell::new(Host {
+        page: page.clone(),
+        effects: Vec::new(),
+    }));
     for &(name, length, body) in NATIVES {
-        if context.register_global_callable(js_string!(name), length, NativeFunction::from_fn_ptr(body)).is_err() {
+        if context
+            .register_global_callable(js_string!(name), length, NativeFunction::from_fn_ptr(body))
+            .is_err()
+        {
             // The global object of a fresh realm does not refuse properties, so a name that will
             // not install is a bug in this file rather than anything a page did.
             unreachable!("the global of a new realm refused `{name}`");
@@ -130,16 +144,28 @@ fn attempt(
 ) -> Outcome {
     set_page(context, page);
     take_effects(context);
-    let ran = catch_unwind(AssertUnwindSafe(|| match forget(context).and_then(|()| work(context)) {
-        Ok(outcome) => {
-            // A promise's `.then` body is where a lot of pages do their work, and it only runs
-            // when the microtask queue is drained. What it throws comes back as an effect.
-            if let Err(err) = context.run_jobs() {
-                push(context, Effect::Console { level: ConsoleLevel::Error, text: text_of(&err) });
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        match forget(context).and_then(|()| work(context)) {
+            Ok(outcome) => {
+                // A promise's `.then` body is where a lot of pages do their work, and it only runs
+                // when the microtask queue is drained. What it throws comes back as an effect.
+                if let Err(err) = context.run_jobs() {
+                    push(
+                        context,
+                        Effect::Console {
+                            level: ConsoleLevel::Error,
+                            text: text_of(&err),
+                        },
+                    );
+                }
+                outcome
             }
-            outcome
+            Err(err) => Outcome {
+                value: String::new(),
+                error: Some(text_of(&err)),
+                ..Default::default()
+            },
         }
-        Err(err) => Outcome { value: String::new(), error: Some(text_of(&err)), ..Default::default() },
     }));
     let effects = take_effects(context);
     match ran {
@@ -149,7 +175,11 @@ fn attempt(
             outcome.effects = effects;
             outcome
         }
-        Err(_) => Outcome { effects, value: String::new(), error: Some(PANIC.to_string()) },
+        Err(_) => Outcome {
+            effects,
+            value: String::new(),
+            error: Some(PANIC.to_string()),
+        },
     }
 }
 
@@ -162,11 +192,15 @@ fn attempt(
 /// arrives with nothing. A realm that went on answering out of the rows it read at the first of those
 /// would report where the reader had *been*.
 fn forget(context: &mut Context) -> Result<(), JsError> {
-    let forget = context.global_object().get(js_string!("__orbForget"), context)?;
+    let forget = context
+        .global_object()
+        .get(js_string!("__orbForget"), context)?;
     if !forget.is_callable() {
         // The prelude writes this, and a page cannot reach it to take it away — its being missing is a bug
         // in this crate rather than anything a document did.
-        return Err(JsError::from_opaque(js_string!("the prelude's forgetter is missing").into()));
+        return Err(JsError::from_opaque(
+            js_string!("the prelude's forgetter is missing").into(),
+        ));
     }
     let function = forget.as_object().expect("a callable value is an object");
     function.call(&JsValue::undefined(), &[], context)?;
@@ -177,7 +211,10 @@ fn forget(context: &mut Context) -> Result<(), JsError> {
 fn evaluate(context: &mut Context, source: &str, page: &Page) -> Outcome {
     attempt(context, page, |context| {
         let value = run(context, source)?;
-        Ok(Outcome { value: render(context, &value), ..Default::default() })
+        Ok(Outcome {
+            value: render(context, &value),
+            ..Default::default()
+        })
     })
 }
 
@@ -215,11 +252,17 @@ fn dispatch(context: &mut Context, event: &Event, page: &Page) -> Outcome {
 /// belong to a click and which to a key. `__orbDispatch` is the prelude's own function and nothing a
 /// page writes can reach it, so its not being there is a bug in this crate rather than a document's.
 fn send(context: &mut Context, event: &Event) -> Result<bool, JsError> {
-    let dispatcher = context.global_object().get(js_string!("__orbDispatch"), context)?;
+    let dispatcher = context
+        .global_object()
+        .get(js_string!("__orbDispatch"), context)?;
     if !dispatcher.is_callable() {
-        return Err(JsError::from_opaque(js_string!("the prelude's dispatcher is missing").into()));
+        return Err(JsError::from_opaque(
+            js_string!("the prelude's dispatcher is missing").into(),
+        ));
     }
-    let function = dispatcher.as_object().expect("a callable value is an object");
+    let function = dispatcher
+        .as_object()
+        .expect("a callable value is an object");
     let answer = function.call(&JsValue::undefined(), &[row_of(context, event)], context)?;
     Ok(answer.to_boolean())
 }
@@ -236,10 +279,18 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
     // from its name, because they are facts about the kind of happening and the kind is settled here: an
     // event the engine dispatches after it has already acted cannot be refused, and one that belongs to
     // the element it landed on and nobody above it does not travel.
-    row.property(js_string!("type"), js_string!(event.kind()), Attribute::all())
-        .property(js_string!("node"), event.target(), Attribute::all())
-        .property(js_string!("bubbles"), event.bubbles(), Attribute::all())
-        .property(js_string!("cancelable"), event.cancelable(), Attribute::all());
+    row.property(
+        js_string!("type"),
+        js_string!(event.kind()),
+        Attribute::all(),
+    )
+    .property(js_string!("node"), event.target(), Attribute::all())
+    .property(js_string!("bubbles"), event.bubbles(), Attribute::all())
+    .property(
+        js_string!("cancelable"),
+        event.cancelable(),
+        Attribute::all(),
+    );
     match event {
         Event::Click { x, y, button, .. }
         | Event::MouseDown { x, y, button, .. }
@@ -248,9 +299,18 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
                 .property(js_string!("clientY"), *y, Attribute::all())
                 .property(js_string!("button"), *button as u32, Attribute::all());
         }
-        Event::KeyDown { key, code, mods, .. } | Event::KeyUp { key, code, mods, .. } => {
+        Event::KeyDown {
+            key, code, mods, ..
+        }
+        | Event::KeyUp {
+            key, code, mods, ..
+        } => {
             row.property(js_string!("key"), js_string!(key.clone()), Attribute::all())
-                .property(js_string!("code"), js_string!(code.clone()), Attribute::all())
+                .property(
+                    js_string!("code"),
+                    js_string!(code.clone()),
+                    Attribute::all(),
+                )
                 .property(js_string!("ctrlKey"), mods.ctrl, Attribute::all())
                 .property(js_string!("shiftKey"), mods.shift, Attribute::all())
                 .property(js_string!("altKey"), mods.alt, Attribute::all())
@@ -307,7 +367,9 @@ fn push(context: &Context, effect: Effect) {
 
 /// The page, or the empty one a realm with no host data implies.
 fn page_of(context: &Context) -> Page {
-    host(context).map(|host| host.borrow().page.clone()).unwrap_or_default()
+    host(context)
+        .map(|host| host.borrow().page.clone())
+        .unwrap_or_default()
 }
 
 /// A value as a person reading a console would want it.
@@ -357,12 +419,20 @@ fn millis(args: &[JsValue], index: usize) -> u64 {
 
 /// A timer id, which is a number by specification and a page's problem if it is not.
 fn ordinal(args: &[JsValue], index: usize) -> u32 {
-    args.get(index).and_then(|v| v.as_number()).filter(|n| *n >= 0.0).map(|n| n as u32).unwrap_or(0)
+    args.get(index)
+        .and_then(|v| v.as_number())
+        .filter(|n| *n >= 0.0)
+        .map(|n| n as u32)
+        .unwrap_or(0)
 }
 
 /// `console.log`, `-warn`, `-error` and `-info` arrive here with the level already chosen by the
 /// prelude, which also owns how arguments are joined — `console.log(1, "x")` is `"1 x"`.
-fn console_native(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn console_native(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let level = match ordinal(args, 0) {
         1 => ConsoleLevel::Warn,
         2 => ConsoleLevel::Error,
@@ -375,7 +445,11 @@ fn console_native(_this: &JsValue, args: &[JsValue], context: &mut Context) -> R
 }
 
 /// `document.cookie = "…"`. Whether the page may have it is the jar's to decide, not this realm's.
-fn set_cookie_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn set_cookie_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let raw = arg(args, 0, context);
     push(context, Effect::Cookie(raw.clone()));
     // The write is also folded into the page the realm is holding, because `document.cookie` is a
@@ -397,8 +471,12 @@ fn set_cookie_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> R
 /// knowing about.
 fn fold_cookie(page: &mut Page, raw: &str) {
     let mut attributes = raw.split(';').map(str::trim);
-    let Some(pair) = attributes.next() else { return };
-    let Some((name, _)) = pair.split_once('=') else { return };
+    let Some(pair) = attributes.next() else {
+        return;
+    };
+    let Some((name, _)) = pair.split_once('=') else {
+        return;
+    };
     let name = name.trim();
     if name.is_empty() {
         return;
@@ -440,19 +518,31 @@ fn title_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<J
 
 /// `document.title = "…"` — the one thing outside the page a script may rewrite without asking for
 /// anything else.
-fn set_title_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn set_title_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let title = arg(args, 0, context);
     push(context, Effect::Title(title));
     Ok(JsValue::undefined())
 }
 
 /// `navigator.userAgent` — the string that was actually put on the wire for this page.
-fn user_agent_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn user_agent_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     Ok(js_string!(page_of(context).user_agent).into())
 }
 
 /// `location.href = …`, `location.assign`, `location.replace` and `location = …`.
-fn navigate_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn navigate_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let target = arg(args, 0, context);
     push(context, Effect::Navigate(target));
     Ok(JsValue::undefined())
@@ -468,17 +558,24 @@ fn reload_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<
 /// that fires it, which is what keeps a Boa object on the side that can hold one.
 fn arm_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let id = ordinal(args, 0);
-    push(context, Effect::Arm {
-        id,
-        delay_ms: millis(args, 1),
-        every: args.get(2).map(|v| v.to_boolean()).unwrap_or(false),
-        source: format!("__orbFire({id})"),
-    });
+    push(
+        context,
+        Effect::Arm {
+            id,
+            delay_ms: millis(args, 1),
+            every: args.get(2).map(|v| v.to_boolean()).unwrap_or(false),
+            source: format!("__orbFire({id})"),
+        },
+    );
     Ok(JsValue::undefined())
 }
 
 /// `clearTimeout` / `clearInterval`.
-fn cancel_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn cancel_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     push(context, Effect::Cancel(ordinal(args, 0)));
     Ok(JsValue::undefined())
 }
@@ -491,17 +588,28 @@ fn cancel_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Resul
 /// realm is given stays right for as long as the realm is the one for this document — a script
 /// cannot add, remove or rewrite an element, so there is nothing for the table to fall behind, and
 /// a new document arrives with a new realm.
-fn document_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+fn document_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
     let page = page_of(context);
     let rows = JsArray::new(context)?;
     for element in &page.elements {
-        let children = JsArray::from_iter(element.children.iter().map(|n| JsValue::from(*n)), context);
-        let classes =
-            JsArray::from_iter(element.classes.iter().map(|c| js_string!(c.clone()).into()), context);
+        let children =
+            JsArray::from_iter(element.children.iter().map(|n| JsValue::from(*n)), context);
+        let classes = JsArray::from_iter(
+            element.classes.iter().map(|c| js_string!(c.clone()).into()),
+            context,
+        );
         let attributes = {
             let mut attrs = ObjectInitializer::new(context);
             for (name, value) in &element.attrs {
-                attrs.property(js_string!(name.clone()), js_string!(value.clone()), Attribute::all());
+                attrs.property(
+                    js_string!(name.clone()),
+                    js_string!(value.clone()),
+                    Attribute::all(),
+                );
             }
             attrs.build()
         };
@@ -517,13 +625,25 @@ fn document_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Resul
         let row = {
             let mut row = ObjectInitializer::new(context);
             row.property(js_string!("node"), element.node, Attribute::all())
-                .property(js_string!("tag"), js_string!(element.tag.clone()), Attribute::all())
+                .property(
+                    js_string!("tag"),
+                    js_string!(element.tag.clone()),
+                    Attribute::all(),
+                )
                 .property(js_string!("parent"), element.parent, Attribute::all())
                 .property(js_string!("children"), children, Attribute::all())
-                .property(js_string!("id"), js_string!(element.id.clone()), Attribute::all())
+                .property(
+                    js_string!("id"),
+                    js_string!(element.id.clone()),
+                    Attribute::all(),
+                )
                 .property(js_string!("class"), classes, Attribute::all())
                 .property(js_string!("attrs"), attributes, Attribute::all())
-                .property(js_string!("text"), js_string!(element.text.clone()), Attribute::all())
+                .property(
+                    js_string!("text"),
+                    js_string!(element.text.clone()),
+                    Attribute::all(),
+                )
                 .property(js_string!("selection"), place, Attribute::all());
             row.build()
         };

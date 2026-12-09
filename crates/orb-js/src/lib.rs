@@ -90,7 +90,12 @@ pub enum Effect {
     /// `source` is what to run when it comes due — the realm writes `__orbFire(id)` — and running
     /// it is all the engine has to do: the callback itself stays in the realm's own registry, so
     /// no function, closure or Boa value ever crosses here.
-    Arm { id: u32, delay_ms: u64, every: bool, source: String },
+    Arm {
+        id: u32,
+        delay_ms: u64,
+        every: bool,
+        source: String,
+    },
     /// A timer the page called off.
     Cancel(u32),
     /// `document.title = …`: give the tab this name.
@@ -293,10 +298,7 @@ impl Event {
     pub fn cancelable(&self) -> bool {
         !matches!(
             self,
-            Event::Blur { .. }
-                | Event::Focus { .. }
-                | Event::Input { .. }
-                | Event::Change { .. }
+            Event::Blur { .. } | Event::Focus { .. } | Event::Input { .. } | Event::Change { .. }
         )
     }
 }
@@ -439,7 +441,12 @@ impl Runtime {
             .name("orb-js".to_string())
             .spawn(move || realm::serve(to_rx, from_tx))
             .expect("a thread to run scripts in");
-        Runtime { to: to_tx, from: from_rx, live: true, worker: Some(worker) }
+        Runtime {
+            to: to_tx,
+            from: from_rx,
+            live: true,
+            worker: Some(worker),
+        }
     }
 
     /// A document arrived. The old page's realm — its globals, its held closures, whatever it was
@@ -451,12 +458,18 @@ impl Runtime {
     /// Run one `<script>` body against `page`. A timer that came due comes back through here too,
     /// running the `source` its [`Effect::Arm`] named.
     pub fn run(&mut self, source: &str, page: &Page) -> Outcome {
-        self.ask(Request::Run { source: source.to_string(), page: page.clone() })
+        self.ask(Request::Run {
+            source: source.to_string(),
+            page: page.clone(),
+        })
     }
 
     /// Run source and keep the value it produced.
     pub fn evaluate(&mut self, source: &str, page: &Page) -> Outcome {
-        self.ask(Request::Evaluate { source: source.to_string(), page: page.clone() })
+        self.ask(Request::Evaluate {
+            source: source.to_string(),
+            page: page.clone(),
+        })
     }
 
     /// Tell the page what just happened to it, and let its answer come back as effects.
@@ -472,7 +485,10 @@ impl Runtime {
     /// That is the only part of an event the engine has to read, and reading it is the only reason this
     /// waits.
     pub fn dispatch(&mut self, event: &Event, page: &Page) -> Outcome {
-        self.ask(Request::Dispatch { event: event.clone(), page: page.clone() })
+        self.ask(Request::Dispatch {
+            event: event.clone(),
+            page: page.clone(),
+        })
     }
 
     /// True while the thread is answering. A shell that wants to say "scripts are not running"

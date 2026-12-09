@@ -72,9 +72,17 @@ pub enum Css {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Script {
     /// The element's own text.
-    Inline { text: String, typ: String, loading: Loading },
+    Inline {
+        text: String,
+        typ: String,
+        loading: Loading,
+    },
     /// The element's `src`; the engine resolves it against the base URL.
-    External { src: String, typ: String, loading: Loading },
+    External {
+        src: String,
+        typ: String,
+        loading: Loading,
+    },
 }
 
 /// How the page says a `<script>` may be loaded — the difference between a script the document
@@ -251,7 +259,10 @@ pub fn extract(doc: &Document) -> Extracted {
             // The first <title> wins; a page with two is a page not worth arguing with.
             if out.title.is_none() {
                 out.title = Some(
-                    doc.text_content(id).split_whitespace().collect::<Vec<_>>().join(" "),
+                    doc.text_content(id)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 );
             }
         } else if is(n.base) {
@@ -280,7 +291,11 @@ pub fn extract(doc: &Document) -> Extracted {
                 _ => Loading::Blocking,
             };
             if let Some(src) = src {
-                out.scripts.push(Script::External { src: src.to_string(), typ, loading });
+                out.scripts.push(Script::External {
+                    src: src.to_string(),
+                    typ,
+                    loading,
+                });
             } else {
                 let text = doc.text_content(id);
                 if !text.trim().is_empty() {
@@ -290,7 +305,8 @@ pub fn extract(doc: &Document) -> Extracted {
         } else if is(n.link) {
             if let Some(h) = attr(doc, id, n.href) {
                 let is_css = attr(doc, id, n.rel).is_some_and(|r| {
-                    r.split_ascii_whitespace().any(|w| w.eq_ignore_ascii_case("stylesheet"))
+                    r.split_ascii_whitespace()
+                        .any(|w| w.eq_ignore_ascii_case("stylesheet"))
                 });
                 let type_ok =
                     attr(doc, id, n.typ).is_none_or(|ty| ty.eq_ignore_ascii_case("text/css"));
@@ -371,13 +387,24 @@ mod tests {
     #[test]
     fn the_head_is_read_as_the_browser_reads_it() {
         let x = extract(&page());
-        assert_eq!(x.title.as_deref(), Some("Orbit Browser"), "collapsed and entities resolved");
+        assert_eq!(
+            x.title.as_deref(),
+            Some("Orbit Browser"),
+            "collapsed and entities resolved"
+        );
         assert_eq!(x.base.as_deref(), Some("/docs/"), "the first <base> wins");
         assert_eq!(x.inline_css().collect::<Vec<_>>(), ["p { color: red }"]);
         let hrefs: Vec<&str> = x.sheets().map(|s| s.href.as_str()).collect();
-        assert_eq!(hrefs, ["a.css", "alt.css", "off.css"], "rel must say stylesheet");
+        assert_eq!(
+            hrefs,
+            ["a.css", "alt.css", "off.css"],
+            "rel must say stylesheet"
+        );
         assert_eq!(x.sheets().nth(1).unwrap().media, "print");
-        assert!(x.sheets().nth(2).unwrap().disabled, "a disabled sheet is still reported, not applied");
+        assert!(
+            x.sheets().nth(2).unwrap().disabled,
+            "a disabled sheet is still reported, not applied"
+        );
         let kinds: Vec<&str> = x
             .css
             .iter()
@@ -386,7 +413,11 @@ mod tests {
                 Css::External(_) => "link",
             })
             .collect();
-        assert_eq!(kinds, ["link", "link", "link", "style"], "cascade order is document order");
+        assert_eq!(
+            kinds,
+            ["link", "link", "link", "style"],
+            "cascade order is document order"
+        );
         assert_eq!(x.images, vec!["i.png", "i.png"], "the count is the stat");
         assert_eq!(x.links, 1, "an <a> with no href is not a link");
         let scripts: Vec<&str> = x
@@ -403,7 +434,10 @@ mod tests {
             "document order, the ones with a body and the ones with a src interleaved"
         );
         assert!(x.scripts[0].is_javascript() && x.scripts[1].is_javascript());
-        assert!(!x.scripts[2].is_javascript(), "a JSON block is data that happens to live in a <script>");
+        assert!(
+            !x.scripts[2].is_javascript(),
+            "a JSON block is data that happens to live in a <script>"
+        );
     }
 
     /// `async` and `defer` are a fact about the tag, and the three queues the engine builds its
@@ -454,7 +488,10 @@ mod tests {
         let Some(Script::Inline { text, .. }) = x.scripts.first() else {
             panic!("a script with no src is its own text: {:?}", x.scripts);
         };
-        assert_eq!(text, "if (a < b) { go('</p>'); }", "raw text, entities and all, untokenised");
+        assert_eq!(
+            text, "if (a < b) { go('</p>'); }",
+            "raw text, entities and all, untokenised"
+        );
     }
 
     #[test]
@@ -467,7 +504,10 @@ mod tests {
         .doc;
         let x = extract(&doc);
         assert_eq!(x.scripts.len(), 3);
-        assert!(x.scripts[0].is_javascript(), "a MIME type that means JavaScript, spaced as authored");
+        assert!(
+            x.scripts[0].is_javascript(),
+            "a MIME type that means JavaScript, spaced as authored"
+        );
         assert!(x.scripts[1].is_module() && !x.scripts[1].is_javascript());
         assert!(!x.scripts[2].is_javascript() && !x.scripts[2].is_module());
     }
@@ -507,8 +547,11 @@ mod tests {
         .doc;
         let x = extract(&doc);
         let name = doc.lookup("name").unwrap();
-        let names: Vec<&str> =
-            x.focusable.iter().map(|id| attr(&doc, *id, Some(name)).unwrap()).collect();
+        let names: Vec<&str> = x
+            .focusable
+            .iter()
+            .map(|id| attr(&doc, *id, Some(name)).unwrap())
+            .collect();
         assert_eq!(
             names, ["a", "c", "b"],
             "hidden is out in either case, and a checkbox — which has a box to wear a ring in — is not"
@@ -525,10 +568,14 @@ mod tests {
         .doc;
         let x = extract(&doc);
         let name = doc.lookup("name").unwrap();
-        let names: Vec<&str> =
-            x.settles.iter().map(|id| attr(&doc, *id, Some(name)).unwrap()).collect();
+        let names: Vec<&str> = x
+            .settles
+            .iter()
+            .map(|id| attr(&doc, *id, Some(name)).unwrap())
+            .collect();
         assert_eq!(
-            names, ["c", "r", "d"],
+            names,
+            ["c", "r", "d"],
             "the two kinds of box, either spelling of the type, and a closed one still painted"
         );
     }
@@ -537,9 +584,16 @@ mod tests {
     fn a_document_without_a_head_yields_empties_rather_than_panicking() {
         let frag = orb_html::parse("<p>only a paragraph");
         let x = extract(&frag.doc);
-        assert_eq!(x, Extracted::default(), "no title, no sheets, no images, no stops");
+        assert_eq!(
+            x,
+            Extracted::default(),
+            "no title, no sheets, no images, no stops"
+        );
         let bare = extract(&orb_html::parse("<select></select>").doc);
-        assert_eq!(bare.focusable.len(), 1, "a form control with no form around it");
+        assert_eq!(
+            bare.focusable.len(),
+            1,
+            "a form control with no form around it"
+        );
     }
 }
-

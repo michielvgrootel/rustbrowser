@@ -62,7 +62,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// `charset=` inside one tag, quotes and whitespace tolerated.
 fn charset_in_tag(tag: &[u8]) -> Option<String> {
-    let upper = tag.iter().map(|b| b.to_ascii_uppercase()).collect::<Vec<u8>>();
+    let upper = tag
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<u8>>();
     let at = find(&upper, b"CHARSET=")?;
     let mut rest = &tag[at + "CHARSET=".len()..];
     if let Some(r) = rest.strip_prefix(b"\"").or_else(|| rest.strip_prefix(b"'")) {
@@ -70,7 +73,12 @@ fn charset_in_tag(tag: &[u8]) -> Option<String> {
     }
     let end = rest
         .iter()
-        .position(|b| matches!(b, b'"' | b'\'' | b';' | b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+        .position(|b| {
+            matches!(
+                b,
+                b'"' | b'\'' | b';' | b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'
+            )
+        })
         .unwrap_or(rest.len());
     let label = String::from_utf8_lossy(&rest[..end]).into_owned();
     if label.is_empty() || label.len() >= 40 {
@@ -87,12 +95,16 @@ fn charset_in_tag(tag: &[u8]) -> Option<String> {
 /// ASCII had the document really been UTF-16 without a BOM.
 fn sniff_meta(bytes: &[u8]) -> Option<&'static Encoding> {
     let window = &bytes[..bytes.len().min(SNIFF_WINDOW)];
-    let upper = window.iter().map(|b| b.to_ascii_uppercase()).collect::<Vec<u8>>();
+    let upper = window
+        .iter()
+        .map(|b| b.to_ascii_uppercase())
+        .collect::<Vec<u8>>();
     let mut from = 0usize;
     while let Some(off) = find(&upper[from..], b"<META") {
         let tag_start = from + off;
-        let tag_end =
-            find(&upper[tag_start..], b">").map(|e| tag_start + e).unwrap_or(window.len());
+        let tag_end = find(&upper[tag_start..], b">")
+            .map(|e| tag_start + e)
+            .unwrap_or(window.len());
         if let Some(label) = charset_in_tag(&window[tag_start..tag_end]) {
             if let Some(enc) = Encoding::for_label(label.as_bytes()) {
                 if enc != encoding_rs::UTF_16LE && enc != encoding_rs::UTF_16BE {
@@ -126,7 +138,12 @@ pub fn decode_html(bytes: &[u8], http_charset: Option<&str>) -> HtmlStream {
         },
     };
     let (text, _) = enc.decode_without_bom_handling(body);
-    HtmlStream { text: text.into_owned(), encoding: enc.name(), charset, bom }
+    HtmlStream {
+        text: text.into_owned(),
+        encoding: enc.name(),
+        charset,
+        bom,
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +155,10 @@ mod tests {
         let s = decode_html(b"\xef\xbb\xbf<p>hi</p>", Some("windows-1252"));
         assert_eq!(s.charset, Charset::Bom);
         assert_eq!(s.encoding, "UTF-8");
-        assert!(s.text.starts_with("<p>"), "the mark itself must not survive");
+        assert!(
+            s.text.starts_with("<p>"),
+            "the mark itself must not survive"
+        );
         assert!(s.bom);
 
         let s = decode_html(&[0xff, 0xfe, b'p', 0, 0x00, 0], None);
@@ -159,7 +179,10 @@ mod tests {
         let src = b"<html><head><meta charset=\"iso-8859-1\"></head><p>\xe9</p>";
         let s = decode_html(src, None);
         assert_eq!(s.charset, Charset::Meta);
-        assert_eq!(s.encoding, "windows-1252", "iso-8859-1 is one of its labels");
+        assert_eq!(
+            s.encoding, "windows-1252",
+            "iso-8859-1 is one of its labels"
+        );
         assert!(s.text.contains("\u{e9}"));
 
         let legacy =
@@ -202,4 +225,3 @@ mod tests {
         assert_eq!(s.encoding, "IBM866");
     }
 }
-

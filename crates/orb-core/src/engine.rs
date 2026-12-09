@@ -83,10 +83,27 @@ impl LoadRequest {
 /// shape.
 #[derive(Clone, Debug)]
 pub enum InputEvent {
-    PointerMove { x: f32, y: f32 },
-    PointerDown { x: f32, y: f32, button: u8, click_count: u8 },
-    PointerUp { x: f32, y: f32, button: u8 },
-    Wheel { x: f32, y: f32, dx: f32, dy: f32 },
+    PointerMove {
+        x: f32,
+        y: f32,
+    },
+    PointerDown {
+        x: f32,
+        y: f32,
+        button: u8,
+        click_count: u8,
+    },
+    PointerUp {
+        x: f32,
+        y: f32,
+        button: u8,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
     Key {
         /// Named key ("Enter", "Tab", "ArrowDown") or a single character.
         key: String,
@@ -143,18 +160,30 @@ pub enum NavEvent {
     Failed(String),
     Title(String),
     UrlChanged(String),
-    History { can_back: bool, can_forward: bool },
-    Scroll { y: f32, max: f32 },
+    History {
+        can_back: bool,
+        can_forward: bool,
+    },
+    Scroll {
+        y: f32,
+        max: f32,
+    },
     /// `<a>` under the pointer, for the status bubble.
     LinkHover(Option<String>),
     /// `console.log` and friends, shown in the shell's console panel.
-    Console { level: ConsoleLevel, text: String },
+    Console {
+        level: ConsoleLevel,
+        text: String,
+    },
     /// Audio/video started or stopped — the tab shows a speaker badge.
     Audio(bool),
     /// Page asked to open a new tab (`target="_blank"`).
     OpenTab(String),
     /// Native-only: a pipeline stage finished, for the stage timeline.
-    Stage { stage: &'static str, micro: u64 },
+    Stage {
+        stage: &'static str,
+        micro: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,7 +206,12 @@ pub struct PixelVec {
 
 impl PixelVec {
     pub fn blank(width: u32, height: u32, scale: f32) -> Self {
-        Self { width, height, scale, rgba: vec![0; (width * height * 4) as usize] }
+        Self {
+            width,
+            height,
+            scale,
+            rgba: vec![0; (width * height * 4) as usize],
+        }
     }
 
     #[inline]
@@ -500,12 +534,12 @@ mod tests {
 
     #[test]
     fn errors_display_and_requests() {
-        assert_eq!(EngineError::Network("dns".into()).to_string(), "network error: dns");
+        assert_eq!(
+            EngineError::Network("dns".into()).to_string(),
+            "network error: dns"
+        );
         let r = request_for("https://tweakers.net", 1280.0, 800.0);
         assert_eq!(r.scale, 2.0);
         assert!(r.user_agent.contains("Orb"));
     }
 }
-
-
-

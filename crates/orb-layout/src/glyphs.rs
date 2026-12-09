@@ -144,8 +144,17 @@ pub struct Glyphs<'a> {
 }
 
 impl<'a> Glyphs<'a> {
-    pub(crate) fn new(fonts: &'a mut FontSystem, buf: &'a mut Buffer, sheet: &'a mut Sheet) -> Self {
-        Self { fonts, buf, sheet, placed: 0 }
+    pub(crate) fn new(
+        fonts: &'a mut FontSystem,
+        buf: &'a mut Buffer,
+        sheet: &'a mut Sheet,
+    ) -> Self {
+        Self {
+            fonts,
+            buf,
+            sheet,
+            placed: 0,
+        }
     }
 
     /// Shape `text` and add every glyph it produces to `out`, as if the word started at `x` with
@@ -179,9 +188,9 @@ impl<'a> Glyphs<'a> {
     /// A glyph the sheet has no room for is left out, which costs a letter and not the page.
     /// The number of glyphs this session placed is on [`Glyphs::placed`].
     #[allow(clippy::too_many_arguments)] // the word, the font it is shaped in, which rules to
-    // report, how far the underline stands off, whether it breaks for ink, where its pen started
-    // and the sheet the glyphs land in are seven different questions, and none of them wants a
-    // struct of its own
+                                         // report, how far the underline stands off, whether it breaks for ink, where its pen started
+                                         // and the sheet the glyphs land in are seven different questions, and none of them wants a
+                                         // struct of its own
     pub fn run(
         &mut self,
         text: &str,
@@ -197,10 +206,12 @@ impl<'a> Glyphs<'a> {
             return Vec::new();
         }
         let size = font.size.max(0.01);
-        self.buf.set_metrics(Metrics::new(size, font.line_box().max(0.01)));
+        self.buf
+            .set_metrics(Metrics::new(size, font.line_box().max(0.01)));
         self.buf.set_size(None, None);
         self.buf.set_wrap(Wrap::None);
-        self.buf.set_text(text, &decorated(font, decoration), Shaping::Advanced, None);
+        self.buf
+            .set_text(text, &decorated(font, decoration), Shaping::Advanced, None);
         self.buf.shape_until_scroll(self.fonts, false);
 
         // The keys and pen positions of this word's glyphs, taken in one pass over the shaped
@@ -282,7 +293,9 @@ impl<'a> Glyphs<'a> {
         }
         // Trim to the rows in use: a page of one line of text should not hand a megabyte to a
         // raster whose only interest is the cells a quad names.
-        let used = (self.sheet.shelf_y + self.sheet.shelf_h).min(self.sheet.height).max(1);
+        let used = (self.sheet.shelf_y + self.sheet.shelf_h)
+            .min(self.sheet.height)
+            .max(1);
         let span = (WIDTH * used * 4) as usize;
         let atlas = Arc::new(Atlas::new(WIDTH, used, self.sheet.rgba[..span].to_vec()));
         self.sheet.handed_out = Some(atlas.clone());
@@ -312,7 +325,9 @@ impl<'a> Glyphs<'a> {
         let raster = self.sheet.swash.get_image(&mut *self.fonts, key);
         // Read out what is needed before the sheet is written to: `swash` owns the image the
         // reference points into, and the atlas is not its to hand out.
-        let Some(image) = raster.as_ref() else { return None };
+        let Some(image) = raster.as_ref() else {
+            return None;
+        };
         let (width, height) = (image.placement.width, image.placement.height);
         let (left, top) = (image.placement.left, image.placement.top);
         let mask = matches!(image.content, SwashContent::Mask);
@@ -431,7 +446,9 @@ fn decoration_rules(
     let top = baseline - (line.line_y - line.line_top);
     let mut out = Vec::new();
     for span in line.decorations {
-        let Some((left, right)) = extent(line, &span.glyph_range, x) else { continue };
+        let Some((left, right)) = extent(line, &span.glyph_range, x) else {
+            continue;
+        };
         let (w, size) = (right - left, span.font_size.max(0.01));
         let deco = &span.data;
         let ink = inked.get(span.glyph_range.clone()).unwrap_or(&[]);
@@ -451,7 +468,12 @@ fn decoration_rules(
         // body of the word, which is what a strikeout is for (§CSS-TEXT-DECOR-4 §2.10.5).
         if decoration & DECO_THROUGH != 0 {
             let m = deco.strikethrough_metrics;
-            out.push(rule(left, w, baseline - m.offset * size, m.thickness * size));
+            out.push(rule(
+                left,
+                w,
+                baseline - m.offset * size,
+                m.thickness * size,
+            ));
         }
         if decoration & DECO_OVERLINE != 0 {
             // The font's ascent, which a taller line-height leaves where it is, and the
@@ -520,12 +542,20 @@ fn give_way(r: Rule, inked: &[Option<Rect>], skip_ink: SkipInk, letters: InkSide
         // A gap that starts inside one already taken is the same gap, so the rule does not come
         // back between them.
         if start > from {
-            out.push(Rule { x: from, w: start - from, ..r });
+            out.push(Rule {
+                x: from,
+                w: start - from,
+                ..r
+            });
         }
         from = from.max(end);
     }
     if from < r.x + r.w {
-        out.push(Rule { x: from, w: r.x + r.w - from, ..r });
+        out.push(Rule {
+            x: from,
+            w: r.x + r.w - from,
+            ..r
+        });
     }
     out.retain(|piece| piece.w >= 1.0);
     out
@@ -551,7 +581,12 @@ fn rule(x: f32, w: f32, top: f32, thickness: f32) -> Rule {
     // the floor `cosmic-text`'s own decoration renderer applies, without its rounding up, which
     // would double the weight of a 40px font's underline before the raster had even been scaled.
     let thickness = thickness.max(1.0);
-    Rule { x, y: top + thickness / 2.0, w, thickness }
+    Rule {
+        x,
+        y: top + thickness / 2.0,
+        w,
+        thickness,
+    }
 }
 
 #[cfg(test)]
@@ -564,14 +599,30 @@ mod tests {
     use crate::text::TextMeasurer;
 
     fn font(size: f32) -> FontSpec {
-        FontSpec { size, ..FontSpec::default() }
+        FontSpec {
+            size,
+            ..FontSpec::default()
+        }
     }
 
     /// Shape a word and take both halves of the answer.
-    fn shape(measurer: &mut TextMeasurer, text: &str, size: f32) -> (Vec<GlyphQuad>, Option<Arc<Atlas>>) {
+    fn shape(
+        measurer: &mut TextMeasurer,
+        text: &str,
+        size: f32,
+    ) -> (Vec<GlyphQuad>, Option<Arc<Atlas>>) {
         let mut quads = Vec::new();
         let mut glyphs = measurer.glyphs();
-        glyphs.run(text, &font(size), 0, 0.0, SkipInk::Auto, 12.0, 48.0, &mut quads);
+        glyphs.run(
+            text,
+            &font(size),
+            0,
+            0.0,
+            SkipInk::Auto,
+            12.0,
+            48.0,
+            &mut quads,
+        );
         let atlas = glyphs.atlas();
         (quads, atlas)
     }
@@ -579,7 +630,10 @@ mod tests {
     #[test]
     fn a_word_becomes_quads_and_an_atlas() {
         let mut m = TextMeasurer::new();
-        assert!(m.face_count() > 0, "no fonts on this machine to rasterise from");
+        assert!(
+            m.face_count() > 0,
+            "no fonts on this machine to rasterise from"
+        );
         let (quads, atlas) = shape(&mut m, "Hello", 32.0);
         assert_eq!(quads.len(), 5, "one quad per letter: {quads:?}");
         let atlas = atlas.expect("inked cells make an atlas");
@@ -598,7 +652,10 @@ mod tests {
         // The run started at x 12 and the baseline was at 48: the first letter cannot begin
         // left of the pen, and a letter's box starts above the baseline it stands on.
         assert!(quads.iter().all(|q| q.dst.x >= 11.0), "{:?}", quads[0].dst);
-        assert!(quads.iter().all(|q| q.dst.y < 48.0), "quads are drawn down from their top");
+        assert!(
+            quads.iter().all(|q| q.dst.y < 48.0),
+            "quads are drawn down from their top"
+        );
     }
 
     #[test]
@@ -609,7 +666,10 @@ mod tests {
         let inks = atlas.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(inks > 100, "a 40px capital covers more than {inks} texels");
         assert!(
-            atlas.rgba.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+            atlas
+                .rgba
+                .chunks_exact(4)
+                .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
             "the sheet carries coverage, not colour"
         );
     }
@@ -622,12 +682,37 @@ mod tests {
         let mut glyphs = m.glyphs();
         let cells_before = glyphs.cells();
         let mut again = Vec::new();
-        glyphs.run("aaa", &font(24.0), 0, 0.0, SkipInk::Auto, 0.0, 24.0, &mut again);
+        glyphs.run(
+            "aaa",
+            &font(24.0),
+            0,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            24.0,
+            &mut again,
+        );
         assert_eq!(again.len(), 3);
-        assert_eq!(glyphs.cells(), cells_before, "the same pen offsets hit the same cells");
+        assert_eq!(
+            glyphs.cells(),
+            cells_before,
+            "the same pen offsets hit the same cells"
+        );
         let mut bigger = Vec::new();
-        glyphs.run("aaa", &font(48.0), 0, 0.0, SkipInk::Auto, 0.0, 48.0, &mut bigger);
-        assert!(glyphs.cells() > cells_before, "a bigger size is a different glyph");
+        glyphs.run(
+            "aaa",
+            &font(48.0),
+            0,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut bigger,
+        );
+        assert!(
+            glyphs.cells() > cells_before,
+            "a bigger size is a different glyph"
+        );
     }
 
     #[test]
@@ -635,13 +720,37 @@ mod tests {
         let mut m = TextMeasurer::new();
         let mut glyphs = m.glyphs();
         let mut quads = Vec::new();
-        glyphs.run("Ink", &font(20.0), 0, 0.0, SkipInk::Auto, 0.0, 20.0, &mut quads);
+        glyphs.run(
+            "Ink",
+            &font(20.0),
+            0,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            20.0,
+            &mut quads,
+        );
         let first = glyphs.atlas().expect("atlas");
         let second = glyphs.atlas().expect("atlas again");
-        assert!(Arc::ptr_eq(&first, &second), "an unchanged sheet is the same buffer");
-        glyphs.run("Q", &font(64.0), 0, 0.0, SkipInk::Auto, 0.0, 64.0, &mut quads);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "an unchanged sheet is the same buffer"
+        );
+        glyphs.run(
+            "Q",
+            &font(64.0),
+            0,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            64.0,
+            &mut quads,
+        );
         let third = glyphs.atlas().expect("a grown sheet");
-        assert!(!Arc::ptr_eq(&first, &third), "a new cell has to reach the painter");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "a new cell has to reach the painter"
+        );
     }
 
     #[test]
@@ -668,18 +777,47 @@ mod tests {
         let mut quads = Vec::new();
         let mut glyphs = m.glyphs();
         let none = glyphs.run("Hand", &spec, 0, 0.0, SkipInk::Auto, 12.0, 48.0, &mut quads);
-        assert!(none.is_empty(), "no decoration bits asked for, no rules offered");
-        let under  =
-            glyphs.run("Hand", &spec, DECO_UNDERLINE, 0.0, SkipInk::Auto, 12.0, 48.0, &mut quads);
-        assert_eq!(under.len(), 1, "one span of decoration over one word: {under:?}");
+        assert!(
+            none.is_empty(),
+            "no decoration bits asked for, no rules offered"
+        );
+        let under = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::Auto,
+            12.0,
+            48.0,
+            &mut quads,
+        );
+        assert_eq!(
+            under.len(),
+            1,
+            "one span of decoration over one word: {under:?}"
+        );
         let rule = under[0];
         // Below the baseline the word stands on — the sign of the font's own offset survived the
         // trip into screen coordinates — and nowhere near a whole em below it.
-        assert!(rule.y > 48.0 && rule.y < 48.0 + 16.0, "underline at {rule:?}");
-        assert!(rule.thickness >= 1.0 && rule.thickness < 6.0, "a 32px underline: {rule:?}");
+        assert!(
+            rule.y > 48.0 && rule.y < 48.0 + 16.0,
+            "underline at {rule:?}"
+        );
+        assert!(
+            rule.thickness >= 1.0 && rule.thickness < 6.0,
+            "a 32px underline: {rule:?}"
+        );
         // It covers the word as the measurer measured it, in advances rather than in ink.
-        assert!((rule.x - 12.0).abs() < 2.0, "the rule starts at the pen: {rule:?}");
-        assert!((rule.w - advance).abs() < advance * 0.1, "{} against the advance {}", rule.w, advance);
+        assert!(
+            (rule.x - 12.0).abs() < 2.0,
+            "the rule starts at the pen: {rule:?}"
+        );
+        assert!(
+            (rule.w - advance).abs() < advance * 0.1,
+            "{} against the advance {}",
+            rule.w,
+            advance
+        );
     }
 
     #[test]
@@ -688,16 +826,44 @@ mod tests {
         let spec = font(32.0);
         let mut quads = Vec::new();
         let mut glyphs = m.glyphs();
-        let through  =
-            glyphs.run("Hand", &spec, DECO_THROUGH, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
+        let through = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_THROUGH,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
         assert_eq!(through.len(), 1);
         // Through the body of the capitals: above the baseline, and no higher than the letters.
-        assert!(through[0].y < 48.0 - 4.0 && through[0].y > 48.0 - 20.0, "{:?}", through[0]);
-        let over  =
-            glyphs.run("Hand", &spec, DECO_OVERLINE, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
+        assert!(
+            through[0].y < 48.0 - 4.0 && through[0].y > 48.0 - 20.0,
+            "{:?}",
+            through[0]
+        );
+        let over = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_OVERLINE,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
         assert_eq!(over.len(), 1);
-        assert!(over[0].y < through[0].y, "an overline sits above a strikeout: {:?}", over[0]);
-        assert!(over[0].y > 48.0 - 32.0 - 4.0, "and stays on its line box: {:?}", over[0]);
+        assert!(
+            over[0].y < through[0].y,
+            "an overline sits above a strikeout: {:?}",
+            over[0]
+        );
+        assert!(
+            over[0].y > 48.0 - 32.0 - 4.0,
+            "and stays on its line box: {:?}",
+            over[0]
+        );
         // Three bits named at once is three rules, and they keep the order the words are in.
         let all = glyphs.run(
             "Hand",
@@ -712,7 +878,10 @@ mod tests {
         assert_eq!(all.len(), 3, "{all:?}");
         let mut ys: Vec<f32> = all.iter().map(|r| r.y).collect();
         ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        assert!(ys[0] < ys[1] && ys[1] < ys[2], "overline, then strikeout, then underline: {ys:?}");
+        assert!(
+            ys[0] < ys[1] && ys[1] < ys[2],
+            "overline, then strikeout, then underline: {ys:?}"
+        );
     }
 
     #[test]
@@ -720,16 +889,40 @@ mod tests {
         let mut m = TextMeasurer::new();
         let mut quads = Vec::new();
         let mut glyphs = m.glyphs();
-        let small  =
-            glyphs.run("Hand", &font(12.0), DECO_UNDERLINE, 0.0, SkipInk::Auto, 0.0, 12.0, &mut quads);
-        let big  =
-            glyphs.run("Hand", &font(48.0), DECO_UNDERLINE, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
-        assert!(big[0].thickness > small[0].thickness, "{:?} against {:?}", small[0], big[0]);
+        let small = glyphs.run(
+            "Hand",
+            &font(12.0),
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            12.0,
+            &mut quads,
+        );
+        let big = glyphs.run(
+            "Hand",
+            &font(48.0),
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        assert!(
+            big[0].thickness > small[0].thickness,
+            "{:?} against {:?}",
+            small[0],
+            big[0]
+        );
         // The offset is in ems, so a rule cannot drift away from the baseline it belongs to as
         // the text grows: each sits a fraction of an em under the baseline it was placed on.
         for (rule, size) in [(small[0], 12.0), (big[0], 48.0)] {
             let below = rule.y - size;
-            assert!(below > 0.0 && below < size * 0.5, "{below} below a {size}px baseline: {rule:?}");
+            assert!(
+                below > 0.0 && below < size * 0.5,
+                "{below} below a {size}px baseline: {rule:?}"
+            );
         }
     }
 
@@ -745,36 +938,104 @@ mod tests {
         let spec = font(32.0);
         let mut quads = Vec::new();
         let mut glyphs = m.glyphs();
-        let plain  =
-            glyphs.run("Hand", &spec, DECO_UNDERLINE, 0.0, SkipInk::None, 0.0, 48.0, &mut quads);
-        let raised  =
-            glyphs.run("Hand", &spec, DECO_UNDERLINE, -6.0, SkipInk::None, 0.0, 48.0, &mut quads);
-        let lowered =
-            glyphs.run("Hand", &spec, DECO_UNDERLINE, 12.0, SkipInk::None, 0.0, 48.0, &mut quads);
+        let plain = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::None,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        let raised = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_UNDERLINE,
+            -6.0,
+            SkipInk::None,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        let lowered = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_UNDERLINE,
+            12.0,
+            SkipInk::None,
+            0.0,
+            48.0,
+            &mut quads,
+        );
         assert_eq!(plain.len(), 1, "{plain:?}");
         assert_eq!(raised.len(), 1, "a negative is a distance like any other");
         // Only the rule's height moves: a rule that stands further off its letters is the same
         // rule, of the same weight, over the same word.
-        assert!((raised[0].y - (plain[0].y - 6.0)).abs() < 0.01, "{raised:?} against {plain:?}");
-        assert!((lowered[0].y - (plain[0].y + 12.0)).abs() < 0.01, "{lowered:?} against {plain:?}");
+        assert!(
+            (raised[0].y - (plain[0].y - 6.0)).abs() < 0.01,
+            "{raised:?} against {plain:?}"
+        );
+        assert!(
+            (lowered[0].y - (plain[0].y + 12.0)).abs() < 0.01,
+            "{lowered:?} against {plain:?}"
+        );
         for rule in [raised[0], lowered[0]] {
             assert_eq!(rule.x, plain[0].x, "the same word under a moved rule");
             assert_eq!(rule.w, plain[0].w);
             assert_eq!(rule.thickness, plain[0].thickness);
         }
         // A strikeout and an overline, asked with the same offset on: neither is this property's.
-        let struck  =
-            glyphs.run("Hand", &spec, DECO_THROUGH, 14.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
-        let crowned  =
-            glyphs.run("Hand", &spec, DECO_OVERLINE, 14.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
+        let struck = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_THROUGH,
+            14.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        let crowned = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_OVERLINE,
+            14.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
         assert_eq!(struck.len(), 1, "{struck:?}");
         assert_eq!(crowned.len(), 1, "{crowned:?}");
-        let plain_struck  =
-            glyphs.run("Hand", &spec, DECO_THROUGH, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
-        let plain_crowned  =
-            glyphs.run("Hand", &spec, DECO_OVERLINE, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
-        assert_eq!(struck[0], plain_struck[0], "a strikeout keeps its own metric: {struck:?}");
-        assert_eq!(crowned[0], plain_crowned[0], "and so does an overline: {crowned:?}");
+        let plain_struck = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_THROUGH,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        let plain_crowned = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_OVERLINE,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        assert_eq!(
+            struck[0], plain_struck[0],
+            "a strikeout keeps its own metric: {struck:?}"
+        );
+        assert_eq!(
+            crowned[0], plain_crowned[0],
+            "and so does an overline: {crowned:?}"
+        );
     }
 
     /// The ink of the letters a rule runs through: whole where none of it reaches the stripe the
@@ -789,46 +1050,130 @@ mod tests {
         let mut quads = Vec::new();
         let mut glyphs = m.glyphs();
         // "Hand" is ascenders and x-height: nothing of it hangs down into an underline's stripe.
-        let clear =
-            glyphs.run("Hand", &spec, DECO_UNDERLINE, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
+        let clear = glyphs.run(
+            "Hand",
+            &spec,
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
         assert_eq!(clear.len(), 1, "no descender, no gap: {clear:?}");
         // "hanging" drops two letters through the same stripe, so its rule arrives in pieces.
-        let broken =
-            glyphs.run("hanging", &spec, DECO_UNDERLINE, 0.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
-        assert!(broken.len() > 1, "a `g` makes a rule into pieces: {broken:?}");
+        let broken = glyphs.run(
+            "hanging",
+            &spec,
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        assert!(
+            broken.len() > 1,
+            "a `g` makes a rule into pieces: {broken:?}"
+        );
         for piece in &broken {
             // The pieces are one rule cut up, not several rules: one height, one weight.
-            assert_eq!(piece.y, clear[0].y, "the pieces sit where the whole rule sits: {broken:?}");
-            assert_eq!(piece.thickness, clear[0].thickness, "and at its weight: {broken:?}");
+            assert_eq!(
+                piece.y, clear[0].y,
+                "the pieces sit where the whole rule sits: {broken:?}"
+            );
+            assert_eq!(
+                piece.thickness, clear[0].thickness,
+                "and at its weight: {broken:?}"
+            );
         }
         for pair in broken.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            assert!(b.x > a.x + a.w, "pieces in order and never over: {broken:?}");
+            assert!(
+                b.x > a.x + a.w,
+                "pieces in order and never over: {broken:?}"
+            );
             // A gap is one letter's ink and the room kept either side of it, not half the word.
-            assert!(b.x - (a.x + a.w) < 20.0, "a gap wider than any letter: {broken:?}");
+            assert!(
+                b.x - (a.x + a.w) < 20.0,
+                "a gap wider than any letter: {broken:?}"
+            );
         }
         let inked: f32 = broken.iter().map(|p| p.w).sum();
-        let whole =
-            glyphs.run("hanging", &spec, DECO_UNDERLINE, 0.0, SkipInk::None, 0.0, 48.0, &mut quads);
-        assert_eq!(whole.len(), 1, "`none` runs the rule through the letters: {whole:?}");
-        assert!(inked < whole[0].w, "{inked} of {} is the room the letters took", whole[0].w);
+        let whole = glyphs.run(
+            "hanging",
+            &spec,
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::None,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        assert_eq!(
+            whole.len(),
+            1,
+            "`none` runs the rule through the letters: {whole:?}"
+        );
+        assert!(
+            inked < whole[0].w,
+            "{inked} of {} is the room the letters took",
+            whole[0].w
+        );
         // Stand the rule twelve pixels lower and the descenders are behind it: the word is ruled
         // end to end again, by the same rule the page asked for.
-        let lowered =
-            glyphs.run("hanging", &spec, DECO_UNDERLINE, 12.0, SkipInk::Auto, 0.0, 48.0, &mut quads);
-        assert_eq!(lowered.len(), 1, "nothing stands in the way of a rule that keeps clear: {lowered:?}");
-        assert_eq!(lowered[0].w, whole[0].w, "as wide a rule as the unbroken one");
+        let lowered = glyphs.run(
+            "hanging",
+            &spec,
+            DECO_UNDERLINE,
+            12.0,
+            SkipInk::Auto,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        assert_eq!(
+            lowered.len(),
+            1,
+            "nothing stands in the way of a rule that keeps clear: {lowered:?}"
+        );
+        assert_eq!(
+            lowered[0].w, whole[0].w,
+            "as wide a rule as the unbroken one"
+        );
         // A strikeout goes through the word rather than under it, at every value of the property.
         for skip in [SkipInk::Auto, SkipInk::None, SkipInk::All] {
-            let struck  =
-                glyphs.run("hanging", &spec, DECO_THROUGH, 0.0, skip, 0.0, 48.0, &mut quads);
-            assert_eq!(struck.len(), 1, "one strikeout, whole, at {skip:?}: {struck:?}");
+            let struck = glyphs.run(
+                "hanging",
+                &spec,
+                DECO_THROUGH,
+                0.0,
+                skip,
+                0.0,
+                48.0,
+                &mut quads,
+            );
+            assert_eq!(
+                struck.len(),
+                1,
+                "one strikeout, whole, at {skip:?}: {struck:?}"
+            );
         }
         // `all` asks for the giving-way even in a font whose own ink would not need it, which is
         // where this engine's `auto` already stands.
-        let everywhere =
-            glyphs.run("hanging", &spec, DECO_UNDERLINE, 0.0, SkipInk::All, 0.0, 48.0, &mut quads);
-        assert_eq!(everywhere, broken, "`all` is `auto` for a font this engine rasterises");
+        let everywhere = glyphs.run(
+            "hanging",
+            &spec,
+            DECO_UNDERLINE,
+            0.0,
+            SkipInk::All,
+            0.0,
+            48.0,
+            &mut quads,
+        );
+        assert_eq!(
+            everywhere, broken,
+            "`all` is `auto` for a font this engine rasterises"
+        );
     }
 }
-

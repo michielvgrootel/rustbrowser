@@ -20,7 +20,10 @@ pub struct Attribute {
 
 impl Attribute {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Attribute {
-        Attribute { name: name.into(), value: value.into() }
+        Attribute {
+            name: name.into(),
+            value: value.into(),
+        }
     }
 }
 
@@ -41,8 +44,14 @@ pub struct Doctype {
 /// One tokenizer event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
-    StartTag { name: String, attrs: Vec<Attribute>, self_closing: bool },
-    EndTag { name: String },
+    StartTag {
+        name: String,
+        attrs: Vec<Attribute>,
+        self_closing: bool,
+    },
+    EndTag {
+        name: String,
+    },
     Text(String),
     Comment(String),
     Doctype(Doctype),
@@ -136,7 +145,12 @@ impl<'a> Tokenizer<'a> {
     pub fn new(src: &'a str) -> Tokenizer<'a> {
         // A mark survived decoding only if the caller did not use `decode_html`.
         let i = usize::from(src.as_bytes().starts_with(&[0xef, 0xbb, 0xbf])) * 3;
-        Tokenizer { src, i, raw: None, errors: Vec::new() }
+        Tokenizer {
+            src,
+            i,
+            raw: None,
+            errors: Vec::new(),
+        }
     }
 
     /// Byte offset the next token will start at — what parse errors report.
@@ -201,7 +215,8 @@ impl<'a> Tokenizer<'a> {
             match b {
                 b'<' if self.starts_markup(self.i) => break,
                 b'&' => {
-                    let n = entities::consume(&self.src.as_bytes()[self.i..], Context::Text, &mut out);
+                    let n =
+                        entities::consume(&self.src.as_bytes()[self.i..], Context::Text, &mut out);
                     match n {
                         Some(n) => self.i += n,
                         None => {
@@ -406,7 +421,11 @@ impl<'a> Tokenizer<'a> {
             // The next token is the element's body, not markup.
             self.raw = Some(raw);
         }
-        Token::StartTag { name, attrs, self_closing }
+        Token::StartTag {
+            name,
+            attrs,
+            self_closing,
+        }
     }
 
     /// One `name="value"` pair. Attribute names are not entity-decoded; values
@@ -561,7 +580,11 @@ impl<'a> Tokenizer<'a> {
         let mut out = Vec::with_capacity(16);
         while let Some(b) = self.peek() {
             match b {
-                b'&' => match entities::consume(&self.src.as_bytes()[self.i..], Context::Attribute, &mut out) {
+                b'&' => match entities::consume(
+                    &self.src.as_bytes()[self.i..],
+                    Context::Attribute,
+                    &mut out,
+                ) {
                     Some(n) => self.i += n,
                     None => {
                         out.push(b'&');
@@ -595,7 +618,6 @@ impl<'a> Tokenizer<'a> {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-
     /// A quoted identifier, as used by `<!DOCTYPE … PUBLIC "…" "…">`.
     fn quoted(&mut self) -> String {
         let quote = self.peek().unwrap_or(b'"');
@@ -628,7 +650,11 @@ mod tests {
     }
 
     fn start(name: &str, attrs: Vec<Attribute>) -> Token {
-        Token::StartTag { name: name.into(), attrs, self_closing: false }
+        Token::StartTag {
+            name: name.into(),
+            attrs,
+            self_closing: false,
+        }
     }
 
     fn end(name: &str) -> Token {
@@ -671,7 +697,11 @@ mod tests {
         // what a foreign-style slash means for this element.
         assert_eq!(
             toks("<br/>"),
-            vec![Token::StartTag { name: "br".into(), attrs: vec![], self_closing: true }]
+            vec![Token::StartTag {
+                name: "br".into(),
+                attrs: vec![],
+                self_closing: true
+            }]
         );
     }
 
@@ -689,13 +719,22 @@ mod tests {
     #[test]
     fn a_lone_angle_is_text() {
         assert_eq!(toks("a < b"), vec![Token::Text("a < b".into())]);
-        assert_eq!(toks("<3"), vec![Token::Text("<".into()), Token::Text("3".into())]);
+        assert_eq!(
+            toks("<3"),
+            vec![Token::Text("<".into()), Token::Text("3".into())]
+        );
     }
 
     #[test]
     fn comments_and_bogus_markup() {
-        assert_eq!(toks("<!-- hi --><p>"), vec![Token::Comment(" hi ".into()), start("p", vec![])]);
-        assert_eq!(toks("<!-->x"), vec![Token::Comment(String::new()), Token::Text("x".into())]);
+        assert_eq!(
+            toks("<!-- hi --><p>"),
+            vec![Token::Comment(" hi ".into()), start("p", vec![])]
+        );
+        assert_eq!(
+            toks("<!-->x"),
+            vec![Token::Comment(String::new()), Token::Text("x".into())]
+        );
         assert_eq!(toks("<p>a<!--b--!>c</p>")[2], Token::Comment("b".into()));
         // `<!foo>` and `<?xml …?>` become comments, exactly as browsers do.
         assert_eq!(toks("<!foo><p>")[0], Token::Comment("foo".into()));
@@ -748,15 +787,25 @@ mod tests {
 
     #[test]
     fn title_decodes_entities_but_style_does_not() {
-        assert_eq!(toks("<title>a &amp; b</title>")[1], Token::Text("a & b".into()));
-        assert_eq!(toks("<style>a &amp; b{}</style>")[1], Token::Text("a &amp; b{}".into()));
+        assert_eq!(
+            toks("<title>a &amp; b</title>")[1],
+            Token::Text("a & b".into())
+        );
+        assert_eq!(
+            toks("<style>a &amp; b{}</style>")[1],
+            Token::Text("a &amp; b{}".into())
+        );
     }
 
     #[test]
     fn empty_raw_body_closes_immediately() {
         assert_eq!(
             toks("<script></script>"),
-            vec![start("script", vec![]), Token::Text(String::new()), end("script")]
+            vec![
+                start("script", vec![]),
+                Token::Text(String::new()),
+                end("script")
+            ]
         );
     }
 
@@ -805,8 +854,3 @@ mod tests {
         assert_eq!(toks("\u{feff}<p>x</p>")[0], start("p", vec![]));
     }
 }
-
-
-
-
-

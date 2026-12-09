@@ -91,7 +91,11 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
 ///
 /// `orb-ua-4` gave the table family and the block-level HTML elements their `display`, which had been
 /// left to the initial value — the sheet's own doc in `orb-css` says what that cost a page before.
-pub const UA_SHEET_VERSION: &str = "orb-ua-4";
+/// `orb-ua-5` is HTML's own presentation of a table: the cell's `padding: 1px`, the header's
+/// `font-weight: bold` and the row's `vertical-align: middle` (§HTML15.3.8). The last of those is the one
+/// that moves the words of every table on the page — cells centre in their row, as they do in a browser,
+/// instead of standing on one baseline as CSS's initial value would have them.
+pub const UA_SHEET_VERSION: &str = "orb-ua-5";
 
 /// Default viewport used by the CLI when the caller does not pass one.
 pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 800.0);
@@ -188,7 +192,10 @@ mod tests {
         assert_eq!(EngineKind::parse("orb"), Some(EngineKind::Native));
         assert_eq!(EngineKind::parse("blink"), None);
         assert_eq!(EngineKind::Native.to_string(), "native");
-        assert_eq!(EngineCapabilities::for_kind(EngineKind::WebKit).score().0, 23);
+        assert_eq!(
+            EngineCapabilities::for_kind(EngineKind::WebKit).score().0,
+            23
+        );
         assert_eq!(EngineCapabilities::native().score().1, 23);
     }
 
@@ -196,7 +203,6 @@ mod tests {
     fn user_agent_identifies_orb() {
         assert!(DEFAULT_USER_AGENT.contains("Orb/0.1"));
         assert!(DEFAULT_USER_AGENT.starts_with("Mozilla/5.0 (Macintosh"));
-        assert_eq!(UA_SHEET_VERSION, "orb-ua-4");
+        assert_eq!(UA_SHEET_VERSION, "orb-ua-5");
     }
 }
-

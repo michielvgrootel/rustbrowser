@@ -13,12 +13,22 @@ pub struct Color {
 
 macro_rules! rgb {
     ($r:expr, $g:expr, $b:expr) => {
-        Color { r: $r, g: $g, b: $b, a: 255 }
+        Color {
+            r: $r,
+            g: $g,
+            b: $b,
+            a: 255,
+        }
     };
 }
 
 impl Color {
-    pub const TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+    pub const TRANSPARENT: Color = Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
     pub const BLACK: Color = rgb!(0, 0, 0);
     pub const WHITE: Color = rgb!(255, 255, 255);
     pub const LINK: Color = rgb!(0, 0, 238);
@@ -229,4 +239,3 @@ mod tests {
         assert_eq!(Color::TRANSPARENT.to_argb(), 0);
     }
 }
-
