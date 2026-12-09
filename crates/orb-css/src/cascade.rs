@@ -1670,11 +1670,11 @@ mod tests {
             Display::TableRowGroup,
             "the row group between a table and its rows, which the page never wrote"
         );
-        assert_eq!(of(&doc, "thead").display, Display::TableRowGroup);
+        assert_eq!(of(&doc, "thead").display, Display::TableHeaderGroup);
         assert_eq!(
             of(&doc, "tfoot").display,
-            Display::TableRowGroup,
-            "one variant covers the three groups; which of them it is shows in which slot it paints"
+            Display::TableFooterGroup,
+            "the three groups are three displays: which of them an element is decides where its rows land"
         );
         assert_eq!(of(&doc, "tr").display, Display::TableRow);
         assert_eq!(of(&doc, "th").display, Display::TableCell);

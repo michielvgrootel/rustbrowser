@@ -18,14 +18,22 @@ pub enum Display {
     Grid,
     ListItem,
     Table,
-    /// `table-row-group`, `table-header-group`, `table-footer-group` — the three grouping displays of
-    /// the table family, which differ from one another only in where the rows they hold are laid out
-    /// relative to the rest of the table. Nothing here does that yet, so one variant covers all three.
+    /// `table-row-group` — the body of a table: the rows between its head and its foot.
     ///
     /// It exists because the parser puts an implied `<tbody>` around the rows of every table it is
     /// handed, and an element this enum has no answer for falls back to `display: inline` — which made
     /// the whole of a table's contents disappear inside an inline box, taking the words with them.
     TableRowGroup,
+    /// `table-header-group` — the rows at the head of a table.
+    ///
+    /// §9.2.4 gives this, [`Display::TableFooterGroup`] and [`Display::TableRowGroup`] the same
+    /// layout and exactly one difference between them: the rows of a head are laid out above the
+    /// body's and the rows of a foot below them, in whichever order the page wrote the three. That
+    /// ordering belongs to `orb-layout`'s table section, which is the only thing that knows a table
+    /// from a `<div>`.
+    TableHeaderGroup,
+    /// `table-footer-group` — the rows at the foot of a table, under every row of the body.
+    TableFooterGroup,
     TableRow,
     TableCell,
     /// `display: flow-root` — establishes a block formatting context.

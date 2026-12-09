@@ -2369,12 +2369,15 @@ impl Flow<'_> {
 // table inside a float, an atomic inline or another table's cell asks the one question
 // every shrink-to-fit box asks.
 //
+// The parts of a table do stack, even though their rows do not: the rows of a head go above the
+// body's and the rows of a foot below them, in whichever order the page wrote the three (§9.2.4).
+// That is the only difference between the three grouping displays, and the reason they are three
+// displays rather than one.
+//
 // Not here, and each said so where it would be missed: `<col>` and `<colgroup>` widths (a
-// column is measured, never told), `table-layout: fixed`, the difference between the
-// three row groups (a `<tfoot>`'s rows stay where they were written, where a browser
-// lifts them above the body), the collapsed border model (§17.6.2 — every cell paints its
-// own border and the table paints its own, `border-spacing` and the gap it asks for
-// between them, which is §17.6.1's separated model, the only one here), and two readings of
+// column is measured, never told), `table-layout: fixed`, the collapsed border model (§17.6.2 —
+// every cell paints its own border and the table paints its own, `border-spacing` and the gap it
+// asks for between them, which is §17.6.1's separated model, the only one here), and two readings of
 // a cell's `vertical-align` that come out as the `baseline` it is written with by default:
 // `sub`, `super` and a length, which CSS sets *beside* that baseline rather than on it, and
 // the taller row §17.5.2.2 grows when a cell cannot reach the baseline it was told to ride.
@@ -2407,13 +2410,17 @@ fn border_spacing(st: &ComputedStyle) -> (f32, f32) {
     (st.border_spacing_x.max(0.0), st.border_spacing_y.max(0.0))
 }
 
-/// The parts a table's children sort into, in the order the document wrote them.
+/// The parts a table's children sort into, in the order the table lays them out.
 ///
 /// A table's children are not its rows. The parser wraps the rows of every table in a
 /// `<tbody>` no page wrote; the page may add a `<thead>` and a `<tfoot>` around them;
 /// and a `<caption>`, or a word written in the wrong place, turns up among them. The
 /// formatter walks these instead, which is all this engine knows of the difference
 /// between the three row groups and the table itself.
+///
+/// The order is the layout's rather than the document's, the two being different things as soon as a
+/// page writes its foot first: see [`stack_row_groups`](Flow::stack_row_groups).
+#[derive(Clone)]
 enum TablePart {
     /// A row group — `tbody`, `thead` or `tfoot` — and the rows it holds.
     Group { group: usize, rows: Vec<usize> },
@@ -2774,7 +2781,12 @@ impl Flow<'_> {
     }
 
     /// The rows of a table and the groups they were written in, plus the parts of the
-    /// table that are not rows, in the order the document put them there.
+    /// table that are not rows, in the order the table lays them out.
+    ///
+    /// One list, walked by both the measure and the placement — and by the grid before either. The
+    /// order in it is the order the rows are stacked in, so a table whose groups were measured in
+    /// one order and placed in another cannot happen: which rows a reaching cell covers is decided
+    /// once, here ([`stack_row_groups`](Self::stack_row_groups)).
     fn table_parts(&self, id: usize) -> Vec<TablePart> {
         let mut parts: Vec<TablePart> = Vec::new();
         for kid in self.tree.node(id).children.iter().copied() {
@@ -2783,7 +2795,7 @@ impl Flow<'_> {
                 continue;
             }
             match n.style.display {
-                Display::TableRowGroup => {
+                Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
                     let rows = n
                         .children
                         .iter()
@@ -2796,7 +2808,64 @@ impl Flow<'_> {
                 _ => parts.push(TablePart::Block(kid)),
             }
         }
+        self.stack_row_groups(parts)
+    }
+
+    /// Which end of the table a part is laid out at: the head at the top (`0`), the body in the
+    /// middle (`1`), the foot at the bottom (`2`).
+    ///
+    /// `None` is a part that carries no rows — a caption, or a run of words written between them. It
+    /// has no end to be sent to and keeps the place the page gave it, so nothing about a caption
+    /// moves when a foot does.
+    fn part_end(&self, part: &TablePart) -> Option<u8> {
+        match part {
+            TablePart::Group { group, .. } => Some(match self.tree.node(*group).style.display {
+                Display::TableHeaderGroup => 0,
+                Display::TableFooterGroup => 2,
+                _ => 1,
+            }),
+            // A row written straight into the table is a row of the body, which is the group of one
+            // the parser would have wrapped it in.
+            TablePart::Row(_) => Some(1),
+            TablePart::Block(_) => None,
+        }
+    }
+
+    /// §9.2.4: the rows of a `table-header-group` are laid out above those of the body and a
+    /// `table-footer-group`'s below them, whichever order the page wrote the three in.
+    ///
+    /// A page is allowed to write them in any order at all, and does: a foot written first is a
+    /// sheet whose totals arrive before its rows have, which is the order a table long enough to
+    /// scroll wants to be sent in. What moves is only ever the parts that carry rows, and only
+    /// among themselves; two heads, or the rows inside one group, keep the order they were written
+    /// in, a stable sort being what keeps them there.
+    fn stack_row_groups(&self, parts: Vec<TablePart>) -> Vec<TablePart> {
+        // A table with nothing at either end of it — every table the parser was handed without a
+        // head or a foot, which is most of them — is already stacked and is handed back as it
+        // stands: the reorder works on copies of the row lists, and there is no reason to pay for
+        // one to arrive at the order the page already wrote.
+        if !parts
+            .iter()
+            .any(|p| matches!(self.part_end(p), Some(0) | Some(2)))
+        {
+            return parts;
+        }
+        let mut rows: Vec<(u8, TablePart)> = parts
+            .iter()
+            .filter_map(|p| self.part_end(p).map(|end| (end, p.clone())))
+            .collect();
+        rows.sort_by_key(|(end, _)| *end);
+        let mut rows = rows.into_iter().map(|(_, part)| part);
+        // The parts that stay where they were written keep their slots, and the rows fill the rest
+        // in the order the table will lay them out — the two lists being the same length by
+        // construction, so nothing is left over at either end.
         parts
+            .into_iter()
+            .map(|part| match self.part_end(&part) {
+                Some(_) => rows.next().unwrap_or(part),
+                None => part,
+            })
+            .collect()
     }
 
     /// The cells of one row, in order.
@@ -7452,6 +7521,178 @@ mod tests {
         assert!(
             s.w > 1.5 * d.w,
             "which is more than the one column its reach left below: {s:?} {d:?}"
+        );
+    }
+
+    /// §9.2.4: the three grouping displays have exactly one difference between them — a head's rows
+    /// are laid out above the body's and a foot's below them. The page may write the three in any
+    /// order at all, and does: a foot written first is a sheet whose totals arrive before its rows
+    /// have, which is the order a long table wants to be sent in. Six orders in, one table out.
+    #[test]
+    fn a_table_stacks_its_head_and_foot_whatever_order_they_were_written_in() {
+        let sheet = |order: [&str; 3]| {
+            let part = |kind: &str| match kind {
+                "head" => "<thead><tr><td id=h>the head</td></tr></thead>",
+                "foot" => "<tfoot><tr><td id=f>the foot</td></tr></tfoot>",
+                _ => "<tbody><tr><td id=b>the body</td></tr></tbody>",
+            };
+            layout(
+                &format!(
+                    "<table id=t>{}{}{}</table>",
+                    part(order[0]),
+                    part(order[1]),
+                    part(order[2])
+                ),
+                "",
+                600.0,
+            )
+        };
+        let written = [
+            ["head", "body", "foot"],
+            ["head", "foot", "body"],
+            ["body", "head", "foot"],
+            ["body", "foot", "head"],
+            ["foot", "head", "body"],
+            ["foot", "body", "head"],
+        ];
+        let mut height = None;
+        for order in written {
+            let (doc, root, _) = sheet(order);
+            let h = by_id(&root, &doc, "h").rect;
+            let b = by_id(&root, &doc, "b").rect;
+            let f = by_id(&root, &doc, "f").rect;
+            assert!(
+                h.y < b.y && b.y < f.y,
+                "written {:?}, read head-body-foot: {h:?} {b:?} {f:?}",
+                order
+            );
+            assert!(
+                h.bottom() <= b.y + 0.01 && b.bottom() <= f.y + 0.01,
+                "and one row under the next, nothing left over between them: {h:?} {b:?} {f:?}"
+            );
+            assert_eq!(
+                h.x, b.x,
+                "the three still stand in the same column: {h:?} {b:?}"
+            );
+            let tall = by_id(&root, &doc, "t").rect.h;
+            match height {
+                None => height = Some(tall),
+                Some(was) => assert!(
+                    (was - tall).abs() < 0.01,
+                    "written {order:?}, a table {tall} tall where the first order stood {was} tall"
+                ),
+            }
+        }
+    }
+
+    /// What the stack moves is the two ends of the sheet, never what sits at them: two heads keep the
+    /// order the page wrote them in, as do two bodies, and the rows inside a group are nobody else's
+    /// to reorder.
+    #[test]
+    fn the_groups_at_each_end_keep_the_order_they_were_written_in() {
+        let (doc, root, _) = layout(
+            "<table><tfoot><tr><td id=f>the foot</td></tr></tfoot>\
+             <tbody><tr><td id=b2>a second body</td></tr></tbody>\
+             <thead><tr><td id=h2>a second head</td></tr></thead>\
+             <tbody><tr><td id=b1>the body</td></tr></tbody>\
+             <thead><tr><td id=h1>the head</td></tr></thead></table>",
+            "",
+            600.0,
+        );
+        let down = ["h2", "h1", "b2", "b1", "f"];
+        let ys: Vec<f32> = down
+            .iter()
+            .map(|id| by_id(&root, &doc, id).rect.y)
+            .collect();
+        assert!(
+            ys.windows(2).all(|pair| pair[0] < pair[1]),
+            "{down:?} were expected in that order down the page and came out at {ys:?}"
+        );
+    }
+
+    /// A part with no rows to move keeps the place the page gave it, so stacking a foot never drags
+    /// the rest of a table's boxes along with it: the caption written between two groups is laid out
+    /// between them still, whichever of the two ended up where.
+    #[test]
+    fn a_caption_written_between_two_row_groups_keeps_its_place() {
+        let (doc, root, _) = layout(
+            "<table><tfoot><tr><td id=f>the foot</td></tr></tfoot>\
+             <caption id=c>weekly totals</caption>\
+             <tbody><tr><td id=b>the body</td></tr></tbody></table>",
+            "",
+            600.0,
+        );
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let f = by_id(&root, &doc, "f").rect;
+        assert!(
+            b.y < c.y && c.y < f.y,
+            "the foot went to the bottom and the caption stayed where it was written: {b:?} {c:?} {f:?}"
+        );
+    }
+
+    /// The grid is worked out over the rows in the order the table lays them out, which is the one
+    /// place the measure and the placement can disagree: the reach of a cell is measured against the
+    /// rows the table puts under it, and the group that was moved out of the way still starts its own
+    /// cells from the first column.
+    #[test]
+    fn a_reaching_cell_reaches_the_rows_the_table_lays_under_it() {
+        let (doc, root, _) = layout(
+            "<table><tfoot><tr><td id=f>the foot</td><td id=g>of it</td></tr></tfoot>\
+             <tbody><tr><td id=s rowspan=2>over both rows</td><td id=b>the body</td></tr>\
+             <tr><td id=c>a second row</td></tr></tbody></table>",
+            "",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let f = by_id(&root, &doc, "f").rect;
+        assert!(
+            (s.bottom() - c.bottom()).abs() < 0.01,
+            "the reach holds the two rows of its own group, the foot having moved out from under \
+             them: {s:?} {c:?}"
+        );
+        assert!(s.bottom() <= f.y + 0.01, "and stops there: {s:?} {f:?}");
+        assert_eq!(
+            c.x, b.x,
+            "the second body row has the second column left to it: {c:?} {b:?}"
+        );
+        assert_eq!(
+            f.x, s.x,
+            "the foot, laid out last of all, still starts from the first column: {f:?} {s:?}"
+        );
+    }
+
+    /// Which end of the table a group belongs to is the display's doing and not the letter it was
+    /// written as: a `<tfoot>` told to be an ordinary row group keeps the place it was written in,
+    /// and a `<tbody>` told to be a foot is laid out under the rows it was written above.
+    #[test]
+    fn it_is_the_display_and_not_the_tag_that_stacks_a_group() {
+        let (doc, root, _) = layout(
+            "<table><tfoot id=f><tr><td>the foot</td></tr></tfoot>\
+             <tbody><tr><td id=b>the body</td></tr></tbody></table>",
+            "tfoot { display: table-row-group }",
+            600.0,
+        );
+        let f = by_id(&root, &doc, "f").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            f.y < b.y,
+            "a foot that has been told otherwise is just another group of rows: {f:?} {b:?}"
+        );
+
+        let (doc, root, _) = layout(
+            "<table><tbody id=f><tr><td>the body</td></tr></tbody>\
+             <tbody><tr><td id=b>the other body</td></tr></tbody></table>",
+            "#f { display: table-footer-group }",
+            600.0,
+        );
+        let f = by_id(&root, &doc, "f").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert!(
+            b.y < f.y,
+            "and a body so told rides to the bottom of the table: {b:?} {f:?}"
         );
     }
 }

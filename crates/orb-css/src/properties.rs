@@ -738,11 +738,12 @@ const DISPLAY: &[(&str, Display)] = &[
     // `list-item` and the table family each generate their own box kind.
     ("list-item", Display::ListItem),
     ("table", Display::Table),
-    // The three group displays differ from each other only in where their rows end up within the table,
-    // which is a thing table layout decides and there is none here yet.
+    // The three group displays differ from each other only in where their rows end up within the
+    // table: the head's above the body's, the foot's below (§9.2.4). Table layout reads that
+    // difference off the display, so the keywords keep their own variants.
     ("table-row-group", Display::TableRowGroup),
-    ("table-header-group", Display::TableRowGroup),
-    ("table-footer-group", Display::TableRowGroup),
+    ("table-header-group", Display::TableHeaderGroup),
+    ("table-footer-group", Display::TableFooterGroup),
     ("table-row", Display::TableRow),
     ("table-cell", Display::TableCell),
 ];
