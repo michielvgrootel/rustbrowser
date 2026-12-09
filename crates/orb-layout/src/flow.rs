@@ -2900,24 +2900,46 @@ impl Flow<'_> {
         self.stack_row_groups(parts)
     }
 
-    /// Which end of the table a part is laid out at: the head at the top (`0`), the body in the
+    /// Which end of the table each part is laid out at: the head at the top (`0`), the body in the
     /// middle (`1`), the foot at the bottom (`2`).
     ///
     /// `None` is a part that carries no rows — a caption, or a run of words written between them. It
     /// has no end to be sent to and keeps the place the page gave it, so nothing about a caption
     /// moves when a foot does.
-    fn part_end(&self, part: &TablePart) -> Option<u8> {
-        match part {
-            TablePart::Group { group, .. } => Some(match self.tree.node(*group).style.display {
-                Display::TableHeaderGroup => 0,
-                Display::TableFooterGroup => 2,
-                _ => 1,
-            }),
-            // A row written straight into the table is a row of the body, which is the group of one
-            // the parser would have wrapped it in.
-            TablePart::Row(_) => Some(1),
-            TablePart::Block(_) => None,
+    ///
+    /// A table has one head and one foot, and §17.2 says which of several is that one: "If a table
+    /// contains multiple elements with 'display: table-header-group', only the first is rendered as a
+    /// header; the others are treated as if they had 'display: table-row-group'". The section's own
+    /// words about a second foot are the same — "only the first is rendered as a footer" — and are
+    /// read as written: the foot is the first `table-footer-group` of the table rather than its last,
+    /// and any foot after it is an ordinary group of rows standing where the page put it. Which part
+    /// of a table is the first of its kind is a question about the table and not about a part, which
+    /// is why this walks the list and answers for all of it at once.
+    fn part_ends(&self, parts: &[TablePart]) -> Vec<Option<u8>> {
+        let mut ends = Vec::with_capacity(parts.len());
+        let (mut head, mut foot) = (false, false);
+        for part in parts {
+            ends.push(match part {
+                TablePart::Group { group, .. } => {
+                    Some(match self.tree.node(*group).style.display {
+                        Display::TableHeaderGroup if !head => {
+                            head = true;
+                            0
+                        }
+                        Display::TableFooterGroup if !foot => {
+                            foot = true;
+                            2
+                        }
+                        _ => 1,
+                    })
+                }
+                // A row written straight into the table is a row of the body, which is the group of one
+                // the parser would have wrapped it in.
+                TablePart::Row(_) => Some(1),
+                TablePart::Block(_) => None,
+            });
         }
+        ends
     }
 
     /// §9.2.4: the rows of a `table-header-group` are laid out above those of the body and a
@@ -2926,22 +2948,23 @@ impl Flow<'_> {
     /// A page is allowed to write them in any order at all, and does: a foot written first is a
     /// sheet whose totals arrive before its rows have, which is the order a table long enough to
     /// scroll wants to be sent in. What moves is only ever the parts that carry rows, and only
-    /// among themselves; two heads, or the rows inside one group, keep the order they were written
-    /// in, a stable sort being what keeps them there.
+    /// among themselves; the body keeps the order it was written in — two groups of it, the rows
+    /// written straight into the table, and the rows inside any one group all stay where they were
+    /// put, a stable sort being what keeps them there. A second head is one of those, §17.2 taking
+    /// it out of the head ([`part_ends`](Self::part_ends)).
     fn stack_row_groups(&self, parts: Vec<TablePart>) -> Vec<TablePart> {
+        let ends = self.part_ends(&parts);
         // A table with nothing at either end of it — every table the parser was handed without a
         // head or a foot, which is most of them — is already stacked and is handed back as it
         // stands: the reorder works on copies of the row lists, and there is no reason to pay for
         // one to arrive at the order the page already wrote.
-        if !parts
-            .iter()
-            .any(|p| matches!(self.part_end(p), Some(0) | Some(2)))
-        {
+        if !ends.iter().any(|end| matches!(end, Some(0) | Some(2))) {
             return parts;
         }
         let mut rows: Vec<(u8, TablePart)> = parts
             .iter()
-            .filter_map(|p| self.part_end(p).map(|end| (end, p.clone())))
+            .zip(ends.iter())
+            .filter_map(|(part, end)| end.map(|end| (end, part.clone())))
             .collect();
         rows.sort_by_key(|(end, _)| *end);
         let mut rows = rows.into_iter().map(|(_, part)| part);
@@ -2950,7 +2973,8 @@ impl Flow<'_> {
         // construction, so nothing is left over at either end.
         parts
             .into_iter()
-            .map(|part| match self.part_end(&part) {
+            .zip(ends.iter())
+            .map(|(part, end)| match end {
                 Some(_) => rows.next().unwrap_or(part),
                 None => part,
             })
@@ -7819,21 +7843,21 @@ mod tests {
         }
     }
 
-    /// What the stack moves is the two ends of the sheet, never what sits at them: two heads keep the
-    /// order the page wrote them in, as do two bodies, and the rows inside a group are nobody else's
-    /// to reorder.
+    /// What the stack moves is the two ends of the sheet, never what sits at them: the groups of the
+    /// body keep the order the page wrote them in, as do the rows written straight into the table, and
+    /// the rows inside a group are nobody else's to reorder.
     #[test]
-    fn the_groups_at_each_end_keep_the_order_they_were_written_in() {
+    fn the_groups_of_the_body_keep_the_order_they_were_written_in() {
         let (doc, root, _) = layout(
             "<table><tfoot><tr><td id=f>the foot</td></tr></tfoot>\
              <tbody><tr><td id=b2>a second body</td></tr></tbody>\
-             <thead><tr><td id=h2>a second head</td></tr></thead>\
+             <tr><td id=r>a row written straight in</td></tr>\
              <tbody><tr><td id=b1>the body</td></tr></tbody>\
-             <thead><tr><td id=h1>the head</td></tr></thead></table>",
+             <thead><tr><td id=h>the head</td></tr></thead></table>",
             "",
             600.0,
         );
-        let down = ["h2", "h1", "b2", "b1", "f"];
+        let down = ["h", "b2", "r", "b1", "f"];
         let ys: Vec<f32> = down
             .iter()
             .map(|id| by_id(&root, &doc, id).rect.y)
@@ -7841,6 +7865,97 @@ mod tests {
         assert!(
             ys.windows(2).all(|pair| pair[0] < pair[1]),
             "{down:?} were expected in that order down the page and came out at {ys:?}"
+        );
+    }
+
+    /// §17.2: "If a table contains multiple elements with 'display: table-header-group', only the
+    /// first is rendered as a header; the others are treated as if they had
+    /// 'display: table-row-group'". A second head is therefore a group of the body and goes nowhere —
+    /// it stays where the page wrote it, which is what a sheet whose second head was written under the
+    /// rows asks for and the reason the rule is worth the reading.
+    #[test]
+    fn only_the_first_header_group_of_a_table_is_its_header() {
+        let head = "<thead><tr><td id={id}>{what}</td></tr></thead>";
+        let sheet = |second: &str| {
+            layout(
+                &format!(
+                    "<table><thead><tr><td id=h1>the head</td></tr></thead>\
+                     <tbody><tr><td id=b>the body</td></tr></tbody>{}</table>",
+                    second
+                        .replace("{id}", "h2")
+                        .replace("{what}", "a second head")
+                ),
+                "",
+                600.0,
+            )
+        };
+        let (doc, root, _) = sheet(head);
+        let h1 = by_id(&root, &doc, "h1").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let h2 = by_id(&root, &doc, "h2").rect;
+        assert!(
+            h1.y < b.y && b.y < h2.y,
+            "the head written first rode to the top and the second stayed under the body it was \
+             written after: {h1:?} {b:?} {h2:?}"
+        );
+
+        // "Treated as if they had 'display: table-row-group'" is the same table written with a
+        // `<tbody>` in its place, down to the pixel.
+        let (was, root2, _) = sheet(&head.replace("thead", "tbody"));
+        for id in ["h1", "b", "h2"] {
+            let now = by_id(&root2, &was, id).rect;
+            let then = by_id(&root, &doc, id).rect;
+            assert_eq!(
+                now, then,
+                "the second head laid out where the same rows written as a body would be: {id} \
+                 stood {then:?} and {now:?}"
+            );
+        }
+    }
+
+    /// §17.2 says of a second foot what it says of a second head — "only the first is rendered as a
+    /// footer" — and the reading is taken literally: the foot of a table is the first
+    /// `table-footer-group` written in it, not the last, and the ones after it are groups of the body
+    /// that keep their places. HTML only ever hands a table one `<tfoot>`, so what reaches more than
+    /// one is a stylesheet, which is why the second of the two below is told rather than written.
+    #[test]
+    fn only_the_first_footer_group_of_a_table_is_its_foot() {
+        let (doc, root, _) = layout(
+            "<table><tbody><tr><td id=b>the body</td></tr></tbody>\
+             <tfoot id=f1><tr><td id=f1c>the foot</td></tr></tfoot>\
+             <tbody id=f2><tr><td id=f2c>a second foot</td></tr></tbody></table>",
+            "#f1, #f2 { display: table-footer-group }",
+            600.0,
+        );
+        let b = by_id(&root, &doc, "b").rect;
+        let first = by_id(&root, &doc, "f1c").rect;
+        let second = by_id(&root, &doc, "f2c").rect;
+        assert!(
+            b.y < second.y && second.y < first.y,
+            "the first foot written rode to the bottom of the table and the second went on with the \
+             body: {b:?} {second:?} {first:?}"
+        );
+    }
+
+    /// Which group is the first of its kind is a question about the display the cascade arrived at and
+    /// not about the letter it was written as: two `<tbody>` told to be heads give one header and one
+    /// group of rows, the first written of the two being the head.
+    #[test]
+    fn the_first_group_so_told_is_the_head_whatever_it_was_written_as() {
+        let (doc, root, _) = layout(
+            "<table><tbody><tr><td id=b>the body</td></tr></tbody>\
+             <tbody id=h1><tr><td id=h1c>a head by stylesheet</td></tr></tbody>\
+             <tbody id=h2><tr><td id=h2c>another head by stylesheet</td></tr></tbody></table>",
+            "#h1, #h2 { display: table-header-group }",
+            600.0,
+        );
+        let b = by_id(&root, &doc, "b").rect;
+        let first = by_id(&root, &doc, "h1c").rect;
+        let second = by_id(&root, &doc, "h2c").rect;
+        assert!(
+            first.y < b.y && b.y < second.y,
+            "the first of the two so told is the table's head and the second is a body written under \
+             the rows: {first:?} {b:?} {second:?}"
         );
     }
 
