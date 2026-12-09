@@ -1157,7 +1157,9 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
 // A field is the one part of a page a reader writes into, which makes its words the one part of the
 // document the engine changes underneath a running script. Both halves of that matter to a page: the
 // words have to be readable at all, and readable as they are *now* rather than as they were when the
-// page first looked.
+// page first looked. A box a reader settles rather than writes into — the checkbox and the two radios
+// below — has the same problem one step narrower: its mark is written into the document too, and is what
+// a page watching the settling has to read back.
 //
 // ```html
 // <input id="q" value="search">
@@ -1166,6 +1168,8 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
 // <textarea id="note">a note</textarea>
 // <p id="plain">not a field</p>
 // <input id="box" type="checkbox" value="on">
+// <input id="s" type="radio" name="size" value="s">
+// <input id="m" type="radio" name="size" value="m">
 // ```
 fn fields() -> Page {
     Page {
@@ -1175,7 +1179,7 @@ fn fields() -> Page {
                 node: 2,
                 tag: "body".into(),
                 parent: 1,
-                children: vec![3, 4, 5, 6, 7, 8],
+                children: vec![3, 4, 5, 6, 7, 8, 9, 10],
                 text: "searcha note not a field".into(),
                 ..Default::default()
             },
@@ -1233,6 +1237,34 @@ fn fields() -> Page {
                 parent: 2,
                 id: "box".into(),
                 attrs: vec![("id".into(), "box".into()), ("type".into(), "checkbox".into()), ("value".into(), "on".into())],
+                ..Default::default()
+            },
+            // Two answers to one question, written with the same `name`: the engine keeps the mark on one
+            // of them at a time, which is the shape of a state a page has to read off *two* boxes.
+            Element {
+                node: 9,
+                tag: "input".into(),
+                parent: 2,
+                id: "s".into(),
+                attrs: vec![
+                    ("id".into(), "s".into()),
+                    ("type".into(), "radio".into()),
+                    ("name".into(), "size".into()),
+                    ("value".into(), "s".into()),
+                ],
+                ..Default::default()
+            },
+            Element {
+                node: 10,
+                tag: "input".into(),
+                parent: 2,
+                id: "m".into(),
+                attrs: vec![
+                    ("id".into(), "m".into()),
+                    ("type".into(), "radio".into()),
+                    ("name".into(), "size".into()),
+                    ("value".into(), "m".into()),
+                ],
                 ..Default::default()
             },
         ],
@@ -1293,7 +1325,145 @@ fn what_a_field_holds_is_read_as_value_and_a_paragraph_has_no_such_thing() {
     );
 }
 
+/// The same document with the boxes a reader settles wearing their marks — `marks` being the boxes left
+/// wearing the `checked` mark and the rest of them without it, which is exactly the shape of one radio
+/// taking a group's mark off the others written with its name. The mark is written as the engine writes it:
+/// the attribute there, and nothing in it.
+fn boxes_marked(marks: &[u32]) -> Page {
+    const BOXES: [u32; 3] = [8, 9, 10];
+    let mut page = fields();
+    for element in page.elements.iter_mut() {
+        if !BOXES.contains(&element.node) {
+            continue;
+        }
+        element.attrs.retain(|(name, _)| name != "checked");
+        if marks.contains(&element.node) {
+            element.attrs.push(("checked".into(), String::new()));
+        }
+    }
+    page
+}
 
+/// Ask the realm about the boxes it is holding and get one joined string back.
+fn read_boxes(runtime: &mut Runtime, page: &Page, source: &str) -> String {
+    let out = runtime.evaluate(source, page);
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+/// A box keeps its mark in the document rather than in a script's memory, and reading it back is what lets
+/// a page be told about a settling at all. Read the same way the painter, the cascade and the form read it,
+/// with a field and a paragraph answering nothing beside it: `value` and this are the two shapes the one
+/// state a control holds comes to a page in.
+#[test]
+fn what_a_box_stands_settled_at_is_read_as_checked_and_a_field_has_no_such_thing() {
+    let mut runtime = Runtime::new();
+    let marked = boxes_marked(&[8, 10]);
+    runtime.open(&marked);
+    let three_boxes = "[document.getElementById('box').checked,\n\
+                       document.getElementById('m').checked,\n\
+                       document.getElementById('s').checked].join('|')";
+
+    assert_eq!(
+        read_boxes(&mut runtime, &marked, three_boxes),
+        "true|true|false",
+        "a box the page wrote settled answers true and one it did not answers false, and the radio whose \
+         group stands on the other answer of that name is the one left answering false"
+    );
+    let unmarked = boxes_marked(&[]);
+    assert_eq!(
+        read_boxes(&mut runtime, &unmarked, three_boxes),
+        "false|false|false",
+        "and the mark coming off is the answer changing, the document being where the mark lives"
+    );
+
+    // A box is settled or not settled; nothing else has such a state. Answering `false` for a field or a
+    // paragraph would tell a page it was looking at a box with the mark off, which is a claim about the
+    // element rather than the truth about it — the same reason neither answers anything for `value`.
+    assert_eq!(
+        read_boxes(
+            &mut runtime,
+            &marked,
+            "[String(document.getElementById('q').checked), \
+             String(document.getElementById('plain').checked)].join('|')"
+        ),
+        "undefined|undefined",
+        "a field a reader writes into and a paragraph have nothing to settle and answer nothing"
+    );
+
+    // A box is settled by a reader, with a press or the space bar. A script that tries to tick one is
+    // refused out loud, the way writing a field's words is refused, and the refusal holds afterwards.
+    let out = runtime.run("document.getElementById('box').checked = true", &unmarked);
+    let error = out.error.unwrap_or_default();
+    assert!(error.contains("cannot change this document"), "a write has to be refused out loud: {error}");
+    assert_eq!(
+        read_boxes(&mut runtime, &unmarked, "document.getElementById('box').checked"),
+        "false",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+/// The engine writes a box's mark into the document and only then tells the page, so a handler written on
+/// either of the tellings a settling has finds the box as the reader left it. A radio group is the case
+/// that shows what the ordering buys: one press moves two boxes, and the page is told once about both.
+#[test]
+fn a_box_the_reader_settles_tells_a_page_the_mark_it_now_wears() {
+    let mut runtime = Runtime::new();
+    let chosen = boxes_marked(&[9]);
+    runtime.open(&chosen);
+    let installed = runtime.run(
+        "window.heard = [];\n\
+         document.getElementById('box').addEventListener('change', function (e) {\n\
+           heard.push(e.type + ' ' + e.target.checked\n\
+                    + ' again ' + document.getElementById('box').checked\n\
+                    + ' bubbles=' + e.bubbles + ' cancelable=' + e.cancelable);\n\
+         });\n\
+         document.getElementById('m').addEventListener('change', function (e) {\n\
+           heard.push('radio ' + e.target.checked\n\
+                    + ' left behind ' + document.getElementById('s').checked);\n\
+         });\n\
+         document.addEventListener('change', function (e) {\n\
+           heard.push('delegated ' + e.target.checked);\n\
+         });",
+        &chosen,
+    );
+    assert_eq!(installed.error, None, "listeners install cleanly: {installed:?}");
+
+    // The reader ticks the box: the mark was written into the document before the page was told, so both
+    // looks — out of the event and back out of the document — say true.
+    let ticked = boxes_marked(&[8, 9]);
+    runtime.dispatch(&Event::Change { target: 8 }, &ticked);
+    assert_eq!(
+        read_boxes(&mut runtime, &ticked, "window.heard.join(' | ')"),
+        "change true again true bubbles=true cancelable=false | delegated true",
+        "the mark read out of the event is the mark the reader left, and a listener written higher up \
+         reaches the very same answer"
+    );
+
+    // The same box pressed again with the mark taken back off it: the answer follows the document rather
+    // than staying as the first telling left it, which is the half a realm that held its boxes would get
+    // wrong whatever it was told.
+    let empty = boxes_marked(&[9]);
+    runtime.run("window.heard = []", &ticked);
+    runtime.dispatch(&Event::Change { target: 8 }, &empty);
+    assert_eq!(
+        read_boxes(&mut runtime, &empty, "window.heard.join(' | ')"),
+        "change false again false bubbles=true cancelable=false | delegated false",
+        "an unticking is told with an unticked box, `change` being one of the tellings that come with the \
+         document the reader has left behind"
+    );
+
+    // One radio taking the group's mark: one telling, and two boxes whose answers moved with it.
+    let other = boxes_marked(&[10]);
+    runtime.run("window.heard = []", &empty);
+    runtime.dispatch(&Event::Change { target: 10 }, &other);
+    assert_eq!(
+        read_boxes(&mut runtime, &other, "window.heard.join(' | ')"),
+        "radio true left behind false | delegated true",
+        "the box the reader settled answers true and the one of the same name it displaced answers false, \
+         both out of the one telling"
+    );
+}
 
 /// The engine writes a character into the document and only then tells the page, so a handler written
 /// against `input` — which is what a page validating as the reader types, or completing a search box

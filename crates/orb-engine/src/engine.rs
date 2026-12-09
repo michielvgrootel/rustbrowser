@@ -3334,7 +3334,9 @@ const NOTES: &[&str] = &[
      document the way a field keeps its words, show a tick or a dot, obey `:checked`, take the choice off \
      the rest of a radio's group when one of it is chosen, and go with the form's words as `name=value`, \
      or `name=on` where the page wrote no value; a box nobody settled is not sent as anything, and the page \
-     is told with an `input` and then a `change`. The word written beside a box — its `<label>`, whether it \
+     is told with an `input` and then a `change`, both of them said once the mark has been written into the \
+     document — so a page reading the box out of either, as its `checked`, reads the mark the reader left \
+     rather than the one the page was written with. The word written beside a box — its `<label>`, whether it \
      names the box with a `for` or holds it — is the same press aimed at the box, and carries the keyboard \
      to it with the mark. A `<select>` shows the options the page wrote as a list on the page — there is \
      nothing to open, this engine painting no overlay for one to open on — and stands at one of them: the \
@@ -3381,7 +3383,8 @@ impl EngineBackend for Engine {
             images: true,
             // A control takes the keyboard, holds what the reader writes and chooses words in it; a checkbox
             // and a radio take a press or the space bar — or a press of the `<label>` written beside them —
-            // and go with the words they were settled to. A `<select>` lists the options the page wrote and
+            // and go with the words they were settled to, the mark itself being what a page reads back as
+            // the box's `checked`. A `<select>` lists the options the page wrote and
             // sends the one it stands at, which a press or the arrows move — that same standing being what a
             // page reads back as the select's `value` and `selectedIndex`, and down the list as an option's
             // `selected`. Where a reader stands in a field, and which of its words they made a choice of, a
@@ -5595,6 +5598,101 @@ mod tests {
             Some(&"Log: change".to_string()),
             "and then told the reader had finished: {lines:?}"
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// What a page reads of a box is the mark the document holds, and it holds it before the page is told:
+    /// both of the tellings a settling has find the tick already on the element the event names, and a
+    /// second look finds the same. A box that went on answering as the page was written would tell a page
+    /// its reader had settled nothing — and a radio group shows what writing first buys, one press moving
+    /// the mark of two boxes the page is told about once.
+    #[test]
+    fn a_page_reads_the_mark_its_box_now_wears() {
+        const PAGE: &str = "\
+            <title>Mark</title>\n\
+            <style>input { display: block; height: 24px }</style>\n\
+            <input id=\"box\" type=\"checkbox\" name=\"box\">\n\
+            <input id=\"s\" type=\"radio\" name=\"size\" value=\"s\" checked>\n\
+            <input id=\"m\" type=\"radio\" name=\"size\" value=\"m\">\n\
+            <p id=\"plain\">not a box</p>\n\
+            <script>\n\
+              document.getElementById('box').addEventListener('input', function (e) {\n\
+                console.log('input ' + e.target.checked);\n\
+              });\n\
+              document.getElementById('box').addEventListener('change', function (e) {\n\
+                console.log('change ' + e.target.checked\n\
+                          + ' read ' + document.getElementById('box').checked);\n\
+              });\n\
+              document.getElementById('m').addEventListener('change', function (e) {\n\
+                console.log('stands ' + e.target.checked\n\
+                          + ' left behind ' + document.getElementById('s').checked);\n\
+              });\n\
+            </script>";
+        let dir = workspace(&[("one.html", PAGE)]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        events.clear();
+        let box_ = engine.element_by_id("box").expect("the page's box is in its document");
+        let middle = engine.element_by_id("m").expect("and so is the answer nobody chose");
+        let reads = |engine: &mut Engine| {
+            engine
+                .evaluate(
+                    "[document.getElementById('box').checked, \
+                     document.getElementById('s').checked, \
+                     document.getElementById('m').checked].join('|')",
+                )
+                .ok()
+                .as_deref()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        // Before a reader has touched anything, the marks are the ones the page was written with, and a
+        // paragraph beside the boxes has no such thing to answer.
+        assert_eq!(reads(&mut engine), "false|true|false", "the tick the page wrote and nothing else");
+        assert_eq!(
+            engine.evaluate("String(document.getElementById('plain').checked)").ok().as_deref(),
+            Some("undefined"),
+            "a paragraph has nothing to settle and answers nothing"
+        );
+
+        // The reader ticks the box. Both tellings come with the mark already written, the `input` reading
+        // it off the event and the `change` reading it out of the document again.
+        click_at(&mut engine, box_);
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: input true".to_string(), "Log: change true read true".to_string()],
+            "a page listening for either settling reads the box as the reader left it"
+        );
+        assert_eq!(
+            reads(&mut engine),
+            "true|true|false",
+            "and it is still what the page reads once the telling is over"
+        );
+
+        // The same box pressed again: the mark comes off, and the answer comes off with it rather than
+        // staying as the first telling left it.
+        events.clear();
+        click_at(&mut engine, box_);
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: input false".to_string(), "Log: change false read false".to_string()],
+            "an unticking is told with an unticked box"
+        );
+
+        // One radio taking the group's mark is two boxes moving and one telling: the box the reader pressed
+        // answers true and the one the page wrote settled answers false, both heard in the same breath.
+        events.clear();
+        click_at(&mut engine, middle);
+        events.append(&mut engine.pump());
+        assert_eq!(
+            console_of(&events),
+            vec!["Log: stands true left behind false".to_string()],
+            "one radio is told of its own mark and of the one that moved away from it, the group being one \
+             question the document holds the answer to"
+        );
+        assert_eq!(reads(&mut engine), "false|false|true", "and the group stands where the reader left it");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

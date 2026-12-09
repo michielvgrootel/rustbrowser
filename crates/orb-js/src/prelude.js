@@ -596,6 +596,16 @@
     var typ = String(holds(row.attrs, 'type') ? row.attrs.type : '').trim().toLowerCase();
     return WRITTEN_INTO.indexOf(typ) >= 0;
   };
+  // Which controls a reader *settles* rather than writes into: the two boxes that stand either marked or
+  // not, and nothing else beside them. What the engine lets a press or the space bar do to a control, told
+  // a second time here — a press ticks a checkbox over, and takes a radio's mark off the others written with
+  // its name — being the only controls with a state of that shape for a page to ask after.
+  var SETTLED = ['checkbox', 'radio'];
+  var settles = function (row) {
+    if (row.tag !== 'input') return false;
+    var typ = String(holds(row.attrs, 'type') ? row.attrs.type : '').trim().toLowerCase();
+    return SETTLED.indexOf(typ) >= 0;
+  };
   // Where the reader's place stands in a field's words, as the two ends of a choice and equal when the
   // reader stands somewhere choosing nothing. The engine sends the pair for the one field the keyboard
   // is in, measured the way its caret is; for every other field the answer is the engine's own answer
@@ -689,6 +699,19 @@
     selected: { get: function () {
       var r = row_of(this.__node);
       return r && r.tag === 'option' ? stands_here(this.__node, r) : undefined;
+    }, set: cannot },
+    // Whether a reader has settled this box. The mark lives in the document exactly as a field's words do:
+    // the engine writes the `checked` attribute before it says either of the two tellings a settling has,
+    // which is what keeps the tick the painter draws, the `:checked` a page styled, the words a form sends
+    // and this answer four readings of one mark rather than four marks to keep in step. A radio taking its
+    // group's mark leaves the others of that name answering false to this same question, the engine having
+    // taken their marks off in the document before it said anything at all. Only the two boxes a reader
+    // settles have such a thing: a field one writes into, a `<select>` and a paragraph answer nothing, as
+    // they answer nothing for `value`. Read and not written, like the rest of the document — a box is
+    // settled by a reader with a press or the space bar, and a script has no hand in it.
+    checked: { get: function () {
+      var r = row_of(this.__node);
+      return r && settles(r) ? holds(r.attrs, 'checked') : undefined;
     }, set: cannot },
     classList: { get: function () {
       var r = row_of(this.__node), list = r ? r.class : [];

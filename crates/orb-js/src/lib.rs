@@ -323,7 +323,11 @@ pub struct Element {
     pub id: String,
     /// `class`, already split the way HTML splits it.
     pub classes: Vec<String>,
-    /// Every attribute the element carries, `id` and `class` among them, as the page wrote them.
+    /// Every attribute the element carries, `id` and `class` among them, as the page wrote them — and, for
+    /// the things a reader has since changed, as the engine has rewritten them: what a field holds is its
+    /// `value` here, and the mark a checkbox or radio stands settled under is its `checked`. That is where a
+    /// page's `value` and `checked` are read out of, which is what keeps the tick, the form's words and the
+    /// page's own reading of a box four tellings of one state rather than four states to keep in step.
     pub attrs: Vec<(String, String)>,
     /// The text of the whole subtree — `textContent` — with the whitespace and line breaks the
     /// parser left in it, which is what makes `textContent.trim()` worth its keep.
