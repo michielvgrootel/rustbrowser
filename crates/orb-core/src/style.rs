@@ -959,6 +959,24 @@ pub enum VerticalAlign {
     Length(f32),
 }
 
+/// Which of §CSS21 §17.5.2's two column algorithms lays a table out.
+///
+/// `auto` is §17.5.2.2's automatic algorithm: every cell of every row has its say about the
+/// column it stands in, and the table is as wide as the columns that came out.
+///
+/// `fixed` is §17.5.2.1's: the columns are settled from the column layer and the first row
+/// alone, every later row is told to fit what it was given, and the section's own precondition
+/// is that the table's `width` is not `auto` — there has to be a width for the columns to be
+/// divided out of. §17.5.2 lets a user agent run the fixed algorithm on a table of `width: auto`
+/// anyway once it has worked one out for itself; this engine does not, and measures such a table
+/// by the automatic algorithm like any other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TableLayout {
+    #[default]
+    Auto,
+    Fixed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Cursor {
     #[default]
@@ -1059,6 +1077,10 @@ pub struct ComputedStyle {
     /// and a `<table>` is not.
     pub border_spacing_x: f32,
     pub border_spacing_y: f32,
+    /// Which of the two column algorithms lays this table out (§CSS21 §17.5.2). Not inherited:
+    /// the columns are the table's own business, so a `table-layout` written on the `<div>`
+    /// around it says nothing about the table inside it.
+    pub table_layout: TableLayout,
 
     // ---- outline ----
     // A border that takes no room: it goes round the border box and layout never hears
@@ -1217,6 +1239,9 @@ impl Default for ComputedStyle {
             // pixels an HTML table comes with are the user-agent sheet's doing.
             border_spacing_x: 0.0,
             border_spacing_y: 0.0,
+            // Every table is measured by §17.5.2.2's automatic algorithm until a page says
+            // otherwise; `table-layout` has no rule in the user-agent sheet to say it with.
+            table_layout: TableLayout::Auto,
             // `outline-width` starts at `medium` and still paints nothing: without a
             // style there is no ring, whatever width it is written with.
             outline_width: 3.0,

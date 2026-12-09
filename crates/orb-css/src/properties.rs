@@ -16,8 +16,9 @@ use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderStyle,
     BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection,
     Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, OverflowWrap, Pin, Position,
-    PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TextAlign, TextShadow, TextTransform,
-    VerticalAlign, Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow,
+    TextTransform, VerticalAlign, Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH,
+    DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -350,6 +351,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.border_spacing_x = src.border_spacing_x;
             style.border_spacing_y = src.border_spacing_y;
         }
+        "table-layout" => style.table_layout = src.table_layout,
         // ---- outline ----
         "outline" => {
             style.outline_width = src.outline_width;
@@ -518,6 +520,7 @@ const KNOWN: &[&str] = &[
     "border-bottom-right-radius",
     "border-bottom-left-radius",
     "border-spacing",
+    "table-layout",
     "outline-width",
     "outline-style",
     "outline-color",
@@ -789,6 +792,11 @@ const BOX_SIZING: &[(&str, BoxSizing)] = &[
     ("content-box", BoxSizing::ContentBox),
     ("border-box", BoxSizing::BorderBox),
 ];
+
+/// §CSS21 §17.5.2: the two column algorithms, `auto` being the automatic one of §17.5.2.2 and
+/// `fixed` the well-defined one of §17.5.2.1.
+const TABLE_LAYOUT: &[(&str, TableLayout)] =
+    &[("auto", TableLayout::Auto), ("fixed", TableLayout::Fixed)];
 
 const OBJECT_FIT: &[(&str, ObjectFit)] = &[
     ("fill", ObjectFit::Fill),
@@ -1110,6 +1118,10 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
             style.border_spacing_y = y.max(0.0);
             true
         }
+        // Which of §CSS21 §17.5.2's two column algorithms the table is laid out by. Two keywords
+        // and nothing else; the section asks for a width on the table before `fixed` means
+        // anything, which is the layout's business rather than the parser's.
+        "table-layout" => kw_into(t, TABLE_LAYOUT, |l| style.table_layout = l),
         // ---- outline ----
         // The border that takes no room, so one value of each rather than four edges, and
         // `outline-offset` beside them — which `border` has no need of, a border being
@@ -4238,6 +4250,35 @@ mod tests {
         let s = applied(&["border-spacing: 6px", "all: initial"]);
         assert_eq!(s.border_spacing_x, 0.0);
         assert_eq!(s.border_spacing_y, 0.0);
+    }
+
+    /// `table-layout` (§CSS21 §17.5.2) is one of two keywords and nothing else: which of the two
+    /// column algorithms lays the table out. The initial value is `auto`, the algorithm of
+    /// §17.5.2.2, which is what every table here was laid out by before the property existed.
+    #[test]
+    fn table_layout_names_one_of_the_two_column_algorithms() {
+        let s = applied(&["table-layout: fixed"]);
+        assert_eq!(s.table_layout, TableLayout::Fixed);
+
+        let s = applied(&["table-layout: FIXED"]);
+        assert_eq!(
+            s.table_layout,
+            TableLayout::Fixed,
+            "a keyword is case-insensitive"
+        );
+
+        // Anything else is no column algorithm: a length, a share, a second keyword.
+        assert!(!verdict("table-layout: 100px"));
+        assert!(!verdict("table-layout: 25%"));
+        assert!(!verdict("table-layout: fixed auto"));
+
+        // `all:` reaches it, and its initial value is the automatic algorithm.
+        let s = applied(&["table-layout: fixed", "all: initial"]);
+        assert_eq!(s.table_layout, TableLayout::Auto);
+
+        // Not inherited: the columns are the table's own business, so a table inside a `fixed`
+        // div is no more fixed than a div inside a `fixed` table.
+        assert!(!is_inherited("table-layout"));
     }
 
     #[test]

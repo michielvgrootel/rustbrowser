@@ -67,7 +67,7 @@ use orb_core::layout::{BoxKind, LayoutBox, LineBox};
 use orb_core::paint::ImageBits;
 use orb_core::style::{
     Clear, ComputedStyle, Display, Float as CssFloat, FontSpec, Length, OverflowWrap, Position,
-    ResolveCtx, TextAlign, VerticalAlign, WhiteSpace,
+    ResolveCtx, TableLayout, TextAlign, VerticalAlign, WhiteSpace,
 };
 use rustc_hash::FxHashMap;
 
@@ -2316,7 +2316,8 @@ impl Flow<'_> {
             // laid out over another would come out two widths.
             let parts = self.table_parts(id);
             let slots = self.table_slots(&parts);
-            let grid = self.table_grid(text, id, avail, &slots);
+            let layer = self.table_cols(id, avail);
+            let grid = self.table_grid(text, id, avail, &slots, &layer);
             // The gaps a table puts between its cells are part of the width it asks for as
             // much as the columns are: one between every pair and one along each outside
             // edge (§17.6.1), so three columns and a 6px gap want 24px more than the three
@@ -2383,14 +2384,22 @@ impl Flow<'_> {
 // box tree here has nothing to read, and `span` — like `colspan` and `rowspan` — is a fact about
 // where the grid is rather than about how anything is painted.
 //
-// Not here, and each said so where it would be missed: `table-layout: fixed` (every table is laid
-// out by §17.5.2.2's automatic algorithm, which is what the column layer above feeds), the collapsed
-// border model (§17.6.2 —
+// Not here, and each said so where it would be missed: the collapsed border model (§17.6.2 —
 // every cell paints its own border and the table paints its own, `border-spacing` and the gap it
 // asks for between them, which is §17.6.1's separated model, the only one here), and two readings of
 // a cell's `vertical-align` that come out as the `baseline` it is written with by default:
 // `sub`, `super` and a length, which CSS sets *beside* that baseline rather than on it, and
 // the taller row §17.5.2.2 grows when a cell cannot reach the baseline it was told to ride.
+//
+// Both of §17.5.2's column algorithms are here. Every table is laid out by §17.5.2.2's automatic
+// one — the two-pass measure of the grid above, which is what the column layer feeds — unless it
+// was told `table-layout: fixed` *and* a width, which together hand it to
+// [`fixed_grid`](Flow::fixed_grid): the columns come out of the layer, the first row and an equal
+// division of what neither reached, and no cell under the first row is even measured. Two of that
+// algorithm's edges are read the way the rest of this engine reads the same shape: words that do
+// not fit the width a cell was given overflow it rather than being clipped (§17.5.2.1 leaves that
+// to `overflow`, which no cell clips by yet), and columns told more than the table's own width
+// rides out of the table's box rather than widening it.
 //
 // Of the two spans a cell may cross, one is read more narrowly than a browser reads it: a cell
 // reaching down stops at the last row of the row group it was written in, where §HTML4.9.12.1 stops
@@ -3391,6 +3400,7 @@ impl Flow<'_> {
         id: usize,
         avail: f32,
         slots: &[RowSlots],
+        layer: &ColLayer,
     ) -> TableGrid {
         let mut grid = TableGrid {
             min: Vec::new(),
@@ -3425,7 +3435,6 @@ impl Flow<'_> {
         }
         // The column layer, read where HTML reads it — before every cell. It tells some columns how
         // wide to be and says how many columns the table has, and the grid grows for both.
-        let layer = self.table_cols(id, avail);
         // Every cell of every row, at the column the grid put it — which is not necessarily the one
         // counting the cells from the left of its own row would give it, a cell above having reached
         // down into this row's. A cell that reaches down asks for its width once, from the row it was
@@ -3472,6 +3481,107 @@ impl Flow<'_> {
         grid.widen_groups(&layer.groups);
         grid
     }
+
+    /// Whether this table is one §CSS21 §17.5.2.1's fixed algorithm lays out.
+    ///
+    /// §17.5.2 makes it two conditions rather than one: a table is "fixed" when `table-layout`
+    /// says `fixed` *and* the table's own `width` is not `auto`. The second is no pedantry — the
+    /// algorithm's every step divides *a width* out, and a table whose width its columns decide
+    /// has nothing to divide. The section does add that a user agent "may (but does not have
+    /// to)" work such a width out for itself and run the fixed algorithm anyway; this engine
+    /// leaves that, and measures an `auto` table by §17.5.2.2 like any other.
+    fn table_is_fixed(&self, st: &ComputedStyle, cb: CB) -> bool {
+        st.table_layout == TableLayout::Fixed && st.width.resolve(&self.ctx(st, cb)).is_some()
+    }
+
+    /// §17.5.2.1: the columns of a fixed table, settled before one word of its body has been
+    /// measured.
+    ///
+    /// Three sources, in the order the section works through them, and nothing else. A column
+    /// element told a width sets its column. "Otherwise", a cell of the **first row** told a
+    /// width sets the column it stands in, "divided over the columns" when it crosses more than
+    /// one. What is left of the table's width then goes to the columns nobody spoke for —
+    /// "equally divide the remaining horizontal table space", which is what
+    /// [`distribute`](TableGrid::distribute) does with a column that asked for nothing — and when
+    /// every column *was* told and the table is still wider, the spare is spread over them all,
+    /// which is its "the extra space should be distributed over the columns".
+    ///
+    /// The grid this builds therefore has one shape: a told column's floor and ceiling are the
+    /// same figure, and a column nobody told has neither. The automatic algorithm's middle case
+    /// — a column that wanted more than it was told and shares the slack for it — has no place in
+    /// a table whose columns were settled before its content was read, and no [`Span`] is
+    /// collected, a cell crossing columns of such a table being no column's business.
+    ///
+    /// Of the two things the section leaves open, one is read as it is read in the automatic
+    /// algorithm and one is read usefully:
+    ///
+    /// - A row under the first with more cells than the first row wrote: §17.5.2.1 says such
+    ///   columns "may not be rendered" and declines to say how wide they are if they are. These
+    ///   are rendered, and take part in the equal division like any column left to `auto`.
+    /// - A `<colgroup>` told a width, which this section never mentions. §17.5.2.2's reading
+    ///   carries over: a floor under the *sum* of the columns it represents
+    ///   ([`widen_groups`](TableGrid::widen_groups)).
+    ///
+    /// "Cells in subsequent rows do not affect column widths", so no cell below the first row is
+    /// even measured here — which is the point of the whole algorithm, and the reason a browser
+    /// can begin to paint such a table before it has received the rest of it. A cell whose words
+    /// do not fit what it was given overflows it, as they do out of a column the table's own
+    /// words made too narrow (§17.5.2.1 hands this to `overflow`, which this engine has for
+    /// blocks but does not yet clip here).
+    fn fixed_grid(
+        &self,
+        text: &mut TextMeasurer,
+        avail: f32,
+        slots: &[RowSlots],
+        layer: &ColLayer,
+    ) -> TableGrid {
+        let mut grid = TableGrid {
+            min: Vec::new(),
+            max: Vec::new(),
+            told: Vec::new(),
+            spans: Vec::new(),
+            stray_min: 0.0,
+            stray_max: 0.0,
+        };
+        // The table's columns are the column layer's and the first row's — and the first row is
+        // the first row as the table lays them out, which is a `<thead>`'s when the page wrote
+        // one, the head being what comes first.
+        let last_edge = |rows: &[RowSlots]| {
+            rows.iter()
+                .flat_map(|r| r.slots.iter().map(|s| s.col + s.w))
+                .max()
+                .unwrap_or(0)
+        };
+        let first = if slots.is_empty() {
+            0
+        } else {
+            last_edge(&slots[..1])
+        };
+        grid.grow_to(layer.widths.len().max(first), layer);
+        for slot in slots.first().into_iter().flat_map(|r| r.slots.iter()) {
+            let (_, wide, told) = self.cell_widths(text, slot.cell, avail);
+            if !told {
+                continue;
+            }
+            // A cell of more than one column is shared out over them. A column the layer already
+            // told keeps that figure: the column element's say comes first, this one being what
+            // the section writes as "otherwise".
+            let share = wide / slot.w as f32;
+            for col in slot.col..(slot.col + slot.w).min(grid.min.len()) {
+                if grid.told[col] {
+                    continue;
+                }
+                grid.min[col] = share;
+                grid.max[col] = share;
+                grid.told[col] = true;
+            }
+        }
+        // The columns nothing above reached, which a lower row has cells in and which §17.5.2.1
+        // leaves unwidthed, and the `<col>` elements no cell ever stood in.
+        grid.grow_to(layer.widths.len().max(last_edge(slots)), layer);
+        grid.widen_groups(&layer.groups);
+        grid
+    }
 }
 
 impl Flow<'_> {
@@ -3501,7 +3611,14 @@ impl Flow<'_> {
         // against another.
         let slots = self.table_slots(&parts);
         let (sx, sy) = border_spacing(&self.tree.node(table).style);
-        let grid = self.table_grid(text, table, cb.w, &slots);
+        // The column layer, read once for whichever of the two algorithms runs: §17.5.2.1 starts
+        // from it, and §17.5.2.2 ends with it.
+        let layer = self.table_cols(table, cb.w);
+        let grid = if self.table_is_fixed(&self.tree.node(table).style, cb) {
+            self.fixed_grid(text, cb.w, &slots, &layer)
+        } else {
+            self.table_grid(text, table, cb.w, &slots, &layer)
+        };
         // The columns and the gaps between them share the table's content box, so it is
         // what the gaps leave that gets divided between the columns (§17.6.1 asks for a
         // gap between every pair of columns and one along each outside edge).
@@ -8296,6 +8413,242 @@ mod tests {
         assert!(
             (t.w - (a.w + b.w)).abs() < 0.01,
             "and no second column written by a word: {t:?} {a:?} {b:?}"
+        );
+    }
+
+    // ---- §17.5.2.1: fixed table layout ----------------------------------------------------
+    //
+    // The other of §17.5.2's two algorithms, and the one whose whole point is that it never asks:
+    // the columns are settled from the column layer and the first row, and a row under the first
+    // has no say left in them whatever it holds.
+
+    /// "Cells in subsequent rows do not affect column widths" — the rule the automatic algorithm
+    /// exists to avoid. A cell below the first row that needs three times its column gets the
+    /// column it was given.
+    #[test]
+    fn a_fixed_table_never_asks_the_rows_below_the_first() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr>\
+             <tr><td id=c>a cell much wider than a hundred</td><td id=d>four</td></tr></table>",
+            "#t{table-layout:fixed;width:400px}#a{width:100px}",
+            900.0,
+        );
+        assert_eq!(by_id(&root, &doc, "t").rect.w, 400.0);
+        // The cell was told 100 of *content*; the box — which is what a column is measured in —
+        // is that plus HTML's pixel of padding at each end.
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        assert_eq!(a.w, 102.0, "the told column, in its own box");
+        assert_eq!(b.w, 298.0, "and the rest to the column nothing was told");
+        assert_eq!(
+            c.w, a.w,
+            "the second row keeps the column, not its words: {c:?}"
+        );
+        assert_eq!(d.w, b.w);
+        assert_eq!((c.x, d.x), (a.x, b.x), "and rides in the same columns");
+    }
+
+    /// §17.5.2.1's own order: a column element told a width sets that column, and only *otherwise*
+    /// does a cell of the first row get to. The layer spoke first, so the column keeps the 80 it
+    /// was told and the cell's promise of 200 is nothing the column heeds. The cell itself keeps
+    /// the box it was told — the same reading that lets a cell told more than its words need hold
+    /// the width it asked for — and so reaches over the column beside it.
+    #[test]
+    fn a_fixed_tables_column_layer_speaks_before_its_first_row() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr>\
+             <tr><td id=e>x</td><td id=f>y</td></tr></table>",
+            "#t{table-layout:fixed;width:400px}#c{width:80px}#a{width:200px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let e = by_id(&root, &doc, "e").rect;
+        assert_eq!(
+            b.x - a.x,
+            80.0,
+            "the column kept what its `<col>` was told, not what its cell was"
+        );
+        assert_eq!(e.w, 80.0, "and every cell under it rides that column");
+        assert_eq!(b.w, 320.0, "the rest went where nothing was said");
+        assert_eq!(
+            a.w, 202.0,
+            "the cell keeps the width it was told, over the column it was not"
+        );
+    }
+
+    /// "Any remaining columns equally divide the remaining horizontal table space": a fixed table
+    /// told nothing at all about its columns still knows their widths, which is what a table of
+    /// four columns and one width looks like before a word of it has been measured.
+    #[test]
+    fn a_fixed_table_divides_itself_equally_when_told_nothing() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>two</td><td id=c>three</td>\
+             <td id=d>four</td></tr>\
+             <tr><td id=e>a much longer word</td><td id=f>x</td><td id=g>three</td>\
+             <td id=h>four</td></tr></table>",
+            "#t{table-layout:fixed;width:400px}",
+            900.0,
+        );
+        for id in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            assert_eq!(
+                by_id(&root, &doc, id).rect.w,
+                100.0,
+                "#{id} takes its quarter of a fixed table"
+            );
+        }
+    }
+
+    /// "If the cell spans more than one column, the width is divided over the columns" — a first
+    /// row of one cell crossing two still tells both of them how wide to be, which is what the
+    /// second row's two cells come out at.
+    #[test]
+    fn a_fixed_table_divides_a_spanning_cell_over_the_columns_it_crosses() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a colspan=2>head</td></tr>\
+             <tr><td id=b>one</td><td id=c>two</td></tr></table>",
+            "#t{table-layout:fixed;width:202px}#a{width:200px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        assert_eq!(a.w, 202.0, "the spanning cell fills both columns");
+        assert_eq!(b.w, 101.0, "and each column was told half of it: {b:?}");
+        assert_eq!(c.w, 101.0);
+        assert_eq!(c.x, b.x + b.w);
+    }
+
+    /// The row whose cells are asked is the first row *as the table lays them out*, which §17.2
+    /// puts the head's rows at: a width written on the head is what the body's cells ride.
+    #[test]
+    fn a_fixed_tables_first_row_is_its_head_whatever_the_body_says() {
+        let (doc, root, _) = layout(
+            "<table id=t><thead><tr><td id=h>head</td><td id=h2>two</td></tr></thead>\
+             <tbody><tr><td id=a>one</td><td id=b>two</td></tr></tbody></table>",
+            "#t{table-layout:fixed;width:400px}#h{width:298px}",
+            900.0,
+        );
+        let h = by_id(&root, &doc, "h").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        assert_eq!(h.w, 300.0, "the head's cell was told, box and all");
+        assert_eq!(a.w, 300.0, "and the body rides the column it set: {a:?}");
+        assert_eq!(a.x, h.x);
+    }
+
+    /// §17.5.2 makes the fixed algorithm a table's only when its `width` is not `auto` as well —
+    /// the algorithm divides a width out, and a table whose columns decide its width has none to
+    /// divide. Such a table is measured by §17.5.2.2 like any other.
+    #[test]
+    fn a_fixed_table_needs_a_width_to_be_fixed() {
+        let html = "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr>\
+                    <tr><td id=c>a cell much wider than a hundred</td><td id=d>four</td></tr></table>";
+        let (doc, root, _) = layout(html, "#t{table-layout:fixed}", 900.0);
+        let (doc2, root2, _) = layout(html, "", 900.0);
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.w,
+            by_id(&root2, &doc2, "t").rect.w,
+            "an auto width leaves the automatic algorithm in charge"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "c").rect.w,
+            by_id(&root2, &doc2, "c").rect.w
+        );
+    }
+
+    /// A cell that does not fit the width it was given keeps that width and lets its words reach
+    /// past it: §17.5.2.1 hands the overflow to the `overflow` property, and until this engine
+    /// clips a cell the words simply carry on over the next column — the same reading a narrow
+    /// automatic table already works to, and one the cell's own box does not join in.
+    #[test]
+    fn a_fixed_cell_too_narrow_for_its_words_gives_them_the_run() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>anunbreakablewordthatisaverylongoneindeed</td>\
+             <td id=b>two</td></tr></table>",
+            "#t{table-layout:fixed;width:200px}#a{width:60px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert_eq!(a.w, 62.0, "the column it was told, whatever it holds");
+        assert_eq!(b.x, a.x + a.w, "and the next column where it was put");
+        let mut run = Vec::new();
+        texts(by_id(&root, &doc, "a"), &mut run);
+        let right = run.iter().map(|r| r.right()).fold(0.0f32, f32::max);
+        assert!(
+            right > a.x + a.w,
+            "the word is not cut to the column: {right} past {a:?}"
+        );
+    }
+
+    /// "The width of the table is then the greater of the value of the 'width' property for the
+    /// table element and the sum of the column widths". Here the columns are the wider pair, and
+    /// they ride out of the box rather than the box growing to them — which is how a table whose
+    /// words are too much for its width already behaves, the table's own background and the gaps
+    /// of §17.6.1 being the table's and no column's.
+    #[test]
+    fn a_fixed_table_whose_columns_outgrow_its_width_overflows_it() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c><col id=d></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#t{table-layout:fixed;width:200px}#c{width:150px}#d{width:150px}",
+            900.0,
+        );
+        let t = by_id(&root, &doc, "t").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert_eq!(a.w, 150.0);
+        assert_eq!(b.w, 150.0, "no column is shortened to the table: {b:?}");
+        assert_eq!(t.w, 200.0, "the table keeps the width it was told");
+        assert!(
+            b.x + b.w > t.x + t.w,
+            "and the columns reach past it: {b:?} {t:?}"
+        );
+    }
+
+    /// A row under the first with a cell more than the first row wrote: §17.5.2.1 says such
+    /// columns "may not be rendered" and refuses to say how wide they are if they are. These are
+    /// rendered, and take their share of what is left like any column nobody told — which is the
+    /// reading that leaves the page readable, and the one the section's own warning ("authors
+    /// should not omit columns from the first row") is written to keep anyone from testing.
+    #[test]
+    fn a_fixed_table_shares_what_a_later_row_adds_to_its_columns() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td></tr>\
+             <tr><td id=b>one</td><td id=c>two</td></tr></table>",
+            "#t{table-layout:fixed;width:300px}#a{width:100px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        assert_eq!(a.w, 102.0, "the column the first row told");
+        assert_eq!(b.w, 102.0, "and the cell under it rides the same column");
+        assert_eq!(c.w, 198.0, "the column nothing told takes the rest: {c:?}");
+    }
+
+    /// A `<colgroup>` told a width is the one figure §17.5.2.1 does not mention, so it keeps the
+    /// reading §17.5.2.2 gives it: a floor under the *sum* of the columns it represents, which the
+    /// equal division may raise but never come down through.
+    #[test]
+    fn a_fixed_tables_column_group_is_a_floor_under_its_columns() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup id=g><col><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#t{table-layout:fixed;width:100px}#g{width:120px}",
+            900.0,
+        );
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(a.w, 60.0, "half the group's width to each of its columns");
+        assert_eq!(b.w, 60.0);
+        assert!(
+            a.w + b.w > t.w,
+            "and the floor holds past the table's width: {a:?} {b:?} {t:?}"
         );
     }
 }
