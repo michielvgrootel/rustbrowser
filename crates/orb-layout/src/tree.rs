@@ -142,6 +142,50 @@ fn col_span_of(value: &str) -> u32 {
         .clamp(1, MAX_COL_SPAN)
 }
 
+/// The furthest down a table a single cell may reach: §HTML4.9.11 stops counting `rowspan` at sixty
+/// five thousand five hundred and thirty-four rows, however many digits a page wrote.
+const MAX_ROW_SPAN: u32 = 65_534;
+
+/// How many rows a cell crosses — its `rowspan` attribute (§HTML4.9.11).
+///
+/// Read off the element rather than out of the cascade, for the reason [`col_span`] gives: it says
+/// where a cell sits in a grid, not how the cell is painted, and no property stands in for it. The
+/// digits are read the same way too, so `rowspan=two` and a written sign are the one row the cell
+/// was written in.
+///
+/// The one place the two attributes part company is zero, and it is worth the separate reader for:
+/// §HTML4.9.11 says of `rowspan` that "the value zero means that the cell is to span all the
+/// remaining rows in the row group", where a `colspan` of zero is simply no number. The grid is
+/// what knows how many rows a group has left, so zero is left standing here for it to count, and
+/// every other value is at least the row the cell was written in.
+fn row_span(doc: &Document, node: NodeId) -> u32 {
+    let Some(name) = doc.lookup("rowspan") else {
+        return 1;
+    };
+    row_span_of(doc.attr(node, name).unwrap_or(""))
+}
+
+/// The number a written `rowspan` says, which is what [`row_span`] reads off the element — zero
+/// included, and see [`row_span`] for why that one is not a mistake.
+fn row_span_of(value: &str) -> u32 {
+    let mut written = false;
+    let n = value
+        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0u32, |n, d| {
+            written = true;
+            n.saturating_mul(10).saturating_add((d - b'0') as u32)
+        });
+    // Nothing counted is nothing written: `rowspan=`, `rowspan=two` and `-1` are a value that
+    // failed to parse, which §HTML4.9.12.1 makes one row rather than none.
+    if written {
+        n.min(MAX_ROW_SPAN)
+    } else {
+        1
+    }
+}
+
 /// One box of the arena.
 #[derive(Debug)]
 pub struct FlowNode {
@@ -164,6 +208,11 @@ pub struct FlowNode {
     /// cell, for the anonymous cell built around words written between them, and for a cell the
     /// page left alone.
     pub col_span: u32,
+    /// How many rows a cell of a table crosses: its `rowspan` attribute (§HTML4.9.11), the vertical
+    /// companion of [`col_span`](FlowNode::col_span) and read off the element for the same reason.
+    /// 0 is HTML's "all the remaining rows of the row group", which only the grid can turn into a
+    /// number; 1 for every box that is not a cell.
+    pub row_span: u32,
     /// Laying its children out builds a new block formatting context.
     pub bfc_root: bool,
     /// Delegated to taffy.
@@ -276,13 +325,12 @@ impl BoxTree {
     fn build_element(&mut self, doc: &Document, node: NodeId, style: &Arc<ComputedStyle>) -> usize {
         let tag = doc.node(node).map(|n| doc.atom(n.tag)).unwrap_or("");
         let replaced = REPLACED_TAGS.contains(&tag);
-        // How many columns a cell crosses is a fact about the element rather than its style — see
-        // [`col_span`]. Only a cell is asked, so the attribute of a `<div>` is never looked for.
-        let col_span = if style.display == Display::TableCell {
-            col_span(doc, node)
-        } else {
-            1
-        };
+        // How many columns and rows a cell crosses is a fact about the element rather than its
+        // style — see [`col_span`] and [`row_span`]. Only a cell is asked, so the attribute of a
+        // `<div>` is never looked for.
+        let crosses = style.display == Display::TableCell;
+        let col_span = if crosses { col_span(doc, node) } else { 1 };
+        let row_span = if crosses { row_span(doc, node) } else { 1 };
         // `Display::is_inline` counts `list-item` as inline, which it is not;
         // inline-level here means exactly the two inline outer displays.
         let inline_level = matches!(style.display, Display::Inline | Display::InlineBlock);
@@ -315,6 +363,7 @@ impl BoxTree {
             floats: style.float != CssFloat::None,
             replaced,
             col_span,
+            row_span,
             // A block formatting context root stops margins escaping it and
             // contains its floats. Of the boxes that stay in the line only
             // `inline-block` qualifies — it is an atomic block box riding on a
@@ -468,6 +517,7 @@ impl BoxTree {
             replaced: false,
             // Neither a control's words, a run of text nor an anonymous wrapper crosses a column.
             col_span: 1,
+            row_span: 1,
             bfc_root: false,
             delegated: false,
             children: kids,
@@ -510,6 +560,7 @@ fn control_box(node: NodeId, style: &Arc<ComputedStyle>, text: String) -> FlowNo
         floats: false,
         replaced: false,
         col_span: 1,
+        row_span: 1,
         bfc_root: false,
         delegated: false,
         children: Vec::new(),
@@ -600,6 +651,7 @@ fn text_node(doc: &Document, node: NodeId, inherited: Option<&Arc<ComputedStyle>
         floats: false,
         replaced: false,
         col_span: 1,
+        row_span: 1,
         bfc_root: false,
         delegated: false,
         children: Vec::new(),
@@ -608,7 +660,7 @@ fn text_node(doc: &Document, node: NodeId, inherited: Option<&Arc<ComputedStyle>
 
 #[cfg(test)]
 mod tests {
-    use super::col_span_of;
+    use super::{col_span_of, row_span_of};
 
     /// `colspan` is a run of ASCII digits, and everything else about it is what HTML does with a
     /// value that is not one: a page writing `colspan=0` is answered with the one column §HTML4.9.11
@@ -631,6 +683,31 @@ mod tests {
             ("99999999999999999999999", 1000),
         ] {
             assert_eq!(col_span_of(written), spans, "colspan={written:?}");
+        }
+    }
+
+    /// `rowspan` follows the same rule of digits, with the one difference HTML gives it: zero is a
+    /// value here rather than a mistake, meaning "all the remaining rows in the row group"
+    /// (§HTML4.9.11). How many those remaining are is the grid's business and not the attribute's, so
+    /// the zero is what comes back; sixty-five thousand five hundred and thirty-four rows is where
+    /// the counting stops, a thousand rows short of where `colspan` stops.
+    #[test]
+    fn a_rowspan_says_its_number_and_leaves_zero_standing() {
+        for (written, spans) in [
+            ("2", 2),
+            (" 3 ", 3),
+            ("7x", 7),
+            ("0", 0),
+            ("00", 0),
+            ("65534", 65_534),
+            ("65535", 65_534),
+            ("99999999999999999999999", 65_534),
+            ("", 1),
+            ("-2", 1),
+            ("+4", 1),
+            ("two", 1),
+        ] {
+            assert_eq!(row_span_of(written), spans, "rowspan={written:?}");
         }
     }
 }

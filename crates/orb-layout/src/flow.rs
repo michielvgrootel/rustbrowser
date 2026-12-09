@@ -41,9 +41,10 @@
 //!
 //! `word-break: break-all`, hyphenation and `vertical-align` on anything but a table cell:
 //! an inline set to `sub`, `super` or a length rides the baseline its line was given, and
-//! only a cell reads `top`, `middle` and `bottom`. Each is marked where it would go. A table's rows and
-//! columns are laid out (§17.4-17.5), but without `colspan`/`rowspan`, `<col>` widths or
-//! border collapsing (§17.6), each marked in the table section. A word too wide for its line does
+//! only a cell reads `top`, `middle` and `bottom`. Each is marked where it would go. A table's rows
+//! and columns are laid out (§17.4-17.5), cells and all, across as many of them as a `colspan` or
+//! `rowspan` reaches; `<col>` widths and border collapsing (§17.6) are not, each marked in the table
+//! section. A word too wide for its line does
 //! break where `overflow-wrap` says it may, and the cut falls between characters: no cluster table
 //! backs it, so a combining mark can be left off the letter it belongs to.
 //! Of the replaced boxes a page writes, the formatter reads the picture's own size and
@@ -2310,7 +2311,12 @@ impl Flow<'_> {
         // those all ask.
         if st.display == Display::Table {
             let (sx, _) = border_spacing(st);
-            let grid = self.table_grid(text, id, avail);
+            // The same grid the placing pass walks: which column a cell asks is settled by the
+            // cells above it as much as by its own row, and a table measured for one grid and
+            // laid out over another would come out two widths.
+            let parts = self.table_parts(id);
+            let slots = self.table_slots(&parts);
+            let grid = self.table_grid(text, id, avail, &slots);
             // The gaps a table puts between its cells are part of the width it asks for as
             // much as the columns are: one between every pair and one along each outside
             // edge (§17.6.1), so three columns and a 6px gap want 24px more than the three
@@ -2363,8 +2369,7 @@ impl Flow<'_> {
 // table inside a float, an atomic inline or another table's cell asks the one question
 // every shrink-to-fit box asks.
 //
-// Not here, and each said so where it would be missed: `colspan` and `rowspan` (a cell
-// takes exactly the one column it was written in), `<col>` and `<colgroup>` widths (a
+// Not here, and each said so where it would be missed: `<col>` and `<colgroup>` widths (a
 // column is measured, never told), `table-layout: fixed`, the difference between the
 // three row groups (a `<tfoot>`'s rows stay where they were written, where a browser
 // lifts them above the body), the collapsed border model (§17.6.2 — every cell paints its
@@ -2373,6 +2378,12 @@ impl Flow<'_> {
 // a cell's `vertical-align` that come out as the `baseline` it is written with by default:
 // `sub`, `super` and a length, which CSS sets *beside* that baseline rather than on it, and
 // the taller row §17.5.2.2 grows when a cell cannot reach the baseline it was told to ride.
+//
+// Of the two spans a cell may cross, one is read more narrowly than a browser reads it: a cell
+// reaching down stops at the last row of the row group it was written in, where §HTML4.9.12.1 stops
+// it, rather than growing a row the page never wrote — and a row written straight into the table is
+// the group of one it is, so nothing written there reaches into its neighbour. The columns a table
+// has, by contrast, are the table's business whole: a `colspan` grows them however far it reaches.
 //
 // Two of these leave a mark on the page rather than only on the spec. A cell the page
 // told a width narrower than its column fills the column, as §17.5.2.1 asks, but keeps
@@ -2412,6 +2423,65 @@ enum TablePart {
     /// whole width as a block of its own, which is where a browser puts a caption and
     /// roughly where nothing at all puts the rest.
     Block(usize),
+}
+
+impl TablePart {
+    /// The rows this part holds, in the order it holds them — none at all for a caption or a
+    /// run of words written between the rows.
+    ///
+    /// A row written straight into the table answers for itself, which makes it a group of one:
+    /// that is how far a `rowspan` written in one reaches (§HTML4.9.12.1 stops a cell at the edge
+    /// of the row group it was anchored in).
+    fn rows(&self) -> &[usize] {
+        match self {
+            TablePart::Group { rows, .. } => rows,
+            TablePart::Row(row) => std::slice::from_ref(row),
+            TablePart::Block(_) => &[],
+        }
+    }
+}
+
+/// Where one cell sits in a table's grid, and how much of that grid it covers.
+///
+/// The grid is the table model's rather than the box tree's: a cell takes the first slot of its row
+/// that no cell above has claimed, and covers as many slots across and down as its `colspan` and
+/// `rowspan` say (§HTML4.9.12.1). Two passes have to answer the same question — the one that
+/// measures the columns and the one that lays the cells down — and a grid worked out twice is a
+/// grid a cell can fall out of, so it is worked out once, by [`table_slots`](Flow::table_slots),
+/// and the answer carried to both.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    /// The cell this slot belongs to — the cell anchored here, there being one anchor per cell.
+    cell: usize,
+    /// The first column it covers.
+    col: usize,
+    /// How many columns it covers: its `colspan`, never less than one.
+    w: usize,
+    /// How many rows it covers: its `rowspan` counted out, never less than one and never past the
+    /// last row of the group the cell was written in.
+    h: usize,
+}
+
+impl Slot {
+    /// Whether this cell stays in the row it was written in. Everything the row pass does to a
+    /// cell that reaches below its row it has to do differently: such a cell is as tall as
+    /// several rows, and the row under it is not its own to fill.
+    fn stays(&self) -> bool {
+        self.h == 1
+    }
+}
+
+/// One row of a table, with the cells the grid put in it.
+///
+/// The row and its slots travel together: the pass that measures the columns needs only the cells,
+/// but the one that lays the row down also has the row box to wrap them in, and a slot list that
+/// had lost which row it came from could not do that.
+#[derive(Debug)]
+struct RowSlots {
+    /// The `table-row` box these cells were written in.
+    row: usize,
+    /// The cells anchored in the row, in the order the grid puts them across it.
+    slots: Vec<Slot>,
 }
 
 /// What a table's columns ask for, before the table's own width has been settled.
@@ -2605,6 +2675,80 @@ struct TablePlace<'a> {
     v: f32,
 }
 
+/// What one row of a table has been settled to before a single cell of it is placed.
+///
+/// A row's height is what its tallest cell asks for, and a cell cannot be measured until the
+/// columns are settled — which is why the rows used to be measured as they were placed, one after
+/// another down the page. A cell that reaches down over more than one row asks the question the
+/// other way: what it needs is spread over rows that have not been laid out yet, and by the time
+/// the last of them is placed there is no way back up to the first. Their heights are therefore
+/// settled together, above the row pass, and handed down as what each row must reach.
+struct RowTally {
+    /// The height the row must reach whatever its own cells come out at. Nothing for a row that
+    /// no cell reaches through, which is how the ordinary case keeps the single pass it had.
+    height: f32,
+    /// For each slot of the row in turn: the height of the run of rows a cell anchored here
+    /// covers, this row's own height for one that stays. Empty when no cell reaches down, the row
+    /// then having no run to be told about.
+    runs: Vec<f32>,
+}
+
+impl Default for RowTally {
+    /// A row nothing has been settled for: as tall as its own cells make it, and no cell of it
+    /// reaches anywhere but here.
+    fn default() -> Self {
+        Self {
+            height: 0.0,
+            runs: Vec::new(),
+        }
+    }
+}
+
+/// Where a cell standing on `col` and crossing `span` columns starts, and how wide the run of
+/// columns and the gaps across it is (§17.6.1).
+///
+/// The measuring pass and the placing pass both need this figure and have to agree on it: measured
+/// against one column, a cell of two breaks its lines as though it had been given half the room it
+/// paints in. A cell past the last column the grid has takes no width at all, where a browser would
+/// have found a column for it — the grid measured a column for every cell of every row, so none
+/// should need one.
+fn run_of(place: &TablePlace, col: usize, span: usize, fallback_x: f32) -> (f32, f32) {
+    match place.columns.get(col) {
+        Some((x, w)) => (
+            *x,
+            w + place
+                .columns
+                .get(col + 1..col + span)
+                .map(|run| run.iter().map(|(_, w)| w).sum::<f32>())
+                .unwrap_or(0.0)
+                + place.h * (span - 1) as f32,
+        ),
+        None => (fallback_x, 0.0),
+    }
+}
+
+/// The space a run of `span` rows takes down the page, a cell anchored at `row` having to fill it:
+/// each row's height with the decoration of the tallest cell standing in it, and the gap §17.6.1
+/// leaves between one row and the next — the figure [`run_of`] gives for the columns a cell crosses,
+/// turned to face down the page.
+///
+/// A row's *box* and not its content, because that is what the group stacks: the row hands its
+/// content height out to its cells and each regains its own padding and border on top of it, so a
+/// run summed in content leaves every padded cell's decoration out and a reaching cell stops a
+/// little short of the last row it covers.
+fn run_space(height: &[f32], deco: &[f32], gap: f32, row: usize, span: usize) -> f32 {
+    let rows = height.len().min(row.saturating_add(span));
+    if rows <= row {
+        return 0.0;
+    }
+    let crossed = rows - row;
+    let mut space = gap * (crossed - 1) as f32;
+    for (h, d) in height.iter().zip(deco).take(rows).skip(row) {
+        space += h + d;
+    }
+    space
+}
+
 impl Flow<'_> {
     /// True for the box a `display: table` generates — the one box here whose children
     /// are laid out by columns rather than stacked.
@@ -2670,6 +2814,193 @@ impl Flow<'_> {
             .collect()
     }
 
+    /// The cells of a table, each one where the table model puts it: one entry per row, in the
+    /// order the parts of the table hold their rows, and within each row in the order the cells
+    /// land in the grid — which is the order they were written, unless a cell reaching down from
+    /// above has moved one along.
+    ///
+    /// A cell takes the first slot of its row that no cell above has claimed and then claims the
+    /// slots under and across it for as long as it reaches (§HTML4.9.12.1), which is what makes a
+    /// row of two cells and a row of one cell under a `rowspan` meet in the same columns. Without
+    /// the claims, the second row would start its own cell one column early and every column of
+    /// the table would be measured for the wrong cell.
+    ///
+    /// A cell reaches no further down than the last row of the group it was written in, where the
+    /// table model stops it; and a `rowspan` of zero, which HTML reads as "all the remaining rows
+    /// in the row group" (§HTML4.9.11), is counted out here, the only place those rows can be
+    /// counted. A row written straight into the table is a group of one, so nothing a cell claims
+    /// crosses into its neighbour.
+    fn table_slots(&self, parts: &[TablePart]) -> Vec<RowSlots> {
+        let mut out: Vec<RowSlots> = Vec::new();
+        for part in parts {
+            let rows = part.rows();
+            // The cells still covering the rows below the one being walked: where each started,
+            // how far across it reaches, and how many rows it has left to cover.
+            let mut claims: Vec<(usize, usize, usize)> = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                // The rows this cell and its neighbours have left to reach.
+                let left = rows.len() - i;
+                let mut slots: Vec<Slot> = Vec::new();
+                let mut col = 0usize;
+                for cell in self.table_cells(*row) {
+                    // Whatever a cell from a row above covers is not this row's to take.
+                    while claims.iter().any(|(c, w, _)| *c <= col && col < c + w) {
+                        col += 1;
+                    }
+                    let n = self.tree.node(cell);
+                    let w = n.col_span.max(1) as usize;
+                    let h = if n.row_span == 0 {
+                        left
+                    } else {
+                        (n.row_span as usize).min(left).max(1)
+                    };
+                    if h > 1 {
+                        // The claim is spent at the end of this row, so it is entered with the
+                        // whole of its reach and gives one row of it up there.
+                        claims.push((col, w, h));
+                    }
+                    slots.push(Slot { cell, col, w, h });
+                    col += w;
+                }
+                for claim in claims.iter_mut() {
+                    claim.2 -= 1;
+                }
+                claims.retain(|c| c.2 > 0);
+                out.push(RowSlots { row: *row, slots });
+            }
+        }
+        out
+    }
+
+    /// The two heights one cell asks for at the width `w`: what its content needs, and the box that
+    /// content comes out at once the cell's own padding and border are on it. The cell is laid out
+    /// and the layout thrown away, the bargain [`measure_atomic`](Self::measure_atomic) strikes for
+    /// an atomic inline — the words measured here are cached and measured again cheaply by the real
+    /// pass, and anything the discarded layout queued out of flow belongs to that pass and comes
+    /// back off the list.
+    fn measure_cell(
+        &mut self,
+        text: &mut TextMeasurer,
+        id: usize,
+        w: f32,
+        pending: &mut Vec<Pending>,
+    ) -> (f32, f32) {
+        let mark = pending.len();
+        let mut floats = Floats::default();
+        let p = self.block_box(
+            text,
+            id,
+            CB {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h: None,
+            },
+            UNSOLVED,
+            0.0,
+            &mut floats,
+            pending,
+        );
+        pending.truncate(mark);
+        // A row hands its cells a *content* height and each cell adds its own padding and border
+        // back on to make the box the group stacks, so a row is the taller of the two figures and
+        // the figure a cell reaching over several rows is measured against.
+        (p.content.h, p.rect.h)
+    }
+
+    /// The height each of a run of rows must reach, settled before any one of them is placed.
+    ///
+    /// A row is as tall as the tallest of the cells standing in it (§17.5.2.2), and that is the
+    /// whole of the answer whenever no cell reaches down. A cell that does reach down asks for a
+    /// share of every row it crosses, and §17.5.2.1's row algorithm — the one a browser works to —
+    /// takes the rows in two steps: the rows are first what the cells standing in them say, and a
+    /// cell then crossing several rows finds the rows it crosses less than it needs and leaves the
+    /// difference to be made up equally between them. Shorter reaches are settled first, so that a
+    /// cell of three rows sees the room a cell of two was already promised rather than dividing the
+    /// same shortage out a second time.
+    ///
+    /// What a cell needs is its content height at the width its column run gives it, and that is
+    /// not known until the columns have been settled — so every cell of these rows is laid out
+    /// once here and thrown away, as [`measure_cell`](Self::measure_cell) does. Only when a cell
+    /// actually reaches down: a table with no `rowspan` in it answers with rows of nothing to
+    /// report and is measured by the pass that places it, as it always was.
+    fn tally_rows(
+        &mut self,
+        text: &mut TextMeasurer,
+        place: TablePlace,
+        rows: &[RowSlots],
+        pending: &mut Vec<Pending>,
+    ) -> Vec<RowTally> {
+        // Two figures per row: the content height the row must reach, which is what it hands its
+        // cells to stretch to, and the decoration the tallest of those cells adds to it to make the
+        // box the group stacks down the page.
+        let mut height = vec![0.0f32; rows.len()];
+        let mut deco = vec![0.0f32; rows.len()];
+        // Nothing reaches past the bottom of its row, which is every table that has no `rowspan`
+        // in it: the rows are as tall as their own cells and the pass that places them is the only
+        // measure they need. Without this the ordinary table would be laid out twice over.
+        if rows.iter().flat_map(|r| r.slots.iter()).all(Slot::stays) {
+            return rows.iter().map(|_| RowTally::default()).collect();
+        }
+        // One pass over the cells gathers the rows' own heights, and keeps what each cell reaching
+        // down asked for. A row has to have heard what its own cells want before the shortage of a
+        // cell crossing it can be worked out, which is what the second pass is for.
+        let mut reaching: Vec<(usize, usize, f32)> = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            for slot in row.slots.iter() {
+                let (_, w) = run_of(&place, slot.col, slot.w, 0.0);
+                let (content, outer) = self.measure_cell(text, slot.cell, w, pending);
+                if slot.stays() {
+                    // The tallest box in the row is the one that makes it, decoration and all.
+                    if outer > height[r] + deco[r] {
+                        height[r] = content;
+                        deco[r] = (outer - content).max(0.0);
+                    }
+                } else {
+                    reaching.push((r, slot.h, outer));
+                }
+            }
+        }
+        reaching.sort_by_key(|(_, len, _)| *len);
+        for (row, len, need) in reaching.iter() {
+            let have = run_space(&height, &deco, place.v, *row, *len);
+            if *need <= have {
+                continue;
+            }
+            // An equal share to each row the cell crosses, which is how §17.5.2.1 spreads what a
+            // run lacks over the columns it runs over, turned to face down the page. What each row
+            // gains is room its cells will be stretched into, so the share goes on the content
+            // height and the decoration rides along with it.
+            let share = (*need - have) / *len as f32;
+            for h in height
+                .iter_mut()
+                .skip(*row)
+                .take(row.saturating_add(*len).saturating_sub(*row))
+            {
+                *h += share;
+            }
+        }
+        // What each cell has to work with down the page: its own row's height for one that stays,
+        // the run of rows and the gaps across them for one that reaches.
+        rows.iter()
+            .enumerate()
+            .map(|(r, row)| RowTally {
+                height: height[r],
+                runs: row
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        if s.stays() {
+                            height[r]
+                        } else {
+                            run_space(&height, &deco, place.v, r, s.h)
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// The two widths one cell asks its column for, its own padding and border
     /// included, and whether the page told the cell a width at all.
     ///
@@ -2726,13 +3057,24 @@ impl Flow<'_> {
     /// where a cell was written in it, so a short row leaves its columns to the rows
     /// that have them, which is what a table with a short last row looks like.
     ///
+    /// The cells are the grid's ([`table_slots`](Self::table_slots)) rather than the rows', since
+    /// where a cell sits is settled before what it asks for: a cell under one that reached down
+    /// from the row above stands a column further along than its own row's counting would put it,
+    /// and would otherwise have its words measured against the wrong column.
+    ///
     /// A cell crosses `colspan` columns and the gaps between them (§HTML4.9.11), so the columns it
     /// walks over are the columns after it as much as the one it was written in: the row's cells
     /// take the grid in order from its left edge, and the table is as wide as the widest row came
     /// out, whatever the number of cells that took was. What a spanning cell asks for is kept aside
     /// and settled once every column has been told ([`widen_spans`](TableGrid::widen_spans)), since
     /// it is a claim on a run of columns and not on one.
-    fn table_grid(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> TableGrid {
+    fn table_grid(
+        &self,
+        text: &mut TextMeasurer,
+        id: usize,
+        avail: f32,
+        slots: &[RowSlots],
+    ) -> TableGrid {
         let mut grid = TableGrid {
             min: Vec::new(),
             max: Vec::new(),
@@ -2741,64 +3083,60 @@ impl Flow<'_> {
             stray_min: 0.0,
             stray_max: 0.0,
         };
+        // The parts of a table that are not rows — a caption, or words written between the rows —
+        // stretch across every column, and so are a floor and a ceiling on the table's width. The
+        // rows themselves were measured by the grid's slots, below.
         for part in self.table_parts(id) {
-            let rows: &[usize] = match &part {
-                TablePart::Group { rows, .. } => rows,
-                TablePart::Row(row) => std::slice::from_ref(row),
-                TablePart::Block(block) => {
-                    // A caption spans every column, so its own measure is a floor and a
-                    // ceiling for the table as a whole.
-                    let n = self.tree.node(*block);
-                    let m = self
-                        .margin_of(
-                            &n.style,
-                            CB {
-                                x: 0.0,
-                                y: 0.0,
-                                w: avail,
-                                h: None,
-                            },
-                        )
-                        .horizontal();
-                    let (mn, mx) = self.box_widths(text, *block, avail);
-                    grid.stray_min = grid.stray_min.max(mn + m);
-                    grid.stray_max = grid.stray_max.max(mx + m);
-                    continue;
-                }
+            let TablePart::Block(block) = part else {
+                continue;
             };
-            for row in rows {
-                // The row's cells take the grid in order from its left edge, each one stepping over
-                // as many columns as it crosses — which is why a row of two cells and a row of three
-                // can belong to the same table without either one's cells moving.
-                let mut col = 0usize;
-                for cell in self.table_cells(*row) {
-                    let span = self.tree.node(cell).col_span.max(1) as usize;
-                    let (mn, mx, told) = self.cell_widths(text, cell, avail);
-                    while grid.min.len() < col + span {
-                        grid.min.push(0.0);
-                        grid.max.push(0.0);
-                        grid.told.push(false);
-                    }
-                    if span == 1 {
-                        grid.min[col] = grid.min[col].max(mn);
-                        grid.max[col] = grid.max[col].max(mx);
-                        // One cell in the column being told its width is enough: the column
-                        // has been told, whatever the rest of it was left to work out.
-                        grid.told[col] |= told;
-                    } else {
-                        // A cell over more than one column is a claim on the run of them, and is
-                        // settled against the whole run once every column has heard the cells
-                        // written in it. Its `width` is no one column's either, so it marks none of
-                        // them as told: the room the run was given is its own business, and what a
-                        // wider table has to spare still goes to the columns left to their content.
-                        grid.spans.push(Span {
-                            col,
-                            len: span,
-                            min: mn,
-                            max: mx,
-                        });
-                    }
-                    col += span;
+            let n = self.tree.node(block);
+            let m = self
+                .margin_of(
+                    &n.style,
+                    CB {
+                        x: 0.0,
+                        y: 0.0,
+                        w: avail,
+                        h: None,
+                    },
+                )
+                .horizontal();
+            let (mn, mx) = self.box_widths(text, block, avail);
+            grid.stray_min = grid.stray_min.max(mn + m);
+            grid.stray_max = grid.stray_max.max(mx + m);
+        }
+        // Every cell of every row, at the column the grid put it — which is not necessarily the one
+        // counting the cells from the left of its own row would give it, a cell above having reached
+        // down into this row's. A cell that reaches down asks for its width once, from the row it was
+        // anchored in: the columns it crosses are those same columns in every row of the table, so
+        // asking again from the rows below would only say the same thing a second time.
+        for row in slots {
+            for slot in row.slots.iter() {
+                let (mn, mx, told) = self.cell_widths(text, slot.cell, avail);
+                while grid.min.len() < slot.col + slot.w {
+                    grid.min.push(0.0);
+                    grid.max.push(0.0);
+                    grid.told.push(false);
+                }
+                if slot.w == 1 {
+                    grid.min[slot.col] = grid.min[slot.col].max(mn);
+                    grid.max[slot.col] = grid.max[slot.col].max(mx);
+                    // One cell in the column being told its width is enough: the column
+                    // has been told, whatever the rest of it was left to work out.
+                    grid.told[slot.col] |= told;
+                } else {
+                    // A cell over more than one column is a claim on the run of them, and is
+                    // settled against the whole run once every column has heard the cells
+                    // written in it. Its `width` is no one column's either, so it marks none of
+                    // them as told: the room the run was given is its own business, and what a
+                    // wider table has to spare still goes to the columns left to their content.
+                    grid.spans.push(Span {
+                        col: slot.col,
+                        len: slot.w,
+                        min: mn,
+                        max: mx,
+                    });
                 }
             }
         }
@@ -2831,8 +3169,12 @@ impl Flow<'_> {
         pending: &mut Vec<Pending>,
     ) -> Run {
         let parts = self.table_parts(table);
+        // The grid the cells sit in, worked out once: the columns are measured over it and the rows
+        // are laid down over the same answer, so no cell can be measured for one column and placed
+        // against another.
+        let slots = self.table_slots(&parts);
         let (sx, sy) = border_spacing(&self.tree.node(table).style);
-        let grid = self.table_grid(text, table, cb.w);
+        let grid = self.table_grid(text, table, cb.w, &slots);
         // The columns and the gaps between them share the table's content box, so it is
         // what the gaps leave that gets divided between the columns (§17.6.1 asks for a
         // gap between every pair of columns and one along each outside edge).
@@ -2860,6 +3202,9 @@ impl Flow<'_> {
         // in it has nothing to part, and takes no gap at all.
         let gap_y = if parts.is_empty() { 0.0 } else { sy };
         let (mut cursor, mut max_bottom, mut max_right) = (cb.y + gap_y, cb.y, cb.x);
+        // The grid's slots are one entry per row of the table in the order the parts hold them, so
+        // each part takes the rows it holds off the front of what is left; a caption takes none.
+        let mut next = 0usize;
         for part in &parts {
             let (node, h, mb, mr) = match part {
                 TablePart::Block(id) => {
@@ -2881,11 +3226,25 @@ impl Flow<'_> {
                     );
                     (p.node, p.rect.h, p.max_bottom, p.max_right)
                 }
-                TablePart::Row(row) => {
-                    self.place_row(text, *row, place, CB { y: cursor, ..cb }, pending)
+                TablePart::Row(_) => {
+                    // A row written straight into the table is a group of one: nothing a cell of it
+                    // claims crosses into its neighbour, so it is settled and placed on its own.
+                    let mine = &slots[next..next + 1];
+                    next += 1;
+                    let mut tally = self.tally_rows(text, place, mine, pending);
+                    self.place_row(
+                        text,
+                        &mine[0],
+                        place,
+                        CB { y: cursor, ..cb },
+                        tally.swap_remove(0),
+                        pending,
+                    )
                 }
                 TablePart::Group { group, rows } => {
-                    self.place_group(text, *group, rows, place, CB { y: cursor, ..cb }, pending)
+                    let mine = &slots[next..next + rows.len()];
+                    next += rows.len();
+                    self.place_group(text, *group, mine, place, CB { y: cursor, ..cb }, pending)
                 }
             };
             max_bottom = max_bottom.max(mb);
@@ -2912,11 +3271,16 @@ impl Flow<'_> {
     /// by default: `tbody { background: … }` is painted, an `overflow` on one clips what
     /// it holds, and a DOM walk over the layout tree expects the element to be somewhere
     /// on the page.
+    ///
+    /// The rows are settled before any of them is placed, and the group is where that happens: a
+    /// cell reaching down takes a share of the height of the rows under it, and by the time those
+    /// rows are laid there is no way back up to the row the cell was anchored in. The rows of one
+    /// group are settled together because that is as far as a cell may reach (§HTML4.9.12.1).
     fn place_group(
         &mut self,
         text: &mut TextMeasurer,
         group: usize,
-        rows: &[usize],
+        slots: &[RowSlots],
         place: TablePlace,
         cb: CB,
         pending: &mut Vec<Pending>,
@@ -2929,9 +3293,10 @@ impl Flow<'_> {
         let padding = self.padding_of(&st, cb);
         let border = painted_borders(&st);
         let top = y + margin.top;
-        let mut kids: Vec<LayoutBox> = Vec::with_capacity(rows.len());
+        let mut kids: Vec<LayoutBox> = Vec::with_capacity(slots.len());
         let (mut cursor, mut max_bottom, mut max_right) = (top, top, cb.x);
-        for (i, row) in rows.iter().enumerate() {
+        let tally = self.tally_rows(text, place, slots, pending);
+        for (i, room) in tally.into_iter().enumerate() {
             if i > 0 {
                 // The rows of a group are parted from each other like the rows of the
                 // table itself. The gap at the group's own ends is the table's business,
@@ -2939,8 +3304,14 @@ impl Flow<'_> {
                 // rows and the gaps between them (§17.6.1).
                 cursor += place.v;
             }
-            let (node, h, mb, mr) =
-                self.place_row(text, *row, place, CB { y: cursor, ..cb }, pending);
+            let (node, h, mb, mr) = self.place_row(
+                text,
+                &slots[i],
+                place,
+                CB { y: cursor, ..cb },
+                room,
+                pending,
+            );
             max_bottom = max_bottom.max(mb);
             max_right = max_right.max(mr);
             cursor += h;
@@ -2993,62 +3364,53 @@ impl Flow<'_> {
     /// or a `valign` says otherwise. The box itself stays where the row put it, so the
     /// background, the border and the pointer keep filling it.
     ///
+    /// A cell that reaches down over the rows under this one is the exception in every part of
+    /// this: it is as tall as the run of rows it covers rather than as tall as this row, its box
+    /// hanging over the rows below and reaching the gap between them as a `colspan` reaches the gap
+    /// across. It counts as this row's cell where the row is *narrow* — it stands in its columns
+    /// and its words are measured at their width — and not as this row's where the row is *tall*,
+    /// since the height it takes belongs to several rows and the group would otherwise pay for it
+    /// twice.
+    ///
     /// Returns the row's box, the height it takes in the table, and how far down and
     /// across its content reached.
     fn place_row(
         &mut self,
         text: &mut TextMeasurer,
-        row: usize,
+        row: &RowSlots,
         place: TablePlace,
         cb: CB,
+        tally: RowTally,
         pending: &mut Vec<Pending>,
     ) -> (LayoutBox, f32, f32, f32) {
         // The table's containing block, with `y` moved down to the top this row starts
         // at; `h` is the table's, so it is not a row's.
         let y = cb.y;
-        let cells = self.table_cells(row);
-        self.table_oof(row, Pt::new(cb.x, y), pending);
-        let mut boxes: Vec<LayoutBox> = Vec::with_capacity(cells.len());
-        let mut contents: Vec<Rect> = Vec::with_capacity(cells.len());
-        let mut cols: Vec<f32> = Vec::with_capacity(cells.len());
+        let slots = &row.slots;
+        self.table_oof(row.row, Pt::new(cb.x, y), pending);
+        let mut boxes: Vec<LayoutBox> = Vec::with_capacity(slots.len());
+        let mut contents: Vec<Rect> = Vec::with_capacity(slots.len());
+        let mut cols: Vec<f32> = Vec::with_capacity(slots.len());
         let (mut max_bottom, mut max_right) = (y, cb.x);
-        // The row's cells take the columns in order from its left edge, each over the number of
-        // columns it crosses (§HTML4.9.11) — the same walk the grid was measured with, so a cell of
-        // two columns sits on the same pair in every row of the table.
-        let mut col = 0usize;
-        for cell in cells.iter() {
-            let span = (self.tree.node(*cell).col_span.max(1) as usize)
-                .min(place.columns.len().saturating_sub(col))
-                .max(1);
+        // The row's cells take the columns the grid gave them, each across the run of columns it
+        // stands on (§HTML4.9.11) — the same walk the grid was measured with, so a cell of two
+        // columns sits on the same pair in every row of the table, and a cell under one that
+        // reached down from the row above is a column further along than its own row's counting
+        // would have put it.
+        for slot in slots {
             // A cell is laid out in the run of columns it stands on, gaps included: §17.6.1 parts
             // the columns it crosses by a gap its own box reaches across, which is why a cell of two
             // columns is that gap wider than the two columns added together. Measured against one
             // column instead, a spanning cell would break its lines as though it had been given half
             // the room it paints in.
-            //
-            // A cell past the last column the grid has takes no width at all, where a browser would
-            // have found a column for it — the grid measured a column for every cell of every row,
-            // so none should need one.
-            let (x, w) = match place.columns.get(col) {
-                Some((x, w)) => (
-                    *x,
-                    w + place
-                        .columns
-                        .get(col + 1..col + span)
-                        .map(|run| run.iter().map(|(_, w)| w).sum::<f32>())
-                        .unwrap_or(0.0)
-                        + place.h * (span - 1) as f32,
-                ),
-                None => (cb.x, 0.0),
-            };
-            col += span;
+            let (x, w) = run_of(&place, slot.col, slot.w, cb.x);
             cols.push(w);
             // A cell is a formatting context of its own (§9.4.1), so the floats inside
             // it stay inside it — and the row learns the height one of them asked for.
             let mut outer = Floats::default();
             let p = self.block_box(
                 text,
-                *cell,
+                slot.cell,
                 CB { x, y, w, h: None },
                 UNSOLVED,
                 y,
@@ -3069,10 +3431,21 @@ impl Flow<'_> {
         // keep the shape they worked out at the width the cell was told, so a cell told
         // to be narrower than its column breaks its lines early and lets its background
         // reach its neighbour all the same.
-        let height = contents.iter().map(|r| r.h).fold(0.0f32, f32::max);
+        // A row is as tall as the tallest of the cells that *stay* in it (§17.5.2.2), and as tall
+        // as the tally settled it at whatever its own cells ask for — the two are the same figure
+        // unless a cell reached down into this row from the one above. A cell that reached down is
+        // not this row's height to give away: the box it paints is the run of rows it was measured
+        // against, and each of those rows was already grown by its share.
+        let height = contents
+            .iter()
+            .zip(slots)
+            .filter(|(_, s)| s.stays())
+            .map(|(r, _)| r.h)
+            .fold(0.0f32, f32::max)
+            .max(tally.height);
         let count = boxes.len();
         for (i, b) in boxes.iter_mut().enumerate() {
-            let st = self.tree.node(cells[i]).style.clone();
+            let st = self.tree.node(slots[i].cell).style.clone();
             let m = self.margin_of(&st, cb);
             let spare = (cols[i] - m.horizontal()).max(0.0);
             if b.rect.w < spare {
@@ -3083,21 +3456,29 @@ impl Flow<'_> {
                 b.padding.w += extra;
                 b.painted.w += extra;
             }
-            if height == 0.0 || count < 2 || b.padding.h >= height {
+            // The room the cell is grown to. A cell that stays is handed the row's *content*
+            // height; a cell that reaches down is handed the space its run of rows takes, which is
+            // reckoned in whole boxes because that is what the group stacks — so what it gives back
+            // of that space is its own decoration, and the rest is content room.
+            let top = b.padding.y - b.rect.y;
+            let bottom = b.rect.bottom() - b.padding.bottom();
+            let room = match (slots[i].stays(), tally.runs.get(i)) {
+                (true, _) => height,
+                (false, Some(space)) => (space - top - bottom - m.bottom).max(0.0),
+                (false, None) => height,
+            };
+            if room == 0.0 || (count < 2 && tally.height == 0.0) || b.padding.h >= room {
                 continue;
             }
             // A cell the page gave a height keeps the one it was told to have.
             if len_v(&st.height, &self.ctx(&st, cb)).is_some() {
                 continue;
             }
-            // What the row hands out is a *content* height, so the box regains what the cell's
-            // own padding and border took off it at both ends. Only the top end shows in
-            // `padding.y - rect.y`; the bottom end is what the cell's own box had beyond its
+            // The box regains at both ends what came off it for the content: only the top end shows
+            // in `padding.y - rect.y`, so the bottom end is what the cell's own box had beyond its
             // content, without which every padded cell stops a little short of the row it fills
             // and paints a background with a seam along the bottom of it.
-            let top = b.padding.y - b.rect.y;
-            let bottom = b.rect.bottom() - b.padding.bottom();
-            b.rect.h = height + top + bottom + m.bottom;
+            b.rect.h = room + top + bottom + m.bottom;
         }
         // §17.6.2: the words of a cell that leaves its row taller than they do are where its
         // `vertical-align` puts them. What moves is the content and not the box — a cell's
@@ -3108,15 +3489,18 @@ impl Flow<'_> {
         // them: a cell is never lifted out of the row it stands in, so the one baseline they
         // share has to sit under every one of them (§17.5.2.2). A cell with no words anywhere
         // in it has no baseline to ride and is not asked, and neither is one that asked for
-        // `top`, `middle` or `bottom` instead.
-        let row_base = cells
+        // `top`, `middle` or `bottom` instead. A cell reaching down from the row above is not
+        // asked either: it stands in several rows and rides none of their lines, and the room it
+        // divides is its own run of rows rather than this row's.
+        let row_base = slots
             .iter()
             .zip(boxes.iter())
-            .filter(|(c, _)| self.tree.node(**c).style.vertical_align == VerticalAlign::Baseline)
+            .filter(|(s, _)| s.stays())
+            .filter(|(s, _)| self.tree.node(s.cell).style.vertical_align == VerticalAlign::Baseline)
             .filter_map(|(_, cell)| first_baseline(cell))
             .reduce(f32::max);
         for (i, cell) in boxes.iter_mut().enumerate() {
-            let st = self.tree.node(cells[i]).style.clone();
+            let st = self.tree.node(slots[i].cell).style.clone();
             // The room the alignment divides is inside the cell's own box, under the words it
             // holds: the row's height for a cell that was stretched to it, and the height it
             // was told to keep for a cell that was not.
@@ -3149,12 +3533,22 @@ impl Flow<'_> {
                 shift_content(cell, dy);
             }
         }
-        let bottom = boxes.iter().map(|b| b.rect.bottom()).fold(y, f32::max);
+        // The row reaches as far down as the cells that stay in it, and no further: a cell that
+        // reached down hangs over the rows below, whose heights already carry what it was given —
+        // counting its bottom here too would pay for those rows a second time when the group
+        // stacks them. A row nothing of its own stands in is still as tall as the tally settled it,
+        // being the room a cell from above left between the rows it crosses.
+        let bottom = boxes
+            .iter()
+            .zip(slots)
+            .filter(|(_, s)| s.stays())
+            .map(|(b, _)| b.rect.bottom())
+            .fold(y + height, f32::max);
         let right = boxes.iter().map(|b| b.rect.right()).fold(cb.x, f32::max);
         max_bottom = max_bottom.max(bottom);
         max_right = max_right.max(right);
         let rect = Rect::new(cb.x, y, (right - cb.x).max(0.0), (bottom - y).max(0.0));
-        let n = self.tree.node(row);
+        let n = self.tree.node(row.row);
         let node = table_wrapper(n.node, n.style.clone(), rect, rect, Edges::ZERO, boxes);
         (node, rect.h, max_bottom, max_right)
     }
@@ -6805,6 +7199,259 @@ mod tests {
         assert!(
             t.right() - b.right() > 20.0,
             "the two columns written above it took their share of its width: {s:?} {b:?} {t:?}"
+        );
+    }
+
+    // --- rowspan --------------------------------------------------------------
+
+    /// §HTML4.9.11 and §HTML4.9.12.1: a cell of `rowspan=2` is laid out over two rows and the gap
+    /// between them, and it takes the slots of the row under it with it — which is what makes that
+    /// row's own cell begin in the second column rather than the first. What it borrows from the row
+    /// below is the row's height and never its neighbour's width: the reaching cell stands in the one
+    /// column it was written in.
+    #[test]
+    fn a_cell_that_reaches_two_rows_takes_both_of_them() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=s rowspan=2>across two rows</td><td id=b>one</td></tr>\
+             <tr><td id=c>two</td></tr></table>",
+            "",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        // The gap the table's border model leaves between one row and the next, read off the rows
+        // that show it rather than supposed.
+        let gap = c.y - (b.y + b.h);
+        assert_eq!(
+            s.y, b.y,
+            "a reaching cell begins with the row it was written in: {s:?} {b:?}"
+        );
+        assert!(
+            (s.bottom() - c.bottom()).abs() < 0.01,
+            "and ends with the last row it reaches: {s:?} {c:?}"
+        );
+        assert!(
+            (s.h - (b.h + gap + c.h)).abs() < 0.01,
+            "its box is the two rows and the gap its box reaches across: {s:?} {b:?} {c:?} {gap}"
+        );
+        assert_eq!(
+            c.x, b.x,
+            "the row below starts in the second column, the first being claimed: {c:?} {b:?}"
+        );
+        assert!(
+            s.x < c.x,
+            "while the reaching cell keeps the column it was written in: {s:?} {c:?}"
+        );
+    }
+
+    /// The columns under a reaching cell are claimed for as long as it reaches, so the rows below
+    /// take their cells from where the grid left room rather than from their own left edge: two
+    /// rows' cells meet in the same three columns, the second row having no cell for the first.
+    #[test]
+    fn the_rows_under_a_reaching_cell_start_where_the_columns_are() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=a rowspan=2>skipped</td><td id=b>one</td><td id=c>two</td></tr>\
+             <tr><td id=d>three</td><td id=e>four</td></tr></table>",
+            "",
+            600.0,
+        );
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        let e = by_id(&root, &doc, "e").rect;
+        assert_eq!(
+            d.x, b.x,
+            "the second row's first cell stands in the second column: {d:?} {b:?}"
+        );
+        assert_eq!(e.x, c.x, "and its second in the third: {e:?} {c:?}");
+        assert_eq!(
+            d.y, e.y,
+            "which are the one row, as they were written: {d:?} {e:?}"
+        );
+        assert!(
+            d.y > b.y,
+            "and the row below the one that reached down: {d:?} {b:?}"
+        );
+    }
+
+    /// §17.5.2.1's row algorithm: the rows are first what the cells standing in them say, and a
+    /// cell then crossing several rows finds the rows it crosses shorter than its words need and
+    /// leaves the difference to be made up equally between them. The reaching cell here holds a
+    /// paragraph and the rows it crosses hold a letter apiece, so both rows grow — and grow alike,
+    /// which is the "equally" of it: neither row is the one the cell was written in's to keep. A
+    /// third row that nothing reaches through stands as the untouched measure of one line.
+    #[test]
+    fn a_reaching_cell_grows_the_rows_it_crosses() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=s rowspan=2>\
+                 one two three four five six seven eight nine ten eleven twelve thirteen\
+             </td><td id=b>x</td></tr>\
+             <tr><td id=c>y</td></tr>\
+             <tr><td id=z>z</td></tr></table>",
+            "table{width:200px}",
+            200.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let z = by_id(&root, &doc, "z").rect;
+        let gap = c.y - (b.y + b.h);
+        assert!(
+            s.h > 2.0 * z.h + gap,
+            "the reaching cell's words took more room than its two rows asked for: {s:?} {z:?}"
+        );
+        assert!(
+            (b.h - c.h).abs() < 0.01,
+            "and left it to be made up equally between them: {b:?} {c:?}"
+        );
+        assert!(
+            b.h > z.h,
+            "each row grown past the row nothing reaches through: {b:?} {z:?}"
+        );
+        assert!(
+            (s.bottom() - c.bottom()).abs() < 0.01,
+            "the cell ends where the last of its rows does: {s:?} {c:?}"
+        );
+        assert!(
+            (s.h - (b.h + gap + c.h)).abs() < 0.01,
+            "which is to say it was given those two rows and no more: {s:?} {b:?} {c:?} {gap}"
+        );
+    }
+
+    /// §HTML4.9.11: a `rowspan` of zero is not the mistake a `colspan` of zero is. It "means that
+    /// the cell is to span all the remaining rows in the row group", so the cell reaches to the last
+    /// row of the group it was written in, and every row under it starts its own cells a column
+    /// further along.
+    #[test]
+    fn a_rowspan_of_zero_reaches_the_end_of_its_row_group() {
+        let (doc, root, _) = layout(
+            "<table id=t><tbody><tr><td id=s rowspan=0>to the end of the group</td>\
+             <td id=b>one</td></tr>\
+             <tr><td id=c>two</td></tr>\
+             <tr><td id=d>three</td></tr></tbody></table>",
+            "",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        assert!(
+            (s.bottom() - d.bottom()).abs() < 0.01,
+            "a cell of `rowspan=0` reaches the last row of its group: {s:?} {d:?}"
+        );
+        assert!(
+            s.bottom() > c.bottom(),
+            "past the row it was written in and the one under that: {s:?} {c:?}"
+        );
+        for (cell, column) in [("c", "b"), ("d", "b")] {
+            assert_eq!(
+                by_id(&root, &doc, cell).rect.x,
+                by_id(&root, &doc, column).rect.x,
+                "`{cell}` stands in the second column, the first being held to the end"
+            );
+        }
+    }
+
+    /// A reach longer than the rows there are stops at the last of them, which is what a page is
+    /// left with when it has counted its rows wrong: §HTML4.9.12.1 makes the grid no deeper than the
+    /// rows it was given, and a cell that would have gone past them stops at the last. A `rowspan`
+    /// of nine and a `rowspan` of three are therefore the same cell in a table of three rows, down
+    /// to the height of the table that holds them — which is what distinguishes HTML's reading from
+    /// a clamp nobody asked for.
+    #[test]
+    fn a_rowspan_past_the_last_row_of_its_group_stops_there() {
+        let page = |span: usize| {
+            layout(
+                &format!(
+                    "<table id=t><tbody><tr><td id=s rowspan={span}>four rows is more</td>\
+                     <td id=b>one</td></tr>\
+                     <tr><td id=c>two</td></tr>\
+                     <tr><td id=d>three</td></tr></tbody></table>"
+                ),
+                "",
+                600.0,
+            )
+        };
+        let (doc, root, _) = page(9);
+        let (doc3, root3, _) = page(3);
+        let s = by_id(&root, &doc, "s").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        assert!(
+            (s.bottom() - d.bottom()).abs() < 0.01,
+            "a reach of nine is cut off at the last row of the group: {s:?} {d:?}"
+        );
+        assert!(
+            (by_id(&root, &doc, "t").rect.h - by_id(&root3, &doc3, "t").rect.h).abs() < 0.01,
+            "and is indistinguishable from the reach it was cut down to"
+        );
+    }
+
+    /// The row group is as far down as a cell reaches (§HTML4.9.12.1): each group is a section of
+    /// rows of its own, so a cell that would have gone past the bottom of the one it was anchored in
+    /// leaves the next group's rows to start over from the first column. The columns, which are the
+    /// table's business, stay put between the two.
+    #[test]
+    fn a_reaching_cell_does_not_cross_into_the_next_row_group() {
+        let (doc, root, _) = layout(
+            "<table><tbody><tr><td id=s rowspan=4>one group only</td><td id=b>one</td></tr>\
+             <tr><td id=c>two</td></tr></tbody>\
+             <tbody><tr><td id=d>a second group</td></tr></tbody></table>",
+            "",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        assert!(
+            (s.bottom() - c.bottom()).abs() < 0.01,
+            "the reach ends with the group it was written in: {s:?} {c:?}"
+        );
+        assert!(
+            s.bottom() <= d.y,
+            "and does not hang into the rows of the group after it: {s:?} {d:?}"
+        );
+        assert_eq!(
+            d.x, s.x,
+            "the second group starts its cells from the first column again: {d:?} {s:?}"
+        );
+        assert_eq!(
+            c.x, b.x,
+            "as the first group's second row did not: {c:?} {b:?}"
+        );
+    }
+
+    /// A cell may reach down and across at once, and the two runs are settled one after the other:
+    /// its words against the columns it crosses and its height against the rows, which is the one
+    /// place both passes have to agree on where the cell sits. The rows below take their cells from
+    /// the columns the reach leaves, in both directions.
+    #[test]
+    fn a_cell_can_reach_down_and_across_at_once() {
+        let (doc, root, _) = layout(
+            "<table><tr><td id=s rowspan=2 colspan=2>both ways</td><td id=c>three</td></tr>\
+             <tr><td id=d>six</td></tr></table>",
+            "",
+            600.0,
+        );
+        let s = by_id(&root, &doc, "s").rect;
+        let c = by_id(&root, &doc, "c").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        assert_eq!(
+            d.x, c.x,
+            "the row below has only the third column left to it: {d:?} {c:?}"
+        );
+        assert!(
+            (d.bottom() - s.bottom()).abs() < 0.01,
+            "and the reaching cell holds the two rows it was written over: {d:?} {s:?}"
+        );
+        assert!(
+            s.right() <= c.x + 0.01,
+            "while across it stays inside the two columns it crosses: {s:?} {c:?}"
+        );
+        assert!(
+            s.w > 1.5 * d.w,
+            "which is more than the one column its reach left below: {s:?} {d:?}"
         );
     }
 }
