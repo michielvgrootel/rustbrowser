@@ -9082,4 +9082,97 @@ mod tests {
             "and the one row left to it is the whole of the table: {t:?} {c:?}"
         );
     }
+
+    /// The parts of a table are not laid down in the order the page wrote them — the head rides to
+    /// the top and the foot to the bottom — and each part reads its rows out of the grid at the
+    /// offset the parts before it left. A part §17.5.5 has hidden is walked past on the way, so
+    /// this checks the walk is the right distance: what is left stands exactly where it would have
+    /// stood had the part never been written, whichever end of the table the author put it at.
+    #[test]
+    fn a_collapsed_part_written_out_of_order_leaves_no_row_behind() {
+        let twin = "<table id=t><tbody><tr><td id=a>one</td></tr>\
+             <tr><td id=b>two</td></tr></tbody></table>";
+        let (doct, roott, _) = layout(twin, "#t{border-spacing:6px}", 900.0);
+
+        // The foot written above the body, and collapsed: it would have ridden to the bottom.
+        let (doc, root, _) = layout(
+            "<table id=t><tfoot id=f><tr><td id=x>foot</td></tr></tfoot>\
+             <tbody><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr></tbody></table>",
+            "#t{border-spacing:6px}#f{visibility:collapse}",
+            900.0,
+        );
+        assert!(
+            find(&root, node_of(&doc, "x")).is_none(),
+            "the gone foot's cell is not down the page at all"
+        );
+        for id in ["a", "b"] {
+            assert_eq!(
+                by_id(&root, &doc, id).rect.y,
+                by_id(&roott, &doct, id).rect.y,
+                "the body stands where it stands with no foot written: {id}"
+            );
+        }
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.h,
+            by_id(&roott, &doct, "t").rect.h,
+            "and the table is no taller for a part it has lost"
+        );
+
+        // The head written below the body, and collapsed: it rides to the top and vanishes from
+        // there, and the rows it would have preceded keep the places the grid gave them.
+        let (doc2, root2, _) = layout(
+            "<table id=t><tbody><tr><td id=a>one</td></tr>\
+             <tr><td id=b>two</td></tr></tbody>\
+             <thead id=h><tr><td id=y>head</td></tr></thead></table>",
+            "#t{border-spacing:6px}#h{visibility:collapse}",
+            900.0,
+        );
+        assert!(
+            find(&root2, node_of(&doc2, "y")).is_none(),
+            "the gone head's cell is not down the page either"
+        );
+        for id in ["a", "b"] {
+            assert_eq!(
+                by_id(&root2, &doc2, id).rect.y,
+                by_id(&roott, &doct, id).rect.y,
+                "the body does not shift for a head that arrived before it and left: {id}"
+            );
+        }
+        assert_eq!(
+            by_id(&root2, &doc2, "t").rect.h,
+            by_id(&roott, &doct, "t").rect.h,
+            "and the table is of the rows that are, and not of the rows it was written with"
+        );
+    }
+
+    /// A table on `table-layout: fixed` settles its columns before it reads a word of its body, so
+    /// a hidden row had none of them to shape — and it has none of the rows to shape either: what
+    /// is left comes up into its place as it does in a table measured the other way round.
+    #[test]
+    fn a_hidden_row_is_left_out_of_a_fixed_table_too() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr>\
+             <tr id=r><td id=c>gone</td><td id=d>gone</td></tr>\
+             <tr><td id=e>three</td><td id=f>four</td></tr></table>",
+            "#t{table-layout:fixed;width:200px}#r{visibility:collapse}",
+            900.0,
+        );
+        let (doc2, root2, _) = layout(
+            "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr>\
+             <tr><td id=e>three</td><td id=f>four</td></tr></table>",
+            "#t{table-layout:fixed;width:200px}",
+            900.0,
+        );
+        for id in ["a", "b", "e", "f"] {
+            assert_eq!(
+                by_id(&root, &doc, id).rect,
+                by_id(&root2, &doc2, id).rect,
+                "every cell left stands in the column and row it stands in with no hidden row: {id}"
+            );
+        }
+        assert!(
+            find(&root, node_of(&doc, "c")).is_none() && find(&root, node_of(&doc, "d")).is_none(),
+            "and the hidden row's cells are in neither table"
+        );
+    }
 }
