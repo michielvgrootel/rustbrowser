@@ -2527,6 +2527,11 @@ struct TableGrid {
     /// already said all it has to say about its width, so the room a wider table has to
     /// spare goes to the columns that were left to their content.
     told: Vec<bool>,
+    /// The columns §17.5.5 has collapsed. They are measured exactly as the others are and
+    /// given back afterwards ([`collapse_columns`](Self::collapse_columns)), so a column
+    /// whose words reached over a neighbour still leaves that neighbour as wide as those
+    /// words asked.
+    collapsed: Vec<bool>,
     /// The cells that cross more than one column, held aside until every column has heard
     /// what the cells written in it had to say ([`Span`](Span)).
     spans: Vec<Span>,
@@ -2574,10 +2579,26 @@ struct ColLayer {
     /// `<col span=3>` stands for three of these, all told the same width, HTML's column being the
     /// width of the `<col>` rather than a share of it.
     widths: Vec<Option<f32>>,
+    /// Whether §17.5.5 has collapsed each of those columns — one entry beside every width, so a
+    /// column never has a visibility that belongs to another. A `<colgroup>` that declares its
+    /// columns through its own `span` speaks for all of them at once; one that holds `<col>`
+    /// elements says nothing about them, `visibility` being inherited and each column therefore
+    /// having its own say.
+    collapsed: Vec<bool>,
     /// Every `<colgroup>` that was told a width: the columns it spans (as HTML works out — its
     /// `<col>` children, or its own `span`) and the width it was told, which is a floor under the
     /// run of them rather than under any one of them (§17.5.2.2).
     groups: Vec<(usize, usize, f32)>,
+}
+
+impl ColLayer {
+    /// Declare every column up to `end` — what each was told to be, and whether §17.5.5 has
+    /// collapsed it. Both lists are grown here and nowhere else, which is what keeps a column from
+    /// coming out with the width of one column and the visibility of the next.
+    fn declare(&mut self, end: usize, width: Option<f32>, collapsed: bool) {
+        self.widths.resize(end, width);
+        self.collapsed.resize(end, collapsed);
+    }
 }
 
 impl TableGrid {
@@ -2595,11 +2616,48 @@ impl TableGrid {
     /// columns and one along each outside edge of the table (§17.6.1), so a table is `h`
     /// wider per column than one that only counted the spaces between them. A table with
     /// no columns has no cells to part, and takes no gap at all.
+    ///
+    /// A column §17.5.5 has collapsed is not down the page to be parted from anything, so it
+    /// counts for none of them — the same reading that gives a hidden row no gap at its ends
+    /// ([`part_is_collapsed`](Flow::part_is_collapsed)). A table whose every column is collapsed
+    /// therefore takes no horizontal gap either, being a table with nothing in it to part.
     fn gap_x(&self, h: f32) -> f32 {
-        if self.min.is_empty() {
+        let laid = self.laid().filter(|l| *l).count();
+        if laid == 0 {
             0.0
         } else {
-            (self.min.len() as f32 + 1.0) * h
+            (laid as f32 + 1.0) * h
+        }
+    }
+
+    /// For every column of the grid, whether it is still laid down: everything §17.5.5 has not
+    /// collapsed ([`collapsed`](Self::collapsed)), in the grid's own order.
+    fn laid(&self) -> impl Iterator<Item = bool> + '_ {
+        self.collapsed.iter().map(|hid| !*hid)
+    }
+
+    /// §17.5.5: "the space normally taken up by the ... column" — and only that — "to be made
+    /// available for other content".
+    ///
+    /// This is the last word on a column, run once every column has heard what its cells, the
+    /// spans across them, and the column layer had to say. Measure a column out of the grid first
+    /// and the columns its words reached over come out narrower than they were asked to be, which
+    /// is the re-layout of "the potential change in column constraints" the section goes on to
+    /// argue against; measure it last and the column gives up its own room and nothing else's.
+    ///
+    /// What giving it up means is that the column asks for nothing — `min_width` and `max_width`
+    /// stop counting it, `gap_x` stops parting it, and `distribute` stops growing it — so the table
+    /// is narrower by the column and its gap wherever the width is worked out, and the room goes to
+    /// whatever stands beside the table rather than to its other columns. A table told how wide to
+    /// be is the one exception: the width was promised and the columns left standing are what it
+    /// has to divide.
+    fn collapse_columns(&mut self) {
+        for (i, hid) in self.collapsed.iter().enumerate() {
+            if !*hid {
+                continue;
+            }
+            self.min[i] = 0.0;
+            self.max[i] = 0.0;
         }
     }
 
@@ -2611,7 +2669,8 @@ impl TableGrid {
     /// cells have had their say.
     fn grow_to(&mut self, n: usize, layer: &ColLayer) {
         while self.min.len() < n {
-            let told = layer.widths.get(self.min.len()).copied().flatten();
+            let at = self.min.len();
+            let told = layer.widths.get(at).copied().flatten();
             self.min.push(told.unwrap_or(0.0));
             self.max.push(told.unwrap_or(0.0));
             // A column that was told a width has said all it has to say about its width, which is
@@ -2621,6 +2680,10 @@ impl TableGrid {
             // neither asks is that the column grow with the table, which is the reading a browser
             // works to as well.
             self.told.push(told.is_some());
+            // A column the layer declared collapsed is one the table has whatever its cells say
+            // about its width, and nothing else — see [`collapse_columns`](Self::collapse_columns).
+            self.collapsed
+                .push(layer.collapsed.get(at).copied().unwrap_or(false));
         }
     }
 
@@ -2739,12 +2802,28 @@ impl TableGrid {
         }
         if target >= sum_max {
             let mut out = self.max.clone();
-            let free = self.told.iter().filter(|t| !**t).count();
-            // Every column told how wide to be: none of them asked for more than they
-            // were told, so the rest of the width is spread over them all.
-            let share = (target - sum_max) / if free > 0 { free as f32 } else { n as f32 };
-            for (w, told) in out.iter_mut().zip(self.told.iter()) {
-                if free == 0 || !told {
+            // A column §17.5.5 has collapsed is not among those the spare room is divided
+            // between: it asked for nothing and nothing is what it keeps, whatever a wider table
+            // has to spare — and nothing is what the pass that lays the columns down is handed,
+            // which takes these widths as they come. The count of columns left standing is the
+            // same one `gap_x` parts by, so a table whose every column is collapsed has no column
+            // to give the room to and hands none of it out.
+            let standing: Vec<bool> = self.laid().collect();
+            let left = standing.iter().filter(|stands| **stands).count();
+            if left == 0 {
+                return out;
+            }
+            let free = self
+                .told
+                .iter()
+                .zip(standing.iter())
+                .filter(|(told, stands)| !**told && **stands)
+                .count();
+            // Every column left standing being told how wide to be: none of them asked for more
+            // than they were told, so the rest of the width is spread over them all.
+            let share = (target - sum_max) / if free > 0 { free as f32 } else { left as f32 };
+            for ((w, told), stands) in out.iter_mut().zip(self.told.iter()).zip(standing.iter()) {
+                if *stands && (free == 0 || !told) {
                     *w += share;
                 }
             }
@@ -2772,12 +2851,24 @@ impl TableGrid {
 struct TablePlace<'a> {
     /// For each column: where its cells start, and how wide they are.
     columns: &'a [(f32, f32)],
+    /// Which of those columns §17.5.5 has collapsed. They are in `columns` as the grid counted
+    /// them, at no width, so a cell that reaches across one needs to be told which of the columns
+    /// it stands on are not down the page to be parted from their neighbours.
+    collapsed: &'a [bool],
     /// The gap between one column of the table and the next (§17.6.1). A cell that crosses columns
     /// is laid out over the gaps between them as well as over the columns, so a row needs the figure
     /// to work out how wide the run it hands a cell is.
     h: f32,
     /// The gap between one row of the table and the next (§17.6.1).
     v: f32,
+}
+
+impl TablePlace<'_> {
+    /// Whether this column is one §17.5.5 has collapsed — a column the grid has nothing to say
+    /// about being one that stands.
+    fn is_collapsed(&self, col: usize) -> bool {
+        self.collapsed.get(col).copied().unwrap_or(false)
+    }
 }
 
 /// What one row of a table has been settled to before a single cell of it is placed.
@@ -2817,17 +2908,33 @@ impl Default for RowTally {
 /// paints in. A cell past the last column the grid has takes no width at all, where a browser would
 /// have found a column for it — the grid measured a column for every cell of every row, so none
 /// should need one.
+///
+/// A column §17.5.5 has collapsed is in the run as it was written and not in the room it takes: it
+/// lends a cell neither its width (which the grid gave back: [`collapse_columns`]) nor one of the
+/// gaps, which is how "contents of spanned rows and columns that intersect the collapsed column or
+/// row are clipped" reaches a cell across the table — the box is cut to the columns that are laid
+/// down rather than to the columns it was written across. [`run_space`] is the same figure facing
+/// down the page.
 fn run_of(place: &TablePlace, col: usize, span: usize, fallback_x: f32) -> (f32, f32) {
     match place.columns.get(col) {
-        Some((x, w)) => (
-            *x,
-            w + place
-                .columns
-                .get(col + 1..col + span)
-                .map(|run| run.iter().map(|(_, w)| w).sum::<f32>())
-                .unwrap_or(0.0)
-                + place.h * (span - 1) as f32,
-        ),
+        Some((x, w)) => {
+            let end = col.saturating_add(span).min(place.columns.len());
+            // One gap between each pair of the columns that are actually down, the collapsed ones
+            // taking no part and no room beside them.
+            let parted = (col..end)
+                .filter(|c| !place.is_collapsed(*c))
+                .count()
+                .saturating_sub(1);
+            (
+                *x,
+                w + place
+                    .columns
+                    .get(col + 1..end)
+                    .map(|run| run.iter().map(|(_, w)| w).sum::<f32>())
+                    .unwrap_or(0.0)
+                    + place.h * parted as f32,
+            )
+        }
         None => (fallback_x, 0.0),
     }
 }
@@ -2944,9 +3051,9 @@ impl Flow<'_> {
     /// background and border stop with the last row laid down rather than reaching over the next one
     /// written beneath it. A cell whose words no longer fit the room that leaves it overflows as a
     /// cell too tall for the rows it stands in already does (§17.5.2.1's overflow is read the same
-    /// way). The columns half of the section is not here either: a collapsed `<col>` is a column the
-    /// grid would have to give up, which is the re-layout the section spends its second half
-    /// arguing against.
+    /// way). The columns half of the section is worked the same way: a collapsed `<col>` is a
+    /// column that gives up its own room and no part of the room its words helped the columns beside
+    /// it ask for, which is what [`collapse_columns`](TableGrid::collapse_columns) is for.
     fn part_is_collapsed(&self, part: &TablePart) -> bool {
         let rows = part.rows();
         !rows.is_empty() && rows.iter().all(|r| self.is_collapsed_row(*r))
@@ -3135,6 +3242,41 @@ impl Flow<'_> {
             }
         }
         out
+    }
+
+    /// The rows as the pass that lays boxes down sees them: every cell the grid worked out, less
+    /// those standing wholly in a column §17.5.5 has collapsed.
+    ///
+    /// Such a cell is off the display along with its column and takes none of its row's height with
+    /// it. A cell that only reaches *across* a collapsed column is quite another matter and stays
+    /// where the grid put it, its box cut to the columns that are still laid down by
+    /// [`run_of`].
+    ///
+    /// The grid itself keeps every cell whatever any of them was told to be: the section is
+    /// explicit that the columns are measured as though nothing had been taken out of them
+    /// ([`part_is_collapsed`](Flow::part_is_collapsed)), so this is a list for the placement pass
+    /// and never for the measuring one. The rows all stay here too, one that lost every cell of it
+    /// being a row of nothing rather than one the page collapsed — which is also why a collapsed
+    /// `<col>` costs a table nothing down the page, the row it stood in being laid out as usual
+    /// round the gap the column left.
+    fn laid_slots(&self, slots: &[RowSlots], collapsed: &[bool]) -> Vec<RowSlots> {
+        slots
+            .iter()
+            .map(|row| RowSlots {
+                row: row.row,
+                slots: row
+                    .slots
+                    .iter()
+                    .filter(|s| {
+                        let end = s.col.saturating_add(s.w).min(collapsed.len());
+                        // A column the grid has nothing to say about is one that stands; of the
+                        // ones it does, a cell stays as long as one of them is down.
+                        s.col >= end || (s.col..end).any(|c| !collapsed[c])
+                    })
+                    .copied()
+                    .collect(),
+            })
+            .collect()
     }
 
     /// The two heights one cell asks for at the width `w`: what its content needs, and the box that
@@ -3381,8 +3523,9 @@ impl Flow<'_> {
                     // that no page wrote, and §17.2.1 calls a column box correctly parented under a
                     // table either way. It is no one's group, so it asks for nothing as a group.
                     "col" => {
-                        let (span, w) = self.col_decl(cur, attr_span, avail);
-                        layer.widths.resize(layer.widths.len() + span, w);
+                        let (span, w, hid) = self.col_decl(cur, attr_span, avail);
+                        let end = layer.widths.len() + span;
+                        layer.declare(end, w, hid);
                     }
                     _ => {}
                 }
@@ -3415,15 +3558,20 @@ impl Flow<'_> {
             let Some(n) = self.doc.node(cur) else { break };
             let next = n.next;
             if n.kind == NodeKind::Element && self.doc.atom(n.tag) == "col" {
-                let (span, w) = self.col_decl(cur, attr_span, avail);
-                layer.widths.resize(start + cols + span, w);
+                let (span, w, hid) = self.col_decl(cur, attr_span, avail);
+                layer.declare(start + cols + span, w, hid);
                 cols += span;
             }
             cur = next;
         }
         if cols == 0 {
+            // The group's own `span` speaks for these columns and nothing stands in them to say
+            // otherwise, so what the group was told to be is what every one of them is. A group
+            // holding `<col>` elements takes no such part: `visibility` is inherited, and each
+            // column above has already answered for itself.
             let span = col_span_of(self.col_span_text(group, attr_span)) as usize;
-            layer.widths.resize(start + span, None);
+            let hid = self.col_is_collapsed(group);
+            layer.declare(start + span, None, hid);
             cols = span;
         }
         // A `<colgroup>` told a width is a floor under the whole run of them rather than under any
@@ -3439,19 +3587,38 @@ impl Flow<'_> {
         attr_span.and_then(|a| self.doc.attr(node, a)).unwrap_or("")
     }
 
-    /// What one `<col>` declares: the columns it stands for, and the width it told every one of
-    /// them. `<col span=3>` is three columns each as wide as the element says — the width belongs to
-    /// the `<col>`, and nothing asks it to share what it was told between them.
+    /// What one `<col>` declares: the columns it stands for, the width it told every one of them,
+    /// and whether it asks to be collapsed. `<col span=3>` is three columns each as wide as the
+    /// element says — the width belongs to the `<col>`, and nothing asks it to share what it was
+    /// told between them.
     fn col_decl(
         &self,
         col: NodeId,
         attr_span: Option<orb_core::Atom>,
         avail: f32,
-    ) -> (usize, Option<f32>) {
+    ) -> (usize, Option<f32>, bool) {
         (
             col_span_of(self.col_span_text(col, attr_span)) as usize,
             self.col_width(col, avail),
+            self.col_is_collapsed(col),
         )
+    }
+
+    /// Whether §17.5.5 has collapsed a column element — a `<col>`, or a `<colgroup>` standing in
+    /// for the columns of its own `span`.
+    ///
+    /// The section's list, "row, row group, column, and column group elements", is the whole of it,
+    /// and a column is named in it while a cell is notable for its absence: the value written on
+    /// anything else is the `hidden` the painter already works to, which is why this is asked of the
+    /// column layer and of nothing outside it. It is read off the element for the same reason the
+    /// column's width is ([`col_width`](Self::col_width)) — a column generates no box (§17.2) and
+    /// only the cascade has anything to say about one.
+    fn col_is_collapsed(&self, node: NodeId) -> bool {
+        self.doc
+            .computed
+            .get(node.0 as usize)
+            .and_then(|st| st.as_ref())
+            .is_some_and(|st| st.visibility == Visibility::Collapse)
     }
 
     /// Measure the columns of a table against every cell of every row it holds.
@@ -3489,6 +3656,7 @@ impl Flow<'_> {
             min: Vec::new(),
             max: Vec::new(),
             told: Vec::new(),
+            collapsed: Vec::new(),
             spans: Vec::new(),
             stray_min: 0.0,
             stray_max: 0.0,
@@ -3562,6 +3730,10 @@ impl Flow<'_> {
         // §17.5.2.2's last step, and deliberately last: a column group told a width fills in only
         // what the cells and the spans written in its columns left short of it.
         grid.widen_groups(&layer.groups);
+        // §17.5.5's collapsed columns come last, once every column has been measured as though it
+        // stood: what a collapsed column gives back is its own room, not the room its words helped
+        // the columns beside it ask for.
+        grid.collapse_columns();
         grid
     }
 
@@ -3622,6 +3794,7 @@ impl Flow<'_> {
             min: Vec::new(),
             max: Vec::new(),
             told: Vec::new(),
+            collapsed: Vec::new(),
             spans: Vec::new(),
             stray_min: 0.0,
             stray_max: 0.0,
@@ -3663,6 +3836,9 @@ impl Flow<'_> {
         // leaves unwidthed, and the `<col>` elements no cell ever stood in.
         grid.grow_to(layer.widths.len().max(last_edge(slots)), layer);
         grid.widen_groups(&layer.groups);
+        // The one figure §17.5.2.1's fixed algorithm shares with §17.5.2.2's: a column the page
+        // collapsed takes its width out of the table all the same.
+        grid.collapse_columns();
         grid
     }
 }
@@ -3709,17 +3885,35 @@ impl Flow<'_> {
         // Where each column's cells start and how wide they are: what stops the last cell
         // of a table being squeezed into whatever the earlier ones left, and what keeps
         // the outer gap outside the last column rather than inside it.
+        //
+        // A column §17.5.5 has collapsed comes down at the edge the grid counted it at and takes
+        // nothing beyond it: no width, the grid having given it back
+        // ([`collapse_columns`](TableGrid::collapse_columns)), and none of the gap that would have
+        // parted it from its neighbours. It therefore shares the edge of whichever column follows,
+        // which is exactly where a cell reaching across it wants to start. The gap at the table's
+        // own ends is already the standing columns' business, `gap_x` having stopped counting the
+        // column that is gone.
         let mut columns: Vec<(f32, f32)> = Vec::with_capacity(cols.len());
         let mut edge = cb.x + sx;
-        for w in &cols {
+        for (w, hid) in cols.iter().zip(grid.collapsed.iter()) {
+            // The widths are taken as the grid settled them, a collapsed column having been left
+            // at nothing among them ([`distribute`](TableGrid::distribute)); what is not the grid's
+            // to say is the gap, which parts the columns that are down and no others.
             columns.push((edge, *w));
-            edge += w + sx;
+            if !*hid {
+                edge += w + sx;
+            }
         }
         let place = TablePlace {
             columns: &columns,
+            collapsed: &grid.collapsed,
             h: sx,
             v: sy,
         };
+        // The rows the passes below walk: the grid's own cells, less the ones standing in a column
+        // the table has given up. The grid above keeps every cell whatever its visibility, which is
+        // what measures a table the way it would have been measured had nothing been hidden.
+        let laid = self.laid_slots(&slots, &grid.collapsed);
         // A box out of flow straight out of the table — an absolutely positioned
         // caption — has no part in the grid; it waits for the positioning pass.
         self.table_oof(table, Pt::new(cb.x, cb.y), pending);
@@ -3771,7 +3965,7 @@ impl Flow<'_> {
                 TablePart::Row(_) => {
                     // A row written straight into the table is a group of one: nothing a cell of it
                     // claims crosses into its neighbour, so it is settled and placed on its own.
-                    let mine = &slots[next..next + 1];
+                    let mine = &laid[next..next + 1];
                     next += 1;
                     let mut tally = self.tally_rows(text, place, mine, pending);
                     self.place_row(
@@ -3784,7 +3978,7 @@ impl Flow<'_> {
                     )
                 }
                 TablePart::Group { group, rows } => {
-                    let mine = &slots[next..next + rows.len()];
+                    let mine = &laid[next..next + rows.len()];
                     next += rows.len();
                     self.place_group(text, *group, mine, place, CB { y: cursor, ..cb }, pending)
                 }
@@ -9173,6 +9367,310 @@ mod tests {
         assert!(
             find(&root, node_of(&doc, "c")).is_none() && find(&root, node_of(&doc, "d")).is_none(),
             "and the hidden row's cells are in neither table"
+        );
+    }
+    // --- §17.5.5: the column half ------------------------------------------------
+    //
+    // The section gives a collapsed column the same bargain it gives a collapsed row: the whole of
+    // it goes off the display and the room it took is handed back, while "the suppression of the
+    // row or column ... does not otherwise affect the layout of the table" so that nobody has to
+    // re-measure the columns on the strength of it. The columns therefore keep the widths they were
+    // measured with and give up only their own — which is what these tests are about, and what
+    // [`collapse_columns`](TableGrid::collapse_columns) is the last word on.
+
+    /// "This value causes the entire ... column to be removed from the display, and the space
+    /// normally taken up by the ... column to be made available for other content": the cell that
+    /// stood in the column is off the page along with it, the table is narrower by exactly that
+    /// column, and the room goes to whatever stands beside the table rather than to the columns
+    /// that stayed.
+    ///
+    /// A collapsed column is not a column told to be narrow, which is the other half of the test.
+    /// §17.5.2.2 makes a told width a floor under the column rather than a pair of scissors over it,
+    /// so `width: 0` on a `<col>` leaves the column as wide as its words and takes no room back at
+    /// all; `visibility: collapse` is what asks for the room.
+    #[test]
+    fn a_collapsed_column_gives_its_width_back() {
+        let html = "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "", 900.0);
+        let (docc, rootc, _) = layout(html, "#c{visibility:collapse}", 900.0);
+        let (docw, rootw, _) = layout(html, "#c{width:0px}", 900.0);
+        assert!(
+            find(&rootc, node_of(&docc, "a")).is_none(),
+            "the column is off the page, and so is the cell standing in it"
+        );
+        let wide = by_id(&root, &doc, "t").rect;
+        let t = by_id(&rootc, &docc, "t").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        let b = by_id(&rootc, &docc, "b").rect;
+        assert!(
+            (t.w - (wide.w - a.w)).abs() < 0.01,
+            "the table is narrower by exactly the column it gave up: {t:?} from {wide:?} less {a:?}"
+        );
+        assert_eq!(
+            b.x, t.x,
+            "the cell that stayed rides up against the table's edge, the column being no part of it"
+        );
+        assert_eq!(
+            b.w,
+            by_id(&root, &doc, "b").rect.w,
+            "and the column it stands in is no wider for the room that came back"
+        );
+        assert_eq!(
+            by_id(&rootw, &docw, "a").rect,
+            by_id(&root, &doc, "a").rect,
+            "a column told to be nothing is still a column its words fill: a width is a floor"
+        );
+        assert_eq!(
+            by_id(&rootw, &docw, "t").rect.w,
+            wide.w,
+            "and gives nothing of the table's width back"
+        );
+    }
+
+    /// The half a simple hiding gets wrong, and the reason §17.5.5 spends its second half on it: the
+    /// columns are measured as though nothing had been taken out of them, the value existing so that
+    /// columns may go "without forcing a re-layout of the table in order to account for the potential
+    /// change in column constraints". The widest words in this table are in a cell that reaches out
+    /// of the column being collapsed and into the one left standing — and that column keeps the
+    /// width those words asked it for, at the table's own width and at the spanning cell's.
+    #[test]
+    fn a_collapsed_column_leaves_the_columns_its_words_claimed() {
+        let html = "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a colspan=2>a word much wider than the rest</td></tr>\
+             <tr><td id=b>one</td><td id=d>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "", 900.0);
+        let (docc, rootc, _) = layout(html, "#c{visibility:collapse}", 900.0);
+        assert!(
+            find(&rootc, node_of(&docc, "b")).is_none(),
+            "the cell written in the collapsed column is off the page"
+        );
+        assert_eq!(
+            by_id(&rootc, &docc, "d").rect.w,
+            by_id(&root, &doc, "d").rect.w,
+            "the column left standing keeps the width the gone cell's words asked it for"
+        );
+        let a = by_id(&rootc, &docc, "a").rect;
+        let d = by_id(&rootc, &docc, "d").rect;
+        assert_eq!(
+            a.w, d.w,
+            "the cell of two columns is cut to the one that is laid down, §17.5.5's clipping: \
+             {a:?} {d:?}"
+        );
+        assert_eq!(
+            by_id(&rootc, &docc, "t").rect.w,
+            d.w,
+            "and the table is that one column wide, no less"
+        );
+    }
+
+    /// The room handed back is the column's own and its gap's: §17.6.1's gap is what parts a
+    /// table's *cells*, and a column that is never laid down has none to part. Such a table comes
+    /// out as wide as one the column was never written in at all.
+    #[test]
+    fn a_collapsed_column_costs_its_border_spacing_too() {
+        let html = "<table id=t><colgroup><col><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td><td id=d>three</td></tr></table>";
+        let (doc, root, _) = layout(html, "#t{border-spacing:6px}#c{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(
+            "<table id=t><colgroup><col><col></colgroup>\
+             <tr><td id=a>one</td><td id=d>three</td></tr></table>",
+            "#t{border-spacing:6px}",
+            900.0,
+        );
+        assert!(
+            find(&root, node_of(&doc, "b")).is_none(),
+            "the middle column's cell is off the page"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "d").rect.x,
+            by_id(&root2, &doc2, "d").rect.x,
+            "the column after it takes the place the pair of them had"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.w,
+            by_id(&root2, &doc2, "t").rect.w,
+            "and the table pays no gap at its ends for the column that is not there"
+        );
+    }
+
+    /// "Contents of spanned rows and columns that intersect the collapsed column or row are
+    /// clipped", across the table: a cell written over three columns whose middle one has been
+    /// collapsed reaches the two that are laid down and the one gap between them. It is not the gap
+    /// it was written over that it misses out on, but the two that belonged to the column gone — and
+    /// its words are broken at that width, the measuring pass and the placing pass having been told
+    /// the same figure.
+    #[test]
+    fn a_collapsed_column_stops_a_cell_reaching_across_with_it() {
+        let html = "<table id=t><colgroup><col><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td><td id=d>three</td></tr>\
+             <tr><td id=e colspan=3>four</td></tr></table>";
+        let (doc, root, _) = layout(html, "#t{border-spacing:6px}#c{visibility:collapse}", 900.0);
+        let a = by_id(&root, &doc, "a").rect;
+        let d = by_id(&root, &doc, "d").rect;
+        let e = by_id(&root, &doc, "e").rect;
+        assert_eq!(
+            e.x, a.x,
+            "the cell of three columns starts where the first of them still is"
+        );
+        assert!(
+            (e.w - (a.w + d.w + 6.0)).abs() < 0.01,
+            "it reaches the two columns and the one gap between them, and no gap for the column \
+             that is gone: {e:?} {a:?} {d:?}"
+        );
+    }
+
+    /// A table told how wide to be keeps the width it was promised, and what divides it is the
+    /// columns still laid down — a collapsed column asks for no part of what a wider table has to
+    /// spare, the same refusal §17.5.2.2 writes of a column the page told how wide to be. This is
+    /// the one place the room a column gives up does not leave the table: the width was promised,
+    /// and only the table's own columns are there to hold it.
+    #[test]
+    fn a_collapsed_column_gives_up_its_share_of_a_wider_table() {
+        let html = "<table id=t><colgroup><col id=c><col></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "#t{width:300px}#c{visibility:collapse}", 900.0);
+        let (doc2, root2, _) = layout(html, "#t{width:300px}", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none(),
+            "the column is gone whatever the table was told to be"
+        );
+        let t = by_id(&root, &doc, "t").rect;
+        let b = by_id(&root, &doc, "b").rect;
+        assert_eq!(t.w, 300.0, "the width the page promised stands");
+        assert!(
+            (b.w - t.w).abs() < 0.01,
+            "and the one column left standing divides the whole of it, the gone column none: {b:?} {t:?}"
+        );
+        assert!(
+            (by_id(&root2, &doc2, "b").rect.w - t.w / 2.0).abs() < 1.0,
+            "the same table with nothing collapsed parts the width between its two columns"
+        );
+    }
+
+    /// The one place a collapsed column's width is still asked for: a cell that *begins* in it, the
+    /// run of columns it is handed starting at the column's edge. That run is the standing columns
+    /// and the gaps between them, and it stays that way when the table has been stretched wider than
+    /// its columns asked — the room a wider table has to spare being the standing columns' and no
+    /// part of it the gone column's. Were its share still in the run, this cell would reach past the
+    /// edge of the table it was written in.
+    #[test]
+    fn a_cell_beginning_in_a_collapsed_column_stays_within_the_table() {
+        let html = "<table id=t><colgroup><col id=c><col><col></colgroup>\
+             <tr><td id=a colspan=3>one</td></tr>\
+             <tr><td id=b>two</td><td id=d>three</td><td id=e>four</td></tr></table>";
+        let (doc, root, _) = layout(html, "#t{width:300px}#c{visibility:collapse}", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "b")).is_none(),
+            "the cell written in the collapsed column is off the page"
+        );
+        let t = by_id(&root, &doc, "t").rect;
+        let a = by_id(&root, &doc, "a").rect;
+        assert!(
+            (a.x - t.x).abs() < 0.01,
+            "the cell of three columns starts at the edge the gone column stood at: {a:?} {t:?}"
+        );
+        assert!(
+            (a.w - t.w).abs() < 0.01,
+            "and reaches exactly the two columns left, the table's spare room included in them: \
+             {a:?} {t:?}"
+        );
+        let d = by_id(&root, &doc, "d").rect;
+        let e = by_id(&root, &doc, "e").rect;
+        assert!(
+            (d.x - t.x).abs() < 0.01 && (e.x - d.right()).abs() < 0.01,
+            "the two columns that are down divide the table between them: {d:?} {e:?}"
+        );
+    }
+
+    /// A `<colgroup>` with no `<col>` in it stands for the columns of its own `span` and speaks for
+    /// every one of them: hiding the group hides them all, and a table whose every column is gone
+    /// has no cells left to part — no width, and none of the gap §17.6.1 leaves at its ends either.
+    ///
+    /// The parts of a table that are not columns do not go with them. A caption stretches over every
+    /// column there is, and the width it needs is a floor under the table on its own (§17.5.2.2), so
+    /// the table with nothing left to lay down is still as wide as its caption.
+    #[test]
+    fn a_collapsed_colgroup_collapses_the_columns_of_its_span() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup id=g span=2></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#t{border-spacing:6px}#g{visibility:collapse}",
+            900.0,
+        );
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none() && find(&root, node_of(&doc, "b")).is_none(),
+            "both columns of the group are off the page"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.w,
+            0.0,
+            "and the table has no column left to find room for, gap included"
+        );
+        let (doc, root, _) = layout(
+            "<table id=t><caption id=cp>a caption wider than anything else here</caption>\
+             <colgroup id=g span=2></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#g{visibility:collapse}",
+            900.0,
+        );
+        let cp = by_id(&root, &doc, "cp").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none(),
+            "the columns are gone with the group above them"
+        );
+        assert_eq!(
+            t.w, cp.w,
+            "while the caption, which spans the columns whatever they are, keeps its width: \
+             {t:?} {cp:?}"
+        );
+    }
+
+    /// `visibility` is inherited, so a collapsed `<colgroup>` collapses the `<col>` elements under
+    /// it as surely as the columns of a `span`. It does not silence them: a column that asks to be
+    /// seen is seen, which is the same way out a row written `visible` inside a collapsed group has
+    /// ([`part_is_collapsed`](Flow::part_is_collapsed)).
+    #[test]
+    fn a_column_that_asks_to_be_seen_is_seen_inside_a_collapsed_group() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup id=g><col id=c><col id=v></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#g{visibility:collapse}#v{visibility:visible}",
+            900.0,
+        );
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none(),
+            "the column that inherited the collapse is gone"
+        );
+        let b = by_id(&root, &doc, "b").rect;
+        let t = by_id(&root, &doc, "t").rect;
+        assert_eq!(
+            b.x, t.x,
+            "and the one that refused it stands at the table's edge"
+        );
+        assert_eq!(t.w, b.w, "with the table no wider than the column left");
+    }
+
+    /// `<col span=3>` is three columns and one element, so it is three columns the element takes
+    /// out — the same reach §HTML4.9.12.1 gives the width written on it, every column it stands for
+    /// being as wide as the element says, and none of them a share.
+    #[test]
+    fn a_collapsed_col_reaches_every_column_it_stands_for() {
+        let (doc, root, _) = layout(
+            "<table id=t><colgroup><col id=c span=2></colgroup>\
+             <tr><td id=a>one</td><td id=b>two</td></tr></table>",
+            "#c{visibility:collapse}",
+            900.0,
+        );
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none() && find(&root, node_of(&doc, "b")).is_none(),
+            "the `<col>` stands for both columns and takes both of them out"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.w,
+            0.0,
+            "and leaves nothing of the table behind"
         );
     }
 }
