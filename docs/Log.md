@@ -8,6 +8,76 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/225b87f) — A table told how tall to be hands the rest to its rows, and a row told its height reaches it
+
+Heights turned out to have been filed under the wrong section. The collapse work read §17.5.3 for what
+it says about `visibility` and stopped, which left `table_wrapper` free to record that a row's own
+`height` is ignored, "as a browser's is". It is not: the same section says a row's height "is the
+maximum of the row's computed 'height', the computed 'height' of each cell in the row, and the minimum
+height (MIN) required by the cells", and that a table's "any other value ... is treated as a minimum
+height". It also withdraws two of its own promises — how a taller table's extra room is spread is not
+defined, and what a height on a row group means is not defined either — so this entry is half finding
+and half deciding.
+
+**Layout** (`crates/orb-layout/src/flow.rs`). The row's own height is the only one of those three
+figures a row can add before its cells have been read, so `row_floor` resolves it and `tally_rows` folds
+it in ahead of the reaching cells. The ordering is the finding: a cell crossing a row that was promised
+room has to find that room already in the run, or it grows the rows a second time into height that was
+on its way there. A row's height is a content height here as a cell's is, the decoration of the tallest
+cell riding on top of it, and a floor rather than a ceiling —
+`a_row_that_wants_more_than_it_was_told_keeps_what_its_words_ask_for` holds the 5px row that a 40px word
+makes 40 tall.
+
+A table the page told how tall to be is stacked twice. The first stacking measures what the rows want,
+and since a table's height is what its rows come to plus the gaps and borders, the difference between
+that and the told height is exactly what the rows are short of: the boxes are dropped, `pending` is
+truncated back to the mark it left (the trick `measure_cell` has always used for a `rowspan`), and the
+parts are stacked again with every row grown. `stack_parts` is the loop that used to sit inline in
+`table_children`, now that it is a procedure with a to and a fro. Only a told table pays for it, and the
+way out of `tally_rows` that no-`rowspan` tables have always taken — nothing reaches anywhere, so no
+measuring pass is needed — now has to know that a promised share cannot be answered from the cells at
+all. What the rows divide is what is left over rather than the whole height, so a caption is as tall as
+its words in a told table as in an untold one and the rows share what it leaves.
+
+The other half of a minimum is elsewhere and smaller. A table told *shorter* than its rows had been
+leaving them standing out of its own box, so `block_box` takes the larger of the told height and what
+the children came to — for a table alone, with `min` and `max` keeping the last word after it.
+
+**Two decisions.** An equal share to every row is what §17.5.3 leaves to the user agent, and it is taken
+up because it is the split the engine already uses two sections back, when a run of rows comes up short
+of a cell reaching over them — consistency where the text is silent rather than a new idea.
+`rows_that_will_stand` is the edge that needs putting on it: a collapsed row has no box for a share to
+sit in, and because the room a gone row gives back is room the table has, the rows left standing divide a
+told height between them and the gone row is not felt in the arithmetic
+(`a_collapsed_row_takes_no_share_of_a_table_taller_than_its_rows`). Row groups are left alone outright —
+"CSS 2.2 does not define the meaning of 'height' on row groups" — and
+`a_row_group_told_a_height_leaves_its_rows_to_their_own` holds the answer so that it reads as a decision
+rather than as a rule nobody read. One test came out of the other algorithm for the same reason the rows
+needed one: §17.5.2.1's fixed algorithm builds its own grid, and `collapse_columns` is the single figure
+it shares with §17.5.2.2's (`a_hidden_column_is_left_out_of_a_fixed_table_too`).
+
+**The note the row entry left, closed by measuring.** Ink was not spilling out of shortened boxes
+into need of a clip. A spanning cell's words are measured across every column it stands on, gone ones
+included — §17.5.5 refusing a re-layout on the strength of the value — and the cell is narrowed to the
+standing columns only afterwards, so words that overflow were never sized to the shortened box in the
+first place. The same happens to a box nothing collapsed: a line the breaker could not fit rides over the
+box's edge, which is what the untold half of
+`a_word_cut_in_two_paints_its_pieces_where_the_line_ends` measures for `overflow-wrap: normal`. Held now
+by `a_cell_shortened_by_a_collapsed_column_keeps_the_words_it_was_broken_for`, which finds the same ink,
+moved none, in a collapsed table and in its nothing-collapsed twin, and the box's `painted` extent still
+reaching past the box for the click and the scroll size to follow. What §17.5.3 does ask to be cut — the
+border and background of a cell reaching into a gone row or column — is drawn from the box, and that box
+is already the shortened one.
+
+Verified by 12 new tests, 239 layout and 823 workspace, fmt clean, and by mutation. A row's own height
+dropped from the pass that measures fails one test and dropped from the pass that measures nothing fails
+another, those being two lines of `tally_rows` that no single test can reach both. The distribution
+switched off fails 5, handing out the whole told height instead of the remainder fails 6, sharing among
+the rows written rather than the rows stacked fails 1, promising a share to rows that were never measured
+fails 4, reading a table's height as a measurement rather than a minimum fails 1, a fixed grid that never
+collapses its columns fails 1, a height handed down from a row group fails 10, and a grid that never
+gives a column back fails 9, the ink test among them.
+
 ## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c757327) — A hidden column gives back its width and its gap, and the grid is never told it went
 
 The note the row work left in `part_is_collapsed` said the column half of §17.5.5 could not be done
@@ -154,14 +224,8 @@ entries up, in `3`.
 Left undone when this was written and since taken up in `c`: `visibility: collapse` on `<col>` and
 `<colgroup>`, which was expected to need a column genuinely taken out of the grid and the table
 re-measured, and turned out to need the grid left exactly as it was and the column's own room handed
-back after it had been measured. Still undone: ink clipping for words that overflow a spanning cell
-whose box was shortened by collapsed rows under it — the box is right, the words spilling out of it
-are not yet cut.
-
-A note found while measuring this: a table's own `height` is never handed down to its rows in this
-engine — even with nothing collapsed, rows keep their natural heights and sit at the top of a taller
-table. A collapsed row claims none of that height either, so collapse is at least consistent here;
-§17.5.2.2 row-height distribution is its own unbuilt thing.
+back after it had been measured. `2` has since taken up the two that were left: a table's height is
+handed down to its rows now, and the ink clipping asked for above turned out to be nothing to clip.
 
 Verified by 216 layout tests then, and by mutation: switching off the row collapse, the group
 collapse, and the reaching-row interaction each fails the tests written for it.
