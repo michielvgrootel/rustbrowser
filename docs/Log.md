@@ -8,6 +8,24 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/34bf8f8) — A hidden cell takes its border off the list with its colour, and the painter is never asked why
+
+The sentence two entries down, in the `a` entry, improved on what it described. It credited `list.rs`
+with hiding a collapsed cell's border, when that commit's orb-paint half is tests alone and the test
+in it compares background fills. The behaviour was right; the reason it is right is somewhere else,
+and the edges had never been measured at all.
+
+`paint_box` gives a box its own background, borders and shadow only where `visibility` is `Visible`,
+and `collapse` is not — `paint_text` asks the same question of the words — so nothing in the painter
+knows the value exists. That is why `a` needed no paint code, and it is also why the free ride is
+worth holding with a test: a gate loosened later takes the ride away without anyone having decided
+to.
+
+The new test measures a bordered cell rather than a coloured one, which is the case the Log had
+claimed and nobody had looked at: `"b"` while visible, `""` hidden, `""` collapsed. Loosening the
+gate to `!matches!(visibility, Hidden)` fails it and `a_collapsed_cell_paints_as_a_hidden_one`
+together, and tightening it back passes both — the only evidence that either test holds anything.
+
 ## [`7`](https://github.com/michielvgrootel/rustbrowser/commit/73e2278) — A hidden part is walked past at its full reach, whichever end of the table wrote it
 
 Two tests for the row-collapse rule below, in the two places it was not yet held.
@@ -73,8 +91,8 @@ change at all: `paint_box` gives a box its background, borders and shadow only w
 cell therefore loses its colour and its edges together, which is the half a table cares about — its
 rules are drawn from the cells' own boxes, and a cell that hid its colour but kept its border would
 leave a line down the table where it stood. `crates/orb-paint/src/list.rs` took tests for this and no
-behaviour (`a_collapsed_cell_paints_as_a_hidden_one`, which compares fills); the edges are held in
-the next entry's commit.
+behaviour (`a_collapsed_cell_paints_as_a_hidden_one`, which compares fills); the edges are held two
+entries up, in `3`.
 
 Left undone on purpose: `visibility: collapse` on `<col>` and `<colgroup>`, which needs a column
 genuinely taken out of the grid and the table re-measured; and ink clipping for words that overflow
