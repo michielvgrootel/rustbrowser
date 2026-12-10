@@ -66,8 +66,15 @@ the section's *clipping*, arrived at in layout rather than by adding a clip item
 (`a_collapsed_row_stops_a_cell_reaching_down_with_it`,
 `a_tall_cell_shares_its_height_with_the_rows_left_of_its_run`).
 
-**Paint** (`crates/orb-paint/src/list.rs`): a cell of a collapsed row paints as a hidden one — no
-border, no background — so the row's edges do not survive the row.
+**Paint**: a cell of a collapsed row never reaches the painter — layout hands it no box, so there is
+nothing left to hide. The value written on a cell itself is the other case, and it needed no painter
+change at all: `paint_box` gives a box its background, borders and shadow only where `visibility` is
+`Visible`, and `collapse` is not, `paint_text` asking the same question of the words. A collapsed
+cell therefore loses its colour and its edges together, which is the half a table cares about — its
+rules are drawn from the cells' own boxes, and a cell that hid its colour but kept its border would
+leave a line down the table where it stood. `crates/orb-paint/src/list.rs` took tests for this and no
+behaviour (`a_collapsed_cell_paints_as_a_hidden_one`, which compares fills); the edges are held in
+the next entry's commit.
 
 Left undone on purpose: `visibility: collapse` on `<col>` and `<colgroup>`, which needs a column
 genuinely taken out of the grid and the table re-measured; and ink clipping for words that overflow

@@ -3585,6 +3585,41 @@ mod tests {
     /// column group elements", a cell being notable for its absence from it. Written on a cell the
     /// value is therefore the plain hiding the painter already obeys: the cell's own paint comes off
     /// the list, and the room it stands in stays the table's own business.
+    /// The edges go with the rest of the cell, which is the half of §17.5.5 a table makes awkward:
+    /// a table's rules are drawn from the cells' own boxes, so a cell that hid its colour but kept
+    /// its border would leave a line down the table exactly where its edge stood. The painter never
+    /// learned the new value — it asks only whether a box is `Visible`, and `collapse` is not — so
+    /// what this holds is the free ride, and that it is the same free ride `hidden` gets.
+    #[test]
+    fn a_collapsed_cell_takes_its_border_off_the_list_too() {
+        let html = "<table><tr><td id=a>words</td><td>others</td></tr></table>";
+        let shown = sketch(&display_list(&tree(
+            html,
+            "#a{border:2px solid #010000}",
+            400.0,
+        )));
+        let hidden = sketch(&display_list(&tree(
+            html,
+            "#a{visibility:hidden;border:2px solid #010000}",
+            400.0,
+        )));
+        let collapsed = sketch(&display_list(&tree(
+            html,
+            "#a{visibility:collapse;border:2px solid #010000}",
+            400.0,
+        )));
+        assert_eq!(shown, "b", "a bordered cell is one border item: {shown:?}");
+        assert_eq!(
+            collapsed, "",
+            "and nothing at all when the cell is collapsed: the border goes with the background, \
+             not a rule left where the cell's edge stood: {collapsed:?}"
+        );
+        assert_eq!(
+            collapsed, hidden,
+            "which is the hiding `hidden` gets, value aside: {collapsed:?} vs {hidden:?}"
+        );
+    }
+
     #[test]
     fn a_collapsed_cell_paints_as_a_hidden_one() {
         let html = "<table><tr><td id=a>words</td><td>others</td></tr></table>";
