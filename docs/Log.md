@@ -8,6 +8,63 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c757327) — A hidden column gives back its width and its gap, and the grid is never told it went
+
+The note the row work left in `part_is_collapsed` said the column half of §17.5.5 could not be done
+the same way — "a collapsed `<col>` is a column the grid would have to give up, which is the
+re-layout the section spends its second half arguing against". That reads the section backwards.
+What the value does is "cause the entire row or column to be removed from the display, and the space
+normally taken up by the row or column to be made available for other content" — removal is the
+whole point of it. What the section rules out is the *other* thing: "the suppression of the row or
+column, however, does not otherwise affect the layout of the table", the value existing so that
+columns can go "without forcing a re-layout of the table in order to account for the potential
+change in column constraints". A column is measured as though it stood and laid down as though it
+were gone. That is the split the rows already work to, and it needed no new pass either.
+
+**Layout** (`crates/orb-layout/src/flow.rs`). The column layer takes a visibility beside its width,
+`ColLayer::declare` growing the two together so a column cannot be given the next one's; it is read
+off the `<col>` for the same reason its width is read there — a column generates no box (§17.2) and
+only the cascade has anything to say about one, which is also why the value written on a `<div>`
+cannot reach this code at all. A `<colgroup>` holding no `<col>` stands for the columns of its own
+`span` and answers for all of them at once; a group that holds `<col>` elements says nothing,
+`visibility` being inherited and every column under it having already answered for itself. That is
+also how one column can refuse: `a_column_that_asks_to_be_seen_is_seen_inside_a_collapsed_group`,
+written the same way as the row that walks out of a hidden `<tbody>` in `a`.
+
+`TableGrid::collapse_columns` is the last word, run once every column has heard what its cells, the
+spans across them and the column layer had to say, and before anything reads the grid: it leaves the
+column asking for nothing. One change, and everything that measures a table reads it —
+`min_width`/`max_width` stop counting the column, `gap_x` parts only the columns left standing (a
+table whose every column is gone takes no horizontal gap, the mirror of the row rule that a table
+with no rows left takes no vertical one), and `distribute` hands it no part of what a wider table
+has to spare. The ordering is the finding: zero the column before `widen_spans` and the columns its
+words reached over come out narrower than those words asked for, which is exactly the re-layout the
+section refuses — `a_collapsed_column_leaves_the_columns_its_words_claimed` exists to hold that and
+is the only test that fails when the two lines are swapped.
+
+Across, `run_of` takes the mask `run_space` has carried since `a`: a collapsed column lends a cell
+reaching over it neither its width nor one of the gaps, so §17.5.5's clipping of "spanned rows and
+columns that intersect the collapsed column" is cut out in layout rather than clipped afterwards
+(`a_collapsed_column_stops_a_cell_reaching_across_with_it`). Its cells are dropped for the placement
+pass only — `laid_slots` builds that list and the grid keeps every cell it always had, which is what
+lets the columns be measured as though nothing had gone. Down nothing moves: a row is as tall as its
+standing cells ask whatever a column beside them cost.
+
+Two readings the section does not reach were settled by measuring. The room a column gives up leaves
+the table: an `auto` table is narrower by the column and its gap, and what stands beside it has the
+room, which is what "made available for other content" asks. A table *told* how wide to be is the
+exception, the width having been promised: the columns left standing divide the whole of it. And a
+cell that *begins* in a gone column starts at the edge that column stood at, that column's width
+being asked for nowhere else in the engine — which is why it is worth knowing the answer.
+
+Verified by 9 new tests, 227 layout and 811 workspace, fmt clean, and by mutation, that being the
+only evidence any of it holds: switching the reading of the value off fails 7, measuring the column
+only after it has been given back fails 1, counting a gap across a gone column fails 1, counting one
+at its edge fails 1, spending the table's outer gap on it fails 2, laying its cells down anyway
+fails 6, and giving nothing back fails 8. Two of those survived the tests as first written and are
+the reason those tests were added: the distribution refusal, which shows only on a cell beginning in
+a gone column of a table stretched wider than its columns ask, and the gap at a gone column's edge.
+
 ## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/34bf8f8) — A hidden cell takes its border off the list with its colour, and the painter is never asked why
 
 The sentence two entries down, in the `a` entry, improved on what it described. It credited `list.rs`
@@ -94,10 +151,12 @@ leave a line down the table where it stood. `crates/orb-paint/src/list.rs` took 
 behaviour (`a_collapsed_cell_paints_as_a_hidden_one`, which compares fills); the edges are held two
 entries up, in `3`.
 
-Left undone on purpose: `visibility: collapse` on `<col>` and `<colgroup>`, which needs a column
-genuinely taken out of the grid and the table re-measured; and ink clipping for words that overflow
-a spanning cell whose box was shortened by collapsed rows under it — the box is right, the words
-spilling out of it are not yet cut.
+Left undone when this was written and since taken up in `c`: `visibility: collapse` on `<col>` and
+`<colgroup>`, which was expected to need a column genuinely taken out of the grid and the table
+re-measured, and turned out to need the grid left exactly as it was and the column's own room handed
+back after it had been measured. Still undone: ink clipping for words that overflow a spanning cell
+whose box was shortened by collapsed rows under it — the box is right, the words spilling out of it
+are not yet cut.
 
 A note found while measuring this: a table's own `height` is never handed down to its rows in this
 engine — even with nothing collapsed, rows keep their natural heights and sit at the top of a taller
