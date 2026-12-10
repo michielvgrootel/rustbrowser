@@ -948,6 +948,14 @@ impl Flow<'_> {
         }
         if content_h.is_nan() {
             content_h = run.height;
+        } else if self.is_table(id) {
+            // A table's `height` is a minimum rather than a measurement: §17.5.3 — "A value of
+            // 'auto' means that the height is the sum of the row heights plus any cell spacing or
+            // borders. Any other value is treated as a minimum height." Taller than its rows, the
+            // table hands the difference to them (`table_children`); shorter, the rows keep what
+            // they asked for and the table reaches down after them rather than leaving its own
+            // rows standing out of it. `min` and `max` still have the last word below.
+            content_h = content_h.max(run.height);
         }
         content_h = clamp(
             content_h,
@@ -3315,6 +3323,48 @@ impl Flow<'_> {
         (p.content.h, p.rect.h)
     }
 
+    /// The height a row was told to reach, and nothing for a row whose height the page left
+    /// `auto`.
+    ///
+    /// §17.5.3: "The height of a 'table-row' element's box is calculated once the user agent has
+    /// all the cells in the row available: it is the maximum of the row's computed 'height', the
+    /// computed 'height' of each cell in the row, and the minimum height (MIN) required by the
+    /// cells." The first of those three is the row's own say and the only one a row can add before
+    /// its cells have been read; the other two are what the pass that lays the cells out works out
+    /// for itself, and this is handed to it as a floor. Like a cell's `height` in this engine it is
+    /// a *content* height: the decoration of the tallest cell rides on top of it, as it does on
+    /// the row's MIN.
+    fn row_floor(&self, row: usize, cb: CB) -> f32 {
+        let st = self.tree.node(row).style.clone();
+        len_v(&st.height, &self.ctx(&st, cb))
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    /// Which of the grid's rows will be stacked down the page, in the order the parts hold them.
+    ///
+    /// A row §17.5.5 has hidden generates no box, and neither does a row inside a part every row
+    /// of which is hidden. Neither is anywhere a table's leftover height can be put, which is the
+    /// only question this answers: the shares of a taller table are cut up among the rows that
+    /// will actually be down to receive one.
+    fn rows_that_will_stand(&self, parts: &[TablePart], laid: &[RowSlots]) -> Vec<bool> {
+        let mut stood = vec![false; laid.len()];
+        let mut next = 0usize;
+        for part in parts {
+            if self.part_is_collapsed(part) {
+                next += part.rows().len();
+                continue;
+            }
+            for row in part.rows() {
+                if let Some(stand) = stood.get_mut(next) {
+                    *stand = !self.is_collapsed_row(*row);
+                }
+                next += 1;
+            }
+        }
+        stood
+    }
+
     /// The height each of a run of rows must reach, settled before any one of them is placed.
     ///
     /// A row is as tall as the tallest of the cells standing in it (§17.5.2.2), and that is the
@@ -3335,6 +3385,8 @@ impl Flow<'_> {
         &mut self,
         text: &mut TextMeasurer,
         place: TablePlace,
+        floor: &[f32],
+        extra: f32,
         rows: &[RowSlots],
         pending: &mut Vec<Pending>,
     ) -> Vec<RowTally> {
@@ -3345,9 +3397,20 @@ impl Flow<'_> {
         let mut deco = vec![0.0f32; rows.len()];
         // Nothing reaches past the bottom of its row, which is every table that has no `rowspan`
         // in it: the rows are as tall as their own cells and the pass that places them is the only
-        // measure they need. Without this the ordinary table would be laid out twice over.
-        if rows.iter().flat_map(|r| r.slots.iter()).all(Slot::stays) {
-            return rows.iter().map(|_| RowTally::default()).collect();
+        // measure they need. Without this the ordinary table would be laid out twice over. A row
+        // that has only been told how tall to be still answers with that here, it being the one
+        // figure the pass that places it has no way of knowing for itself — but a row that has been
+        // handed a share of a taller table cannot be answered without measuring it, `extra` being a
+        // share of what the row comes to rather than a height to reach.
+        if extra == 0.0 && rows.iter().flat_map(|r| r.slots.iter()).all(Slot::stays) {
+            return rows
+                .iter()
+                .enumerate()
+                .map(|(r, _)| RowTally {
+                    height: floor.get(r).copied().unwrap_or(0.0),
+                    runs: Vec::new(),
+                })
+                .collect();
         }
         // Which of these rows §17.5.5 has collapsed. A row that is laid down nowhere lends a cell
         // reaching down neither its height nor the gap that would have parted it from the rows about
@@ -3372,6 +3435,15 @@ impl Flow<'_> {
                     reaching.push((r, slot.h, outer));
                 }
             }
+        }
+        // A row the page told how tall to be reaches that height whatever its own cells come out at
+        // (§17.5.3), and a row a taller table has handed a share of its room to comes out that much
+        // taller than the height it would have come to. Both go in before the reaching cells are
+        // settled, so that a cell crossing this row counts the room the row has been promised rather
+        // than the room its own words asked for, and is not grown a second time into room that was
+        // already on its way.
+        for (r, have) in height.iter_mut().enumerate() {
+            *have = have.max(floor.get(r).copied().unwrap_or(0.0)) + extra;
         }
         reaching.sort_by_key(|(_, len, _)| *len);
         for (row, len, need) in reaching.iter() {
@@ -3917,7 +3989,65 @@ impl Flow<'_> {
         // A box out of flow straight out of the table — an absolutely positioned
         // caption — has no part in the grid; it waits for the positioning pass.
         self.table_oof(table, Pt::new(cb.x, cb.y), pending);
-        let mut boxes: Vec<LayoutBox> = Vec::new();
+        // The height each row is asked to reach before a word of it is read: the row's own, which
+        // §17.5.3 makes one of the three a row's height is the maximum of, and — once the table has
+        // been stacked and found shorter than it was told to be — its share of the difference.
+        let floor: Vec<f32> = laid.iter().map(|row| self.row_floor(row.row, cb)).collect();
+        // Which rows will be stacked at all: a row §17.5.5 has hidden, and one inside a part whose
+        // every row is hidden, are laid down nowhere and take no share of a table they are not in.
+        let stood = self.rows_that_will_stand(&parts, &laid);
+        // The height of a table is a minimum (§17.5.3), and the height a row takes is what its
+        // cells ask for, which is not known until they are laid. So a table the page told how tall
+        // to be is stacked twice when it comes out shorter than it was told: the first stacking is
+        // thrown away, and the second goes in with every row holding a share of what the first
+        // found missing. A table whose height the page left alone is stacked once, as it was.
+        let mark = pending.len();
+        let mut stacked = self.stack_parts(text, &parts, &laid, &floor, 0.0, place, cb, pending);
+        let spare = cb.h.unwrap_or(0.0) - stacked.1;
+        let room = stood.iter().filter(|s| **s).count();
+        if spare > 0.0 && room > 0 {
+            pending.truncate(mark);
+            // An equal share to every row that will be stacked, on top of the height each would
+            // have come to. §17.5.3 stops short of saying how the extra is spread — "CSS 2.2 does
+            // not define how extra space is distributed when the 'height' property causes the table
+            // to be taller than it otherwise would be" — and an equal share is how this engine
+            // already splits what a run of rows is short of a cell reaching across them (§17.5.2.1).
+            let share = spare / room as f32;
+            stacked = self.stack_parts(text, &parts, &laid, &floor, share, place, cb, pending);
+        }
+        let (boxes, height, max_bottom, max_right) = stacked;
+        Run {
+            boxes,
+            lines: Vec::new(),
+            height,
+            first_top: 0.0,
+            last_bottom: 0.0,
+            baseline: None,
+            max_bottom,
+            max_right,
+        }
+    }
+
+    /// Lay a table's parts down the page and return the boxes they generated, the height they
+    /// took, and how far down and across the page they reached.
+    ///
+    /// `floor` is one height per row of `laid`, in the same order, and `extra` a height on top of
+    /// what each row comes to: together, what the rows were promised before any of them was read
+    /// ([`row_floor`](Flow::row_floor)), and why this is a method rather than a turn of the loop
+    /// inside `table_children` — a table the page told how tall to be is stacked once to find out
+    /// how tall its rows want to be, and again with every standing row grown by its share of what
+    /// the first stacking left over.
+    fn stack_parts(
+        &mut self,
+        text: &mut TextMeasurer,
+        parts: &[TablePart],
+        laid: &[RowSlots],
+        floor: &[f32],
+        extra: f32,
+        place: TablePlace,
+        cb: CB,
+        pending: &mut Vec<Pending>,
+    ) -> (Vec<LayoutBox>, f32, f32, f32) {
         // The parts of a table are parted from each other, and from the table's own top
         // and bottom edge, by the same gap's vertical half (§17.6.1). A table with nothing
         // in it has nothing to part, and takes no gap at all — which is what a table whose every
@@ -3926,13 +4056,14 @@ impl Flow<'_> {
         let gap_y = if parts.iter().all(|p| self.part_is_collapsed(p)) {
             0.0
         } else {
-            sy
+            place.v
         };
         let (mut cursor, mut max_bottom, mut max_right) = (cb.y + gap_y, cb.y, cb.x);
+        let mut boxes: Vec<LayoutBox> = Vec::with_capacity(parts.len());
         // The grid's slots are one entry per row of the table in the order the parts hold them, so
         // each part takes the rows it holds off the front of what is left; a caption takes none.
         let mut next = 0usize;
-        for part in &parts {
+        for part in parts {
             // Every row of this part has been collapsed (§17.5.5), so the part is not laid down at
             // all: no box for it, none for its cells, no height and none of the gap that would
             // have parted it from its neighbours. Its rows are still in the grid the columns were
@@ -3951,8 +4082,8 @@ impl Flow<'_> {
                         text,
                         *id,
                         CB {
-                            x: cb.x + sx,
-                            w: (cb.w - 2.0 * sx).max(0.0),
+                            x: cb.x + place.h,
+                            w: (cb.w - 2.0 * place.h).max(0.0),
                             ..cb
                         },
                         UNSOLVED,
@@ -3966,8 +4097,9 @@ impl Flow<'_> {
                     // A row written straight into the table is a group of one: nothing a cell of it
                     // claims crosses into its neighbour, so it is settled and placed on its own.
                     let mine = &laid[next..next + 1];
+                    let myfloor = &floor[next..next + 1];
                     next += 1;
-                    let mut tally = self.tally_rows(text, place, mine, pending);
+                    let mut tally = self.tally_rows(text, place, myfloor, extra, mine, pending);
                     self.place_row(
                         text,
                         &mine[0],
@@ -3979,8 +4111,18 @@ impl Flow<'_> {
                 }
                 TablePart::Group { group, rows } => {
                     let mine = &laid[next..next + rows.len()];
+                    let myfloor = &floor[next..next + rows.len()];
                     next += rows.len();
-                    self.place_group(text, *group, mine, place, CB { y: cursor, ..cb }, pending)
+                    self.place_group(
+                        text,
+                        *group,
+                        mine,
+                        place,
+                        myfloor,
+                        extra,
+                        CB { y: cursor, ..cb },
+                        pending,
+                    )
                 }
             };
             max_bottom = max_bottom.max(mb);
@@ -3988,16 +4130,12 @@ impl Flow<'_> {
             cursor += h + gap_y;
             boxes.push(node);
         }
-        Run {
+        (
             boxes,
-            lines: Vec::new(),
-            height: (cursor - cb.y).max(0.0),
-            first_top: 0.0,
-            last_bottom: 0.0,
-            baseline: None,
-            max_bottom: max_bottom.max(cursor),
+            (cursor - cb.y).max(0.0),
+            max_bottom.max(cursor),
             max_right,
-        }
+        )
     }
 
     /// Lay the rows of one row group down the page, and wrap them in the box the group
@@ -4012,12 +4150,19 @@ impl Flow<'_> {
     /// cell reaching down takes a share of the height of the rows under it, and by the time those
     /// rows are laid there is no way back up to the row the cell was anchored in. The rows of one
     /// group are settled together because that is as far as a cell may reach (§HTML4.9.12.1).
+    ///
+    /// `floor` is what each of these rows has been promised before any of them has been read — the
+    /// row's own `height`, or its share of a table told to be taller than its rows want to be — and
+    /// it is handed to [`tally_rows`](Flow::tally_rows) rather than applied here, since a row grown
+    /// out of nothing changes what a cell reaching across it is short of.
     fn place_group(
         &mut self,
         text: &mut TextMeasurer,
         group: usize,
         slots: &[RowSlots],
         place: TablePlace,
+        floor: &[f32],
+        extra: f32,
         cb: CB,
         pending: &mut Vec<Pending>,
     ) -> (LayoutBox, f32, f32, f32) {
@@ -4031,7 +4176,7 @@ impl Flow<'_> {
         let top = y + margin.top;
         let mut kids: Vec<LayoutBox> = Vec::with_capacity(slots.len());
         let (mut cursor, mut max_bottom, mut max_right) = (top, top, cb.x);
-        let tally = self.tally_rows(text, place, slots, pending);
+        let tally = self.tally_rows(text, place, floor, extra, slots, pending);
         // Whether a row of this group has been laid down yet: the gap parts the rows that have, and
         // the first of them takes none at the group's top edge — so a row §17.5.5 hid above the
         // first one left is nothing the row below it pays for.
@@ -4320,9 +4465,10 @@ impl Flow<'_> {
 /// Wrap the rows of a table — a row, or the rows of one group — in the box the element
 /// generates.
 ///
-/// Neither takes part much in the CSS box model: the `width`, `height` and vertical
-/// `margin` of a row are ignored outright (§17.5.2.2, and a browser agrees), and a group
-/// adds nothing of its own beyond what its rows took. Both still get a real rectangle,
+/// Neither takes part much in the CSS box model: the `width` and the vertical `margin` of a row are
+/// ignored outright (and a browser agrees), a row's `height` is a floor under the row rather than a
+/// height the row keeps to itself (§17.5.3, and [`row_floor`](Flow::row_floor)), and a group adds
+/// nothing of its own beyond what its rows took. Both still get a real rectangle,
 /// because a `tbody` with a background paints one, and because a walk over the laid-out
 /// tree — hit testing, a DOM inspector, a test that asks where the second row landed —
 /// expects the element the page wrote to be somewhere on the page.
@@ -9671,6 +9817,397 @@ mod tests {
             by_id(&root, &doc, "t").rect.w,
             0.0,
             "and leaves nothing of the table behind"
+        );
+    }
+
+    // --- §17.5.3: the height a table or a row is told ------------------------------------------
+    //
+    // The section gives three answers and withdraws a fourth. A row's height "is the maximum of the
+    // row's computed 'height', the computed 'height' of each cell in the row, and the minimum height
+    // (MIN) required by the cells", so a row's own height is a floor under it and nothing more —
+    // [`row_floor`](Flow::row_floor) hands it to the pass that measures the cells. A table's height
+    // is "treated as a minimum height" and the section stops there: "CSS 2.2 does not define how
+    // extra space is distributed when the 'height' property causes the table to be taller than it
+    // otherwise would be." That is an invitation rather than a gap, and this engine takes it up by
+    // handing an equal share to every row it will lay down — the same split §17.5.2.1 makes when a
+    // cell reaching over a run of rows finds the run short of it. A cell's own height already had
+    // its answer in the pass that stretches cells to the row. And a row group's has none at all:
+    // "CSS 2.2 does not define the meaning of 'height' on row groups", so a `<tbody>` told how tall
+    // to be is left to the rows it holds — which the last test here holds open as a decision rather
+    // than an oversight.
+
+    /// A row told how tall to be reaches it, the cells of it are stretched into it, and the rows
+    /// under it move down to make room rather than being squeezed by it.
+    #[test]
+    fn a_row_told_its_height_reaches_it_and_its_cells_are_stretched_to_it() {
+        let html =
+            "<table id=t><tr id=r><td id=a>one</td></tr><tr id=u><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "#r{height:100px}", 900.0);
+        let (doct, roott, _) = layout(html, "", 900.0);
+        let (row, under, cell, table) = (
+            by_id(&root, &doc, "r").rect,
+            by_id(&root, &doc, "u").rect,
+            by_id(&root, &doc, "a").rect,
+            by_id(&root, &doc, "t").rect,
+        );
+        assert_eq!(
+            row.h, 102.0,
+            "the row's height is a content height, as a cell's is, and the padding of the tallest \
+             cell in it rides on top of it: {row:?}"
+        );
+        assert_eq!(
+            cell.h, row.h,
+            "the cell is stretched into the room its row was told to take: {cell:?} in {row:?}"
+        );
+        assert_eq!(
+            under.y,
+            row.bottom(),
+            "the row under it starts where the told row leaves off: {row:?} {under:?}"
+        );
+        assert!(
+            (under.h - by_id(&roott, &doct, "u").rect.h).abs() < 0.01,
+            "and is no taller for its neighbour having been told: {under:?}"
+        );
+        assert_eq!(
+            table.h,
+            row.h + under.h,
+            "the table being the rows it has, told and untold alike: {table:?}"
+        );
+    }
+
+    /// The other two of §17.5.3's three figures: a height the page wrote on a row is a floor under
+    /// the row, never a ceiling over the words inside it.
+    #[test]
+    fn a_row_that_wants_more_than_it_was_told_keeps_what_its_words_ask_for() {
+        let html = "<table id=t><tr id=r><td id=a>one</td></tr></table>";
+        let (doc, root, _) = layout(html, "#r{height:5px}#a{font-size:40px}", 900.0);
+        let (doct, roott, _) = layout(html, "#a{font-size:40px}", 900.0);
+        assert_eq!(
+            by_id(&root, &doc, "r").rect,
+            by_id(&roott, &doct, "r").rect,
+            "a row told to be five tall and asked to hold a forty-point word is forty points tall"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect,
+            by_id(&roott, &doct, "t").rect,
+            "and the table it stands in never heard the difference"
+        );
+    }
+    /// The table half, and the half the section leaves to the user agent: the height is a minimum,
+    /// and what it leaves over is shared out. Three rows of one short word each in a table told to
+    /// be two hundred tall, which being three identical rows come out at exactly a third apiece —
+    /// the equal share the engine already pays a cell reaching down over a run of rows.
+    #[test]
+    fn a_taller_table_spreads_what_is_left_over_over_the_rows_it_holds() {
+        let html = "<table id=t><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr><tr><td id=c>three</td></tr></table>";
+        let (doc, root, _) = layout(html, "table{height:200px}", 900.0);
+        let (doct, roott, _) = layout(html, "", 900.0);
+        let ids = ["a", "b", "c"];
+        let rows: Vec<Rect> = ids.iter().map(|id| by_id(&root, &doc, id).rect).collect();
+        let table = by_id(&root, &doc, "t").rect;
+        assert_eq!(
+            table.h, 200.0,
+            "the table reaching the height it was told: {table:?}"
+        );
+        for (i, row) in rows.iter().enumerate() {
+            assert!(
+                (row.h - 200.0 / 3.0).abs() < 0.01,
+                "and every row taking an equal third of it: {i}: {row:?}"
+            );
+            assert!(
+                row.h > by_id(&roott, &doct, ids[i]).rect.h,
+                "which is more than its own short word asked for: {i}: {row:?}"
+            );
+        }
+        assert_eq!(
+            (rows[1].y, rows[2].y),
+            (rows[0].bottom(), rows[1].bottom()),
+            "the rows still standing end to end, the room having gone into them and not between them"
+        );
+        assert!(
+            (rows[2].bottom() - table.bottom()).abs() < 0.01,
+            "and the last of them closing the table rather than leaving the room under it: {rows:?}"
+        );
+    }
+
+    /// The minimum is a minimum: a table told to be shorter than its rows does not take a cut out
+    /// of them, which is the bargain §17.5.2.2 already strikes with a column told too narrow.
+    #[test]
+    fn a_table_told_less_than_its_rows_ask_for_asks_for_nothing_back() {
+        let html = "<table id=t><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "table{height:10px}", 900.0);
+        let (doct, roott, _) = layout(html, "", 900.0);
+        for id in ["t", "a", "b"] {
+            assert_eq!(
+                by_id(&root, &doc, id).rect,
+                by_id(&roott, &doct, id).rect,
+                "a table told to be ten tall is the table its words asked for: {id}"
+            );
+        }
+    }
+
+    /// Where §17.5.5 and §17.5.3 meet. The room a collapsed row gives back is room the table has,
+    /// and a table told how tall to be hands its leftover to the rows it lays down — so the rows
+    /// left standing divide the whole of a told height between them, the gone row having nothing to
+    /// receive a share and no box for a share to sit in.
+    #[test]
+    fn a_collapsed_row_takes_no_share_of_a_table_taller_than_its_rows() {
+        let html = "<table id=t><tr><td id=a>one</td></tr><tr id=r><td id=b>two</td></tr><tr><td id=c>three</td></tr></table>";
+        let (doc, root, _) = layout(html, "table{height:200px}#r{visibility:collapse}", 900.0);
+        assert!(
+            find(&root, node_of(&doc, "b")).is_none(),
+            "the collapsed row generating no box to share anything out to"
+        );
+        let (first, last, table) = (
+            by_id(&root, &doc, "a").rect,
+            by_id(&root, &doc, "c").rect,
+            by_id(&root, &doc, "t").rect,
+        );
+        assert_eq!(
+            table.h, 200.0,
+            "the table reaching its told height: {table:?}"
+        );
+        for (id, row) in [("a", first), ("c", last)] {
+            assert!(
+                (row.h - 100.0).abs() < 0.01,
+                "the height cut up between the two rows that will be down rather than the three \
+                 that were written: {id}: {row:?}"
+            );
+        }
+        assert_eq!(
+            last.y,
+            first.bottom(),
+            "and the room the gone row left taken out of the way, not left between: {first:?} {last:?}"
+        );
+    }
+
+    /// A cell reaching down is as tall as the run of rows it was written across (§17.5.2.1), and
+    /// those rows have just been grown by the table. The cell grows with them, the run being
+    /// reckoned over the rows as the tally left them rather than as the cells first asked for them.
+    #[test]
+    fn a_reaching_cell_is_grown_with_the_rows_a_taller_table_has_made_them() {
+        let html = "<table id=t><tr><td id=a rowspan=2>one</td><td id=b>two</td></tr><tr><td id=c>three</td></tr></table>";
+        let (doc, root, _) = layout(html, "table{height:200px}", 900.0);
+        let (cell, under, table) = (
+            by_id(&root, &doc, "a").rect,
+            by_id(&root, &doc, "c").rect,
+            by_id(&root, &doc, "t").rect,
+        );
+        assert_eq!(
+            table.h, 200.0,
+            "the table reaching its told height: {table:?}"
+        );
+        assert!(
+            (under.h - 100.0).abs() < 0.01,
+            "the row the cell reaches into taking half of it: {under:?}"
+        );
+        assert!(
+            (cell.h - 200.0).abs() < 0.01,
+            "and the cell reaching through it reaching the bottom of the table those rows fill: \
+             {cell:?} over {under:?}"
+        );
+    }
+
+    /// What the rows share out is what the table has left once everything that is not a row has
+    /// taken its own room: a caption is as tall as its words here as anywhere, and the rows divide
+    /// what it leaves rather than the whole of the told height.
+    #[test]
+    fn a_caption_takes_its_room_before_the_rows_share_the_rest() {
+        let html = "<table id=t><caption id=k>a caption</caption><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(html, "table{height:200px}", 900.0);
+        let (doct, roott, _) = layout(html, "", 900.0);
+        let (cap, first, last, table) = (
+            by_id(&root, &doc, "k").rect,
+            by_id(&root, &doc, "a").rect,
+            by_id(&root, &doc, "b").rect,
+            by_id(&root, &doc, "t").rect,
+        );
+        assert_eq!(
+            cap,
+            by_id(&roott, &doct, "k").rect,
+            "the caption as tall as its words, the table being told or not"
+        );
+        assert_eq!(
+            table.h, 200.0,
+            "the table reaching its told height: {table:?}"
+        );
+        assert!(
+            (first.h - last.h).abs() < 0.01,
+            "the two rows sharing what is left equally: {first:?} {last:?}"
+        );
+        assert!(
+            (first.h + last.h - (200.0 - cap.h)).abs() < 0.01,
+            "that being what the caption left them and no more: {first:?} {cap:?}"
+        );
+        assert!(
+            (first.y - by_id(&roott, &doct, "a").rect.y).abs() < 0.01,
+            "the room gone into the rows rather than standing between them and the caption: {first:?}"
+        );
+    }
+
+    /// §17.5.2.1's other algorithm gets the same height: a fixed table settles its columns before
+    /// it reads a word of its body and grows its rows afterwards, the stacking being code the two
+    /// algorithms share.
+    #[test]
+    fn a_fixed_table_told_its_height_grows_its_rows_too() {
+        let html = "<table id=t><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr></table>";
+        let (doc, root, _) = layout(
+            html,
+            "#t{table-layout:fixed;width:200px;height:200px}",
+            900.0,
+        );
+        let (first, last, table) = (
+            by_id(&root, &doc, "a").rect,
+            by_id(&root, &doc, "b").rect,
+            by_id(&root, &doc, "t").rect,
+        );
+        assert_eq!(table.w, 200.0, "the width the page told it: {table:?}");
+        assert_eq!(table.h, 200.0, "and the height the page told it: {table:?}");
+        for (id, row) in [("a", first), ("b", last)] {
+            assert!(
+                (row.h - 100.0).abs() < 0.01,
+                "shared out over the rows the same way: {id}: {row:?}"
+            );
+            assert_eq!(
+                row.w, 200.0,
+                "the columns as the first row told them: {id}: {row:?}"
+            );
+        }
+    }
+
+    /// "CSS 2.2 does not define the meaning of 'height' on row groups", so a `<tbody>` told how
+    /// tall to be is asked nothing of its rows: the table comes out the table its cells asked for,
+    /// height written on its group or not. Held here so that the answer is a decision the engine
+    /// knows it made rather than a rule it never read.
+    #[test]
+    fn a_row_group_told_a_height_leaves_its_rows_to_their_own() {
+        let html = "<table id=t><tbody id=g><tr><td id=a>one</td></tr><tr><td id=b>two</td></tr></tbody></table>";
+        let (doc, root, _) = layout(html, "#g{height:200px}", 900.0);
+        let (doct, roott, _) = layout(html, "", 900.0);
+        for id in ["t", "g", "a", "b"] {
+            assert_eq!(
+                by_id(&root, &doc, id).rect,
+                by_id(&roott, &doct, id).rect,
+                "a height on a row group is left where §17.5.3 leaves it: {id}"
+            );
+        }
+    }
+
+    /// §17.5.2.1 settles a fixed table's columns from the column layer and its first row before it
+    /// reads the rows under it, and the layer is one the collapse pass runs over whichever
+    /// algorithm built it: a hidden column leaves a fixed table by the same door as any other, and
+    /// without its width having to be asked for again. The `<col>` layer speaks before the first
+    /// row in a fixed table, so these columns are the sixty the page told them, and the two that
+    /// stay divide the table and the gone column's share of it between them.
+    #[test]
+    fn a_hidden_column_is_left_out_of_a_fixed_table_too() {
+        let (doc, root, _) = layout(
+            "<table id=t><col id=k><col id=m><col id=n><tr><td id=a>gone</td><td id=b>one</td><td id=c>two</td></tr></table>",
+            "#t{table-layout:fixed;width:260px}col{width:60px}#k{visibility:collapse}",
+            900.0,
+        );
+        let (doct, roott, _) = layout(
+            "<table id=t><col id=m><col id=n><tr><td id=b>one</td><td id=c>two</td></tr></table>",
+            "#t{table-layout:fixed;width:260px}col{width:60px}",
+            900.0,
+        );
+        assert!(
+            find(&root, node_of(&doc, "a")).is_none(),
+            "the cell standing in the hidden column is off the page along with it"
+        );
+        for id in ["b", "c"] {
+            assert_eq!(
+                by_id(&root, &doc, id).rect,
+                by_id(&roott, &doct, id).rect,
+                "every cell left stands in the column it stands in with no hidden column: {id}"
+            );
+        }
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.w,
+            by_id(&roott, &doct, "t").rect.w,
+            "the table none the wider or narrower for the column it gave up"
+        );
+    }
+    /// The floor and a reaching cell together, which is the half of `tally_rows` that the rows of
+    /// an ordinary told table never walk: with a `rowspan` in the table every row is measured before
+    /// any is placed, and it is there that a told height has to be folded in — ahead of the reaching
+    /// cell working out what its run of rows is short of, so that the room the row was promised is
+    /// room the cell finds already laid rather than a shortage to be made up a second time.
+    #[test]
+    fn a_reaching_cell_counts_the_height_a_row_was_told() {
+        let html = "<table id=t><tr id=r><td id=a rowspan=2>one</td><td id=b>two</td></tr><tr><td id=c>three</td></tr></table>";
+        let (doc, root, _) = layout(html, "#r{height:200px}", 900.0);
+        let (row, under, cell, table) = (
+            by_id(&root, &doc, "r").rect,
+            by_id(&root, &doc, "c").rect,
+            by_id(&root, &doc, "a").rect,
+            by_id(&root, &doc, "t").rect,
+        );
+        assert!(
+            (row.h - 202.0).abs() < 0.01,
+            "the row reaching the height it was told, its cell's padding riding on top: {row:?}"
+        );
+        assert!(
+            (under.h - 21.2).abs() < 0.01,
+            "the row under it left as its own words ask: {under:?}"
+        );
+        assert!(
+            (cell.h - (row.h + under.h)).abs() < 0.01,
+            "and the reaching cell as tall as the run of rows it was written across, the told one \
+             included: {cell:?} over {row:?} {under:?}"
+        );
+        assert!(
+            (table.h - (row.h + under.h)).abs() < 0.01,
+            "the table reaching with it: {table:?}"
+        );
+    }
+    /// The note the row work left — "ink clipping for words that overflow a spanning cell whose box
+    /// was shortened" — measured rather than written. Nothing clips them and nothing asks to: the
+    /// grid measures a cell's words over every column it stands on, gone ones included (§17.5.5
+    /// refusing a re-layout on the strength of the value), and it is afterwards that the cell is
+    /// laid into the box the standing columns make. A word longer than that box therefore rides over
+    /// its edge — the same answer the engine gives a box the line breaker had to leave too wide for
+    /// (`a_word_cut_in_two_paints_its_pieces_where_the_line_ends`, which holds the riding for
+    /// `overflow-wrap: normal`) — and the box's `painted` extent carries the ink that has left it, so
+    /// a click and the scroll size reach it all the same. What §17.5.3 does ask to be cut, the border
+    /// and background of a cell reaching into a gone row or column, is drawn from the box, and the
+    /// box is already the shortened one.
+    #[test]
+    fn a_cell_shortened_by_a_collapsed_column_keeps_the_words_it_was_broken_for() {
+        let words = "internationalization overspilling";
+        let html = format!(
+            "<table id=t><col id=k><tr><td id=a colspan=3>{words}</td></tr>\
+             <tr><td id=b>one</td><td id=c>two</td><td id=d>three</td></tr></table>"
+        );
+        let ink = |root: &LayoutBox, doc: &Document| {
+            let mut out: Vec<Rect> = Vec::new();
+            texts(by_id(root, doc, "a"), &mut out);
+            out
+        };
+        let (doc, root, _) = layout(&html, "#k{visibility:collapse}td{width:60px}", 900.0);
+        let (doct, roott, _) = layout(&html, "td{width:60px}", 900.0);
+        let (cell, twin) = (by_id(&root, &doc, "a").rect, by_id(&roott, &doct, "a").rect);
+        assert!(
+            cell.w < twin.w,
+            "the gone column took its room out of the spanning cell: {cell:?} against {twin:?}"
+        );
+        assert_eq!(
+            ink(&root, &doc),
+            ink(&roott, &doct),
+            "and the words in it are the ones it was broken into while the column still stood, \
+             moved none of"
+        );
+        let over = ink(&root, &doc)
+            .iter()
+            .fold(0.0f32, |m, r| m.max(r.right() - cell.right()));
+        assert!(
+            over > 0.0,
+            "which leaves a word longer than the shortened box riding over its edge, {over} past \
+             {cell:?}"
+        );
+        assert!(
+            by_id(&root, &doc, "a").painted.right() >= cell.right() + over - 0.01,
+            "the box knowing how far its ink got to, a click and the scroll size having to reach it"
         );
     }
 }
