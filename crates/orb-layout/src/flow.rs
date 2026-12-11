@@ -2398,9 +2398,9 @@ impl Flow<'_> {
 // list used to carry are not gaps at all: `sub`, `super` and a length are §17.5.3 refusing those
 // values to cells — "the cell is aligned at the baseline instead" — and the taller row a baseline
 // cell cannot reach is what §17.5.3 asks of a row's MIN ("cell box heights and cell box alignment"),
-// which [`place_row`](Flow::place_row) now pays before it stretches a single cell. Only a `rowspan`
-// measured across such a row from the row above is left short of the height that row grew into, and
-// that is written down where the box that falls short is placed.
+// which a row pays whether it is grown by the pass that places it or by the one that measures a row
+// ahead of being placed. A cell of `rowspan` reaching down over such a row is measured against the
+// row as it will end up grown, the growth and the run it costs being settled in the same pass.
 //
 // Both of §17.5.2's column algorithms are here. Every table is laid out by §17.5.2.2's automatic
 // one — the two-pass measure of the grid above, which is what the column layer feeds — unless it
@@ -2898,6 +2898,12 @@ struct RowTally {
     /// covers, this row's own height for one that stays. Empty when no cell reaches down, the row
     /// then having no run to be told about.
     runs: Vec<f32>,
+    /// Whether `height` already carries the room §17.5.3 asks a row to grow by so that one of the
+    /// cells riding its baseline can reach it. True of every row this pass measured — a row under a
+    /// cell reaching down has to be grown for its baseline before the runs are summed, or the box
+    /// written across that row stops short of the bottom it grew to — and of none of the rows the
+    /// pass handed straight back, which [`place_row`](Flow::place_row) measures and grows for itself.
+    grown: bool,
 }
 
 impl Default for RowTally {
@@ -2907,6 +2913,7 @@ impl Default for RowTally {
         Self {
             height: 0.0,
             runs: Vec::new(),
+            grown: false,
         }
     }
 }
@@ -2959,6 +2966,10 @@ fn run_of(place: &TablePlace, col: usize, span: usize, fallback_x: f32) -> (f32,
 /// content height out to its cells and each regains its own padding and border on top of it, so a
 /// run summed in content leaves every padded cell's decoration out and a reaching cell stops a
 /// little short of the last row it covers.
+///
+/// And the box of each row as that row will *end up*: a row grown for the baseline one of its cells
+/// rides (§17.5.3) is grown before a run is summed, a cell written across a row it has no words in
+/// having to fill to the bottom that row ends at rather than the one its own cells first made it.
 ///
 /// `hidden` marks the rows §17.5.5 has collapsed, and they are in the run as it was written and not
 /// in the room it takes: a row that is laid down nowhere lends a cell neither its height nor a gap,
@@ -3290,9 +3301,10 @@ impl Flow<'_> {
             .collect()
     }
 
-    /// The two heights one cell asks for at the width `w`: what its content needs, and the box that
-    /// content comes out at once the cell's own padding and border are on it. The cell is laid out
-    /// and the layout thrown away, the bargain [`measure_atomic`](Self::measure_atomic) strikes for
+    /// The two heights one cell asks for at the width `w` — what its content needs, and the box that
+    /// content comes out at once the cell's own padding and border are on it — and what the same cell
+    /// asks of its row so that it can ride the row's baseline (§17.5.3). The cell is laid
+    /// out and the layout thrown away, the bargain [`measure_atomic`](Self::measure_atomic) strikes for
     /// an atomic inline — the words measured here are cached and measured again cheaply by the real
     /// pass, and anything the discarded layout queued out of flow belongs to that pass and comes
     /// back off the list.
@@ -3302,28 +3314,37 @@ impl Flow<'_> {
         id: usize,
         w: f32,
         pending: &mut Vec<Pending>,
-    ) -> (f32, f32) {
+    ) -> (f32, f32, Option<Reach>) {
         let mark = pending.len();
         let mut floats = Floats::default();
-        let p = self.block_box(
-            text,
-            id,
-            CB {
-                x: 0.0,
-                y: 0.0,
-                w,
-                h: None,
-            },
-            UNSOLVED,
-            0.0,
-            &mut floats,
-            pending,
-        );
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h: None,
+        };
+        let p = self.block_box(text, id, cb, UNSOLVED, 0.0, &mut floats, pending);
         pending.truncate(mark);
+        let st = self.tree.node(id).style.clone();
+        let m = self.margin_of(&st, cb);
+        // What the cell carries below its content down to the bottom of the box its row will give it:
+        // the same three figures the pass that places a row reads off the box it laid out. The two
+        // offsets are from the top of the *row*, `y` having been handed to the cell as the top of the
+        // row it stands in — there as here.
+        let reach = match (first_baseline(&p.node), content_bottom(&p.node)) {
+            (Some(first), Some(ink)) => Some(Reach {
+                first,
+                ink,
+                below: painted_borders(&st).bottom + self.padding_of(&st, cb).bottom + m.bottom,
+            }),
+            // A cell with no words anywhere in it has no baseline of its own to ride, and so asks
+            // for no room to reach one in.
+            _ => None,
+        };
         // A row hands its cells a *content* height and each cell adds its own padding and border
         // back on to make the box the group stacks, so a row is the taller of the two figures and
         // the figure a cell reaching over several rows is measured against.
-        (p.content.h, p.rect.h)
+        (p.content.h, p.rect.h, reach)
     }
 
     /// The height a row was told to reach, and nothing for a row whose height the page left
@@ -3384,10 +3405,18 @@ impl Flow<'_> {
     /// once here and thrown away, as [`measure_cell`](Self::measure_cell) does. Only when a cell
     /// actually reaches down: a table with no `rowspan` in it answers with rows of nothing to
     /// report and is measured by the pass that places it, as it always was.
+    ///
+    /// A row grown for the baseline its cells ride (§17.5.3) is grown here for the same reason, and
+    /// is the reason the pass cannot stop at the rows' own heights: the room is asked for by a row
+    /// *under* a cell reaching down, and a run summed before the row under it grew leaves that box
+    /// short of the bottom it grew to. A row settled here therefore says so on its
+    /// [`RowTally`](RowTally::grown), the pass that places it having no use for a growth the row has
+    /// been grown for twice.
     fn tally_rows(
         &mut self,
         text: &mut TextMeasurer,
         place: TablePlace,
+        cb: CB,
         floor: &[f32],
         extra: f32,
         rows: &[RowSlots],
@@ -3412,6 +3441,9 @@ impl Flow<'_> {
                 .map(|(r, _)| RowTally {
                     height: floor.get(r).copied().unwrap_or(0.0),
                     runs: Vec::new(),
+                    // Nothing was measured here, so nothing was grown for a baseline either: the
+                    // pass that lays these rows out works that out for itself.
+                    grown: false,
                 })
                 .collect();
         }
@@ -3423,16 +3455,31 @@ impl Flow<'_> {
         // One pass over the cells gathers the rows' own heights, and keeps what each cell reaching
         // down asked for. A row has to have heard what its own cells want before the shortage of a
         // cell crossing it can be worked out, which is what the second pass is for.
+        //
+        // And what each row's own cells ask of it so that one of them can ride the baseline the row
+        // sets — gathered here because it is only the cells, read once, that know. A cell reaching
+        // down is not asked (§17.5.3 puts its baseline at the top of the first row it spans and its
+        // room in the run under it), and neither is a cell the page gave a height to, which the row
+        // is not free to stretch into the room it would have to grow into.
         let mut reaching: Vec<(usize, usize, f32)> = Vec::new();
+        let mut asks: Vec<Vec<Reach>> = vec![Vec::new(); rows.len()];
         for (r, row) in rows.iter().enumerate() {
             for slot in row.slots.iter() {
                 let (_, w) = run_of(&place, slot.col, slot.w, 0.0);
-                let (content, outer) = self.measure_cell(text, slot.cell, w, pending);
+                let (content, outer, reach) = self.measure_cell(text, slot.cell, w, pending);
                 if slot.stays() {
                     // The tallest box in the row is the one that makes it, decoration and all.
                     if outer > height[r] + deco[r] {
                         height[r] = content;
                         deco[r] = (outer - content).max(0.0);
+                    }
+                    let st = self.tree.node(slot.cell).style.clone();
+                    if st.vertical_align == VerticalAlign::Baseline
+                        && len_v(&st.height, &self.ctx(&st, cb)).is_none()
+                    {
+                        if let Some(reach) = reach {
+                            asks[r].push(reach);
+                        }
                     }
                 } else {
                     reaching.push((r, slot.h, outer));
@@ -3471,6 +3518,17 @@ impl Flow<'_> {
                 }
             }
         }
+        // A row is grown for the baseline its cells ride before anything is summed against it
+        // (§17.5.3: the row's MIN "depends on cell box heights and cell box alignment"). The room is
+        // asked for by a row that a cell reaching down crosses, and a run summed against the row as
+        // its own cells first made it leaves that box short of the bottom its row grew to — which is
+        // why this cannot be left to the pass that places the row. A row §17.5.5 collapsed is not
+        // grown: it is laid down nowhere, and `run_space` passes it by for the same reason.
+        for (r, ask) in asks.iter().enumerate() {
+            if !hidden[r] {
+                height[r] += baseline_growth(height[r] + deco[r], ask);
+            }
+        }
         // What each cell has to work with down the page: its own row's height for one that stays,
         // the run of rows and the gaps across them for one that reaches.
         rows.iter()
@@ -3488,6 +3546,7 @@ impl Flow<'_> {
                         }
                     })
                     .collect(),
+                grown: true,
             })
             .collect()
     }
@@ -4102,7 +4161,7 @@ impl Flow<'_> {
                     let mine = &laid[next..next + 1];
                     let myfloor = &floor[next..next + 1];
                     next += 1;
-                    let mut tally = self.tally_rows(text, place, myfloor, extra, mine, pending);
+                    let mut tally = self.tally_rows(text, place, cb, myfloor, extra, mine, pending);
                     self.place_row(
                         text,
                         &mine[0],
@@ -4179,7 +4238,7 @@ impl Flow<'_> {
         let top = y + margin.top;
         let mut kids: Vec<LayoutBox> = Vec::with_capacity(slots.len());
         let (mut cursor, mut max_bottom, mut max_right) = (top, top, cb.x);
-        let tally = self.tally_rows(text, place, floor, extra, slots, pending);
+        let tally = self.tally_rows(text, place, cb, floor, extra, slots, pending);
         // Whether a row of this group has been laid down yet: the gap parts the rows that have, and
         // the first of them takes none at the group's top edge — so a row §17.5.5 hid above the
         // first one left is nothing the row below it pays for.
@@ -4247,7 +4306,9 @@ impl Flow<'_> {
     /// background covers the whole of the row instead of just the words inside it. A row whose cells
     /// ride one baseline is grown past that tallest box when one of them cannot reach it (§17.5.3) —
     /// the row's MIN "depends on cell box heights and cell box alignment" — which is why the height is
-    /// settled here, before a single cell is stretched into it.
+    /// settled before a single cell is stretched into it: here for a row the pass above handed back
+    /// unmeasured, and up there, with the runs a `rowspan` is measured against, for a row it settled
+    /// ([`tally_rows`](Flow::tally_rows)).
     ///
     /// Across, each cell is handed the width of its column and starts where the last one
     /// stopped, the table's gap between them; a cell that came back narrower than the
@@ -4356,9 +4417,13 @@ impl Flow<'_> {
         // padding: a row taller than any box in it, and one whose shorter cells stop short of its
         // own bottom. `tally_rows` pairs a row's content with the decoration of its tallest cell the
         // same way, which is what the run of a `rowspan` cell is summed against, so the two passes
-        // now answer for one figure where they answered for two.
+        // now answer for one figure where they answered for two. The margin under that tallest cell
+        // is kept apart from the pair: it is part of the room the cells are stretched into, and part
+        // of no box, so a baseline cell's room is measured without it — as `tally_rows`, which sees
+        // no margins at all, has no choice but to measure it.
         let mut height = 0.0f32;
         let mut deco = 0.0f32;
+        let mut tall_margin = 0.0f32;
         for (i, slot) in slots.iter().enumerate() {
             if !slot.stays() {
                 continue;
@@ -4367,6 +4432,7 @@ impl Flow<'_> {
             if contents[i].h + own > height + deco {
                 height = contents[i].h;
                 deco = own;
+                tall_margin = trim[i].2;
             }
         }
         let height = height.max(tally.height);
@@ -4390,8 +4456,13 @@ impl Flow<'_> {
             .filter(|(s, _)| self.tree.node(s.cell).style.vertical_align == VerticalAlign::Baseline)
             .filter_map(|(_, cell)| first_baseline(cell))
             .reduce(f32::max);
-        let mut growth = 0.0f32;
-        if let Some(base) = row_base {
+        // A row whose height `tally_rows` settled was grown for this up there, its runs summed
+        // against the row as it would grow — the alternative being a box written across such a row
+        // from the row above stopping short of the bottom it grew into. Asking again here would be
+        // answered with nothing today, both passes asking one question of one figure; it is the row's
+        // own word that keeps the room from ever being paid for twice.
+        let mut asks: Vec<Reach> = Vec::new();
+        if !tally.grown {
             for (i, cell) in boxes.iter().enumerate() {
                 let st = self.tree.node(slots[i].cell).style.clone();
                 if !slots[i].stays() || st.vertical_align != VerticalAlign::Baseline {
@@ -4400,18 +4471,21 @@ impl Flow<'_> {
                 if len_v(&st.height, &self.ctx(&st, cb)).is_some() {
                     continue;
                 }
+                // What the cell asks of the row, measured from the row's top — where the cell's box
+                // was laid out, and where `row_base` was measured from too.
                 let (first, ink) = match (first_baseline(cell), content_bottom(cell)) {
-                    (Some(first), Some(ink)) => (first, ink),
+                    (Some(first), Some(ink)) => (first - y, ink - y),
                     // A cell with no words in it has no baseline of its own to be short of.
                     _ => continue,
                 };
-                // How far the words of the cell could be brought down once it fills the row: from
-                // where they stand to the inside bottom of the box the row would give it.
-                let room = y + height + deco - trim[i].1 - trim[i].2 - ink;
-                growth = growth.max((base - first - room).max(0.0));
+                asks.push(Reach {
+                    first,
+                    ink,
+                    below: trim[i].1 + trim[i].2,
+                });
             }
         }
-        let height = height + growth;
+        let height = height + baseline_growth(height + deco - tall_margin, &asks);
         let count = boxes.len();
         for (i, b) in boxes.iter_mut().enumerate() {
             let st = self.tree.node(slots[i].cell).style.clone();
@@ -4622,6 +4696,44 @@ fn content_bottom(b: &LayoutBox) -> Option<f32> {
         }
     }
     (bottom != f32::NEG_INFINITY).then_some(bottom)
+}
+
+/// What one cell asks of the row it stands in so that it can ride the row's baseline (§17.5.3): how
+/// far down from the top of the row the cell's first line is set, how far down the cell's content
+/// reaches, and what the cell carries below that content down to the bottom of the box its row gives
+/// it — the border, the padding and the margin under it.
+///
+/// Both passes that ask the question measure from the top of the row: the one that places a row lays
+/// its cells at the row's own `y` and takes it back off these two figures, and the one that measures
+/// them lays the same cell at `0` for nothing to be taken off.
+#[derive(Clone, Copy, Debug)]
+struct Reach {
+    first: f32,
+    ink: f32,
+    below: f32,
+}
+
+/// §17.5.3: "The maximum distance between the top of the cell box and the baseline over all cells
+/// that have 'vertical-align: baseline' is used to set the baseline of the row", and a row's MIN
+/// "depends on cell box heights and cell box alignment (much like the calculation of a line box
+/// height)" — the line box's rule for growing a box once what is aligned in it has asked for more
+/// room than it has. So a cell that cannot be brought down to the baseline the row sets is not left
+/// clamped at the bottom of a box too short for it: the row is grown by the most any one of
+/// `reaches` is short of, `row_box` being how far down the tallest box in the row reaches as the
+/// asking pass measures it.
+///
+/// A row nothing rides — one with no words in it, or one whose every cell was told to stand somewhere
+/// else — is grown by nothing.
+fn baseline_growth(row_box: f32, reaches: &[Reach]) -> f32 {
+    let Some(base) = reaches.iter().map(|r| r.first).reduce(f32::max) else {
+        return 0.0;
+    };
+    reaches
+        .iter()
+        // How far the cell's words have to come down, less the room the row already has below them:
+        // from the bottom of its content to the bottom of the box the row would give it.
+        .map(|r| (base - r.first - (row_box - r.below - r.ink)).max(0.0))
+        .fold(0.0, f32::max)
 }
 
 /// Move what a box holds down inside itself, leaving the box where it stands. The rectangle,
@@ -7752,6 +7864,54 @@ mod tests {
         );
     }
 
+    /// The other half of a row's MIN being grown for a baseline: the row that is grown is the second
+    /// one down the page, not only the first. A cell's baseline is a depth *inside* its own row,
+    /// while the box a cell is laid out in is placed in the page — so the room a row has below a
+    /// cell's words is counted from the top of that row, and a row standing under another is grown by
+    /// the same reach the first is. Counted from the top of the page instead, every row under the
+    /// first would be grown by all the height above it as well.
+    #[test]
+    fn a_row_is_grown_for_its_baseline_as_far_down_the_page_as_at_the_top() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr id=r0><td id=deep0>deep</td><td id=many0>one<br>two<br>three<br>four<br>five</td></tr><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
+            "tr{vertical-align:baseline}#deep0,#deep{padding-top:40px}#deep,#many,#deep0,#many0{width:60px}",
+            400.0,
+        );
+        let baseline = |id: &str| {
+            let line = by_id(&root, &doc, id)
+                .lines
+                .first()
+                .expect("a cell of words has a line of its own");
+            line.rect.y + line.baseline
+        };
+        let (first, second) = (by_id(&root, &doc, "r0").rect, by_id(&root, &doc, "r").rect);
+        assert!(
+            (first.h - 137.0).abs() < 0.01,
+            "the first row grown the 39px its deep cell's baseline reaches: {first:?}"
+        );
+        assert!(
+            (second.h - first.h).abs() < 0.01,
+            "the row under it grown by the same reach rather than by that and the height of the row \
+             above it as well: {second:?} against {first:?}"
+        );
+        assert!(
+            (second.y - first.bottom()).abs() < 0.01,
+            "the two rows stacked with nothing between them but what the table asks for: {second:?} \
+             under {first:?}"
+        );
+        assert!(
+            (by_id(&root, &doc, "many").rect.h - second.h).abs() < 0.01,
+            "and the cells of the lower row filled to it like the upper row's: {:?} in {second:?}",
+            by_id(&root, &doc, "many").rect
+        );
+        assert!(
+            (baseline("deep") - baseline("many")).abs() < 0.01,
+            "the lower row's cells riding that row's own baseline: {} against {}",
+            baseline("deep"),
+            baseline("many")
+        );
+    }
+
     /// The other half of the same figure: a row is as tall as the tallest *box* any cell of it
     /// makes, and not as one cell's words plus another cell's padding. Nothing here asks to ride a
     /// baseline — the padded cell was told `top`, and a row with one baseline cell takes that cell's
@@ -7896,18 +8056,25 @@ mod tests {
         );
     }
 
-    /// The one place a row grown for a baseline outruns the pass that settled it. A cell reaching
-    /// down is measured against the rows it crosses *before* any of them is placed — that is what
-    /// [`tally_rows`](Flow::tally_rows) exists for — and a row under it that turns out to need growing
-    /// for a baseline is grown into room the run never counted. The row, the table and every box
-    /// under them take the new height; the box written across the pair stops short of the bottom of
-    /// the row it reaches by exactly the distance that row grew by, which is the figure this pass
-    /// cannot know yet. Held here so that whoever closes it knows what the box is short of.
+    /// A row grown for the baseline its cells ride is grown *before* the run of rows a cell reaching
+    /// down over it is summed, so that the box written across the pair is stretched to the bottom the
+    /// row grew to and not to the bottom it started at. Both have to be settled above the row pass:
+    /// a row's height is only known once its cells have been laid out, and by the time the row under
+    /// a `rowspan` is laid there is no way back up to the box hanging over it. So
+    /// [`tally_rows`](Flow::tally_rows) asks the rows it measures the same question
+    /// ([`baseline_growth`]) the pass that lays them out asks, and grows them where the runs are
+    /// counted — and a row it grew says so, rather than being grown a second time below.
+    ///
+    /// The second row is the 137 one of its cells' baseline reaches, as it is in a table with no
+    /// `rowspan` in it (`a_cell_that_cannot_reach_the_rows_baseline_grows_the_row`); the cell written
+    /// across the two of them ends at that row's bottom rather than 39px above it. A third cell of
+    /// that row was told `bottom` and so neither rides the row's baseline nor asks it to grow, deep
+    /// lines and all — the same exclusion the pass that places a row keeps.
     #[test]
-    fn a_row_grown_for_a_baseline_outruns_a_cell_measured_across_it() {
+    fn a_row_grown_for_a_baseline_carries_the_cell_measured_across_it() {
         let (doc, root, _) = layout(
-            "<table id=t><tbody id=g><tr id=r0><td id=span rowspan=2>one<br>two<br>three<br>four<br>five</td><td id=short>short</td></tr><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></tbody></table>",
-            "tr{vertical-align:baseline}#deep{padding-top:40px}#short{padding-top:40px}#span,#short,#deep,#many{width:60px}",
+            "<table id=t><tbody id=g><tr id=r0><td id=span rowspan=2>one<br>two<br>three<br>four<br>five</td><td id=short>short</td><td id=hold></td></tr><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td><td id=btm>one<br>two<br>three<br>four<br>five</td></tr></tbody></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#short{padding-top:40px}#btm{vertical-align:bottom}#span,#short,#deep,#many,#btm{width:60px}",
             400.0,
         );
         let (above, row, span_box) = (
@@ -7918,7 +8085,8 @@ mod tests {
         let span = span_box.rect;
         assert!(
             (row.h - 137.0).abs() < 0.01,
-            "the second row grown to the baseline one of its cells asked for: {row:?}"
+            "the second row grown to the baseline one of its cells asked for — the same 137 it is in \
+             a table no cell reaches down over, and not a row grown for that baseline twice: {row:?}"
         );
         assert!(
             (above.h - 60.2).abs() < 0.01,
@@ -7940,9 +8108,120 @@ mod tests {
              written in: {span:?} {above:?}"
         );
         assert!(
-            (row.bottom() - span.bottom() - 39.0).abs() < 0.01,
-            "and stopping 39px short of that row's new bottom, which is what the row grew by once the \
-             run across it had been measured: {span:?} under {row:?}"
+            (row.bottom() - span.bottom()).abs() < 0.01,
+            "and ending at the bottom of the row it reaches down into, grown as that row was for a \
+             baseline before the run across it was ever counted: {span:?} under {row:?}"
+        );
+        assert!(
+            (by_id(&root, &doc, "t").rect.h - row.bottom()).abs() < 0.01,
+            "the table paying for the row's growing once: {row:?} of {}",
+            by_id(&root, &doc, "t").rect.h
+        );
+        let btm = by_id(&root, &doc, "btm");
+        assert!(
+            (btm.rect.h - row.h).abs() < 0.01,
+            "the cell told `bottom` filled to the row like its neighbours, its own deep lines \
+             neither setting the baseline the row rides nor asking it to grow past what the \
+             baseline cell reached: {:?} in {row:?}",
+            btm.rect
+        );
+    }
+
+    /// §17.5.3 sets a row's baseline over the cells that "have 'vertical-align: baseline'" — the row
+    /// is grown for those and for no others. A cell told `bottom` (or `top`, or `middle`) is aligned
+    /// within the room its row comes to anyway, so however deep its content runs it is not a reach
+    /// the row has to be grown to give: the row stays what the tallest box asks for, and the cells
+    /// that do ride the baseline are brought to one another inside that room.
+    ///
+    /// The same row written under a `rowspan`, where [`tally_rows`](Flow::tally_rows) settles its
+    /// height ahead of being laid out, and written on its own, where [`place_row`](Flow::place_row)
+    /// settles it, come out the same height: both passes ask
+    /// [`baseline_growth`](baseline_growth) the one question.
+    #[test]
+    fn a_cell_told_somewhere_else_asks_its_row_for_no_room_to_reach_it() {
+        let cells = "<tr id=r><td id=deep>deep</td><td id=btm>one<br>two<br>three<br>four<br>five</td><td id=one>one</td></tr>";
+        let css = "tr{vertical-align:baseline}#deep{padding-top:40px}#btm{vertical-align:bottom}#deep,#btm,#one{width:60px}";
+        let (doc, root, _) = layout(&format!("<table id=t>{cells}</table>"), css, 400.0);
+        let baseline = |id: &str| {
+            let line = by_id(&root, &doc, id)
+                .lines
+                .first()
+                .expect("a cell of words has a line of its own");
+            line.rect.y + line.baseline
+        };
+        let (row, btm) = (by_id(&root, &doc, "r").rect, by_id(&root, &doc, "btm"));
+        assert!(
+            (row.h - 98.0).abs() < 0.01,
+            "the row what the five lines' own box asks for, the cell that wrote them having been \
+             told somewhere else to stand: {row:?}"
+        );
+        assert!(
+            (baseline("deep") - baseline("one")).abs() < 0.01,
+            "the two cells that ride the row's baseline brought to it within the row as tall as its \
+             tallest box: {} against {}",
+            baseline("deep"),
+            baseline("one")
+        );
+        assert!(
+            (btm.rect.h - row.h).abs() < 0.01,
+            "the cell told `bottom` filled the row it asked nothing of, its five lines standing at \
+             the bottom of a room the row was that tall anyway: {:?} in {row:?}",
+            btm.rect
+        );
+        let (doc2, root2, _) = layout(
+            &format!(
+                "<table id=t><tbody><tr><td id=span rowspan=2>one</td><td id=pad></td><td id=pad2></td></tr>{cells}</tbody></table>"
+            ),
+            css,
+            400.0,
+        );
+        let measured = by_id(&root2, &doc2, "r").rect;
+        assert!(
+            (measured.h - row.h).abs() < 0.01,
+            "the same row settled ahead of being laid out, under a cell reaching down over it, comes \
+             to the same height and no more: {measured:?} against {row:?}"
+        );
+    }
+
+    /// The exclusion the pass that settles a row ahead of laying it out has to keep hold of: a cell
+    /// the page gave a height to is one the row is not free to stretch, so the words that run past
+    /// the bottom of the box it was told to keep ask that row for nothing. `tally_rows` asks each
+    /// cell it measures the question the pass that places it would ask, and a row grown for a cell it
+    /// will refuse to fill hands that cell room its own box has no use for — while the run of a
+    /// `rowspan` crossing the row is summed against a height no box of the row reaches.
+    ///
+    /// Ten lines written in a cell told to be 20px tall, beside the one line whose baseline the row is
+    /// grown for: the row is the 137 that baseline reaches, exactly what the same row comes to with
+    /// the told cell left out of the table.
+    /// ([`a_cell_told_its_height_is_not_grown_into_the_row_it_cannot_reach`] has the same cell in a
+    /// row that is measured as it is laid out.)
+    #[test]
+    fn a_cell_told_its_height_asks_nothing_of_a_row_measured_ahead() {
+        let (doc, root, _) = layout(
+            "<table id=t><tbody id=g><tr id=r0><td id=span rowspan=2>one</td><td id=top>top</td><td id=pad></td></tr><tr id=r><td id=deep>deep</td><td id=told>one<br>two<br>three<br>four<br>five<br>six<br>seven<br>eight<br>nine<br>ten</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></tbody></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#told{height:20px}#deep,#told,#many,#top{width:60px}",
+            400.0,
+        );
+        let (row, told) = (by_id(&root, &doc, "r").rect, by_id(&root, &doc, "told"));
+        let (doc2, root2, _) = layout(
+            "<table id=t><tbody id=g><tr id=r0><td id=span rowspan=2>one</td><td id=top>top</td><td id=pad></td></tr><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></tbody></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#deep,#many,#top{width:60px}",
+            400.0,
+        );
+        let bare = by_id(&root2, &doc2, "r").rect;
+        assert!(
+            (row.h - 137.0).abs() < 0.01,
+            "the row grown for the one cell it was free to stretch, the ten lines the told cell \
+             spilled over its own box asking it for nothing: {row:?}"
+        );
+        assert!(
+            (row.h - bare.h).abs() < 0.01,
+            "which is exactly the height the same row reaches with that cell out of the table \
+             altogether: {row:?} against {bare:?}"
+        );
+        assert!(
+            (told.rect.h - 22.0).abs() < 0.01,
+            "the told cell keeping the height it was told and none of the row's growing: {told:?}"
         );
     }
 
