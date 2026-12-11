@@ -8,6 +8,82 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5fa1ddb) — A collapsing table's borders are
+fought over line by line, and what each box keeps is half of the winner
+
+The note `3` closed is the one the table header has been carrying for two commits: §17.6.2 is here now,
+and the reason it could not be settled where borders are drawn is the reason the section is short and the
+layout is not. "Each border is drawn half inside one cell and half in the other", and so the cell whose
+border lost to its neighbour's is spaced by nothing at all while the one that won is spaced by half of
+what it asked for. Which room a box takes is settled before anyone reaches for a brush.
+
+**Every line is settled before a box of the table is measured.** `collapse_borders` walks the grid the
+placing pass will walk — the same `table_slots`, so a table measured against one grid and laid out over
+another cannot be — and keeps two arrays of lines, `h[x][c]` the one above row `x` and `v[r][c]` the one
+left of column `c`, each longer than the grid by one because the table's own top and bottom edges are
+lines like any other. The tree is walked from its roots before the layout starts (`collect_collapse`)
+rather than a table settled as the layout comes to it, because a table's outer border is wanted by
+whichever box measures it from the outside — the block it sits in, the float beside it — and that
+question is asked before an answer computed from inside could be of any use.
+
+**A line is won by `hidden`, then by width, then by style.** `Collapsed::offer` is §17.6.2.1's list
+whole: a `none` or `hidden` border offers nothing at all (`offered_width`), a `hidden` one beats what does
+and takes the line out of the page width and all, the wider border then wins what is left, and between
+two borders of one width `border_rank` reads the section's table of styles. What survives that goes to
+whoever offered first, the table being walked from its top-left cell outwards — the section's "the border
+with the smallest (x,y) position wins" arrived at by the order of the walk rather than by comparing
+coordinates. The winner travels with more than its width, style and colour coming along with it, because
+the box that lost a line is a box that still has to draw it.
+
+**Each side keeps a half, and a line nobody shares keeps its whole.** That is the sentence about
+half-and-half, a half inside each of the two boxes — but the other side is not always there. A row with
+fewer cells than its neighbour leaves a hole in the grid, and the line above a hole has nobody to hand a
+half to, so it stays whole on the side that has a box
+(`a_line_nobody_shares_stays_whole_on_the_side_that_has_it`). A cell spanning columns sees several lines
+along one edge and keeps the widest of the halves, the section conceding that a cell's used width may
+vary along the edge length (`a_spanning_cell_keeps_the_widest_of_the_halves_along_its_edge`). The answer
+reaches a box twice over: as the border that takes room, `used_borders`, the one door the layout goes
+through and the reason measuring, placing, clipping, painting and clicking all read one figure; and as the
+border that is drawn, `LayoutBox::used_borders`, which carries the winner's style and colour too and is
+what `paint_self` now prefers to the sheet's own. A cell whose 2px dashed blue lost its right edge to a
+neighbour's 6px solid red is spaced by 3px there and draws it solid red
+(`the_wider_border_takes_the_line_and_its_neighbour_paints_like_it`,
+`a_collapsing_cell_paints_the_border_the_layout_settled_on`).
+
+**Rows and row groups hand their borders to the lines they lie along and keep none.** A row is as wide as
+the table it stands in, so its top border lies along the top line of every column and its bottom along
+the next, its own left and right borders landing on the outermost vertical lines of that row; having
+offered them, the row's box is written into the map as four empty lines, reserving nothing and painting
+nothing (`a_row_lays_its_border_on_every_line_it_reaches`). A row group's box is emptied the same way, its
+borders going to the lines its first and last rows stand on
+(`a_row_group_folds_its_border_into_the_lines_it_bounds`).
+
+**The table gives up its spacing and its padding and fights for its edges like anything else.**
+`border_spacing` answers no gap and `used_padding` no padding of a collapsing table's own, the cells
+keeping theirs whole, and both are asked of the model rather than of the boxes so that a separated table
+is laid out exactly as it was. The table's border is offered to the outermost lines and its box keeps the
+outer half, the cells inside it the inner (`a_table_fights_its_own_border_with_the_cell_at_its_edge`: six
+pixels asked for at the edge of a page stand there as six, and not as the eight that two boxes each
+keeping their own border would put there). The model is inherited, which is how a table standing in a cell
+of a collapsing one comes to collapse its own lines with nothing written on it
+(`a_table_inside_a_collapsing_one_collapses_its_own_borders_too`) — and because the layout asks the table
+it is laying out rather than the box it is placing, no table is ever half one model and half the other.
+
+Left undone: columns and column groups, §17.6.2.1's third and fourth kinds of box, offer nothing to the
+lines they cross. The box tree reads no `<col>` beyond the width and the visibility the grid is built
+from, so a border written on a column goes undrawn rather than drawn wrongly. And a winner's stroke is
+drawn along the whole edge of the box that keeps it, so where two lines of different widths meet the
+wider one's pattern runs a little past the corner it belongs to; the widths, and so where everything
+stands, are right.
+
+Verified by 13 new tests, 258 layout and 845 workspace, fmt clean, and by mutation. Taking the halving out
+of `kept` fails nine of the ten collapse tests — the one that stands is the table whose cells border
+nothing; halving a line nobody shares fails the one test standing on such a line; letting `hidden` lose
+its priority fails the two that hide a line; putting style before width fails the spanning cell; and a row
+that stops offering its top border, a group that stops offering its own, a table that keeps its
+`border-spacing`, a table that keeps its padding and a painter that draws the border its own sheet wrote
+each fail their own test and nothing else.
+
 ## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3399927) — A row grown for its baseline is grown where its height is settled, and a cell reaching down fills to it
 
 The note `7` left was one box short of a height everything else had taken. A row is grown for the
