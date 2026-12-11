@@ -63,12 +63,14 @@ use std::sync::Arc;
 
 use orb_core::dom::{Document, NodeId, NodeKind};
 use orb_core::geometry::{Edges, Pt, Rect, Sz};
-use orb_core::layout::{BoxKind, LayoutBox, LineBox};
+use orb_core::layout::{BoxKind, CollapsedBorders, LayoutBox, LineBox};
 use orb_core::paint::ImageBits;
 use orb_core::style::{
-    Clear, ComputedStyle, Display, Float as CssFloat, FontSpec, Length, OverflowWrap, Position,
-    ResolveCtx, TableLayout, TextAlign, VerticalAlign, Visibility, WhiteSpace,
+    BorderCollapse, BorderStyle, Clear, ComputedStyle, Display, Float as CssFloat, FontSpec,
+    Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign, VerticalAlign, Visibility,
+    WhiteSpace,
 };
+use orb_core::Color;
 use rustc_hash::FxHashMap;
 
 use crate::text::{FragMetrics, TextMeasurer};
@@ -291,6 +293,16 @@ struct Flow<'a> {
     /// The interned `src`, looked up once per pass: a document with no `src` anywhere
     /// in it has no image to find, and asking the interner is cheaper than interning.
     attr_src: Option<orb_core::Atom>,
+    /// The border widths §17.6.2 gives every box of every collapsing table of the page, keyed by
+    /// box-tree id and worked out before a word is measured ([`collapse_borders`](Self::collapse_
+    /// borders)).
+    ///
+    /// A collapsing table's borders belong to the *table* rather than to the box they are drawn on:
+    /// a cell is spaced and painted by half of a line its neighbour fought for, and no cell can
+    /// know that on its own. Asking the table again from wherever the answer is needed would be
+    /// both the slow way round and a different answer in the two passes that measure a table, so
+    /// the whole table is settled once, here, and every box of it reads the same figure.
+    collapse: FxHashMap<usize, Lines>,
 }
 
 /// Lay out the styled document, in layer coordinates.
@@ -341,7 +353,12 @@ pub fn layout_flow_with_images(
         root_font,
         images,
         attr_src: doc.lookup("src"),
+        collapse: FxHashMap::default(),
     };
+    // Every collapsing table of the page has its lines fought over before any box of it is
+    // measured, since the width a cell's own border leaves it is a question about the table
+    // (see [`collapse_borders`](Flow::collapse_borders)).
+    flow.collect_collapse();
     let mut floats = Floats::default();
     let mut pending: Vec<Pending> = Vec::new();
     let mut roots: Vec<Placed> = Vec::new();
@@ -807,8 +824,11 @@ impl Flow<'_> {
         let node = self.tree.node(id);
         let st = &node.style;
         let ctx = self.ctx(st, cb);
-        let border = painted_borders(st);
-        let padding = self.padding_of(st, cb);
+        // The border and padding the box is framed by. For most boxes these are the ones the sheet
+        // wrote; for a box of a collapsing table they are the halves §17.6.2 left it, and for the
+        // table of such a page nothing at all where its `padding` stood.
+        let border = self.used_borders(id, st);
+        let padding = self.used_padding(id, st, cb);
         let margin = self.margin_of(st, cb);
         let border_box = st.box_sizing == orb_core::style::BoxSizing::BorderBox;
         let atomic = node.inline_level || node.floats || node.out_of_flow;
@@ -1003,6 +1023,9 @@ impl Flow<'_> {
         let mut b = LayoutBox::new(box_kind(node), rect);
         b.node = node.node;
         b.style = Some(st.clone());
+        // A box of a collapsing table is painted with the border the table settled on, which is
+        // rarely the one its own style wrote — see [`LayoutBox::used_borders`].
+        b.used_borders = self.used_border_paint(id);
         // The picture travels with the box: the display-list walk has no document to
         // read a `src` out of, and by now the size it had to answer for is settled.
         b.image = self.picture(id).cloned();
@@ -2247,8 +2270,8 @@ impl Flow<'_> {
             w: avail,
             h: None,
         };
-        let deco = self.padding_of(&node.style, cb).horizontal()
-            + painted_borders(&node.style).horizontal();
+        let deco = self.used_padding(id, &node.style, cb).horizontal()
+            + self.used_borders(id, &node.style).horizontal();
         ((min_c + deco).max(avail)).min(max_c + deco).max(0.0)
     }
 
@@ -2297,7 +2320,8 @@ impl Flow<'_> {
             // image inside the column it was written in — has to overrule, and a box
             // measured past its bound would be placed past it and clamped only after.
             let w = self.picture(id).map_or(0.0, |p| p.width as f32);
-            let extra = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
+            let extra =
+                self.used_padding(id, st, cb).horizontal() + self.used_borders(id, st).horizontal();
             let ctx = self.ctx(st, cb);
             let border_box = st.box_sizing == orb_core::style::BoxSizing::BorderBox;
             let w = clamp(
@@ -2311,7 +2335,8 @@ impl Flow<'_> {
             );
             return (w, w);
         }
-        let deco = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
+        let deco =
+            self.used_padding(id, st, cb).horizontal() + self.used_borders(id, st).horizontal();
         // A table's content is a grid, not a stack, so the pair of widths it asks for
         // is the sum of its columns' (§17.5) rather than the widest of its children.
         // Answering here is what lets a table be measured from the outside — inside a
@@ -2345,8 +2370,8 @@ impl Flow<'_> {
                 continue;
             }
             let cst = &cn.style;
-            let extra = self.padding_of(cst, cb).horizontal()
-                + painted_borders(cst).horizontal()
+            let extra = self.used_padding(c, cst, cb).horizontal()
+                + self.used_borders(c, cst).horizontal()
                 + self.margin_of(cst, cb).horizontal();
             let (cmin, cmax) = self.content_widths(text, c, avail);
             if cn.is_block_level() {
@@ -2437,7 +2462,165 @@ impl Flow<'_> {
 /// is zero, so a `display: table` written onto a `<div>` is gapless until asked; an HTML
 /// `<table>` gets its two pixels from the user-agent sheet.
 fn border_spacing(st: &ComputedStyle) -> (f32, f32) {
+    // §17.6.2: a collapsing table's `border-spacing` "is ignored (treated as '0')". Nothing else
+    // here reads the model, so every table that did not ask for it keeps the gap the sheet gave it.
+    if st.border_collapse == BorderCollapse::Collapse {
+        return (0.0, 0.0);
+    }
     (st.border_spacing_x.max(0.0), st.border_spacing_y.max(0.0))
+}
+
+/// One line of a collapsing table — the line between two boxes of it, which §17.6.2.1 has those
+/// boxes fight over — and what the winner of it looks like.
+///
+/// What the fight is settled with is kept rather than the answer alone: the winner's *style* both
+/// decides a tie between two borders of one width and takes a `hidden` winner's line out of the
+/// page whole, width and all (§17.5.5's clipping being the painter's business, and `hidden`
+/// nothing to draw); its colour and style are what the two boxes either side of the line then
+/// paint, neither of which is the border the losing box was written with.
+#[derive(Clone, Copy, Debug)]
+struct Collapsed {
+    /// The width of the border that won, counted the way §17.6.2.1 counts it — a `none` or
+    /// `hidden` border having offered nothing at all.
+    width: f32,
+    /// The winner's style.
+    style: BorderStyle,
+    /// The winner's colour.
+    color: Color,
+}
+
+impl Default for Collapsed {
+    fn default() -> Self {
+        Self {
+            width: 0.0,
+            style: BorderStyle::None,
+            color: Color::BLACK,
+        }
+    }
+}
+
+/// The four lines of one box of a collapsing table, in CSS order (top, right, bottom, left).
+type Lines = [Collapsed; 4];
+
+impl Collapsed {
+    /// Offer this line to a border, the way §17.6.2.1 has the boxes of a collapsing table do:
+    /// "'hidden' beats all other styles", then the wider border, then the style precedence below.
+    ///
+    /// A line the same border is offered twice — by the two ends of a `colspan`, say — keeps the
+    /// width it was given, the comparison below being a strict one. That is what §17.6.2's fourth
+    /// rule asks for among borders nothing separates: "the border with the smallest (x,y) position
+    /// wins", and the table is walked from its top-left cell outwards, so whoever offered first is
+    /// the top-most and left-most of them.
+    fn offer(&mut self, style: BorderStyle, width: f32, color: Color) {
+        let next = Self {
+            width: offered_width(style, width),
+            style,
+            color,
+        };
+        let hidden = |c: &Self| c.style == BorderStyle::Hidden;
+        let takes = if hidden(&next) != hidden(self) {
+            hidden(&next)
+        } else if next.width != self.width {
+            next.width > self.width
+        } else {
+            border_rank(next.style) > border_rank(self.style)
+        };
+        if takes {
+            *self = next;
+        }
+    }
+
+    /// What each of the two boxes sharing this line keeps of it (§17.6.2.1's half-border model).
+    #[inline]
+    fn half(&self) -> f32 {
+        self.width / 2.0
+    }
+
+    /// What this line leaves on the box on one side of it: half of the winner where another box of
+    /// the table lies on the other side, the whole of it where nobody does and the line is the
+    /// table's outer edge, which §17.6.2 gives to the box that stands there alone.
+    #[inline]
+    fn kept(&self, shared: bool) -> Self {
+        if shared {
+            Self {
+                width: self.half(),
+                ..*self
+            }
+        } else {
+            *self
+        }
+    }
+}
+
+/// The border one edge of a line has settled, kept against the next stretch of the same edge: the
+/// wider of the two, because a cell whose top line runs under two columns sees two lines, and the
+/// room the box reserves for its edge has to hold the wider half of them.
+#[inline]
+fn wider(have: Collapsed, next: Collapsed) -> Collapsed {
+    if next.width > have.width {
+        next
+    } else {
+        have
+    }
+}
+
+/// The four lines of a box that shares none of them — a table that stands on its own, every edge of
+/// it its own to keep whole (§17.6.2.1).
+fn own_lines(st: &ComputedStyle) -> Lines {
+    let w = painted_borders(st);
+    [
+        Collapsed {
+            width: w.top,
+            style: st.border_styles[0],
+            color: st.border_colors[0],
+        },
+        Collapsed {
+            width: w.right,
+            style: st.border_styles[1],
+            color: st.border_colors[1],
+        },
+        Collapsed {
+            width: w.bottom,
+            style: st.border_styles[2],
+            color: st.border_colors[2],
+        },
+        Collapsed {
+            width: w.left,
+            style: st.border_styles[3],
+            color: st.border_colors[3],
+        },
+    ]
+}
+
+/// §17.6.2.1: "A border style of 'none' has a border-width of zero, and is given preference over
+/// the usual zero pixel value of border-width" — and `hidden`, which the same paragraph puts above
+/// every other style, offers nothing to a line either.
+#[inline]
+fn offered_width(style: BorderStyle, width: f32) -> f32 {
+    match style {
+        BorderStyle::None | BorderStyle::Hidden => 0.0,
+        _ => width.max(0.0),
+    }
+}
+
+/// Which of two borders of one width wins the line (§17.6.2.1: "a border with style 'double' wins
+/// over 'solid', 'solid' over 'dashed', 'dashed' over 'dotted', and 'dotted' over 'none'").
+///
+/// The list stops at those five, which leaves the four styles §17.3 grew borders with ranked
+/// against nothing but each other; they are put under `dotted`, in the order §17.3 lists them, so
+/// that a `groove` and an `inset` of one width tie and the earlier of them takes the line like
+/// any other tie.
+#[inline]
+fn border_rank(style: BorderStyle) -> u8 {
+    match style {
+        BorderStyle::Hidden => 9,
+        BorderStyle::Double => 8,
+        BorderStyle::Solid => 7,
+        BorderStyle::Dashed => 6,
+        BorderStyle::Dotted => 5,
+        BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => 4,
+        BorderStyle::None => 0,
+    }
 }
 
 /// The parts a table's children sort into, in the order the table lays them out.
@@ -3266,6 +3449,322 @@ impl Flow<'_> {
         out
     }
 
+    /// Whether this box is a table laid out by §17.6.2's collapsing border model.
+    ///
+    /// The model is asked of the table rather than of any box inside it: the property is inherited,
+    /// so every cell of a collapsing table already carries the value its table was given, and asking
+    /// the table keeps one box of a table from being collapsed while its neighbour is not.
+    #[inline]
+    fn is_collapsing_table(&self, id: usize) -> bool {
+        self.is_table(id) && self.tree.node(id).style.border_collapse == BorderCollapse::Collapse
+    }
+
+    /// The border widths that take up room and get painted: what §17.6.2 settled the line for, for
+    /// a box of a collapsing table, and [`painted_borders`] for every other box of the page.
+    ///
+    /// This is the one door the layout takes through a collapsing table's borders, and the reason
+    /// the model costs nothing to a page that never asked for one: the map is empty unless a table
+    /// named it, and a box missing from it is laid out exactly as it always was.
+    #[inline]
+    fn used_borders(&self, id: usize, st: &ComputedStyle) -> Edges {
+        match self.collapse.get(&id) {
+            Some(lines) => Edges {
+                top: lines[0].width,
+                right: lines[1].width,
+                bottom: lines[2].width,
+                left: lines[3].width,
+            },
+            None => painted_borders(st),
+        }
+    }
+
+    /// What a box of a collapsing table is *painted* with: the widths [`used_borders`] measured
+    /// room for, drawn in the style and colour of the border that won each line — which, the winner
+    /// usually being a neighbour's, are not the ones the box's own style holds. `None` for every box
+    /// the sheet's own borders paint, the layout having settled nothing for them.
+    #[inline]
+    fn used_border_paint(&self, id: usize) -> Option<CollapsedBorders> {
+        let lines = self.collapse.get(&id)?;
+        Some(CollapsedBorders {
+            widths: [
+                lines[0].width,
+                lines[1].width,
+                lines[2].width,
+                lines[3].width,
+            ],
+            styles: [
+                lines[0].style,
+                lines[1].style,
+                lines[2].style,
+                lines[3].style,
+            ],
+            colors: [
+                lines[0].color,
+                lines[1].color,
+                lines[2].color,
+                lines[3].color,
+            ],
+        })
+    }
+
+    /// The padding a box takes, §17.6.2 having emptied a collapsing table's: "in this model, the
+    /// table has no padding of its own". A cell keeps its padding whole — the section takes the
+    /// table's and nothing of the cells'.
+    #[inline]
+    fn used_padding(&self, id: usize, st: &ComputedStyle, cb: CB) -> Edges {
+        if self.is_collapsing_table(id) {
+            Edges::ZERO
+        } else {
+            self.padding_of(st, cb)
+        }
+    }
+
+    /// Settle the lines of every collapsing table on the page before the first box of any of them
+    /// is measured.
+    ///
+    /// The whole tree is walked rather than the tables being reached from inside the layout: a
+    /// table's outer border is wanted by whoever measures the table from the *outside* — the block
+    /// it sits in, the float beside it — and by then the answer has to be on the table already.
+    fn collect_collapse(&mut self) {
+        let mut out = FxHashMap::default();
+        for &root in self.tree.roots.iter() {
+            self.collect_collapse_from(root, &mut out);
+        }
+        self.collapse = out;
+    }
+
+    /// Every collapsing table at or under `id`, the cells and groups of each written into `out`.
+    ///
+    /// A collapsing table inside a cell of another is walked like anything else and settled for
+    /// itself: its lines are its own business, and the cell that holds it is settled by the table
+    /// that owns it.
+    fn collect_collapse_from(&self, id: usize, out: &mut FxHashMap<usize, Lines>) {
+        if self.is_collapsing_table(id) {
+            self.collapse_borders(id, out);
+        }
+        for &kid in self.tree.node(id).children.iter() {
+            self.collect_collapse_from(kid, out);
+        }
+    }
+
+    /// §17.6.2: which border wins every line of a collapsing table, and how much of that line each
+    /// of the boxes on either side of it keeps.
+    ///
+    /// The half-border model the section works to: "each border is drawn half inside one cell and
+    /// half in the other", and the same between the table and the cells at its edge. What that makes
+    /// of the layout is the part no painting pass can do on its own — a cell whose border lost to
+    /// its neighbour's is *spaced* by nothing at all, and one that won by half of what it asked for
+    /// — so the widths are settled here and are what the box is measured, laid out, painted and hit
+    /// tested by.
+    ///
+    /// Four kinds of box offer a border to a line, the section's list being the table, the row
+    /// groups, the rows and the cells; each is offered in that order, which settles nothing the
+    /// winner's width and style have not settled already (two identical borders tying is invisible
+    /// whichever of them is said to have won). A row's border lies along the lines above and below
+    /// every column it reaches, and its left and right borders along the outermost vertical lines of
+    /// its own row, a row box being as wide as the table.
+    ///
+    /// What the section names and this does not offer is the columns and column groups, which
+    /// generate no box for a layout to lay a border on — the box tree reads nothing of a `<col>`
+    /// (§17.2) beyond the width and the visibility the grid is built from.
+    ///
+    /// Who a half-line is shared *with* is the other side of it, and the other side is not always
+    /// there: a row with fewer cells than its neighbour leaves a hole in the grid, and the border
+    /// above that hole has no box to hand its half to. Such a line stays whole on the side that has
+    /// a box, which is what a browser draws, and what keeps a cell of a short last row from painting
+    /// away half the border the page asked it to.
+    fn collapse_borders(&self, table: usize, out: &mut FxHashMap<usize, Lines>) {
+        let parts = self.table_parts(table);
+        let slots = self.table_slots(&parts);
+        // A row group's own border is folded into the lines of the cells its first and last rows
+        // hold, so the group box takes no room for a border of its own and paints none either.
+        for part in parts.iter() {
+            if let TablePart::Group { group, .. } = part {
+                out.insert(*group, Lines::default());
+            }
+        }
+        // The same for a row, whose borders lie along the lines of every cell it reaches: the row
+        // box reserves no room for them and paints none of them itself (§17.6.2.1).
+        for row in parts.iter().flat_map(|p| p.rows().iter().copied()) {
+            out.insert(row, Lines::default());
+        }
+        let tst = self.tree.node(table).style.clone();
+        let rows = slots.len();
+        let cols = slots
+            .iter()
+            .flat_map(|r| r.slots.iter().map(|s| s.col + s.w))
+            .max()
+            .unwrap_or(0);
+        // A table nothing stands in has no neighbour to share a line with, and keeps the whole of
+        // every border it was given.
+        if rows == 0 || cols == 0 {
+            out.insert(table, own_lines(&tst));
+            return;
+        }
+        // Which rows and columns §17.5.5 has taken out of the display. A collapsed row's own borders
+        // are not rendered, and neither is the part of a spanning cell that reaches through one —
+        // the same clipping the rows and columns are laid out with (§17.5.5).
+        let hid_row: Vec<bool> = slots.iter().map(|r| self.is_collapsed_row(r.row)).collect();
+        let layer = self.table_cols(table, 0.0);
+        let hid_col = |c: usize| layer.collapsed.get(c).copied().unwrap_or(false);
+
+        // No cell standing in a slot of the grid: the hole a row with fewer cells than its neighbour
+        // leaves, whose side of a line nobody has to share.
+        const NO_CELL: usize = usize::MAX;
+        // Where every cell stands, so the box on the other side of a line can be asked for.
+        let mut grid: Vec<Vec<usize>> = vec![vec![NO_CELL; cols]; rows];
+        // The lines themselves. `h[x][c]` is the horizontal line above row `x`, of which there is
+        // one more than there are rows — the table's own top and bottom edges being two of them.
+        // `v[r][c]` is the vertical line to the left of column `c`, one more than there are columns
+        // for the same reason.
+        let mut h: Vec<Vec<Collapsed>> = vec![vec![Collapsed::default(); cols]; rows + 1];
+        let mut v: Vec<Vec<Collapsed>> = vec![vec![Collapsed::default(); cols + 1]; rows];
+        for (x, row) in slots.iter().enumerate() {
+            for s in row.slots.iter() {
+                for r in x..(x + s.h).min(rows) {
+                    for c in s.col..(s.col + s.w).min(cols) {
+                        grid[r][c] = s.cell;
+                    }
+                }
+            }
+        }
+
+        // --- the cells, each border offered to every line its box lies along -----------------
+        for (x, row) in slots.iter().enumerate() {
+            for s in row.slots.iter() {
+                let cst = self.tree.node(s.cell).style.clone();
+                let (cw, cs, cc) = (cst.border_widths, cst.border_styles, cst.border_colors);
+                let (c0, c1) = (s.col, (s.col + s.w).min(cols));
+                let (r0, r1) = (x, (x + s.h).min(rows));
+                if !hid_row[x] {
+                    for c in c0..c1 {
+                        if !hid_col(c) {
+                            h[x][c].offer(cs[0], cw.top, cc[0]);
+                        }
+                    }
+                }
+                // The line under the cell is the table's own bottom edge once the cell has reached
+                // the last row, and nobody's borders are clipped away at the edge of a table.
+                if r1 == rows || !hid_row[r1] {
+                    for c in c0..c1 {
+                        if !hid_col(c) {
+                            h[r1][c].offer(cs[2], cw.bottom, cc[2]);
+                        }
+                    }
+                }
+                for r in r0..r1 {
+                    if hid_row[r] {
+                        continue;
+                    }
+                    if !hid_col(c0) {
+                        v[r][c0].offer(cs[3], cw.left, cc[3]);
+                    }
+                    if !hid_col(c1) {
+                        v[r][c1].offer(cs[1], cw.right, cc[1]);
+                    }
+                }
+            }
+        }
+
+        // --- the rows, whose box is as wide as the table it stands in -----------------------
+        for (x, row) in slots.iter().enumerate() {
+            if hid_row[x] {
+                continue;
+            }
+            let rst = self.tree.node(row.row).style.clone();
+            let (rw, rs, rc) = (rst.border_widths, rst.border_styles, rst.border_colors);
+            for c in 0..cols {
+                if !hid_col(c) {
+                    h[x][c].offer(rs[0], rw.top, rc[0]);
+                    h[x + 1][c].offer(rs[2], rw.bottom, rc[2]);
+                }
+            }
+            v[x][0].offer(rs[3], rw.left, rc[3]);
+            v[x][cols].offer(rs[1], rw.right, rc[1]);
+        }
+
+        // --- the row groups, each one a run of the rows -------------------------------------
+        let mut next = 0usize;
+        for part in parts.iter() {
+            let TablePart::Group { group, rows: mine } = part else {
+                next += part.rows().len();
+                continue;
+            };
+            let (start, end) = (next, next + mine.len());
+            next = end;
+            // Every row of the group being collapsed collapses the group with it (§17.5.5), and it
+            // takes the borders it was given out of the page along with the room it asked for.
+            if mine.is_empty() || mine.iter().all(|r| self.is_collapsed_row(*r)) {
+                continue;
+            }
+            let gst = self.tree.node(*group).style.clone();
+            let (gw, gs, gc) = (gst.border_widths, gst.border_styles, gst.border_colors);
+            let (top, bottom) = (start.min(rows), end.min(rows));
+            for c in 0..cols {
+                if !hid_col(c) {
+                    h[top][c].offer(gs[0], gw.top, gc[0]);
+                    h[bottom][c].offer(gs[2], gw.bottom, gc[2]);
+                }
+            }
+            for r in top..bottom {
+                if !hid_row[r] {
+                    v[r][0].offer(gs[3], gw.left, gc[3]);
+                    v[r][cols].offer(gs[1], gw.right, gc[1]);
+                }
+            }
+        }
+        // --- the table, which bounds every line on the outside of the grid ------------------
+        let (tw, ts, tc) = (tst.border_widths, tst.border_styles, tst.border_colors);
+        for c in 0..cols {
+            h[0][c].offer(ts[0], tw.top, tc[0]);
+            h[rows][c].offer(ts[2], tw.bottom, tc[2]);
+        }
+        for r in 0..rows {
+            v[r][0].offer(ts[3], tw.left, tc[3]);
+            v[r][cols].offer(ts[1], tw.right, tc[1]);
+        }
+
+        // --- what each box keeps of the lines it shares -------------------------------------
+        // Whether a slot of the grid is filled by a cell that is on the page at all.
+        let stood = |r: usize, c: usize| grid[r][c] != NO_CELL && !hid_row[r];
+
+        for (x, row) in slots.iter().enumerate() {
+            for s in row.slots.iter() {
+                let (c0, c1) = (s.col, (s.col + s.w).min(cols));
+                let (r0, r1) = (x, (x + s.h).min(rows));
+                let mut e: Lines = Default::default();
+                for c in c0..c1 {
+                    // A cell's used width may vary along an edge the way §17.6.2.1 says it may ("a
+                    // table cell's used border width may vary along the edge length"), which a box
+                    // painted as one rectangle cannot follow. The widest of the halves along the
+                    // edge is the one taken, so a `colspan` whose two columns were given different
+                    // borders is at least as wide as either of them.
+                    e[0] = wider(e[0], h[x][c].kept(x == 0 || stood(x - 1, c)));
+                    e[2] = wider(e[2], h[r1][c].kept(r1 == rows || stood(r1, c)));
+                }
+                for r in r0..r1 {
+                    e[3] = wider(e[3], v[r][c0].kept(c0 == 0 || stood(r, c0 - 1)));
+                    e[1] = wider(e[1], v[r][c1].kept(c1 == cols || stood(r, c1)));
+                }
+                out.insert(s.cell, e);
+            }
+        }
+
+        // The table's own edge is the line the outermost cells were fought over, and the halves
+        // meet in the middle of it: the box the table sits in gains the table's half, and the cells
+        // inside it the other.
+        let mut te: Lines = Default::default();
+        for c in 0..cols {
+            te[0] = wider(te[0], h[0][c].kept(stood(0, c)));
+            te[2] = wider(te[2], h[rows][c].kept(stood(rows - 1, c)));
+        }
+        for r in 0..rows {
+            te[3] = wider(te[3], v[r][0].kept(stood(r, 0)));
+            te[1] = wider(te[1], v[r][cols].kept(stood(r, cols - 1)));
+        }
+        out.insert(table, te);
+    }
+
     /// The rows as the pass that lays boxes down sees them: every cell the grid worked out, less
     /// those standing wholly in a column §17.5.5 has collapsed.
     ///
@@ -3335,7 +3834,9 @@ impl Flow<'_> {
             (Some(first), Some(ink)) => Some(Reach {
                 first,
                 ink,
-                below: painted_borders(&st).bottom + self.padding_of(&st, cb).bottom + m.bottom,
+                below: self.used_borders(id, &st).bottom
+                    + self.padding_of(&st, cb).bottom
+                    + m.bottom,
             }),
             // A cell with no words anywhere in it has no baseline of its own to ride, and so asks
             // for no room to reach one in.
@@ -3597,7 +4098,8 @@ impl Flow<'_> {
         if node.replaced && st.width.resolve(&self.ctx(st, cb)).is_none() {
             return (mn, mx);
         }
-        let deco = self.padding_of(st, cb).horizontal() + painted_borders(st).horizontal();
+        let deco =
+            self.used_padding(id, st, cb).horizontal() + self.used_borders(id, st).horizontal();
         ((mn + deco).max(0.0), (mx + deco).max(0.0))
     }
 
@@ -4234,7 +4736,9 @@ impl Flow<'_> {
         let st = self.tree.node(group).style.clone();
         let margin = self.margin_of(&st, cb);
         let padding = self.padding_of(&st, cb);
-        let border = painted_borders(&st);
+        // The border a row group keeps under §17.6.2 is nothing: what it was given was folded into
+        // the lines of the cells its first and last rows hold (`collapse_borders`).
+        let border = self.used_borders(group, &st);
         let top = y + margin.top;
         let mut kids: Vec<LayoutBox> = Vec::with_capacity(slots.len());
         let (mut cursor, mut max_bottom, mut max_right) = (top, top, cb.x);
@@ -4291,7 +4795,17 @@ impl Flow<'_> {
         );
         // Rows take no vertical margin, so what the group occupies is what its rows took.
         let h = (rect.h + margin.bottom - margin.top).max(0.0);
-        let node = table_wrapper(self.tree.node(group).node, st, rect, content, border, kids);
+        let node = table_wrapper(
+            self.tree.node(group).node,
+            st,
+            rect,
+            content,
+            border,
+            kids,
+            // What the group keeps of the table's lines — nothing, its borders having been folded
+            // into the rows it holds — which is also what stops it painting any (§17.6.2).
+            self.used_border_paint(group),
+        );
         (node, h, max_bottom, max_right)
     }
 
@@ -4544,7 +5058,7 @@ impl Flow<'_> {
             // was told to keep for a cell that was not.
             let room = match content_bottom(cell) {
                 Some(ink) => (cell.rect.bottom()
-                    - painted_borders(&st).bottom
+                    - self.used_borders(slots[i].cell, &st).bottom
                     - self.padding_of(&st, cb).bottom
                     - ink)
                     .max(0.0),
@@ -4590,7 +5104,17 @@ impl Flow<'_> {
         max_right = max_right.max(right);
         let rect = Rect::new(cb.x, y, (right - cb.x).max(0.0), (bottom - y).max(0.0));
         let n = self.tree.node(row.row);
-        let node = table_wrapper(n.node, n.style.clone(), rect, rect, Edges::ZERO, boxes);
+        let node = table_wrapper(
+            n.node,
+            n.style.clone(),
+            rect,
+            rect,
+            Edges::ZERO,
+            boxes,
+            // A row of a collapsing table keeps nothing of the lines its border was folded into, and
+            // paints nothing of its own (§17.6.2).
+            self.used_border_paint(row.row),
+        );
         (node, rect.h, max_bottom, max_right)
     }
 
@@ -4626,10 +5150,12 @@ fn table_wrapper(
     content: Rect,
     border: Edges,
     kids: Vec<LayoutBox>,
+    used_borders: Option<CollapsedBorders>,
 ) -> LayoutBox {
     let mut b = LayoutBox::new(BoxKind::Block, rect);
     b.node = node;
     b.style = Some(st);
+    b.used_borders = used_borders;
     // The names are the laid-out box's: `padding` holds the content box, `border` the
     // box inside the border — the padding box (§CSS-Overflow-3 §1.2 calls it the scroll
     // port, and nothing here clips a row).
@@ -10805,6 +11331,481 @@ mod tests {
         assert!(
             by_id(&root, &doc, "a").painted.right() >= cell.right() + over - 0.01,
             "the box knowing how far its ink got to, a click and the scroll size having to reach it"
+        );
+    }
+
+    // --- §17.6.2: border-collapse: collapse ------------------------------------------------
+    //
+    // What these tests read is `LayoutBox::used_borders` — the border the layout settled for a box
+    // of a collapsing table, which is what the box is spaced by and painted with — rather than the
+    // rects alone, because a half-border moves a box by a fraction of a pixel and says nothing
+    // about which of the two neighbours won. Where a rect is checked, it is checked against its
+    // neighbour's edge and not against a number the text measurer has to agree with.
+
+    /// The widths §17.6.2 left a box, in CSS order (top, right, bottom, left).
+    fn kept(b: &LayoutBox) -> [f32; 4] {
+        b.used_borders
+            .unwrap_or_else(|| {
+                panic!("the layout settled no border for a box of a collapsing table")
+            })
+            .widths
+    }
+
+    /// The style and colour every edge of that box is drawn with, the winner's being what §17.6.2
+    /// paints regardless of which box the winning border was written on.
+    fn drawn(b: &LayoutBox) -> ([BorderStyle; 4], [Color; 4]) {
+        let used = b.used_borders.unwrap_or_else(|| {
+            panic!("the layout settled no border for a box of a collapsing table")
+        });
+        (used.styles, used.colors)
+    }
+
+    #[test]
+    fn a_collapsing_table_takes_no_spacing_and_no_padding_of_its_own() {
+        // §17.6.2: "the table's `border-spacing` property is ignored (treated as '0')" and "in this
+        // model, the table has no padding of its own". Both are asked for here in numbers a page
+        // could hardly be plainer about, and the same page without the model is laid out beside it
+        // to show that the model and nothing else is what took them out.
+        let html = "<table id=t><tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let sheet = |model: &str| {
+            format!(
+                "table#t{{border-collapse:{model};border-spacing:20px;padding:9px}}\
+                 td{{padding:0;border:0}}"
+            )
+        };
+        let (doc, root, _) = layout(html, &sheet("collapse"), 400.0);
+        let (tbl, a, b) = (
+            by_id(&root, &doc, "t"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert_eq!(
+            kept(tbl),
+            [0.0; 4],
+            "a table whose cells border nothing borders nothing itself"
+        );
+        assert_eq!(
+            tbl.padding.x, tbl.rect.x,
+            "the 9px of padding went nowhere, the content box starting at the edge of the box"
+        );
+        assert_eq!(tbl.padding.w, tbl.rect.w, "and off neither side of it");
+        assert_eq!(
+            b.rect.x,
+            a.rect.right(),
+            "the two cells standing on one line with nothing between them"
+        );
+
+        let (doc, root, _) = layout(html, &sheet("separate"), 400.0);
+        let (tbl, a, b) = (
+            by_id(&root, &doc, "t"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert!(
+            tbl.used_borders.is_none(),
+            "a separated table being left to the borders its own style wrote"
+        );
+        assert_eq!(
+            tbl.padding.x,
+            tbl.rect.x + 9.0,
+            "the same 9px of table padding being room the separated model does give it"
+        );
+        assert_eq!(
+            b.rect.x,
+            a.rect.right() + 20.0,
+            "and the same 20px of gap standing between two cells that model keeps"
+        );
+    }
+
+    #[test]
+    fn a_line_shared_by_two_cells_is_halved_between_them() {
+        // §17.6.2.1: "each border is drawn half inside one cell and half in the other". Four edges
+        // of two neighbours meeting in one table: the line down the middle is the one they share,
+        // and the three that bound the table are shared with the table — which has no border of its
+        // own here and so leaves the cell the line to fight for alone, then keeps the outer half.
+        let html = "<table id=t><tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:2px solid}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (tbl, a, b) = (
+            by_id(&root, &doc, "t"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert_eq!(
+            kept(a),
+            [1.0; 4],
+            "half of every 2px line, the line down the middle and the three at the edge alike"
+        );
+        assert_eq!(
+            kept(b),
+            [1.0; 4],
+            "the other half of each going to its neighbour"
+        );
+        assert_eq!(
+            kept(tbl),
+            [1.0; 4],
+            "the table taking the outer half of its own edge, which is what makes the line 2px \
+             and not 4"
+        );
+        assert_eq!(
+            b.rect.x,
+            a.rect.right(),
+            "the halves meeting, neither cell reserving room the other has already taken"
+        );
+    }
+
+    /// A red that no user-agent sheet writes, so a test can tell the border the page asked for from
+    /// the one the cascade settled on.
+    const RED: Color = Color {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    const BLUE: Color = Color {
+        r: 0,
+        g: 0,
+        b: 255,
+        a: 255,
+    };
+
+    #[test]
+    fn the_wider_border_takes_the_line_and_its_neighbour_paints_like_it() {
+        // §17.6.2.1's second rule, "a border with a larger width value wins", and what gets drawn is
+        // then the *winner's* border on both sides of the line. `#a` asked for 2px of dashed blue on
+        // every edge and `#b` for 6px of solid red, so `#a` stands on the edge it faces `#b` with 3px
+        // of solid red — while the edges that face nobody but the table keep its own 2px dashed blue,
+        // halved.
+        let html = "<table id=t><tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0}#a{border:2px dashed blue}\
+                   #b{border:6px solid red}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (a, b) = (by_id(&root, &doc, "a"), by_id(&root, &doc, "b"));
+        assert_eq!(
+            kept(a),
+            [1.0, 3.0, 1.0, 1.0],
+            "the shared line going 3px each way to the 6px border that won it, the three edges it \
+             won for itself staying at half of 2px"
+        );
+        assert_eq!(
+            kept(b),
+            [3.0; 4],
+            "every line #b stands on having a 6px border on it, its own winning each"
+        );
+        let (styles, colors) = drawn(a);
+        assert_eq!(
+            (styles[1], colors[1]),
+            (BorderStyle::Solid, RED),
+            "the edge #a shares with #b drawing the solid red that won it, not the dashed blue #a \
+             was written with"
+        );
+        assert_eq!(
+            (styles[3], colors[3]),
+            (BorderStyle::Dashed, BLUE),
+            "the edge nobody else offered a border to staying #a's own"
+        );
+    }
+
+    #[test]
+    fn a_hidden_border_takes_the_whole_line_out_of_the_page() {
+        // §17.6.2.1: "'hidden' beats all other styles", and a hidden border is not rendered — which
+        // under this model takes the line off the page for *both* boxes, the wide solid border on the
+        // other side of it included, and takes the room it would have stood in out of the layout with
+        // it.
+        let html = "<table id=t><tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:5px solid}\
+                   #b{border-left-style:hidden}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (a, b) = (by_id(&root, &doc, "a"), by_id(&root, &doc, "b"));
+        assert_eq!(
+            kept(a),
+            [2.5, 0.0, 2.5, 2.5],
+            "the 5px solid border #a offered the shared line being beaten by nothing at all"
+        );
+        assert_eq!(
+            kept(b)[3],
+            0.0,
+            "and #a's neighbour standing on the same vanished line"
+        );
+        assert_eq!(
+            b.rect.x,
+            a.rect.right(),
+            "the two cells meeting where a 5px border was asked for on either side of them"
+        );
+    }
+
+    #[test]
+    fn a_row_lays_its_border_on_every_line_it_reaches() {
+        // §17.6.2.1 counts a row among the boxes whose borders collapse, and a row box is as wide as
+        // its table: its top and bottom borders therefore lie along *every* horizontal line of the
+        // row, and its left and right ones on the outermost vertical ones. The row box itself keeps
+        // none of it — the 4px is paid for twice over, half by the table's box and half by the cells
+        // on the inside — so what it is left with to paint is nothing.
+        let html = "<table id=t><tr id=r><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:0}#r{border:4px solid}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (tbl, row, a, b) = (
+            by_id(&root, &doc, "t"),
+            by_id(&root, &doc, "r"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert_eq!(
+            kept(a),
+            [2.0, 0.0, 2.0, 2.0],
+            "the row's top, bottom and left borders reaching the cell that stands under them, and \
+             the line down the middle of the row having nothing offered to it"
+        );
+        assert_eq!(
+            kept(b),
+            [2.0, 2.0, 2.0, 0.0],
+            "the same from the other cell"
+        );
+        assert_eq!(
+            kept(row),
+            [0.0; 4],
+            "the row itself neither spaced by nor painting the border it handed out"
+        );
+        assert_eq!(
+            kept(tbl),
+            [2.0; 4],
+            "the table's box carrying the outer half of the row's border, so the edge of the page \
+             is 4px of border and not 8"
+        );
+    }
+
+    #[test]
+    fn a_row_group_folds_its_border_into_the_lines_it_bounds() {
+        // A row group's border lies on the lines its first and last rows stand on, and the group box
+        // takes no room and no paint for it. Here the group is the only thing on the page with a
+        // border at all, so its 8px should be found half in the table's box and half in the cell's,
+        // and nowhere else.
+        let html = "<table id=t><tbody id=g><tr id=r><td id=a>A</td></tr></tbody></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:0}#g{border:8px solid}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (tbl, group, a) = (
+            by_id(&root, &doc, "t"),
+            by_id(&root, &doc, "g"),
+            by_id(&root, &doc, "a"),
+        );
+        assert_eq!(
+            kept(a),
+            [4.0; 4],
+            "the cell standing on half of every line the group bounds"
+        );
+        assert_eq!(
+            kept(group),
+            [0.0; 4],
+            "the group keeping none of it for itself"
+        );
+        assert_eq!(kept(tbl), [4.0; 4], "and the table the other half");
+        assert_eq!(
+            group.rect.x,
+            tbl.rect.x + 4.0,
+            "the group box starting inside the table's own half of the border it handed out, it \
+             reserving nothing for a border of its own"
+        );
+        assert_eq!(
+            a.rect.x, group.rect.x,
+            "the cell's border box beginning where the group's does — the border lies inside the \
+             box it belongs to"
+        );
+        assert_eq!(
+            a.padding.x,
+            a.rect.x + 4.0,
+            "and the cell's own half of it taken off the inside, the two halves together making the \
+             8px the page asked for"
+        );
+    }
+
+    #[test]
+    fn a_line_nobody_shares_stays_whole_on_the_side_that_has_it() {
+        // The half-border model splits a line between the two boxes on either side of it, and a row
+        // with fewer cells than its neighbour leaves a hole for the line to be split into. The cell
+        // above the hole has nobody to hand a half to, so it keeps the line whole — which is what
+        // stops a short last row from painting away half the border the page asked the row above it
+        // to carry.
+        let html = "<table id=t><tr><td id=a>A</td><td id=b>B</td></tr>\
+                    <tr><td id=c>C</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:2px solid}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (a, b, c) = (
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+            by_id(&root, &doc, "c"),
+        );
+        assert_eq!(
+            kept(a),
+            [1.0; 4],
+            "the cell with a neighbour on all four of its lines keeping a half of each"
+        );
+        assert_eq!(
+            kept(b),
+            [1.0, 1.0, 2.0, 1.0],
+            "the cell over the hole keeping the line under it to itself"
+        );
+        assert_eq!(
+            kept(c),
+            [1.0, 2.0, 1.0, 1.0],
+            "and the same on the vertical line the missing cell would have stood against"
+        );
+    }
+
+    #[test]
+    fn a_spanning_cell_keeps_the_widest_of_the_halves_along_its_edge() {
+        // §17.6.2.1: "a table cell's used border width may vary along the edge length". A box drawn
+        // as a rectangle has one width per edge and can only take the widest of them — here the cell
+        // that spans both columns, whose bottom line runs over a 6px border on one side and a 2px one
+        // on the other, and is shared with both.
+        let html = "<table id=t><tr><td id=a colspan=2>A</td></tr>\
+                    <tr><td id=b>B</td><td id=c>C</td></tr></table>";
+        let css =
+            "table#t{border-collapse:collapse}td{padding:0;border:2px solid}#b{border:6px solid}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (a, b) = (by_id(&root, &doc, "a"), by_id(&root, &doc, "b"));
+        assert_eq!(
+            kept(a),
+            [1.0, 1.0, 3.0, 1.0],
+            "half of the 6px `#b` offered the line the span stands on beating half of the 2px the \
+             other column offered it"
+        );
+        assert_eq!(
+            kept(b),
+            [3.0; 4],
+            "the wide cell itself standing on four lines its own border wins"
+        );
+    }
+
+    #[test]
+    fn a_table_fights_its_own_border_with_the_cell_at_its_edge() {
+        // The table is one of the four kinds of box whose borders collapse, and on the outermost
+        // lines it is the only one there to be fought with — but the cell at the edge offers its own
+        // border to that same line, and the winner is shared out as it is anywhere else in the grid:
+        // half inside the table's box, half inside the cell's. Six pixels were asked for on the edge
+        // of the page, so six stand there, and not the eight a model that let both boxes keep their
+        // own border would have made of them.
+        let html = "<table id=t><tr><td id=a>A</td></tr></table>";
+        let (doc, root, _) = layout(
+            html,
+            "table#t{border-collapse:collapse;border:6px solid red}\
+             td{padding:0;border:2px dashed blue}",
+            400.0,
+        );
+        let (tbl, a) = (by_id(&root, &doc, "t"), by_id(&root, &doc, "a"));
+        assert_eq!(
+            kept(tbl),
+            [3.0; 4],
+            "the table's own border winning every line it bounds and handing the inner half in"
+        );
+        assert_eq!(
+            kept(a),
+            [3.0; 4],
+            "the cell standing on the outer half of the same four lines, its own 2px border having \
+             lost all of them"
+        );
+        let (styles, colors) = drawn(a);
+        assert_eq!(
+            (styles, colors),
+            ([BorderStyle::Solid; 4], [RED; 4]),
+            "and the cell drawing the border that won, not the one its own style wrote"
+        );
+        assert_eq!(
+            a.padding.x,
+            tbl.rect.x + 6.0,
+            "the cell's content lying six in from the table's edge, which is what the page asked \
+             for and not the eight two boxes keeping their own borders would stand there"
+        );
+
+        // And the table may hide its own edge, which takes the line out for the cell inside it as
+        // surely as a neighbour's `hidden` takes out an interior one.
+        let (doc, root, _) = layout(
+            html,
+            "table#t{border-collapse:collapse;border:6px solid red;border-top-style:hidden}\
+             td{padding:0;border:2px dashed blue}",
+            400.0,
+        );
+        let (tbl, a) = (by_id(&root, &doc, "t"), by_id(&root, &doc, "a"));
+        assert_eq!(
+            (kept(tbl)[0], kept(a)[0]),
+            (0.0, 0.0),
+            "neither box on the table's hidden top edge keeping a width, or the room one"
+        );
+        assert_eq!(
+            (kept(tbl)[3], kept(a)[3]),
+            (3.0, 3.0),
+            "the edges the hidden one says nothing about being fought over as usual"
+        );
+    }
+
+    #[test]
+    fn a_table_inside_a_collapsing_one_collapses_its_own_borders_too() {
+        // The model is inherited, and that reaches past the cells to the tables: a table standing in a
+        // cell of a collapsing one has nothing written on it and collapses anyway. Its lines are
+        // fought over among its own boxes alone, the outer table having no border to offer to a line
+        // the inner one bounds, and the cell holding it being a box of the outer grid rather than a
+        // neighbour of the inner one.
+        let html = "<table id=o><tr><td id=c><table id=i><tr><td id=a>A</td><td id=b>B</td></tr>\
+                    </table></td></tr></table>";
+        let (doc, root, _) = layout(
+            html,
+            "#o{border-collapse:collapse}td{padding:0}#a,#b{border:2px solid}",
+            400.0,
+        );
+        let (inner, outer, a, b) = (
+            by_id(&root, &doc, "i"),
+            by_id(&root, &doc, "c"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert_eq!(
+            (kept(a), kept(b)),
+            ([1.0; 4], [1.0; 4]),
+            "each cell of the inner table standing on a half of every line it shares, the borders of \
+             the table round it having nothing to add to them"
+        );
+        assert_eq!(
+            kept(inner),
+            [1.0; 4],
+            "the inner table's own box the other half of the four lines it bounds"
+        );
+        assert_eq!(
+            kept(outer),
+            [0.0; 4],
+            "the cell the whole table stands in bordering nothing, its lines being the outer grid's"
+        );
+        assert_eq!(
+            b.rect.x,
+            a.rect.right(),
+            "the two cells of a table nobody said a word to meeting on their shared line, the model \
+             having handed down from the outer table to this one with nothing written on it"
+        );
+
+        // And the inheritance stops where a rule is written: the inner table may be given the
+        // separated model back, the outer one collapsing round it regardless. The gap is asked for by
+        // name, the harness having zeroed the one the user-agent sheet gives a table.
+        let (doc, root, _) = layout(
+            html,
+            "#o{border-collapse:collapse}#i{border-collapse:separate;border-spacing:8px}\
+             td{padding:0}#a,#b{border:2px solid}",
+            400.0,
+        );
+        let (outer, a, b) = (
+            by_id(&root, &doc, "c"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert!(
+            a.used_borders.is_none() && b.used_borders.is_none(),
+            "the inner table's cells being left the borders their own style wrote"
+        );
+        assert!(
+            outer.used_borders.is_some(),
+            "the outer table still collapsing round it"
+        );
+        assert_eq!(
+            b.rect.x,
+            a.rect.right() + 8.0,
+            "the gap coming back under the one table that was told, and only under it"
         );
     }
 }

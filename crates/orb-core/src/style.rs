@@ -199,6 +199,23 @@ pub enum BoxSizing {
     BorderBox,
 }
 
+/// Which of the two border models lays a table's borders out (§CSS21 §17.6).
+///
+/// The two are not interchangeable: `separate` gives every box of the table a border of its
+/// own and parts the boxes by `border-spacing` (§17.6.1), while `collapse` takes the spacing
+/// away, gives the table no padding of its own, and makes each line between two boxes one line
+/// fought over by the boxes that share it (§17.6.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BorderCollapse {
+    /// §17.6.1: each box keeps its own border, and `border-spacing` is the gap between them.
+    /// The initial value.
+    #[default]
+    Separate,
+    /// §17.6.2: adjacent boxes share one border, and it is the winner of the borders offered
+    /// to that edge that is drawn — and sized — along the whole of it.
+    Collapse,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Visibility {
     #[default]
@@ -1077,6 +1094,17 @@ pub struct ComputedStyle {
     /// and a `<table>` is not.
     pub border_spacing_x: f32,
     pub border_spacing_y: f32,
+    /// Which border model the table's borders follow (§CSS21 §17.6). The spacing above only means
+    /// something to `separate`: §17.6.2 is blunt that a collapsing table's `border-spacing` "is
+    /// ignored (treated as '0')", that the table "has no padding of its own", and that the border
+    /// of each cell is shared with its neighbours rather than standing beside it.
+    ///
+    /// Inherited: the spec's own table of properties says so (§17.6.2), and the layout reads the
+    /// model off whichever table it is laying out, so the inheritance is what reaches a table with no
+    /// rule written on it — a `<table>` standing inside a cell of a collapsing one collapses its own
+    /// borders too, the model having come down to it the way `color` does, and a page saying
+    /// `separate` on that inner table being the only thing that parts its cells again.
+    pub border_collapse: BorderCollapse,
     /// Which of the two column algorithms lays this table out (§CSS21 §17.5.2). Not inherited:
     /// the columns are the table's own business, so a `table-layout` written on the `<div>`
     /// around it says nothing about the table inside it.
@@ -1239,6 +1267,9 @@ impl Default for ComputedStyle {
             // pixels an HTML table comes with are the user-agent sheet's doing.
             border_spacing_x: 0.0,
             border_spacing_y: 0.0,
+            // Every table starts in §17.6.1's separated model; the collapsing one is what a page
+            // asks for by name, and nothing in the user-agent sheet asks for it.
+            border_collapse: BorderCollapse::Separate,
             // Every table is measured by §17.5.2.2's automatic algorithm until a page says
             // otherwise; `table-layout` has no rule in the user-agent sheet to say it with.
             table_layout: TableLayout::Auto,
@@ -1392,6 +1423,11 @@ impl ComputedStyle {
         self.color = parent.color;
         self.cursor = parent.cursor;
         self.visibility = parent.visibility;
+        // §17.6.2 inherits the border model, and it is the only table property the section does:
+        // the model decides how every border of everything inside the table is drawn, so a value
+        // left on the table alone would have to be hunted back out of the tree by whoever lays a
+        // cell's border down.
+        self.border_collapse = parent.border_collapse;
         self.text_align = parent.text_align;
         self.white_space = parent.white_space;
         self.overflow_wrap = parent.overflow_wrap;

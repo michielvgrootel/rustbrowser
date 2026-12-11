@@ -13,11 +13,11 @@
 use orb_core::color::Color;
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderStyle,
-    BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display, FlexDirection,
-    Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, OverflowWrap, Pin, Position,
-    PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow,
-    TextTransform, VerticalAlign, Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH,
+    Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
+    BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display,
+    FlexDirection, Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, OverflowWrap,
+    Pin, Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign,
+    TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH,
     DECO_UNDERLINE,
 };
 use std::sync::Arc;
@@ -240,7 +240,10 @@ fn set(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> bo
 pub fn is_inherited(name: &str) -> bool {
     matches!(
         name,
-        "color"
+        // §17.6.2's border model is the one table property the spec inherits, because it decides
+        // how every border inside the table is drawn rather than sitting on the table alone.
+        "border-collapse"
+            | "color"
             | "cursor"
             | "visibility"
             | "text-align"
@@ -351,6 +354,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.border_spacing_x = src.border_spacing_x;
             style.border_spacing_y = src.border_spacing_y;
         }
+        "border-collapse" => style.border_collapse = src.border_collapse,
         "table-layout" => style.table_layout = src.table_layout,
         // ---- outline ----
         "outline" => {
@@ -520,6 +524,7 @@ const KNOWN: &[&str] = &[
     "border-bottom-right-radius",
     "border-bottom-left-radius",
     "border-spacing",
+    "border-collapse",
     "table-layout",
     "outline-width",
     "outline-style",
@@ -797,6 +802,14 @@ const BOX_SIZING: &[(&str, BoxSizing)] = &[
 /// `fixed` the well-defined one of §17.5.2.1.
 const TABLE_LAYOUT: &[(&str, TableLayout)] =
     &[("auto", TableLayout::Auto), ("fixed", TableLayout::Fixed)];
+
+/// §CSS21 §17.6: the two border models. `separate` is §17.6.1, in which every box of the table
+/// keeps its own border and `border-spacing` parts them; `collapse` is §17.6.2, in which the boxes
+/// share the lines between them and the widest border offered to a line is drawn along it.
+const BORDER_COLLAPSE: &[(&str, BorderCollapse)] = &[
+    ("separate", BorderCollapse::Separate),
+    ("collapse", BorderCollapse::Collapse),
+];
 
 const OBJECT_FIT: &[(&str, ObjectFit)] = &[
     ("fill", ObjectFit::Fill),
@@ -1092,10 +1105,10 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         "border-top-right-radius" => px_into(ctx, first_token(t), |p| style.radii.tr = p),
         "border-bottom-right-radius" => px_into(ctx, first_token(t), |p| style.radii.br = p),
         "border-bottom-left-radius" => px_into(ctx, first_token(t), |p| style.radii.bl = p),
-        // The gap of the separated border model (§CSS21 §17.6.1) — the only border model
-        // this engine lays out, `border-collapse` being absent. One length for both axes,
-        // or a horizontal and a vertical, and `<length>`s only: a percentage of nothing
-        // means nothing here, which `px_into` already refuses.
+        // The gap of the separated border model (§CSS21 §17.6.1) — the gap `border-collapse:
+        // collapse` takes away again, which is the layout's business rather than this one's. One
+        // length for both axes, or a horizontal and a vertical, and `<length>`s only: a percentage
+        // of nothing means nothing here, which `px_into` already refuses.
         "border-spacing" => {
             let parts = values::split_ws(t);
             if parts.is_empty() || parts.len() > 2 {
@@ -1122,6 +1135,10 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         // and nothing else; the section asks for a width on the table before `fixed` means
         // anything, which is the layout's business rather than the parser's.
         "table-layout" => kw_into(t, TABLE_LAYOUT, |l| style.table_layout = l),
+        // Which of §CSS21 §17.6's two border models the table follows. Two keywords and nothing
+        // else; what the model does to the table's spacing, padding and borders is §17.6.2's and
+        // the layout's, not the value's.
+        "border-collapse" => kw_into(t, BORDER_COLLAPSE, |c| style.border_collapse = c),
         // ---- outline ----
         // The border that takes no room, so one value of each rather than four edges, and
         // `outline-offset` beside them — which `border` has no need of, a border being
@@ -4253,6 +4270,62 @@ mod tests {
         let s = applied(&["border-spacing: 6px", "all: initial"]);
         assert_eq!(s.border_spacing_x, 0.0);
         assert_eq!(s.border_spacing_y, 0.0);
+    }
+
+    /// `border-collapse` (§CSS21 §17.6) is one of two keywords and nothing else: which of the two
+    /// border models the table's borders follow. `separate` is the initial value and §17.6.1, the
+    /// model every table here was laid out by before the property existed; `collapse` is §17.6.2.
+    /// What the collapsing model then does to the table's spacing and padding is the layout's
+    /// business, so nothing here reaches for `border-spacing` to check it.
+    #[test]
+    fn border_collapse_names_one_of_the_two_border_models() {
+        let s = applied(&["border-collapse: collapse"]);
+        assert_eq!(s.border_collapse, BorderCollapse::Collapse);
+
+        let s = applied(&["border-collapse: SEPARATE"]);
+        assert_eq!(
+            s.border_collapse,
+            BorderCollapse::Separate,
+            "a keyword is case-insensitive"
+        );
+
+        // The initial value is the separated model, whatever the table's `border-spacing` says —
+        // the two properties are independent, one naming the model and the other a gap only the
+        // first of them uses.
+        let s = applied(&["border-spacing: 6px"]);
+        assert_eq!(s.border_collapse, BorderCollapse::Separate);
+
+        // Anything else is no border model.
+        assert!(!verdict("border-collapse: collapsing"));
+        assert!(!verdict("border-collapse: 0"));
+        assert!(!verdict("border-collapse: collapse separate"));
+
+        // `all:` reaches it, and its initial value is the separated model.
+        let s = applied(&["border-collapse: collapse", "all: initial"]);
+        assert_eq!(s.border_collapse, BorderCollapse::Separate);
+
+        // Inherited (§17.6.2's table of properties), which is what carries the model from the table
+        // down to the cells whose borders it decides.
+        assert!(
+            is_inherited("border-collapse"),
+            "the property is inherited, and the copy table knows it"
+        );
+        let parent = ComputedStyle {
+            border_collapse: BorderCollapse::Collapse,
+            ..ComputedStyle::default()
+        };
+        let s = applied_from(&parent, &[]);
+        assert_eq!(
+            s.border_collapse,
+            BorderCollapse::Collapse,
+            "a cell with nothing written on it follows its table"
+        );
+        let s = applied_from(&parent, &["border-collapse: separate"]);
+        assert_eq!(
+            s.border_collapse,
+            BorderCollapse::Separate,
+            "and a box may take itself back out of it"
+        );
     }
 
     /// `table-layout` (§CSS21 §17.5.2) is one of two keywords and nothing else: which of the two

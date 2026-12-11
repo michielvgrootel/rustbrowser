@@ -1,10 +1,11 @@
 //! Layout tree types shared between `orb-layout` (producer), `orb-paint` and
 //! `orb-engine` (consumers), plus hit-testing that link clicking needs.
 
+use crate::color::Color;
 use crate::dom::NodeId;
 use crate::geometry::{Pt, Rect, Sz};
 use crate::paint::ImageBits;
-use crate::style::{ComputedStyle, Display, Float, Position};
+use crate::style::{BorderStyle, ComputedStyle, Display, Float, Position};
 use std::sync::Arc;
 
 /// What kind of box a node became after layout.
@@ -69,6 +70,30 @@ pub struct LayoutBox {
     /// overflow that nothing clips paints outside every rect above it — a link
     /// hanging out of a collapsed parent still has to answer to a click.
     pub painted: Rect,
+    /// The border a box of a table laid out by §17.6.2 is painted with, `None` for every box the
+    /// borders its own style wrote paint.
+    ///
+    /// A collapsing table takes each of its boxes' edges away from them and gives them back halves
+    /// of the border that won the line between them, and the border that won is often a
+    /// neighbour's: the style, colour and width to draw are then that neighbour's, and none of it is
+    /// in the style this box was styled with. The layout settles the whole table at once and writes
+    /// the answer here, which is the only way a painting pass that sees one box at a time can know
+    /// what the box's edge really is.
+    pub used_borders: Option<CollapsedBorders>,
+}
+
+/// What §17.6.2 leaves on the four edges of one box of a collapsing table, in CSS order (top,
+/// right, bottom, left): the width each edge keeps — half of the winner where a box lies on the
+/// other side of the line, the whole of it where nobody does — drawn in the style and colour of the
+/// border that won it, which is not necessarily the border this box was written with.
+///
+/// A `hidden` winner leaves its edge at nothing: nothing is drawn and nothing is spaced by it
+/// (§17.6.2.1, §17.5.5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollapsedBorders {
+    pub widths: [f32; 4],
+    pub styles: [BorderStyle; 4],
+    pub colors: [Color; 4],
 }
 
 /// Where a box paints among the boxes its parent lays out. Ascending: the lowest
@@ -125,6 +150,7 @@ impl LayoutBox {
             scroll_height: 0.0,
             scroll_width: 0.0,
             painted: rect,
+            used_borders: None,
         }
     }
 

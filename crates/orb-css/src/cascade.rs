@@ -942,7 +942,7 @@ fn scope_lookup<'a>(scope: &'a CustomScope, name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use orb_core::color::Color;
-    use orb_core::style::{Display, Length, TextAlign, VerticalAlign, WhiteSpace};
+    use orb_core::style::{BorderCollapse, Display, Length, TextAlign, VerticalAlign, WhiteSpace};
 
     /// Parse `html`, style it with `sheets` in the order given, hand back the
     /// document with `Document::computed` filled in.
@@ -1654,6 +1654,52 @@ mod tests {
             &au("table{border-spacing:0}"),
         );
         assert_eq!(of(&doc, "table").border_spacing_x, 0.0);
+    }
+
+    /// The other border model (§CSS21 §17.6.2) is asked for by name rather than given by the
+    /// user-agent sheet, so an HTML table starts in the separated one with its 2px gap and stays
+    /// there until a page says `border-collapse: collapse`.
+    ///
+    /// The one thing the sheet could have said here it has no need to: the model is inherited, so
+    /// the rule written on the `<table>` reaches the cells whose borders it decides without the UA
+    /// having to repeat itself on every table element there is.
+    #[test]
+    fn the_border_model_is_asked_for_by_name_and_inherited_down() {
+        let doc = styled("<table><tr><td id=c>c</td></tr></table>", &[]);
+        assert_eq!(
+            of(&doc, "table").border_collapse,
+            BorderCollapse::Separate,
+            "the initial model, and the one the sheet leaves an HTML table in"
+        );
+
+        // Asking for the collapsing model leaves the gap alone — §17.6.2 ignores it at layout time
+        // rather than at cascade time, so the two properties never speak to each other here.
+        let doc = styled(
+            "<table><tr><td id=c>c</td></tr></table>",
+            &au("table{border-collapse:collapse}"),
+        );
+        let table = of(&doc, "table");
+        assert_eq!(table.border_collapse, BorderCollapse::Collapse);
+        assert_eq!(
+            table.border_spacing_x, 2.0,
+            "the gap is still what the sheet said, and still ignored"
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "c")).border_collapse,
+            BorderCollapse::Collapse,
+            "the cell follows its table, nothing being written on it"
+        );
+
+        // And a cell may be told otherwise, the model being an ordinary inherited property.
+        let doc = styled(
+            "<table><tr><td id=c>c</td></tr></table>",
+            &au("table{border-collapse:collapse}td{border-collapse:separate}"),
+        );
+        assert_eq!(
+            style_of(&doc, by_id(&doc, "c")).border_collapse,
+            BorderCollapse::Separate,
+            "the cell's own rule outranks what it inherited"
+        );
     }
 
     /// The row group of a table is written by the parser rather than by the page, and an element the

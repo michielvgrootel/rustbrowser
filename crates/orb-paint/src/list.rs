@@ -994,13 +994,23 @@ fn paint_self(
             })),
         }
     }
-    let widths = painted_widths(style);
+    // The border a box of a collapsing table draws is the one the layout settled for it — half of a
+    // line its neighbour may have won, in that neighbour's style and colour — and not the one the
+    // box's own sheet wrote, which would draw over the room its neighbour was given (§17.6.2).
+    let (widths, styles, colors) = match b.used_borders {
+        Some(used) => (used.widths, used.styles, used.colors),
+        None => (
+            painted_widths(style),
+            style.border_styles,
+            style.border_colors,
+        ),
+    };
     if widths.iter().any(|w| *w > 0.0) {
         dl.push(PaintItem::Border {
             rect: b.rect,
             widths,
-            styles: style.border_styles,
-            colors: style.border_colors,
+            styles,
+            colors,
             radii,
         });
     }
@@ -3645,6 +3655,51 @@ mod tests {
         assert_eq!(
             collapsed, hidden,
             "collapse on a cell is the hiding the painter already knows"
+        );
+    }
+
+    /// §17.6.2: what a box of a collapsing table paints with is not the border its own style wrote
+    /// but the one the layout settled for the line it stands on — half of it, in the style and colour
+    /// of whichever neighbour's border won.
+    #[test]
+    fn a_collapsing_cell_paints_the_border_the_layout_settled_on() {
+        let dl = display_list(&tree(
+            "<table id=t><tr><td id=a>A</td><td id=b>B</td></tr></table>",
+            "table#t{border-collapse:collapse}td{padding:0}#a{border:2px dashed #000003}\
+             #b{border:6px solid #010000}",
+            400.0,
+        ));
+        let borders: Vec<([f32; 4], [BorderStyle; 4], [Color; 4])> = dl
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::Border {
+                    widths,
+                    styles,
+                    colors,
+                    ..
+                } => Some((*widths, *styles, *colors)),
+                _ => None,
+            })
+            .collect();
+        let widths: Vec<[f32; 4]> = borders.iter().map(|b| b.0).collect();
+        assert_eq!(
+            widths,
+            [[3.0, 3.0, 3.0, 1.0], [1.0, 3.0, 1.0, 1.0], [3.0; 4]],
+            "the table's box carrying the outer half of the widest border on each line it bounds, \
+             the two cells the inner halves, and the border that lost the line between them taking \
+             up no room anywhere: {:?}",
+            dl.items
+        );
+        assert_eq!(
+            (borders[1].1[1], borders[1].2[1]),
+            (BorderStyle::Solid, RED),
+            "the shared edge worn by the border that won it, #a's own dashed blue having lost it"
+        );
+        assert_eq!(
+            (borders[1].1[3], borders[1].2[3]),
+            (BorderStyle::Dashed, BLUE),
+            "the edge nobody else offered a border to staying #a's own"
         );
     }
 
