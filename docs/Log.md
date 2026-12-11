@@ -8,6 +8,65 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3399927) — A row grown for its baseline is grown where its height is settled, and a cell reaching down fills to it
+
+The note `7` left was one box short of a height everything else had taken. A row is grown for the
+baseline its cells ride by `place_row`, once every cell of it has been laid out — which is after
+`tally_rows` has summed the run of rows a `rowspan` has to fill. So a cell written in the row above
+kept the run it was measured for and stopped 39px above the bottom of the row under it, box,
+background and pointer together, in a table where every other box reached. The growth was not the
+mistake; the pass it happened in was, and that is the same reason `tally_rows` exists at all: a
+height a row has to have before it is measured can only be settled where the measurement is taken.
+
+**The arithmetic moved out of both passes.** `baseline_growth` asks §17.5.3's question now, of a
+`Reach` for each cell: how far below the top of its row the cell's first line is set, how far down
+its content reaches, and what the cell carries below that content down to the bottom of the box its
+row will hand it. The row is grown by the most any one of them is short of, the row's box being what
+its tallest cell reaches. Both passes ask it — `place_row`, which has the cells laid out and reads
+all three off the boxes it made, and `tally_rows`, which reads them off the layout `measure_cell`
+throws away. A cell's two depths are measured from the top of *its row*, not from the top of the
+page, which only shows when a table has a second row: counted from the page, every row under the
+first was grown by all the height above it as well
+(`a_row_is_grown_for_its_baseline_as_far_down_the_page_as_at_the_top`).
+
+**A row settled ahead is grown before its runs are summed.** `tally_rows` gathers what its cells ask
+while it measures them, grows each row it measured, and only then walks the reaching cells and sums
+their runs — so the grown row is inside the run, and `place_row` finds the height settled and
+stretches into it (`a_row_grown_for_a_baseline_carries_the_cell_measured_across_it`, the same table
+as the test it replaces and the assertion turned round: the reaching box ends at the grown row's
+bottom, and the table pays for the growing once). A row settled ahead says so on `RowTally::grown`,
+and the pass that lays it out does not ask again. Asking again would be answered with nothing today,
+the two passes having come to ask one question of one figure; the row's own word is what keeps that
+from being a coincidence.
+
+**The exclusions came across with the arithmetic.** A cell the page gave a height to is not one the
+row is free to stretch, and ten lines written into a 20px box leave a row measured ahead at the 137
+its baseline cell reaches — the height the same row comes to with that cell out of the table
+altogether (`a_cell_told_its_height_asks_nothing_of_a_row_measured_ahead`). A cell told `top`,
+`middle` or `bottom` is out too: the section sets the row's baseline "over all cells that have
+'vertical-align: baseline'", and a cell standing somewhere else is aligned within the room the row
+comes to anyway, however deep its lines
+(`a_cell_told_somewhere_else_asks_its_row_for_no_room_to_reach_it`, one table written twice so that
+both passes are held to it). And a cell reaching down past its row rides the baseline of the first
+row it spans but sets none, its room being the run under it.
+
+Left undone: the collapsed border model (§17.6.2) is still the one thing the table header says is
+not here. Two smaller things showed while the arithmetic was being carried over, neither of them
+changed by this commit. The room a cell is stretched into carries the tallest cell's bottom margin
+*inside* it and takes the stretched cell's own bottom margin *out*, so a cell's `vertical-align`
+divides a room its own margin has shrunk — the reading this engine has always made of a cell margin,
+and one never set beside a browser's. And no test can see `RowTally::grown`: with both passes asking
+one question the second asking answers nothing by itself, which is the agreement the flag stands in
+for rather than the thing it makes happen.
+
+Verified by 3 new tests and 1 rewritten, 248 layout and 832 workspace, fmt clean, and by mutation.
+Taking the growth back out of the pass that settles the rows — going back to what this commit
+replaces — fails the box written across the grown row, short by its 39 again; a told cell let to
+ask, a cell told `bottom` let to ask, and a reaching cell let to set its row's baseline each fail
+one; and reading a cell's depths off the top of the page rather than the top of its row fails the
+row standing under another. Leaving both passes free to grow the row fails nothing, which is the
+note above.
+
 ## [`7`](https://github.com/michielvgrootel/rustbrowser/commit/74d2792) — A row too short for a cell's baseline grows, and every cell fills the row its tallest box makes
 
 §17.5.3 gives up another rule every time it is read for something else. The entry above found the row's
@@ -52,13 +111,13 @@ baseline by `a_value_a_cell_may_not_use_puts_it_on_the_row_baseline`. The keywor
 are not here — the right answer for a cell for the wrong reason, and still a line box's own business for
 an inline one.
 
-Left undone: a row grown after `tally_rows` settled it outruns the one box measured across it. A
-`rowspan` written in the row above keeps the run it was measured for and stops 39px short of the bottom
-of the row that grew — the only box left short, and short by a figure the pass above it cannot know yet.
-It is the same shape of problem that made `tally_rows` settle a reaching cell's run ahead of its rows,
-and the next candidate for closing it. `a_row_grown_for_a_baseline_outruns_a_cell_measured_across_it`
-measures the shortfall rather than hide it. The collapsed border model (§17.6.2) is now the only thing
-the table header still says is not here.
+Left undone when this was written and since taken up in `3`: a row grown after `tally_rows` settled it
+outran the one box measured across it, a `rowspan` written in the row above keeping the run it was
+measured for and stopping 39px short of the bottom of the row that grew. It was the same shape of
+problem that had made `tally_rows` settle a reaching cell's run ahead of its rows, and `3` closed it
+the same way — by growing the row where the runs are counted, and holding the one test that had been
+measuring the shortfall to the box reaching the bottom instead. The collapsed border model (§17.6.2)
+remains the only thing the table header still says is not here.
 
 Verified by 6 new tests, 245 layout and 829 workspace, fmt clean, and by mutation. The growth switched
 off fails 3 and the fill switched back to the tallest content height fails 4 — two halves of one height,
