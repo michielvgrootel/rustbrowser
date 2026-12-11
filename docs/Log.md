@@ -8,6 +8,64 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`7`](https://github.com/michielvgrootel/rustbrowser/commit/74d2792) — A row too short for a cell's baseline grows, and every cell fills the row its tallest box makes
+
+§17.5.3 gives up another rule every time it is read for something else. The entry above found the row's
+`height` and the table's minimum in it; the two rules here were both written into the code as
+§17.5.2.2's, and one of them turns out not to have been missing at all.
+
+**A row is the tallest box in it.** A row handed its cells its tallest *content* height and every cell
+added its own padding and border back on top, so a row of differently dressed cells came out one cell's
+words plus another cell's padding — taller than any box standing in it, and with its shorter cells
+stopping short of the row's own bottom while the comment over the code said a cell's rectangle fills its
+row. The section sizes a row against "cell box heights" and hands the same figure out the other way
+round: "cell boxes that are smaller than the height of the row receive extra top or bottom padding".
+`place_row` now pairs a row's content with the decoration of its tallest cell — the pair `tally_rows` had
+been settling all along, the figure a `rowspan`'s run is summed against, the two passes having answered
+for two heights of one row — and stretches each cell to that height less what the cell carries itself. A
+row of one line standing on 40px of padding beside five plain ones is 98 tall rather than the 137 it was,
+and both boxes reach its bottom (`a_row_is_as_tall_as_its_tallest_box_and_not_two_cells_added_up`).
+
+**The reach a row has to grow into.** "The maximum distance between the top of the cell box and the
+baseline over all cells that have 'vertical-align: baseline' is used to set the baseline of the row", and
+the row's MIN "depends on cell box heights and cell box alignment (much like the calculation of a line
+box height)" — the line-box rule for growing a box after what is aligned in it has asked for more room,
+in a sentence the height entry had already quoted and not read to its end. Where the tallest box belongs
+to the cell with the deepest baseline, the reach is free; where the deepest baseline belongs to a
+shallower cell, the row was short, the shift was clamped, and the words sat at the bottom of a box too
+small for them with their baseline 39px above the one they had asked to ride. `place_row` works the reach
+out before it stretches anything and grows the row by what it cannot give, so every cell — box,
+background, border and pointer — is filled to the grown row
+(`a_cell_that_cannot_reach_the_rows_baseline_grows_the_row`). Two cells stay out of that arithmetic and
+each was given a test for staying out: one the page gave a height to, which is not stretched and so has
+no use for room the row would grow into
+(`a_cell_told_its_height_is_not_grown_into_the_row_it_cannot_reach`), and one reaching down past the row,
+which rides the baseline of the first row it spans but sets none.
+
+**The gap that was not one.** `sub`, `super` and a length stood in the header among the readings of a
+cell's `vertical-align` this engine did without, "which CSS sets *beside* that baseline rather than on
+it". CSS sets nothing of the kind for a cell: "These values do not apply to cells; the cell is aligned at
+the baseline instead." The default arm of the match has been the section's own answer since the day it
+was written; it says so now, and the four refused keywords and a length are held on the row's one
+baseline by `a_value_a_cell_may_not_use_puts_it_on_the_row_baseline`. The keyword table in
+`orb_css::properties` had `text-top` and `text-bottom` arriving at `baseline` because the strut's metrics
+are not here — the right answer for a cell for the wrong reason, and still a line box's own business for
+an inline one.
+
+Left undone: a row grown after `tally_rows` settled it outruns the one box measured across it. A
+`rowspan` written in the row above keeps the run it was measured for and stops 39px short of the bottom
+of the row that grew — the only box left short, and short by a figure the pass above it cannot know yet.
+It is the same shape of problem that made `tally_rows` settle a reaching cell's run ahead of its rows,
+and the next candidate for closing it. `a_row_grown_for_a_baseline_outruns_a_cell_measured_across_it`
+measures the shortfall rather than hide it. The collapsed border model (§17.6.2) is now the only thing
+the table header still says is not here.
+
+Verified by 6 new tests, 245 layout and 829 workspace, fmt clean, and by mutation. The growth switched
+off fails 3 and the fill switched back to the tallest content height fails 4 — two halves of one height,
+which is why the tests that catch them overlap. A told cell let to demand the growth fails 1, a reaching
+cell let to set the row's baseline fails 1, the refused values read as `top` fails 1, and the clamp taken
+off a baseline cell fails 1, that clamp being all a cell the page sized is left with.
+
 ## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/225b87f) — A table told how tall to be hands the rest to its rows, and a row told its height reaches it
 
 Heights turned out to have been filed under the wrong section. The collapse work read §17.5.3 for what
