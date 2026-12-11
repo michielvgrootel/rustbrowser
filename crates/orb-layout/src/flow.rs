@@ -2392,12 +2392,15 @@ impl Flow<'_> {
 // box tree here has nothing to read, and `span` — like `colspan` and `rowspan` — is a fact about
 // where the grid is rather than about how anything is painted.
 //
-// Not here, and each said so where it would be missed: the collapsed border model (§17.6.2 —
-// every cell paints its own border and the table paints its own, `border-spacing` and the gap it
-// asks for between them, which is §17.6.1's separated model, the only one here), and two readings of
-// a cell's `vertical-align` that come out as the `baseline` it is written with by default:
-// `sub`, `super` and a length, which CSS sets *beside* that baseline rather than on it, and
-// the taller row §17.5.2.2 grows when a cell cannot reach the baseline it was told to ride.
+// Not here, and said so where it would be missed: the collapsed border model (§17.6.2 — every cell
+// paints its own border and the table paints its own, `border-spacing` and the gap it asks for
+// between them, which is §17.6.1's separated model, the only one here). The other two things this
+// list used to carry are not gaps at all: `sub`, `super` and a length are §17.5.3 refusing those
+// values to cells — "the cell is aligned at the baseline instead" — and the taller row a baseline
+// cell cannot reach is what §17.5.3 asks of a row's MIN ("cell box heights and cell box alignment"),
+// which [`place_row`](Flow::place_row) now pays before it stretches a single cell. Only a `rowspan`
+// measured across such a row from the row above is left short of the height that row grew into, and
+// that is written down where the box that falls short is placed.
 //
 // Both of §17.5.2's column algorithms are here. Every table is laid out by §17.5.2.2's automatic
 // one — the two-pass measure of the grid above, which is what the column layer feeds — unless it
@@ -4236,14 +4239,15 @@ impl Flow<'_> {
     /// Lay one row's cells across the columns, and wrap them in the box the row
     /// generates.
     ///
-    /// A row is as tall as its tallest cell (§17.5.2.2), so the row's height is only
-    /// known once every cell of it has been laid out — the same reason the columns had
-    /// to be measured over every row before any cell was placed. Each cell is then
-    /// *told* that height: CSS asks for the tallest box of a row to give its height to
-    /// all the rest, and doing it here, where the row's height is still in hand, is why
-    /// a cell's own background covers the whole of the row instead of just the words
-    /// inside it. It is the content height that is handed out — the same figure
-    /// `block_box` measures a cell's content at — so one cell's padding stays its own.
+    /// A row is as tall as the tallest box any cell of it makes, decoration and all (§17.5.2.2), so
+    /// the row's height is only known once every cell of it has been laid out — the same reason the
+    /// columns had to be measured over every row before any cell was placed. Each cell is then
+    /// *told* that height: what the tallest box reaches, less the decoration the cell carries itself,
+    /// so that every box ends where the row ends, one cell's padding stays its own, and a cell's own
+    /// background covers the whole of the row instead of just the words inside it. A row whose cells
+    /// ride one baseline is grown past that tallest box when one of them cannot reach it (§17.5.3) —
+    /// the row's MIN "depends on cell box heights and cell box alignment" — which is why the height is
+    /// settled here, before a single cell is stretched into it.
     ///
     /// Across, each cell is handed the width of its column and starts where the last one
     /// stopped, the table's gap between them; a cell that came back narrower than the
@@ -4253,7 +4257,7 @@ impl Flow<'_> {
     /// Down, a cell whose words leave the row taller than they do moves them inside its own
     /// box to wherever its `vertical-align` asks for: the top for `top`, the middle of the
     /// room for `middle`, the bottom for `bottom`, and the row's one baseline for a `baseline`
-    /// cell (§17.6.2). CSS writes `baseline` on every cell; HTML's user-agent sheet gives the
+    /// cell (§17.5.3). CSS writes `baseline` on every cell; HTML's user-agent sheet gives the
     /// row `middle` instead, so a cell of an ordinary page is divided its room unless the page
     /// or a `valign` says otherwise. The box itself stays where the row put it, so the
     /// background, the border and the pointer keep filling it.
@@ -4325,18 +4329,89 @@ impl Flow<'_> {
         // keep the shape they worked out at the width the cell was told, so a cell told
         // to be narrower than its column breaks its lines early and lets its background
         // reach its neighbour all the same.
-        // A row is as tall as the tallest of the cells that *stay* in it (§17.5.2.2), and as tall
-        // as the tally settled it at whatever its own cells ask for — the two are the same figure
-        // unless a cell reached down into this row from the one above. A cell that reached down is
-        // not this row's height to give away: the box it paints is the run of rows it was measured
-        // against, and each of those rows was already grown by its share.
-        let height = contents
+        // A row is as tall as the tallest of the cells that *stay* in it (§17.5.2.2), decoration and
+        // all, and as tall as the tally settled it at whatever its own cells ask for — the two are
+        // the same figure unless a cell reached down into this row from the one above. A cell that
+        // reached down is not this row's height to give away: the box it paints is the run of rows it
+        // was measured against, and each of those rows was already grown by its share.
+        //
+        // What each cell carries past its content — the padding and border above and below it and the
+        // margin under it — is read off the box `block_box` handed back, before any of it is grown.
+        let trim: Vec<(f32, f32, f32)> = boxes
             .iter()
             .zip(slots)
-            .filter(|(_, s)| s.stays())
-            .map(|(r, _)| r.h)
-            .fold(0.0f32, f32::max)
-            .max(tally.height);
+            .map(|(b, s)| {
+                let m = self.margin_of(&self.tree.node(s.cell).style.clone(), cb);
+                (
+                    b.padding.y - b.rect.y,
+                    b.rect.bottom() - b.padding.bottom(),
+                    m.bottom,
+                )
+            })
+            .collect();
+        // The tallest box in the row is the one that makes it, and what the row hands each of its
+        // cells is that height less the decoration the cell carries itself. Handing every cell the
+        // tallest *content* height and letting each add its own padding back — which is what this
+        // did — makes a row of differently dressed cells one cell's words plus another cell's
+        // padding: a row taller than any box in it, and one whose shorter cells stop short of its
+        // own bottom. `tally_rows` pairs a row's content with the decoration of its tallest cell the
+        // same way, which is what the run of a `rowspan` cell is summed against, so the two passes
+        // now answer for one figure where they answered for two.
+        let mut height = 0.0f32;
+        let mut deco = 0.0f32;
+        for (i, slot) in slots.iter().enumerate() {
+            if !slot.stays() {
+                continue;
+            }
+            let own = trim[i].0 + trim[i].1 + trim[i].2;
+            if contents[i].h + own > height + deco {
+                height = contents[i].h;
+                deco = own;
+            }
+        }
+        let height = height.max(tally.height);
+        // §17.5.3: "The maximum distance between the top of the cell box and the baseline over all
+        // cells that have 'vertical-align: baseline' is used to set the baseline of the row", and a
+        // cell brought down to a baseline deeper than its own has to be brought into room that is
+        // there — the row's MIN "depends on cell box heights and cell box alignment (much like the
+        // calculation of a line box height)". So the row is grown by the reach it cannot give before
+        // a single cell is stretched, and every cell is filled to the grown row rather than the cell
+        // that asked being left clamped at the bottom of a box too short for it.
+        //
+        // Only the cells that ride the row's baseline are asked, and only those the row is free to
+        // stretch: a cell the page gave a height to keeps the room it was told (below, where its
+        // words are divided), and a cell reaching down over the rows under this one is stretched into
+        // its run rather than into this row — §17.5.3 sends it to the baseline of the first row it
+        // spans, and the room to reach it is already inside the run it was measured across.
+        let row_base = slots
+            .iter()
+            .zip(boxes.iter())
+            .filter(|(s, _)| s.stays())
+            .filter(|(s, _)| self.tree.node(s.cell).style.vertical_align == VerticalAlign::Baseline)
+            .filter_map(|(_, cell)| first_baseline(cell))
+            .reduce(f32::max);
+        let mut growth = 0.0f32;
+        if let Some(base) = row_base {
+            for (i, cell) in boxes.iter().enumerate() {
+                let st = self.tree.node(slots[i].cell).style.clone();
+                if !slots[i].stays() || st.vertical_align != VerticalAlign::Baseline {
+                    continue;
+                }
+                if len_v(&st.height, &self.ctx(&st, cb)).is_some() {
+                    continue;
+                }
+                let (first, ink) = match (first_baseline(cell), content_bottom(cell)) {
+                    (Some(first), Some(ink)) => (first, ink),
+                    // A cell with no words in it has no baseline of its own to be short of.
+                    _ => continue,
+                };
+                // How far the words of the cell could be brought down once it fills the row: from
+                // where they stand to the inside bottom of the box the row would give it.
+                let room = y + height + deco - trim[i].1 - trim[i].2 - ink;
+                growth = growth.max((base - first - room).max(0.0));
+            }
+        }
+        let height = height + growth;
         let count = boxes.len();
         for (i, b) in boxes.iter_mut().enumerate() {
             let st = self.tree.node(slots[i].cell).style.clone();
@@ -4350,16 +4425,17 @@ impl Flow<'_> {
                 b.padding.w += extra;
                 b.painted.w += extra;
             }
-            // The room the cell is grown to. A cell that stays is handed the row's *content*
-            // height; a cell that reaches down is handed the space its run of rows takes, which is
-            // reckoned in whole boxes because that is what the group stacks — so what it gives back
-            // of that space is its own decoration, and the rest is content room.
-            let top = b.padding.y - b.rect.y;
-            let bottom = b.rect.bottom() - b.padding.bottom();
+            // The room the cell is grown to. A cell that stays is handed the row's height — the
+            // tallest box any cell of it makes — less the decoration it carries itself, so that every
+            // box ends where the row ends (§17.5.3: "cell boxes that are smaller than the height of
+            // the row receive extra top or bottom padding"); a cell that reaches down is handed the
+            // space its run of rows takes, which is reckoned in whole boxes because that is what the
+            // group stacks — so what it gives back of that space is its own decoration, and the rest
+            // is content room.
+            let (top, bottom) = (trim[i].0, trim[i].1);
             let room = match (slots[i].stays(), tally.runs.get(i)) {
-                (true, _) => height,
+                (true, _) | (false, None) => (height + deco - top - bottom - m.bottom).max(0.0),
                 (false, Some(space)) => (space - top - bottom - m.bottom).max(0.0),
-                (false, None) => height,
             };
             if room == 0.0 || (count < 2 && tally.height == 0.0) || b.padding.h >= room {
                 continue;
@@ -4374,25 +4450,19 @@ impl Flow<'_> {
             // and paints a background with a seam along the bottom of it.
             b.rect.h = room + top + bottom + m.bottom;
         }
-        // §17.6.2: the words of a cell that leaves its row taller than they do are where its
+        // §17.5.3: the words of a cell that leaves its row taller than they do are where its
         // `vertical-align` puts them. What moves is the content and not the box — a cell's
         // rectangle fills the row, and with it its background, its border and the pointer —
         // which is why `valign=bottom` still paints a background the height of the row.
         //
         // The cells that asked to ride the row's baseline ride the deepest first line of
         // them: a cell is never lifted out of the row it stands in, so the one baseline they
-        // share has to sit under every one of them (§17.5.2.2). A cell with no words anywhere
+        // share has to sit under every one of them. A cell with no words anywhere
         // in it has no baseline to ride and is not asked, and neither is one that asked for
-        // `top`, `middle` or `bottom` instead. A cell reaching down from the row above is not
-        // asked either: it stands in several rows and rides none of their lines, and the room it
-        // divides is its own run of rows rather than this row's.
-        let row_base = slots
-            .iter()
-            .zip(boxes.iter())
-            .filter(|(s, _)| s.stays())
-            .filter(|(s, _)| self.tree.node(s.cell).style.vertical_align == VerticalAlign::Baseline)
-            .filter_map(|(_, cell)| first_baseline(cell))
-            .reduce(f32::max);
+        // `top`, `middle` or `bottom` instead. A cell reaching down over the rows under this one
+        // rides the baseline but does not set one — §17.5.3 puts a spanning cell's baseline at the
+        // height of the first row it spans — and the room it divides is its own run of rows rather
+        // than this row's, which is why it is left out of the row's figure above.
         for (i, cell) in boxes.iter_mut().enumerate() {
             let st = self.tree.node(slots[i].cell).style.clone();
             // The room the alignment divides is inside the cell's own box, under the words it
@@ -4415,10 +4485,13 @@ impl Flow<'_> {
                 // its row is where the middle of the room lands.
                 VerticalAlign::Middle => room / 2.0,
                 VerticalAlign::Bottom => room,
-                // On the row's baseline, and no further down than the room allows — §17.5.2.2
-                // grows the row when a cell cannot reach it, which is not asked of it here.
-                // `sub`, `super` and a length are set *beside* the baseline by CSS and are read
-                // here as though they had been written on it.
+                // On the row's baseline, the room below it having been grown to reach that far
+                // above. What the clamp holds back is therefore the one cell the row is not free to
+                // stretch: the one the page gave a height to, whose words stop at the bottom of the
+                // box it was told to keep. `sub`, `super` and a length ride this same baseline —
+                // §17.5.3 says those values "do not apply to cells; the cell is aligned at the
+                // baseline instead" — and `text-top` and `text-bottom` arrive here already turned to
+                // `baseline` for the same reason.
                 _ => row_base.map_or(0.0, |base| {
                     first_baseline(cell).map_or(0.0, |first| (base - first).clamp(0.0, room))
                 }),
@@ -4511,7 +4584,7 @@ fn out_of_flow(b: &LayoutBox) -> bool {
 }
 
 /// The line the first of a box's words are written on, in the document's coordinates: the
-/// baseline a cell rides when its row is asked to align it on one (§17.6.2). A box with no
+/// baseline a cell rides when its row is asked to align it on one (§17.5.3). A box with no
 /// words anywhere under it answers with nothing at all, having no baseline of its own; the
 /// order the content was written in is the order the lines are in, so the first line box
 /// met on the way down is the first line.
@@ -4553,7 +4626,7 @@ fn content_bottom(b: &LayoutBox) -> Option<f32> {
 
 /// Move what a box holds down inside itself, leaving the box where it stands. The rectangle,
 /// the background, the border and the pointer belong to the cell as its row made it, and
-/// `vertical-align` moves only the words within that (§17.6.2). A box the positioning pass
+/// `vertical-align` moves only the words within that (§17.5.3). A box the positioning pass
 /// placed does not ride along, for the same reason [`shift_children`] leaves one alone
 /// inside a relatively offset block.
 fn shift_content(b: &mut LayoutBox, dy: f32) {
@@ -7515,7 +7588,7 @@ mod tests {
         assert_eq!(a.y, b.y, "both from the top of the row");
     }
 
-    /// §17.6.2: the words of a cell that leaves its row taller than they do are not held to
+    /// §17.5.3: the words of a cell that leaves its row taller than they do are not held to
     /// the top of it. `vertical-align` moves them *inside* the cell's box, which the row has
     /// already filled — so the background, the border and the pointer keep the row's height
     /// while the words go to the top of it, the middle of it or the bottom.
@@ -7625,6 +7698,251 @@ mod tests {
         assert!(
             low.rect.bottom() < by_id(&root, &doc, "tall").rect.bottom(),
             "which is above the bottom of the taller row it stands in"
+        );
+    }
+
+    /// §17.5.3 sets a row's baseline at the deepest of the baselines of the cells that ride it, and
+    /// makes the row's MIN "depend on cell box heights and cell box alignment (much like the
+    /// calculation of a line box height)". A cell brought down to a baseline deeper than the row has
+    /// room for is therefore not left clamped at the bottom of its own box: the row is grown until
+    /// the cell reaches, and every cell of it is filled to the grown row with it.
+    ///
+    /// One line standing on 40px of its own padding against five lines that have none: the deep
+    /// cell's baseline sits 39px under the other's first line (its 40px of padding less the 1px of
+    /// cell padding that cell stands on), and the row of five lines — 98 tall, the tallest box in it
+    /// — has to be grown that far to write its first line where the deep cell wrote its own.
+    #[test]
+    fn a_cell_that_cannot_reach_the_rows_baseline_grows_the_row() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#deep,#many{width:60px}",
+            400.0,
+        );
+        let baseline = |id: &str| {
+            let line = by_id(&root, &doc, id)
+                .lines
+                .first()
+                .expect("a cell of words has a line of its own");
+            line.rect.y + line.baseline
+        };
+        let (row, deep, many) = (
+            by_id(&root, &doc, "r").rect,
+            by_id(&root, &doc, "deep").rect,
+            by_id(&root, &doc, "many").rect,
+        );
+        assert!(
+            (baseline("deep") - baseline("many")).abs() < 0.01,
+            "the five lines came down to the one line's baseline rather than being held short of it: \
+             {} against {}",
+            baseline("deep"),
+            baseline("many")
+        );
+        assert!(
+            (row.h - 137.0).abs() < 0.01,
+            "the row being the tall cell's own 98 plus the 39 it had to be brought down: {row:?}"
+        );
+        assert!(
+            (deep.h - row.h).abs() < 0.01,
+            "and every cell of it filled to the row it grew into: {deep:?} in {row:?}"
+        );
+        assert!(
+            (many.h - row.h).abs() < 0.01,
+            "the cell that asked for the growing included, its background reaching the row's bottom: \
+             {many:?} in {row:?}"
+        );
+    }
+
+    /// The other half of the same figure: a row is as tall as the tallest *box* any cell of it
+    /// makes, and not as one cell's words plus another cell's padding. Nothing here asks to ride a
+    /// baseline — the padded cell was told `top`, and a row with one baseline cell takes that cell's
+    /// own — so the row stays what the five lines ask for, the padded cell's 40px riding inside it
+    /// rather than standing the row up 39px taller than any box in it.
+    ///
+    /// The short cell still fills that row. §17.5.3: "cell boxes that are smaller than the height of
+    /// the row receive extra top or bottom padding", which is what hands its `vertical-align` the
+    /// room it divides and its background the bottom it paints to.
+    #[test]
+    fn a_row_is_as_tall_as_its_tallest_box_and_not_two_cells_added_up() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
+            "#deep{vertical-align:top;padding-top:40px}#many{vertical-align:baseline}#deep,#many{width:60px}",
+            400.0,
+        );
+        let (row, deep_box) = (by_id(&root, &doc, "r").rect, by_id(&root, &doc, "deep"));
+        let (deep, many) = (deep_box.rect, by_id(&root, &doc, "many").rect);
+        assert!(
+            (row.h - 98.0).abs() < 0.01,
+            "five lines, their cell's own padding, and the other cell's padding adding nothing: {row:?}"
+        );
+        assert!(
+            (deep.h - row.h).abs() < 0.01 && (many.h - row.h).abs() < 0.01,
+            "both boxes reaching the bottom of the row they share: {deep:?} {many:?} in {row:?}"
+        );
+        assert!(
+            (deep_box.lines.first().expect("one line").rect.y - 40.0).abs() < 0.01,
+            "and the words of the top-aligned cell where `top` left them, at the bottom of its own padding"
+        );
+    }
+
+    /// A cell the page gave a height to keeps the room it was told to have, and so is not the reason
+    /// a row grows: the row has no room to give it that it has refused to take. Its words stop at the
+    /// bottom of the box it kept while the row grows around it for the cells that were free to be
+    /// stretched — which is the one place the clamp on a baseline still holds something back.
+    #[test]
+    fn a_cell_told_its_height_is_not_grown_into_the_row_it_cannot_reach() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr id=r><td id=deep>deep</td><td id=told>told</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#told{height:20px}#deep,#told,#many{width:60px}",
+            400.0,
+        );
+        let baseline = |id: &str| {
+            let line = by_id(&root, &doc, id)
+                .lines
+                .first()
+                .expect("a cell of words has a line of its own");
+            line.rect.y + line.baseline
+        };
+        let (row, told) = (by_id(&root, &doc, "r").rect, by_id(&root, &doc, "told"));
+        assert!(
+            (row.h - 137.0).abs() < 0.01,
+            "the row grown all the same, for the cell it was free to stretch: {row:?}"
+        );
+        assert!(
+            (told.rect.h - 22.0).abs() < 0.01,
+            "the told cell keeping the height it was told and none of the row's growing: {told:?}"
+        );
+        let mut words = Vec::new();
+        texts(told, &mut words);
+        let ink = words.iter().map(|r| r.bottom()).fold(0.0f32, f32::max);
+        assert!(
+            ink <= told.rect.bottom() + 0.01,
+            "its words stopping at the bottom of the box it kept rather than being brought down to a \
+             baseline its own box has no room for: {ink} out of {:?}",
+            told.rect.bottom()
+        );
+        assert!(
+            baseline("told") < baseline("deep") - 1.0,
+            "which makes it the one cell of the row not riding its baseline: {} against {}",
+            baseline("told"),
+            baseline("deep")
+        );
+    }
+
+    /// The other edge of a cell the page sized: told a height *shorter* than its words, it keeps the
+    /// height and lets its words run past the bottom of its box
+    /// (`a_cell_told_its_height_keeps_it`), and neither the overflow nor the baseline it therefore
+    /// misses grows the row. Room a row grows into is room a cell is stretched into to be of any
+    /// use, and a told cell is not stretched — the row stays what the cells it is free to fill ask
+    /// for, and the words that spilled are the page's doing, as they are in a plain block.
+    #[test]
+    fn a_cell_told_less_than_its_words_ask_for_does_not_grow_the_row_it_cannot_reach() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr id=r><td id=deep>deep</td><td id=told>one<br>two<br>three<br>four<br>five</td></tr></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#told{height:20px}#deep,#told{width:60px}",
+            400.0,
+        );
+        let (row, told) = (
+            by_id(&root, &doc, "r").rect,
+            by_id(&root, &doc, "told").rect,
+        );
+        assert!(
+            (row.h - 60.2).abs() < 0.01,
+            "the row what the deep cell's own box asks for, the 39px of reach a cell it will not \
+             stretch cannot spend: {row:?}"
+        );
+        assert!(
+            (told.h - 22.0).abs() < 0.01,
+            "the told cell keeping the height it was told while its five lines run past it: {told:?}"
+        );
+    }
+
+    /// §17.5.3 ends its list of `vertical-align` values by withdrawing several of them: `sub`,
+    /// `super`, `text-top`, `text-bottom` and a length "do not apply to cells; the cell is aligned at
+    /// the baseline instead". Every one of them therefore lands its cell on the row's one baseline,
+    /// which is what the arm of this engine's match that has no case of its own has always done — the
+    /// section's own answer rather than a value nobody read past.
+    ///
+    /// None of them grows the row: each of these cells is one line tall beside a cell of one line
+    /// twice over, and the room to reach the taller baseline was there before the row was asked for
+    /// anything.
+    #[test]
+    fn a_value_a_cell_may_not_use_puts_it_on_the_row_baseline() {
+        let (doc, root, _) = layout(
+            "<table id=t><tr id=r><td id=big>big</td><td id=sub>s</td><td id=sup>s</td><td id=off>s</td><td id=tt>s</td></tr></table>",
+            "tr{vertical-align:baseline}#big{font-size:32px}#sub{vertical-align:sub}#sup{vertical-align:super}#off{vertical-align:6px}#tt{vertical-align:text-top}",
+            400.0,
+        );
+        let baseline = |id: &str| {
+            let line = by_id(&root, &doc, id)
+                .lines
+                .first()
+                .expect("a cell of one word has a line of its own");
+            line.rect.y + line.baseline
+        };
+        for id in ["sub", "sup", "off", "tt"] {
+            assert!(
+                (baseline(id) - baseline("big")).abs() < 0.01,
+                "#{id} written on the same baseline as the cell beside it, the value it was given \
+                 having no say in a cell: {} against {}",
+                baseline(id),
+                baseline("big")
+            );
+        }
+        let (row, big) = (by_id(&root, &doc, "r").rect, by_id(&root, &doc, "big").rect);
+        assert!(
+            (row.h - big.h).abs() < 0.01,
+            "and the row no taller than the tallest of them, the room having been there already: \
+             {row:?} {big:?}"
+        );
+    }
+
+    /// The one place a row grown for a baseline outruns the pass that settled it. A cell reaching
+    /// down is measured against the rows it crosses *before* any of them is placed — that is what
+    /// [`tally_rows`](Flow::tally_rows) exists for — and a row under it that turns out to need growing
+    /// for a baseline is grown into room the run never counted. The row, the table and every box
+    /// under them take the new height; the box written across the pair stops short of the bottom of
+    /// the row it reaches by exactly the distance that row grew by, which is the figure this pass
+    /// cannot know yet. Held here so that whoever closes it knows what the box is short of.
+    #[test]
+    fn a_row_grown_for_a_baseline_outruns_a_cell_measured_across_it() {
+        let (doc, root, _) = layout(
+            "<table id=t><tbody id=g><tr id=r0><td id=span rowspan=2>one<br>two<br>three<br>four<br>five</td><td id=short>short</td></tr><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></tbody></table>",
+            "tr{vertical-align:baseline}#deep{padding-top:40px}#short{padding-top:40px}#span,#short,#deep,#many{width:60px}",
+            400.0,
+        );
+        let (above, row, span_box) = (
+            by_id(&root, &doc, "r0").rect,
+            by_id(&root, &doc, "r").rect,
+            by_id(&root, &doc, "span"),
+        );
+        let span = span_box.rect;
+        assert!(
+            (row.h - 137.0).abs() < 0.01,
+            "the second row grown to the baseline one of its cells asked for: {row:?}"
+        );
+        assert!(
+            (above.h - 60.2).abs() < 0.01,
+            "the row above it grown nothing for the cell reaching down from it, whose five lines sit \
+             39px above the baseline that row settled on — §17.5.3 sends a spanning cell to the \
+             baseline of the row it starts in rather than letting the cell set one, and the room it \
+             is stretched into is its run rather than this row's: {above:?}"
+        );
+        assert!(
+            (span_box.lines.first().expect("one line").rect.y - 40.0).abs() < 0.01,
+            "the words of that cell brought down to the baseline of the first row it spans, which is \
+             what §17.5.3 asks of a spanning cell — the row's own cells settled that baseline, and the \
+             room it costs the cell is found inside the run it was stretched to rather than by the \
+             row under it: {span_box:?}"
+        );
+        assert!(
+            span.bottom() > above.bottom(),
+            "the cell written across both rows still reaching into the row under the one it was \
+             written in: {span:?} {above:?}"
+        );
+        assert!(
+            (row.bottom() - span.bottom() - 39.0).abs() < 0.01,
+            "and stopping 39px short of that row's new bottom, which is what the row grew by once the \
+             run across it had been measured: {span:?} under {row:?}"
         );
     }
 

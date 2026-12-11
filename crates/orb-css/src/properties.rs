@@ -2262,7 +2262,10 @@ const VERTICAL_ALIGN: &[(&str, VerticalAlign)] = &[
     ("bottom", VerticalAlign::Bottom),
     ("sub", VerticalAlign::Sub),
     ("super", VerticalAlign::Super),
-    // `text-top` / `text-bottom` need the strut's metrics; baseline is close.
+    // Two of the values §CSS21 §17.5.3 refuses to a table cell — "these values do not apply to
+    // cells; the cell is aligned at the baseline instead" — which is the answer they get from the
+    // layout. An *inline* box riding one wants the strut's top or bottom, which is the line box's
+    // business and not yet this engine's.
     ("text-top", VerticalAlign::Baseline),
     ("text-bottom", VerticalAlign::Baseline),
 ];
