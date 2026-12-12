@@ -2756,13 +2756,28 @@ struct Span {
     max: f32,
 }
 
+/// The two vertical lines a column or a column group bounds, and what the element was told to draw
+/// on each of them (§17.6.2.1).
+///
+/// A column box has no top and bottom edge for a border to lie along: it reaches from the table's
+/// first row to its last, so the horizontal lines of the grid are the rows' and the cells' and never
+/// one it bounds. What is left — its left and right edges — is therefore the whole of what
+/// §17.6.2.1 has a `<col>` offer, and it is offered to every row's stretch of those two lines at
+/// once.
+#[derive(Clone, Copy, Default)]
+struct ColEdges {
+    left: Collapsed,
+    right: Collapsed,
+}
+
 /// What a table's `<colgroup>` and `<col>` elements say about its columns — §HTML4.9.12.1's column
 /// layer, which the HTML algorithm reads before it reads a single row.
 ///
 /// The layer is the reason a table can have a column nothing was ever written in: `<col>` elements
 /// grow the table's width in columns, and only then do rows grow it further. It is also where a
 /// column gets told how wide to be, §17.3's "the 'width' property gives the minimum width for the
-/// column" being the one property §17.3 lets a column have any say with.
+/// column" being the one property §17.3 lets a column's width be told by; §17.6.2 gives a column
+/// borders as well, and they come to the same place for want of a box to carry them.
 ///
 /// Nothing of it comes from the box tree, since a column generates no box (§17.2); it is read off
 /// the elements, as [`col_span`](crate::tree::col_span_of) is.
@@ -2779,6 +2794,15 @@ struct ColLayer {
     /// elements says nothing about them, `visibility` being inherited and each column therefore
     /// having its own say.
     collapsed: Vec<bool>,
+    /// The border every column of the layer was told, one entry beside every width: the two lines
+    /// the `<col>` standing in that column bounds. A `<col span=3>` stands for three columns, and
+    /// each of them is bounded by the same borders the element was given.
+    borders: Vec<ColEdges>,
+    /// Every `<colgroup>` and the two lines the run of columns it spans is bounded by: its first
+    /// column, how many it holds, and the left and right border its own box was told. A group's
+    /// borders lie at the ends of its run and on no line inside it, which is what keeps them off the
+    /// per-column list above — the same difference a row group's borders have from a row's.
+    group_borders: Vec<(usize, usize, ColEdges)>,
     /// Every `<colgroup>` that was told a width: the columns it spans (as HTML works out — its
     /// `<col>` children, or its own `span`) and the width it was told, which is a floor under the
     /// run of them rather than under any one of them (§17.5.2.2).
@@ -2786,12 +2810,14 @@ struct ColLayer {
 }
 
 impl ColLayer {
-    /// Declare every column up to `end` — what each was told to be, and whether §17.5.5 has
-    /// collapsed it. Both lists are grown here and nowhere else, which is what keeps a column from
-    /// coming out with the width of one column and the visibility of the next.
-    fn declare(&mut self, end: usize, width: Option<f32>, collapsed: bool) {
+    /// Declare every column up to `end` — what each was told to be, whether §17.5.5 has collapsed
+    /// it, and the borders it was given. All three lists are grown here and nowhere else, which is
+    /// what keeps a column from coming out with the width of one column, the visibility of the next
+    /// and the border of the one after that.
+    fn declare(&mut self, end: usize, width: Option<f32>, collapsed: bool, borders: ColEdges) {
         self.widths.resize(end, width);
         self.collapsed.resize(end, collapsed);
+        self.borders.resize(end, borders);
     }
 }
 
@@ -3557,16 +3583,21 @@ impl Flow<'_> {
     /// — so the widths are settled here and are what the box is measured, laid out, painted and hit
     /// tested by.
     ///
-    /// Four kinds of box offer a border to a line, the section's list being the table, the row
-    /// groups, the rows and the cells; each is offered in that order, which settles nothing the
-    /// winner's width and style have not settled already (two identical borders tying is invisible
-    /// whichever of them is said to have won). A row's border lies along the lines above and below
-    /// every column it reaches, and its left and right borders along the outermost vertical lines of
-    /// its own row, a row box being as wide as the table.
+    /// Six kinds of box offer a border to a line, the section's list being the table, the row
+    /// groups, the rows, the columns, the column groups and the cells; each is offered in the order
+    /// the section's last rule leaves them tying, which settles nothing the winner's width and style
+    /// have not settled already (two identical borders tying is invisible whichever of them is said
+    /// to have won). A row's border lies along the lines above and below every column it reaches, and
+    /// its left and right borders along the outermost vertical lines of its own row, a row box being
+    /// as wide as the table.
     ///
-    /// What the section names and this does not offer is the columns and column groups, which
-    /// generate no box for a layout to lay a border on — the box tree reads nothing of a `<col>`
-    /// (§17.2) beyond the width and the visibility the grid is built from.
+    /// The two the box tree has nothing to lay a border on are the two the column layer reads off the
+    /// elements instead: a column generates no box (§17.2) and the cascade has styled it all the same,
+    /// which is how its width and its visibility are already reached ([`table_cols`](Self::table_cols))
+    /// and how its borders come to be here. A column's are offered to every row's stretch of the two
+    /// vertical lines it bounds and nothing else, a group's to the two at the ends of the run it holds
+    /// — and a column the layer declares that the grid never grew to has no line of the grid to be
+    /// offered to, being a column the table has no room for.
     ///
     /// Who a half-line is shared *with* is the other side of it, and the other side is not always
     /// there: a row with fewer cells than its neighbour leaves a hole in the grid, and the border
@@ -3710,6 +3741,60 @@ impl Flow<'_> {
                 if !hid_row[r] {
                     v[r][0].offer(gs[3], gw.left, gc[3]);
                     v[r][cols].offer(gs[1], gw.right, gc[1]);
+                }
+            }
+        }
+        // --- the columns and column groups, each box reaching the whole height of the grid ----
+        //
+        // A column bounds two vertical lines and no horizontal one (§17.2.1): it runs from the
+        // table's first row to its last, so its borders are offered to the same line in every row
+        // that stands, and the horizontal lines of the grid stay the rows' and the cells' as they
+        // were offered above. A column group bounds the two lines at either end of the run of
+        // columns it holds, which is all a box as wide as its columns and no wider can bound.
+        //
+        // Both are offered after the cells, rows and row groups and before the table, that being the
+        // place §17.6.2.1's last rule leaves them: a tie goes to whoever offered first, and a `<col>`
+        // is written before every row of its table but after the `<colgroup>` it stands in. A cell,
+        // a row and a row group therefore each take a line off a column on equal terms, a column
+        // takes one off its group, and a group takes one off the table.
+        for (c, edges) in layer.borders.iter().enumerate().take(cols) {
+            // A column §17.5.5 has collapsed is off the display, borders and all — the reading the
+            // rows and row groups above are offered on, and the reason its own 8px border costs the
+            // line beside it nothing.
+            if hid_col(c) {
+                continue;
+            }
+            for r in 0..rows {
+                if hid_row[r] {
+                    continue;
+                }
+                v[r][c].offer(edges.left.style, edges.left.width, edges.left.color);
+                v[r][c + 1].offer(edges.right.style, edges.right.width, edges.right.color);
+            }
+        }
+        for &(start, len, edges) in layer.group_borders.iter() {
+            let Some(end) = start.checked_add(len) else {
+                continue;
+            };
+            // Whether the line at the end of a run is on the page at all: one of the two columns it
+            // parts has to be standing for there to be a line to lay a border on, and a run that
+            // reaches past the last column the grid has bounds nothing the table has not bounded
+            // already.
+            let held =
+                |b: usize| (b < cols && !hid_col(b)) || (b > 0 && b - 1 < cols && !hid_col(b - 1));
+            let (left, right) = (held(start), held(end));
+            if !left && !right {
+                continue;
+            }
+            for r in 0..rows {
+                if hid_row[r] {
+                    continue;
+                }
+                if left {
+                    v[r][start].offer(edges.left.style, edges.left.width, edges.left.color);
+                }
+                if right {
+                    v[r][end].offer(edges.right.style, edges.right.width, edges.right.color);
                 }
             }
         }
@@ -4159,9 +4244,9 @@ impl Flow<'_> {
                     // that no page wrote, and §17.2.1 calls a column box correctly parented under a
                     // table either way. It is no one's group, so it asks for nothing as a group.
                     "col" => {
-                        let (span, w, hid) = self.col_decl(cur, attr_span, avail);
+                        let (span, w, hid, edges) = self.col_decl(cur, attr_span, avail);
                         let end = layer.widths.len() + span;
-                        layer.declare(end, w, hid);
+                        layer.declare(end, w, hid, edges);
                     }
                     _ => {}
                 }
@@ -4194,8 +4279,8 @@ impl Flow<'_> {
             let Some(n) = self.doc.node(cur) else { break };
             let next = n.next;
             if n.kind == NodeKind::Element && self.doc.atom(n.tag) == "col" {
-                let (span, w, hid) = self.col_decl(cur, attr_span, avail);
-                layer.declare(start + cols + span, w, hid);
+                let (span, w, hid, edges) = self.col_decl(cur, attr_span, avail);
+                layer.declare(start + cols + span, w, hid, edges);
                 cols += span;
             }
             cur = next;
@@ -4207,8 +4292,17 @@ impl Flow<'_> {
             // column above has already answered for itself.
             let span = col_span_of(self.col_span_text(group, attr_span)) as usize;
             let hid = self.col_is_collapsed(group);
-            layer.declare(start + span, None, hid);
+            layer.declare(start + span, None, hid, ColEdges::default());
             cols = span;
+        }
+        // A group's own borders belong to the two lines its run of columns is bounded by and to none
+        // of the lines inside it, which is what keeps them out of the per-column list above and apart
+        // from the width below — §17.6.2.1 counts a column group among the boxes whose borders
+        // collapse, and a group box is as wide as the columns it holds and no wider.
+        if cols > 0 {
+            layer
+                .group_borders
+                .push((start, cols, self.col_edges(group)));
         }
         // A `<colgroup>` told a width is a floor under the whole run of them rather than under any
         // one of them, which is why it is kept apart from the widths above (§17.5.2.2).
@@ -4224,20 +4318,46 @@ impl Flow<'_> {
     }
 
     /// What one `<col>` declares: the columns it stands for, the width it told every one of them,
-    /// and whether it asks to be collapsed. `<col span=3>` is three columns each as wide as the
-    /// element says — the width belongs to the `<col>`, and nothing asks it to share what it was
-    /// told between them.
+    /// whether it asks to be collapsed, and the borders it was given. `<col span=3>` is three columns
+    /// each as wide as the element says — the width belongs to the `<col>`, and nothing asks it to
+    /// share what it was told between them — and the same goes for its borders, every one of the
+    /// three being bounded by them.
     fn col_decl(
         &self,
         col: NodeId,
         attr_span: Option<orb_core::Atom>,
         avail: f32,
-    ) -> (usize, Option<f32>, bool) {
+    ) -> (usize, Option<f32>, bool, ColEdges) {
         (
             col_span_of(self.col_span_text(col, attr_span)) as usize,
             self.col_width(col, avail),
             self.col_is_collapsed(col),
+            self.col_edges(col),
         )
+    }
+
+    /// The borders a column element was told to draw on the two vertical lines it bounds
+    /// (§17.6.2.1), `Default` for an element the cascade never got round to styling.
+    ///
+    /// Read off the element and not off a box, exactly as its width is ([`col_width`]) — a column
+    /// generates no box (§17.2) and the cascade is the only pass that has anything to say about one.
+    /// What it settled is read the way a box's own four edges are ([`own_lines`]) and the two that a
+    /// column has kept: the element reaches the whole height of the table, so the widths it wrote on
+    /// its top and bottom are nothing a line of the grid is fought over.
+    fn col_edges(&self, node: NodeId) -> ColEdges {
+        let Some(st) = self
+            .doc
+            .computed
+            .get(node.0 as usize)
+            .and_then(|st| st.as_ref())
+        else {
+            return ColEdges::default();
+        };
+        let lines = own_lines(st);
+        ColEdges {
+            left: lines[3],
+            right: lines[1],
+        }
     }
 
     /// Whether §17.5.5 has collapsed a column element — a `<col>`, or a `<colgroup>` standing in
@@ -11806,6 +11926,232 @@ mod tests {
             b.rect.x,
             a.rect.right() + 8.0,
             "the gap coming back under the one table that was told, and only under it"
+        );
+    }
+
+    #[test]
+    fn the_border_on_a_col_fights_the_line_it_bounds() {
+        // §17.6.2.1 counts a column among the boxes whose borders collapse, boxless though it is
+        // (§17.2): the cascade styled the element all the same, and the layout reaches it the way it
+        // reaches the column's width. Eight pixels of solid red on the right edge of the first `<col>`
+        // lie on the one line the two cells share, so they beat the 2px each of them offered that
+        // line, and each cell keeps half of a border it never asked for. The four lines that bound the
+        // table know nothing of the column — a column bounds no horizontal line, and no line outside
+        // the columns it stands between.
+        let html = "<table id=t><colgroup><col id=x><col></colgroup>\
+                    <tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:2px solid}\
+                   #x{border-right:8px solid red}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (a, b) = (by_id(&root, &doc, "a"), by_id(&root, &doc, "b"));
+        assert_eq!(
+            kept(a),
+            [1.0, 4.0, 1.0, 1.0],
+            "the line to the right of #a being won by the column's 8px, the three #a won for itself \
+             staying at half of their 2px"
+        );
+        assert_eq!(
+            kept(b),
+            [1.0, 1.0, 1.0, 4.0],
+            "the cell on the other side of that line keeping the other half of the same border"
+        );
+        let (styles, colors) = drawn(a);
+        assert_eq!(
+            (styles[1], colors[1]),
+            (BorderStyle::Solid, RED),
+            "the edge drawn with the border that won the line rather than the one #a was written with"
+        );
+        assert_eq!(
+            b.rect.x,
+            a.rect.right(),
+            "the two halves meeting, the middle of the line belonging to a column with no box to \
+             stand in it"
+        );
+    }
+
+    #[test]
+    fn a_colgroups_border_lies_at_the_ends_of_its_run() {
+        // A column-group box is as wide as the columns it holds and no wider (§17.2.1), so the two
+        // borders it was told lie on the lines at either end of its run and on no line inside it —
+        // which is what tells a column group apart from a row group, whose borders go along every row
+        // it bounds. This group holds both columns of the table and was told 4px on its left and 4px
+        // on its right; the line between the two columns it spans was offered nothing at all, the two
+        // cells themselves bordering nothing.
+        let html = "<table id=t><colgroup id=g span=2></colgroup>\
+                    <tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse}td{padding:0;border:0}\
+                   #g{border-left:4px solid red;border-right:4px solid blue}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (tbl, a, b) = (
+            by_id(&root, &doc, "t"),
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+        );
+        assert_eq!(
+            kept(a),
+            [0.0, 0.0, 0.0, 2.0],
+            "half the group's left border lying inside the first cell of its run, and nothing at all \
+             on the line the run's two columns share"
+        );
+        assert_eq!(
+            kept(b),
+            [0.0, 2.0, 0.0, 0.0],
+            "and half the right one inside the last, the middle line being empty from that side too"
+        );
+        assert_eq!(
+            kept(tbl),
+            [0.0, 2.0, 0.0, 2.0],
+            "the table keeping the outer half of both, its top and bottom edges having had nothing \
+             offered to them"
+        );
+        assert_eq!(
+            (drawn(a).0[3], drawn(a).1[3]),
+            (BorderStyle::Solid, RED),
+            "the group's red being what the cell on its edge is drawn with"
+        );
+        assert_eq!(
+            (drawn(b).0[1], drawn(b).1[1]),
+            (BorderStyle::Solid, BLUE),
+            "and its blue the other side of the run"
+        );
+    }
+
+    #[test]
+    fn a_columns_border_yields_to_the_cell_written_after_it() {
+        // Two borders nothing separates but the element each was written on: §17.6.2.1's last rule
+        // gives the tie to whichever comes later in the document, and a `<col>` is written above every
+        // row of its table. The cells' 3px therefore hold the line against the column's equal 3px, and
+        // the cell's blue is what both sides of that line draw. Widen the column's border by two
+        // pixels and the same line is the column's instead — which is the whole of what the order
+        // decides: a tie, and nothing else.
+        let html = "<table id=t><colgroup><col id=x><col></colgroup>\
+                    <tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let (doc, root, _) = layout(
+            html,
+            "table#t{border-collapse:collapse}td{padding:0;border:3px solid blue}\
+             #x{border-right:3px solid red}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            kept(a),
+            [1.5; 4],
+            "the tied line staying the cell's own 3px, half of which it keeps"
+        );
+        assert_eq!(
+            drawn(a).1[1],
+            BLUE,
+            "the colour of the border the tie went to, and not the column's red"
+        );
+
+        let (doc, root, _) = layout(
+            html,
+            "table#t{border-collapse:collapse}td{padding:0;border:3px solid blue}\
+             #x{border-right:5px solid red}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            kept(a)[1],
+            2.5,
+            "the wider border taking the line as it does anywhere else in the grid"
+        );
+        assert_eq!(
+            drawn(a).1[1],
+            RED,
+            "and the cell drawing the column's border from then on"
+        );
+    }
+
+    #[test]
+    fn a_cols_hidden_border_takes_the_table_edge_off_the_page() {
+        // "'hidden' beats all other styles" reaches a column's borders as far as a cell's, and a
+        // hidden border is not rendered — which under this model takes the line out of the page for the
+        // box on the other side of it too. The column's hidden left edge bounds the table's own left
+        // line, so the 6px the table was given there go out of the layout along with the cells' 2px:
+        // neither the table's box nor the cell inside it reserves room for a line that is nothing.
+        let html = "<table id=t><colgroup><col id=x><col></colgroup>\
+                    <tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let css = "table#t{border-collapse:collapse;border:6px solid red}\
+                   td{padding:0;border:2px dashed blue}#x{border-left-style:hidden}";
+        let (doc, root, _) = layout(html, css, 400.0);
+        let (tbl, a) = (by_id(&root, &doc, "t"), by_id(&root, &doc, "a"));
+        assert_eq!(
+            (kept(tbl)[3], kept(a)[3]),
+            (0.0, 0.0),
+            "the table's 6px and the cell's 2px both beaten by a border with no width in it"
+        );
+        assert_eq!(
+            kept(tbl),
+            [3.0, 3.0, 3.0, 0.0],
+            "the three edges the hidden one says nothing about being fought over as usual"
+        );
+        assert_eq!(
+            kept(a),
+            [3.0, 1.0, 3.0, 0.0],
+            "the cell inside them keeping the inner half of each, and the line the column hid costing \
+             it nothing at all"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_column_takes_its_borders_with_it() {
+        // §17.5.5 gives a collapsed column's room back and takes it out of the display, borders
+        // included — the reading a collapsed row is already offered on. Eight pixels on the left edge
+        // of the second `<col>` have the line down the middle of the table to themselves, half of each
+        // cell's box; `visibility: collapse` on that same element takes the 8px out along with the
+        // column, so the cells meet on an empty line.
+        let html = "<table id=t><colgroup><col><col id=x></colgroup>\
+                    <tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let base =
+            "table#t{border-collapse:collapse}td{padding:0;border:0}#x{border-left:8px solid}";
+        let (doc, root, _) = layout(html, base, 400.0);
+        let (a, b) = (by_id(&root, &doc, "a"), by_id(&root, &doc, "b"));
+        assert_eq!(
+            (kept(a)[1], kept(b)[3]),
+            (4.0, 4.0),
+            "the column's border winning the line between the cells and handing a half to either side"
+        );
+
+        // The cell that stood in the collapsed column is off the display with it (§17.5.5), so only
+        // the one left standing is asked what it kept.
+        let (doc, root, _) = layout(html, &format!("{base} #x{{visibility:collapse}}"), 400.0);
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            kept(a),
+            [0.0; 4],
+            "the collapsed column having offered nothing to any line, its own border included"
+        );
+    }
+
+    #[test]
+    fn a_group_edge_the_run_was_collapsed_away_from_bounds_no_line() {
+        // A column group's border lies at the end of its run of columns — but a run ending in a column
+        // §17.5.5 has collapsed does not reach that far. This group's right border would otherwise
+        // have the table's own right line to itself: eight pixels shared out between the table and the
+        // cell standing at the edge. Collapse the column the group ends at and the line is not on the
+        // page — the cell beside it is off the display, and the group's border goes with the column it
+        // was bounded by, leaving the table's edge to whoever else is standing there.
+        let html = "<table id=t><colgroup id=g><col><col id=x></colgroup>\
+                    <tr><td id=a>A</td><td id=b>B</td></tr></table>";
+        let base =
+            "table#t{border-collapse:collapse}td{padding:0;border:0}#g{border-right:8px solid}";
+        let (doc, root, _) = layout(html, base, 400.0);
+        let (tbl, b) = (by_id(&root, &doc, "t"), by_id(&root, &doc, "b"));
+        assert_eq!(
+            (kept(tbl)[1], kept(b)[1]),
+            (4.0, 4.0),
+            "the group's border winning the table's own right edge and being paid for half by the \
+             table and half by the cell inside it"
+        );
+
+        let (doc, root, _) = layout(html, &format!("{base} #x{{visibility:collapse}}"), 400.0);
+        let tbl = by_id(&root, &doc, "t");
+        assert_eq!(
+            kept(tbl)[1],
+            0.0,
+            "the same edge with nothing standing at it, the collapsed column having taken the \
+             group's border out of the page along with its own room"
         );
     }
 }
