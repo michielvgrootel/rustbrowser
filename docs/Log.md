@@ -8,6 +8,73 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/49f6228) — An inline set to sub, super or a length is
+lifted off its baseline, and its line grows around it
+
+This is not the corner the note `d` left; it is the other half of what the module header was still
+carrying. §10.8.1 has been half in the engine for as long as this Log has been kept — the property
+parsed, stored, `sub` and `super` and a length all arriving as values — and read by one kind of box:
+the cell, which is lifted because a row is a box the layout measures a cell against. A line had no
+such figure, so a `<sup>`, a footnote marker and a picture set `super` beside a paragraph all rode the
+baseline the line handed out, and the section's "Raise (positive value) or lower (negative value) the
+box by this distance" was written and ignored.
+
+**A fragment carries how far its box was moved, and the line is measured around it.** `Frag::rise` is
+that distance, `align_rise` works it out and `box_rise` is the one value's share of it: `sub` a fifth of
+the font the box is aligned against below, `super` a third above, a `<length>` exactly what the page
+named. Which font the two script positions are measured off is the part the section fixes — the box is
+aligned against "the parent's box", so a 9px span set to `super` inside a 15px line rides five, not
+three (`a_script_position_is_measured_off_the_font_a_box_is_aligned_against`) — and where those two
+positions sit it leaves to the user agent, which is why `SUB_SHIFT` and `SUPER_SHIFT` are written down
+here as the engine's own figures rather than read off a metric. The line then asks its ascent for
+`asc + rise` and its descent for `desc - rise`, so the room comes out of the line rather than out of the
+box: a raised superscript takes five above the baseline and the words beside it ride down with the
+growth, which is why a line's baseline moves down instead of a superscript overrunning the block above
+(`a_superscript_is_raised_and_its_line_makes_room`, `a_subscript_is_lowered_and_its_line_reaches_down_for_it`
+— which of the two directions is visible in the baseline: a raised box moves it, a lowered one leaves it
+where the strut put it). A `<length>` is the author's own figure, in either sign, and it moves a box
+without stretching one (`a_length_moves_the_box_the_distance_it_names`).
+
+**The lift is asked of every box the word was written in and paid once for each value.** A raised box
+takes the baseline of everything inside it along with it, since §10.8.1 sets a `baseline` box on "the
+baseline of the parent box" and the parent box of a word inside a raised span is that span, so the
+walk adds the chain up rather than reading the innermost box alone. What it does not do is pay twice
+for one value, and the reason is this engine's own: `vertical-align` is inherited here, which is how
+`<tr>`'s `middle` reaches a `<td>` at all (the cascade's `a_table_arrives_as_html_leaves_it` pins that
+down, CSS's own initial value being `baseline`). A box that was told nothing therefore arrives carrying
+what it was written into, and CSS sets such a box on its parent's baseline rather than lifting it a
+second time — so the walk compares each box's value with the one already in force and counts only a
+difference. `a_raised_box_lifts_what_is_written_inside_it` asks for the same value carried three boxes
+deep and gets one lift; `a_value_written_inside_a_raised_box_adds_to_the_lift_it_is_riding` asks for
+`sub` inside `super` and gets five up and three down, which is neither value alone. The block holding
+the line is never asked, the property applying to inline-level and table-cell boxes
+(`a_value_written_on_the_block_lifts_no_word_written_straight_into_it`), and an atomic box is aligned by
+the value written on itself, its margin box being what moves
+(`a_raised_picture_rides_the_line_it_was_placed_on` — a 10px picture raised five still stands inside the
+20px line it was given, and a 20px one raised reaches the top of the line it made for itself).
+
+Left undone, and by choice: `top`, `middle` and `bottom` still name edges of the line box rather than a
+distance off its baseline, and this engine answers those three only for a cell, so an inline set to one
+rides on (`the_values_that_name_a_line_box_edge_ride_the_baseline_on_an_inline`, which is here to be
+changed rather than to agree); `text-top` and `text-bottom` arrive from the cascade's keyword table
+already turned into `baseline`; and a `<percentage>` never reaches the breaker, the cascade folding
+lengths to pixels at computed-value time and having nothing to fold a percentage against. §10.8.1
+would have a percentage take the element's own line-height, so what is missing there is a reference
+rather than a reading. `baseline` and `0px` are pinned as leaving a line exactly as the strut made it
+(`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must`), and the corner stands where the
+note `d` left it.
+
+Verified by 10 new tests, 274 layout and 861 workspace, fmt clean, and by mutation. Taking the lift out
+wholly fails eight of the ten, and the two that survive are the two that ask for nothing; asking the
+innermost box alone instead of the chain fails the one that writes a second value inside a raised box;
+letting a value inherited from the box above lift again fails the one that nests a box told nothing;
+measuring the script positions off a standing 16px instead of off the font aligned against fails six;
+not subtracting the rise where the box is placed fails eight; letting the descent ignore a lowered box
+fails two and the ascent ignore a raised one three; a picture never lifted, or lifted without the line
+hearing of it, fails its one each; reading `middle` as a lift for an inline fails the one that pins the
+three edge values down; and starting the walk from the containing block's own value fails the one that
+writes the value on the block.
+
 ## [`d`](https://github.com/michielvgrootel/rustbrowser/commit/d1ed3d2) — A column's borders are offered to
 the two lines it bounds, and a column group's to the ends of its run
 
