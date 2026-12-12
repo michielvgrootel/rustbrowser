@@ -43,8 +43,9 @@
 //! an inline set to `sub`, `super` or a length rides the baseline its line was given, and
 //! only a cell reads `top`, `middle` and `bottom`. Each is marked where it would go. A table's rows
 //! and columns are laid out (§17.4-17.5), cells and all, across as many of them as a `colspan` or
-//! `rowspan` reaches; `<col>` widths and border collapsing (§17.6) are not, each marked in the table
-//! section. A word too wide for its line does
+//! `rowspan` reaches, and a table's borders are settled by either of §17.6's models: the separated one
+//! as each box paints its own, the collapsing one line by line before a box of the table is measured.
+//! A word too wide for its line does
 //! break where `overflow-wrap` says it may, and the cut falls between characters: no cluster table
 //! backs it, so a combining mark can be left off the letter it belongs to.
 //! Of the replaced boxes a page writes, the formatter reads the picture's own size and
@@ -2417,10 +2418,16 @@ impl Flow<'_> {
 // box tree here has nothing to read, and `span` — like `colspan` and `rowspan` — is a fact about
 // where the grid is rather than about how anything is painted.
 //
-// Not here, and said so where it would be missed: the collapsed border model (§17.6.2 — every cell
-// paints its own border and the table paints its own, `border-spacing` and the gap it asks for
-// between them, which is §17.6.1's separated model, the only one here). The other two things this
-// list used to carry are not gaps at all: `sub`, `super` and a length are §17.5.3 refusing those
+// What is left out is the stroke rather than the model: a border that won a line is drawn along the
+// whole edge of the box that keeps it, so where two lines of unequal widths meet the wider one's
+// pattern runs a little past the corner it belongs to. The widths, and so where every box stands, are
+// right, and clipping a dash at a corner is a thing to look at rather than to assert a number about.
+// Both §17.6 models are here — [`collapse_borders`](Flow::collapse_borders) settles a collapsing
+// table's lines before its first box is measured, the six kinds of box the section names (table, row
+// group, row, column, column group and cell) each offering what it was given to the lines it bounds,
+// the columns among them being read off the elements by the pass that reads their widths, a column
+// generating no box for a border to sit on (§17.2). The other two things this list used to carry are
+// not gaps at all: `sub`, `super` and a length are §17.5.3 refusing those
 // values to cells — "the cell is aligned at the baseline instead" — and the taller row a baseline
 // cell cannot reach is what §17.5.3 asks of a row's MIN ("cell box heights and cell box alignment"),
 // which a row pays whether it is grown by the pass that places it or by the one that measures a row
@@ -2453,7 +2460,8 @@ impl Flow<'_> {
 // like any stray word written between the tags.
 
 /// The gap a table leaves between its cells, and between its cells and its own border:
-/// §17.6.1's separated border model, and the only one this engine has. The property is one
+/// §17.6.1's separated border model, the one a table keeps unless it was given §17.6.2's collapsing
+/// one. The property is one
 /// length or two (`border-spacing: 6px 2px`), which the cascade has already folded into
 /// the pair.
 ///
