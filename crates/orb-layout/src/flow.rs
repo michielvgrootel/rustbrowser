@@ -39,9 +39,13 @@
 //!
 //! ## Not here yet
 //!
-//! `word-break: break-all`, hyphenation and `vertical-align` on anything but a table cell:
-//! an inline set to `sub`, `super` or a length rides the baseline its line was given, and
-//! only a cell reads `top`, `middle` and `bottom`. Each is marked where it would go. A table's rows
+//! `word-break: break-all` and hyphenation, and the three values of `vertical-align` that name an
+//! edge of the line box rather than a distance off its baseline: an inline set to `top`, `middle` or
+//! `bottom` rides the baseline its line was given, and only a cell reads those three. `sub`, `super`
+//! and a length are read by both — a line makes room for a box its `vertical-align` has moved, and
+//! everything written inside that box moves with it. A `<percentage>` never reaches the line breaker:
+//! the cascade folds lengths to pixels and has no line-height to fold a percentage against. Each
+//! remaining gap is marked where it would go. A table's rows
 //! and columns are laid out (§17.4-17.5), cells and all, across as many of them as a `colspan` or
 //! `rowspan` reaches, and a table's borders are settled by either of §17.6's models: the separated one
 //! as each box paints its own, the collapsing one line by line before a box of the table is measured.
@@ -1451,6 +1455,18 @@ impl Flow<'_> {
     }
 }
 
+/// How far `vertical-align: sub` lowers a box and `super` raises it, as a fraction of the font of
+/// the box it is aligned against.
+///
+/// §CSS21 §10.8.1 fixes the rule — "the proper position for subscripts of the parent's box" — and
+/// leaves the position to the user agent, which is why a figure has to be chosen here rather than
+/// read off a metric. What the section does fix is the reference: a box is aligned against its
+/// parent inline, or against the strut of the block it was written in, so the shift is a fraction of
+/// *that* font and not of the shifted box's own — which is also why a subscript written at a smaller
+/// size still sits where its parent's subscripts sit.
+const SUB_SHIFT: f32 = 1.0 / 5.0;
+const SUPER_SHIFT: f32 = 1.0 / 3.0;
+
 /// A fragment placed on a line, before it becomes a box.
 #[derive(Clone, Copy, Debug)]
 struct Frag {
@@ -1465,6 +1481,11 @@ struct Frag {
     /// For an atomic box, its flow node and height — its baseline is not an
     /// ascent and a descent.
     atomic: Option<(usize, f32)>,
+    /// How far the box this fragment belongs to is raised off the baseline the line was given —
+    /// negative when `vertical-align` lowers it. [`Flow::align_rise`] works the figure out of every
+    /// inline box the fragment was written in, and the line is sized around the box where that puts
+    /// it rather than around the one where it started (§CSS21 §10.8.1).
+    rise: f32,
 }
 
 /// An inline element opened on the current line, collecting its fragments.
@@ -1682,6 +1703,9 @@ impl Flow<'_> {
                         ..
                     } => {
                         let (w, a, d, owner) = (*w, *a, *d, *owner);
+                        // Where the `vertical-align` of the boxes this word was written in puts it
+                        // off the baseline, before the line is sized around it (§CSS21 §10.8.1).
+                        let rise = self.align_rise(container, chain_of(&atoms[i]), None);
                         let too_wide = x + w > line_x + line_w + 0.5;
                         // Which word `overflow-wrap` lets be cut here. `break-word` cuts only a
                         // word no line of this width would hold, so one that merely does not fit
@@ -1717,9 +1741,10 @@ impl Flow<'_> {
                                     asc: ha,
                                     desc: hd,
                                     atomic: None,
+                                    rise,
                                 });
-                                asc = asc.max(ha);
-                                desc = desc.max(hd);
+                                asc = asc.max(ha + rise);
+                                desc = desc.max((hd - rise).max(0.0));
                                 x += hw;
                                 i += 1;
                                 break;
@@ -1734,9 +1759,13 @@ impl Flow<'_> {
                             asc: a,
                             desc: d,
                             atomic: None,
+                            rise,
                         });
-                        asc = asc.max(a);
-                        desc = desc.max(d);
+                        // The line is sized around the box where its `vertical-align` puts it: a
+                        // raised one reaches further above the baseline, a lowered one further
+                        // below, and the other fragments ride that much further down with it.
+                        asc = asc.max(a + rise);
+                        desc = desc.max((d - rise).max(0.0));
                         x += w;
                         i += 1;
                     }
@@ -1749,6 +1778,10 @@ impl Flow<'_> {
                             pending,
                         );
                         let b = base.unwrap_or(h);
+                        // A picture or an `inline-block` is aligned by the property written on
+                        // itself: for a box of this kind §CSS21 §10.8.1 aligns the margin box, which
+                        // for the line breaker is the same baseline distance as any other.
+                        let rise = self.align_rise(container, chain_of(&atoms[i]), Some(owner));
                         if x + w > line_x + line_w + 0.5 && wraps && !frags.is_empty() {
                             break;
                         }
@@ -1759,9 +1792,10 @@ impl Flow<'_> {
                             asc: b,
                             desc: (h - b).max(0.0),
                             atomic: Some((owner, h)),
+                            rise,
                         });
-                        asc = asc.max(b);
-                        desc = desc.max((h - b).max(0.0));
+                        asc = asc.max(b + rise);
+                        desc = desc.max(((h - b).max(0.0) - rise).max(0.0));
                         x += w;
                         i += 1;
                     }
@@ -1842,7 +1876,9 @@ impl Flow<'_> {
             for f in frags {
                 let r = Rect::new(
                     f.x + shift,
-                    cursor + asc - f.asc,
+                    // Off the baseline by whatever the box's `vertical-align` asked for; the line
+                    // above was sized around the box already standing there.
+                    cursor + asc - f.asc - f.rise,
                     f.w,
                     (f.asc + f.desc).max(0.0),
                 );
@@ -1903,6 +1939,65 @@ impl Flow<'_> {
             baseline,
             max_bottom: max_bottom.max(cursor),
             max_right,
+        }
+    }
+
+    /// How far the inline boxes an atom was written in are raised off the baseline its line was
+    /// given — negative when `vertical-align` lowers the box instead (§CSS21 §10.8.1).
+    ///
+    /// The lifts of the boxes in the chain add up, because a raised box takes the baseline of
+    /// everything written inside it along with it: §CSS21 §10.8.1 aligns a `baseline` box with "the
+    /// baseline of the parent box", and the parent box of a word inside a `super` span is that span,
+    /// not the line. What adds up is one box's *own* ask, which is why each box is compared with the
+    /// value already in force: this engine inherits `vertical-align` — that is how `<tr>`'s `middle`
+    /// reaches a `<td>`, see the cascade's `a_table_arrives_as_html_leaves_it` — so a box that was
+    /// told nothing arrives carrying what it was written into, and CSS sets such a box on its
+    /// parent's baseline rather than lifting it a second time. Only a value that differs from the
+    /// one above it is a further lift: a `<span>` raised for `super` lifts the `<em>` written inside
+    /// it by that much, and an `<em>` inside it set to `sub` comes back down by a fifth of the
+    /// span's font on top of the lift it is riding.
+    ///
+    /// `top`, `middle` and `bottom` are not read here: those name edges of the line box rather than
+    /// a distance off its baseline, and this engine answers them only for a table cell — see
+    /// `table_children`, where a cell is moved against its whole row. A `<length>` reaches this
+    /// match already folded to pixels by the cascade, which has no reference to fold a
+    /// `<percentage>` against and so declines `vertical-align: 50%` before it gets here.
+    fn align_rise(&self, container: usize, chain: &[usize], atomic: Option<usize>) -> f32 {
+        let mut rise = 0.0;
+        // The box a word is aligned against starts out being the block it was written in, which is
+        // not itself aligned by this property: §CSS21 §10.8.1 applies it to inline-level and
+        // table-cell boxes, so whatever the block was told holds its own line still.
+        let mut against = container;
+        let mut in_force = VerticalAlign::Baseline;
+        for &inline in chain {
+            let asked = self.node(inline).style.vertical_align;
+            if asked != in_force {
+                rise += self.box_rise(asked, against);
+                in_force = asked;
+            }
+            against = inline;
+        }
+        if let Some(owner) = atomic {
+            // An atomic box is its own aligned box, sitting inside the last inline of the chain —
+            // or inside the block, when the chain never opened.
+            let asked = self.node(owner).style.vertical_align;
+            if asked != in_force {
+                rise += self.box_rise(asked, against);
+            }
+        }
+        rise
+    }
+
+    /// What one value of `vertical-align` asks of the box a word is aligned against, whose font the
+    /// two script positions are measured from.
+    fn box_rise(&self, asked: VerticalAlign, against: usize) -> f32 {
+        match asked {
+            VerticalAlign::Sub => -SUB_SHIFT * self.node(against).style.font.size,
+            VerticalAlign::Super => SUPER_SHIFT * self.node(against).style.font.size,
+            VerticalAlign::Length(px) => px,
+            // `baseline` is where the breaker already puts a box; the line box's own values and the
+            // cell's are not this match's to answer for.
+            _ => 0.0,
         }
     }
 
@@ -6905,6 +7000,298 @@ mod tests {
         // `max` the way CSS's clamp does.
         let a = by_id(&root, &doc, "a");
         assert_eq!((a.rect.h, a.padding.h), (40.0, 20.0));
+    }
+
+    /// What one line of text leaves a test to measure: the height of the box that holds it, the
+    /// baseline of its single line box, and the rects of the words it renders, in the order they
+    /// were written.
+    fn one_line(b: &LayoutBox, doc: &Document, id: &str) -> (f32, f32, Vec<Rect>) {
+        let d = by_id(b, doc, id);
+        assert_eq!(d.lines.len(), 1, "expected one line box: {:?}", d.lines);
+        let mut run = Vec::new();
+        texts(d, &mut run);
+        (d.rect.h, d.lines[0].baseline, run)
+    }
+
+    /// Where the words under `b` stand, measured by their own baseline rather than by the top of
+    /// the box around them: a text leaf keeps the distance from its top down to the baseline it was
+    /// placed on, which is the one figure that survives a box being set in a different font.
+    fn baselines(b: &LayoutBox, out: &mut Vec<f32>) {
+        if b.kind == BoxKind::Text {
+            if let Some(l) = b.lines.first() {
+                out.push(l.rect.y + l.baseline);
+            }
+        }
+        for c in &b.children {
+            baselines(c, out);
+        }
+    }
+
+    /// §CSS21 §10.8.1: `super` "raise[s] the baseline of the box to the proper position for
+    /// superscripts of the parent's box". Which position that is the section leaves to the user
+    /// agent — this engine takes a third of the font the box is aligned against — and the line is
+    /// then sized around the box where the lift has left it.
+    #[test]
+    fn a_superscript_is_raised_and_its_line_makes_room() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let (plain_h, plain_base, _) = one_line(&plain.1, &plain.0, "d");
+        let up = layout(html, &format!("{base}#s{{vertical-align:super}}"), 400.0);
+        let (h, line_base, words) = one_line(&up.1, &up.0, "d");
+        assert_eq!(words.len(), 3, "fragments: {words:?}");
+        // "cd" rides five above the two words it was written beside: a third of the 15px it is
+        // aligned against, and nothing of its own — the same box raised inside a 30px block would
+        // ride ten.
+        assert!((words[0].y - words[1].y - 5.0).abs() < 0.01, "{words:?}");
+        assert!((words[2].y - words[1].y - 5.0).abs() < 0.01, "{words:?}");
+        // The room came out of the line rather than out of the box: the line grew by exactly the
+        // lift, and its baseline went down with the growth — which is what leaves the words that
+        // asked for nothing still standing on one baseline, a baseline lower than before.
+        assert!(
+            (h - plain_h - 5.0).abs() < 0.01,
+            "box {h} against {plain_h}"
+        );
+        assert!(
+            (line_base - plain_base - 5.0).abs() < 0.01,
+            "baseline {line_base} against {plain_base}"
+        );
+    }
+
+    /// `sub` is `super`'s mirror: the box goes down by a fifth of the font it is aligned against,
+    /// and it is the bottom of the line that reaches for it. Nothing above the baseline is asked to
+    /// move, so the baseline is the one figure this value leaves alone.
+    #[test]
+    fn a_subscript_is_lowered_and_its_line_reaches_down_for_it() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let (plain_h, plain_base, _) = one_line(&plain.1, &plain.0, "d");
+        let down = layout(html, &format!("{base}#s{{vertical-align:sub}}"), 400.0);
+        let (h, line_base, words) = one_line(&down.1, &down.0, "d");
+        // Three, not five: the subscript baseline sits closer than the superscript one, and it is
+        // the parent's 15px that both are measured against.
+        assert!((words[1].y - words[0].y - 3.0).abs() < 0.01, "{words:?}");
+        assert!((words[1].y - words[2].y - 3.0).abs() < 0.01, "{words:?}");
+        assert!(
+            (h - plain_h - 3.0).abs() < 0.01,
+            "box {h} against {plain_h}"
+        );
+        assert_eq!(line_base, plain_base, "nothing above the baseline moved");
+    }
+
+    /// The two script positions are fractions of the font a box is aligned *against*, which §CSS21
+    /// §10.8.1 is explicit about ("subscripts of the parent's box"): a span set smaller and raised
+    /// still rides the lift its 15px parent asks for, on the shorter box its own font measured.
+    #[test]
+    fn a_script_position_is_measured_off_the_font_a_box_is_aligned_against() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=s>cd</span>ef</div>",
+            "#d{width:400px;font-size:15px;line-height:20px}#s{font-size:9px;vertical-align:super}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let mut raised = Vec::new();
+        baselines(by_id(&root, &doc, "s"), &mut raised);
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        // The line's own baseline is where the words that asked for nothing ride, and the small
+        // span's sits five above it: a third of the 15px it is aligned against, and not the three
+        // a third of its own 9px would have made.
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        assert!(
+            (line_base - raised[0] - 5.0).abs() < 0.01,
+            "raised to {} against a baseline at {}",
+            raised[0],
+            line_base
+        );
+        // And it rode there as the small box its own font measured, not one sized by its parent.
+        let mut run = Vec::new();
+        texts(d, &mut run);
+        assert_eq!(run.len(), 3, "{run:?}");
+        assert!(run[1].w < run[0].w, "{run:?}");
+    }
+
+    /// The property applies to inline-level and table-cell boxes, so a value written on the block
+    /// that holds a line lifts nothing written straight into that block. What does ride is the inline
+    /// child, which inherited the value — the same way a row's `middle` reaches its cells — and is
+    /// lifted the once by it.
+    #[test]
+    fn a_value_written_on_the_block_lifts_no_word_written_straight_into_it() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=s>cd</span>ef</div>",
+            "#d{width:400px;font-size:15px;line-height:20px;vertical-align:super}",
+            400.0,
+        );
+        let (_, _, words) = one_line(&root, &doc, "d");
+        assert_eq!(words.len(), 3, "fragments: {words:?}");
+        // `ab` and `ef` are written into the block itself and keep the baseline the line was given;
+        // the word inside the span rides five above it, for the value that span carries.
+        assert_eq!(words[0].y, words[2].y, "{words:?}");
+        assert!((words[0].y - words[1].y - 5.0).abs() < 0.01, "{words:?}");
+    }
+
+    /// A `<length>` is the distance the author measures themselves: "Raise (positive value) or
+    /// lower (negative value) the box by this distance", and the line grows on whichever side the
+    /// box was sent to. A `<percentage>` is a different story — it asks for the element's own
+    /// line-height, which the cascade has no figure for at computed-value time, so it never reaches
+    /// the breaker to be measured at all.
+    #[test]
+    fn a_length_moves_the_box_the_distance_it_names() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let (plain_h, plain_base, plain_words) = one_line(&plain.1, &plain.0, "d");
+        for (rule, distance) in [("vertical-align:7px", 7.0), ("vertical-align:-7px", -7.0)] {
+            let moved = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
+            let (h, line_base, words) = one_line(&moved.1, &moved.0, "d");
+            // The word inside the box is seven off the two outside it, up for one rule and down
+            // for the other.
+            assert!(
+                (words[0].y - words[1].y - distance).abs() < 0.01,
+                "{rule}: {words:?}"
+            );
+            // Either way the line is seven taller, and the box itself is the size its line-height
+            // makes it — the property moves a box, it does not stretch one.
+            assert!(
+                (h - plain_h - 7.0).abs() < 0.01,
+                "{rule}: box {h} against {plain_h}"
+            );
+            assert_eq!(words[1].h, plain_words[1].h, "{rule}");
+            // Only a box sent *up* takes room above the baseline; a lowered one leaves it where
+            // the strut put it and reaches below instead.
+            assert!(
+                (line_base - plain_base - distance.max(0.0)).abs() < 0.01,
+                "{rule}: baseline {line_base} against {plain_base}"
+            );
+        }
+    }
+
+    /// A raised box takes the baseline of everything written inside it along with it: §CSS21 §10.8.1
+    /// sets a `baseline` box on "the baseline of the parent box", and the parent box of a word inside
+    /// a raised span is that span, not the line. The `<em>` here was told nothing — this engine
+    /// inherits the property, which is how a row's `middle` reaches a cell — and is carried with the
+    /// span once, not once for every box carrying the same value.
+    #[test]
+    fn a_raised_box_lifts_what_is_written_inside_it() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=o>in<span id=i>x</span>er</span>ef</div>",
+            "#d{width:400px;font-size:15px;line-height:20px}#o{vertical-align:super}",
+            400.0,
+        );
+        let (h, _, words) = one_line(&root, &doc, "d");
+        assert_eq!(words.len(), 5, "fragments: {words:?}");
+        // `ab` · `in` · `x` · `er` · `ef`, all set in the same font, so where a box starts says where
+        // its baseline is: the three words written inside the raised span ride five, whatever depth
+        // they were written at, and the two outside it ride nothing.
+        for inner in [1usize, 2, 3] {
+            assert!(
+                (words[0].y - words[inner].y - 5.0).abs() < 0.01,
+                "{words:?}"
+            );
+        }
+        assert_eq!(words[0].y, words[4].y, "{words:?}");
+        // And a value three boxes carry makes the line five taller, not fifteen.
+        assert!((h - 25.0).abs() < 0.01, "box height {h}");
+    }
+
+    /// What does add up is a second value that differs from the one above it: the span goes up a
+    /// third of the line's font and the word inside it comes back down a fifth of the span's, which
+    /// is neither of the two values on its own.
+    #[test]
+    fn a_value_written_inside_a_raised_box_adds_to_the_lift_it_is_riding() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=o>in<span id=i>x</span>er</span>ef</div>",
+            "#d{width:400px;font-size:15px;line-height:20px}#o{vertical-align:super}#i{vertical-align:sub}",
+            400.0,
+        );
+        let (_, _, words) = one_line(&root, &doc, "d");
+        assert_eq!(words.len(), 5, "fragments: {words:?}");
+        assert!((words[0].y - words[1].y - 5.0).abs() < 0.01, "{words:?}");
+        assert!((words[0].y - words[3].y - 5.0).abs() < 0.01, "{words:?}");
+        // `x`: up five on the span it stands in, back down three for its own `sub` — a fifth of the
+        // span's font, which is the box it is aligned against.
+        assert!((words[0].y - words[2].y - 2.0).abs() < 0.01, "{words:?}");
+    }
+
+    /// A picture rides the line by the same property, and for a box of that kind it is the margin
+    /// box that gets aligned. Raised, a small picture still stands between the top of its line and
+    /// the baseline it was given, so the line has no reason to grow; a tall one is pushed past the
+    /// top, and the line takes the room for it.
+    #[test]
+    fn a_raised_picture_rides_the_line_it_was_placed_on() {
+        let html = "<div id=d>ab<img id=i>cd</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}#i{width:10px;height:10px}";
+        let plain = layout(html, base, 400.0);
+        let up = layout(html, &format!("{base}#i{{vertical-align:super}}"), 400.0);
+        let plain_i = by_id(&plain.1, &plain.0, "i");
+        let i = by_id(&up.1, &up.0, "i");
+        // Five off the spot the line put it on, standing on a baseline five higher than the one its
+        // neighbours ride.
+        assert!(
+            (plain_i.rect.y - i.rect.y - 5.0).abs() < 0.01,
+            "{i:?} against {plain_i:?}"
+        );
+        assert_eq!(
+            by_id(&up.1, &up.0, "d").rect.h,
+            by_id(&plain.1, &plain.0, "d").rect.h,
+            "ten pixels raised by five still fit the line they were given"
+        );
+        // A raised box that no longer fits reaches the top of the line — which is the line it made.
+        let tall = layout(
+            html,
+            &format!("{base}#i{{vertical-align:super;height:20px}}"),
+            400.0,
+        );
+        let d = by_id(&tall.1, &tall.0, "d");
+        let t = by_id(&tall.1, &tall.0, "i");
+        assert!(
+            (t.rect.y - d.lines[0].rect.y).abs() < 0.01,
+            "{t:?} in {:?}",
+            d.lines
+        );
+    }
+
+    /// The initial value and a zero length both leave a line exactly as the strut made it — §CSS21
+    /// §10.8.1 says as much of `0cm`. Worth pinning: a breaker that lifted every box on a line,
+    /// property or no property, would still draw text that looks put right.
+    #[test]
+    fn a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let want = one_line(&plain.1, &plain.0, "d");
+        for rule in ["vertical-align:baseline", "vertical-align:0px"] {
+            let kept = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
+            let got = one_line(&kept.1, &kept.0, "d");
+            assert_eq!(got.0, want.0, "{rule} grew the line");
+            assert_eq!(got.1, want.1, "{rule} moved the baseline");
+            assert_eq!(got.2, want.2, "{rule} moved a word");
+        }
+    }
+
+    /// `top`, `middle` and `bottom` name edges of the line box rather than a distance off its
+    /// baseline, and this engine answers those three only where a box is measured against a whole
+    /// row — see `a_cell_puts_its_words_where_it_asks_in_its_row`. On an inline they still ride the
+    /// baseline the line was given, which is what this pins down for as long as that is what the
+    /// breaker does.
+    #[test]
+    fn the_values_that_name_a_line_box_edge_ride_the_baseline_on_an_inline() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let want = one_line(&plain.1, &plain.0, "d");
+        for rule in [
+            "vertical-align:top",
+            "vertical-align:middle",
+            "vertical-align:bottom",
+        ] {
+            let rode = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
+            let got = one_line(&rode.1, &rode.0, "d");
+            assert_eq!(
+                got, want,
+                "{rule} moved a box the line breaker does not align"
+            );
+        }
     }
 
     #[test]
