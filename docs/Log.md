@@ -8,6 +8,68 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`d`](https://github.com/michielvgrootel/rustbrowser/commit/d1ed3d2) — A column's borders are offered to
+the two lines it bounds, and a column group's to the ends of its run
+
+The first half of the note `5` left was a reading of the engine rather than of the section: "the box
+tree reads no `<col>` beyond the width and the visibility the grid is built from". That is true of
+the box tree and of nothing else — the cascade styles a column the way it styles a cell, which is
+the only reason `col_width` and `col_is_collapsed` have been able to say a word about a `<col>`
+since the column layer arrived. What a column cannot get is a box. §17.6.2.1 counts it and its group
+among six kinds of box whose borders collapse, so their borders are read where their widths are read
+and carried to the fight by hand.
+
+**The column layer now says what each column was told about its borders.** `ColEdges` is the pair of
+vertical lines a column bounds and nothing more: a column box reaches from a table's first row to
+its last, so every horizontal line of the grid belongs to a row or a cell and to no column.
+`ColLayer::declare` grows the new list beside the widths and the collapsed flags, three lists grown
+in the one place for the reason two of them already were — a column may not come out with one
+column's width, the next one's visibility and the third one's border. `col_edges` reads the two
+edges an element has off `doc.computed`, and a `<col span=3>` bounds all three of its columns with
+what it was given, its width having been read the same way since the beginning.
+
+**A column offers both edges to every row's stretch of them, after the cells and before the table.**
+It has no horizontal line to offer and no part of one, which is the whole difference between a
+column and a row — a row is as wide as the table and lies along the top and bottom of every column,
+a column is as tall as the table and lies along the left and right of one. The place in the order is
+the precedence rather than an accident of typing: a tie goes to whoever offered first, and the
+document puts a cell, a row and a row group above a column, a column above the `<colgroup>` it was
+written in, and a group above the table. Nothing downstream of the offer changed a line: a column
+that wins a line hands it to the cell and the table either side of it, and those are the boxes that
+already keep a half and paint it (`the_border_on_a_col_fights_the_line_it_bounds`,
+`a_columns_border_yields_to_the_cell_written_after_it` — which ties a cell's 3px against a column's
+3px, gives the line to the cell, and then widens the column's to 5px to show that the order settles
+a tie and nothing else). What is said of a cell's border is said of a column's: `hidden` beats
+everything and takes the line out for the neighbour too, even when the line is the table's own edge
+(`a_cols_hidden_border_takes_the_table_edge_off_the_page`), and a column §17.5.5 has collapsed
+offers nothing at all, its 8px included (`a_collapsed_column_takes_its_borders_with_it`).
+
+**A group's borders lie at the ends of its run, and at an end only if a column is still standing
+there.** A `<colgroup>` is remembered apart from the columns it declares because it bounds something
+they do not: the two lines at either end of the run, and none of the lines inside it — the line
+between the two columns of a group of two stays whatever its cells and their own columns make it
+(`a_colgroups_border_lies_at_the_ends_of_its_run`). The ends are bounded lines rather than
+arithmetic: a run whose end column has been collapsed away leaves the group with no line to bind its
+border to, which the test asks for at the table's own edge, where a border nobody shares is kept
+whole by the table's box and would otherwise be the most visible mistake here
+(`a_group_edge_the_run_was_collapsed_away_from_bounds_no_line`).
+
+Left undone, and by choice: a column the layer declares past the last column of the grid offers
+nothing, there being no line of the grid for it to be offered to. And the corner the note `5` left
+stands as it did — a winner's stroke is drawn along the whole edge of the box that keeps it, so
+where lines of unequal widths meet the wider one's pattern runs a little past the corner. Widths and
+positions are right, and there is no snapshot oracle here to say where the pattern should stop, so
+that stays where looking at it is the test.
+
+Verified by 6 new tests, 264 layout and 851 workspace, fmt clean, and by mutation. Taking the column
+phase out fails four of the six — the group's own borders are the one thing it does not reach;
+taking the group phase out fails its two; letting a collapsed column keep offering its borders fails
+the one test that collapses it; moving the column phase in front of the cells fails the tie, and
+only the tie; a column that offers one edge instead of two fails the two that fight a right-hand
+line; a group that offers every line of its run rather than the two at its ends fails both of its
+own; and offering a group's ends wherever they fall numerically, rather than wherever a column still
+stands, fails the one that collapses the column at the end.
+
 ## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5fa1ddb) — A collapsing table's borders are
 fought over line by line, and what each box keeps is half of the winner
 
