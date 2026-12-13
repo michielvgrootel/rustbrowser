@@ -8,6 +8,80 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/aa3b05a) — An inline told a distance in pieces is moved by what the pieces add up to, each off its own measure
+
+`b` ended with the property reading every value it has and turning one way of writing two of them away:
+`vertical-align: calc(4px + 50%)` reached the parser as a `Length::Calc`, [`Length::resolve`] declined
+its percent term for want of a reference, `ctx.px` declined the whole after it, and the declaration was
+dropped. §10.8.1 writes no third value for a sum. Its table sets `<length>` and `<percentage>` side by
+side under one reading — "Raise (positive value) or lower (negative value) the box by this distance (a
+percentage of the 'line-height' value)" — so pixels with a share added to them is that distance written
+in pieces, each piece measured off its own figure and the pieces then added. `Length::Calc` had already
+done the arithmetic down to those two: a pixel figure and a share, and nothing else. So what was missing
+was a place rather than a parser. The fold belongs where the line-height is known, and the cascade,
+which applies a declaration as it comes to it, is the one place that does not know it.
+
+**The distance travels whole.** `VerticalAlign::Length(Length)` is the one distance the property has
+now, `Length(f32)` and `b`'s `Percent(f32)` folded into each other — which is what the section's own
+grouping asks for, and what lets a sum ride along for nothing instead of needing a variant of its own.
+`orb_css::properties` hands the `Length` over with one exclusion: `auto` and the intrinsic keywords a
+parsed length can also answer with are no distance, so the declaration is dropped and the initial value
+stands. `a_percentage_of_line_height_is_kept_a_share` pins those refusals beside the two sums kept whole
+— `calc(4px + 50%)` and `calc(50% - 2px)`, the share first and the pixels subtracted both coming out the
+same pair of terms — and beside a `2em` kept an `em` rather than the pixels of a font half settled.
+
+**The fold** is `len_line`, and it is the sibling of `len_v`. Where that helper takes the percent terms
+of the vertical used lengths off the containing block's *height* because §10.5 measures them there, this
+one takes them — a bare `Length::Percent` and the share of a `Calc` alike — off the line box of the box
+the value was written on, because §10.8.1 measures them there. The two differ in one more way worth
+writing down: a percentage height can be indefinite and behave as `auto`, and this reference never is.
+`line_box()` answers with the written `line-height` or with the 1.2 em `normal` makes of a font, the same
+reading `b` took, so a share is never left without a figure. What of the distance is not a share goes to
+`Length::resolve` with that same box's font in the context beside it — an `em` is the box's own, a `rem`
+the root's, the viewport units the viewport's — and the two containing-block fields of that context go
+unread, every percent term having been taken of the line box before `resolve` was asked. `box_rise` asks
+one question of `asking`, the box the value stands on; `against` keeps answering for the six values that
+name somewhere off a baseline rather than a distance from one.
+
+**Moving the fold carries an `em` along with it.** `ctx.px` had folded a `vertical-align: 2em` against
+whichever `font-size` had landed by the time the declaration was applied, so `#s{vertical-align:2em;
+font-size:30px}` moved its box 30 and `#s{font-size:30px;vertical-align:2em}` the same box 60. Kept
+whole, the `em` is the font the box ended up wearing either way — `b`'s reason, one unit further along.
+`a_distance_written_in_pieces_takes_each_piece_where_it_belongs` writes four distances, `calc(4px + 50%)`,
+`calc(50% + 4px)`, `calc(4px - 50%)` and a plain `2em`, and asks of each that it land a box where the same
+distance written as one figure lands it, and on either side of the `line-height` or `font-size` it is
+measured by. That comparison alone would have passed vacuously had a declaration simply gone unread — two
+boxes left standing where the line put them sit together very well — so each case also asks that the
+box's own baseline sit the named distance off the line's.
+
+**An `em` inside a `calc` is the term that does not travel**, and it is not this property's to settle:
+`Length::Calc` has two slots, and `values::Calc::into_length` folds the font-relative ones into the pixel
+one while the declaration is still being applied. `calc(1em + 50%)` therefore answers for whichever
+font was in force at that moment, whichever order the page wrote, and making it wait would mean giving
+`Length` a third slot and revisiting everywhere one is resolved. Every `calc` of every property is folded
+that way; `len_line`'s doc and the test's say so out loud rather than let the next reader rediscover it.
+
+**A cell is refused a distance by the same arm as ever** — §17.5.3's "sub, super, text-top,
+text-bottom, \<length\>, \<percentage\>: These values do not apply to cells" — and `cell_align` is one arm
+shorter now that a share is a distance rather than a variant beside one. Both loops that gather the
+refusals carry `calc(6px + 50%)` in their lists
+(`a_refused_value_still_puts_its_cell_among_those_that_set_the_baseline`,
+`a_refused_value_still_asks_the_row_to_grow_for_its_baseline`), where such a cell had only looked right
+because its declaration was never read at all. And
+`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must` gained the bare `0` and the
+section's own `0cm`, the two figures that parse to a distance of nothing rather than to a pixel one.
+
+One test, four widened, and the module header's `vertical-align` sentence naming a sum. Seven ways the
+code was written wrong, every one caught: the `Calc` arm left out, so a sum's share answered nothing; the
+share of the wrong sign; the share taken off the font rather than off the line box; the `em` measured by
+the root's font; the distance folded for the box *aligned against* rather than the one told, which three
+tests name; the guard on `auto` and the intrinsic keywords left out; and the distance left out of the
+cell's refusal — that last landing, as the refusals before it do, in the arm `baseline` already sits in,
+so it is the two tests that ask a row what it *does* that fail and not the one that pins the refused
+values to a baseline. Written out and painted at 500×200, the four boxes of `50%`, `calc(4px + 50%)`,
+`calc(50% - 2px)` and `calc(4px - 50%)` sit 20, 24 and 18 above the baseline they were standing on and 16
+below it, to the pixel. 290 layout tests, 878 workspace, fmt clean.
+
 ## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b345632) — An inline told a percentage is moved by that share of the line-height of the box it was told
 
 The value `4` handed on and `c` named last, and the only one of the property's ten whose reference is
@@ -22,6 +96,8 @@ page happened to write first, and `vertical-align: 100%; line-height: 30px`, one
 superscript, would be lifted by the line-height it inherited rather than the one it was about to be
 given. So the share is kept whole, as `VerticalAlign::Percent(f32)`, and `box_rise` folds it in the one
 match that already reads the other six values; `ctx.px` goes on folding a `<length>` as it always did.
+Both of those arrangements are `a`'s to undo a commit later: the two variants became one `Length`, and
+the `<length>` went down to the layout to sit beside the share it is so often added to.
 
 **The share belongs to the box that was told.** `box_rise` is given two boxes now: `against`, whose
 font the two script positions, `middle` and the two text edges are measured from, and `asking`, the box
@@ -38,14 +114,16 @@ about its lines. A *numeric* line-height folds the same way here, at its element
 this engine's reading of `line-height` rather than the section's and long predates this commit; a
 percentage written under such a parent shares that fate.
 
-**A cell is refused the share, and a sum with a percent term in it never arrives.** §17.5.3's list of
+**A cell is refused the share, and a sum with a percent term in it never arrived.** §17.5.3's list of
 what a cell may not use — "sub, super, text-top, text-bottom, \<length\>, \<percentage\>: These values
 do not apply to cells; the cell is aligned at the baseline instead" — takes the percentage in with the
 rest, so `cell_align` refuses it at each of the four places a cell's value is asked and the cell still
 shares the row's baseline as one of the cells that *set* it, the two tests of that refusal now
-carrying a sixth value each. `calc(4px + 50%)` stays an invalid declaration whole: the percent term
-wants the element's line-height and [`Length::resolve`] is handed a containing block, so the sum
-arrives as nothing and the initial value stands, the share alone crossing into the layout.
+carrying a sixth value each. `calc(4px + 50%)` stayed an invalid declaration whole in what this commit
+left: the percent term wants the element's line-height and [`Length::resolve`] was handed a containing
+block, so the sum arrived as nothing and the initial value stood, the share alone crossing into the
+layout. `a` reads that sum, which is what turns a cell written the same way into a refusal rather than
+an accident, and both lists into seven values.
 
 Verified by 3 new tests and two widened, 289 layout and 877 workspace, fmt clean, and by mutation:
 eight ways the code was written wrong, every one caught. The value left unread; the share taken off the
@@ -58,9 +136,9 @@ six refused values to that one baseline, an unmapped percentage falling in the `
 match into the arm `baseline` already sits in. That is the equivalence `c` wrote up for the five
 refusals before it, and the reason both of those tests are written round the row rather than the match.
 
-Nothing of the property is unread now. What is left is a sum rather than a value: a `<length>` added to
-a `<percentage>` has no reader anywhere in this engine, `line-height` not being among the references
-`Length::resolve` is given.
+Nothing of the property was unread when this was written. What was left was a sum rather than a value: a
+`<length>` added to a `<percentage>` having no reader anywhere in the engine, `line-height` not being
+among the references `Length::resolve` was given — since read by `a`, one commit and no new value later.
 
 **And a correction to two sentences of `c`, which stand corrected in its entry.** It said §10.6.1
 defines a content area as the font's own box one `font-size` tall, and that the no-shape fallback in
