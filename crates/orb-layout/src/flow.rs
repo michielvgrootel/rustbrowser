@@ -39,16 +39,15 @@
 //!
 //! ## Not here yet
 //!
-//! `word-break: break-all` and hyphenation, and two of the values of `vertical-align`: `text-top`
-//! and `text-bottom` reach the line breaker as `baseline`, which is how the cascade answers §17.5.3
-//! refusing those two to a cell, and the parent's content area an inline would line its edge up with
-//! is not a box the breaker carries. A `<percentage>` never reaches the breaker at all: the cascade
-//! folds lengths to pixels and has no line-height to fold a percentage against. The rest of the
-//! property is read — `sub`, `super`, a `<length>` and `middle` move a box off the baseline its line
-//! was given, `top` and `bottom` pin a box and everything written inside it to an edge of that line,
-//! and the line makes room for whatever has been moved. A table cell reads the values that name an
-//! edge or a middle against its *row* rather than its line, which is what §17.5.3 asks of it. Each
-//! remaining gap is marked where it would go. A table's rows
+//! `word-break: break-all` and hyphenation, and one value of `vertical-align`: a `<percentage>`
+//! never reaches the line breaker at all, the cascade folding lengths to pixels and having no
+//! line-height to fold a percentage against. The rest of the property is read — `sub`, `super`, a
+//! `<length>` and `middle` move a box off the baseline its line was given, `text-top` and
+//! `text-bottom` line one edge of a box up with the content area of the box it is aligned against,
+//! `top` and `bottom` pin a box and everything written inside it to an edge of that line, and the
+//! line makes room for whatever has been moved. A table cell reads the values that name an edge or a
+//! middle against its *row* rather than its line and is aligned at the baseline for the rest of them,
+//! which is what §17.5.3 asks of it. Each remaining gap is marked where it would go. A table's rows
 //! and columns are laid out (§17.4-17.5), cells and all, across as many of them as a `colspan` or
 //! `rowspan` reaches, and a table's borders are settled by either of §17.6's models: the separated one
 //! as each box paints its own, the collapsing one line by line before a box of the table is measured.
@@ -1479,6 +1478,19 @@ const SUPER_SHIFT: f32 = 1.0 / 3.0;
 /// midpoint lands a quarter of the aligned-against font above the baseline it was set on.
 const X_HEIGHT: f32 = 1.0 / 2.0;
 
+/// How far the engine's content area of a font reaches above the baseline, as a fraction of the
+/// font — the rest of the one em it is tall being below.
+///
+/// §CSS21 §10.8.1 points `text-top` and `text-bottom` at "the top of the parent's content area" and
+/// "the bottom of the parent's content area", §10.6.1 being where a text box's content area is
+/// defined: the font's own box, one `font-size` tall, as distinct from the box its `line-height`
+/// makes and from the line box the two values that name an edge are aligned with. Where inside that
+/// box the baseline sits the section leaves to the font, and this engine reads no such metric off a
+/// face, so the figure is written down here as the two script positions and the x-height were. Four
+/// fifths of the em is what `crate::text` takes for a Latin face when a run shapes nothing at all,
+/// which keeps the two of them saying the same thing about where a font's baseline stands.
+const CONTENT_ABOVE: f32 = 4.0 / 5.0;
+
 /// Which edge of the line box a box is pinned to.
 ///
 /// `vertical-align: top` and `bottom` are the two values that name an edge rather than a distance
@@ -1504,6 +1516,24 @@ impl Edge {
             VerticalAlign::Bottom => Some(Edge::Bottom),
             _ => None,
         }
+    }
+}
+
+/// What a table cell makes of a value of `vertical-align`.
+///
+/// §CSS21 §17.5.3 takes several of the values back from a cell: "these values do not apply to cells;
+/// the cell is aligned at the baseline instead". A cell told one of them is put on the row's baseline
+/// — and put there as one of the cells that *set* it, since the row measures that baseline over the
+/// cells aligned at the baseline and the section has just aligned this one there, however the page
+/// spelled the ask. Every reading of a cell's value therefore asks its question of this.
+fn cell_align(asked: VerticalAlign) -> VerticalAlign {
+    match asked {
+        VerticalAlign::Sub
+        | VerticalAlign::Super
+        | VerticalAlign::TextTop
+        | VerticalAlign::TextBottom
+        | VerticalAlign::Length(_) => VerticalAlign::Baseline,
+        other => other,
     }
 }
 
@@ -2134,8 +2164,8 @@ impl Flow<'_> {
     }
 
     /// What one value of `vertical-align` asks of the box a word is aligned against — whose font the
-    /// two script positions and `middle` are measured from — for a box whose own ascent and descent
-    /// are `own`.
+    /// two script positions, `middle` and the two values that name the parent's content area are
+    /// measured from — for a box whose own ascent and descent are `own`.
     ///
     /// `middle` is the one value that needs the box's own metrics, because it asks for the *middle* of
     /// a box rather than for anywhere off its baseline: the midpoint sits half the box's height away
@@ -2143,6 +2173,12 @@ impl Flow<'_> {
     /// x-height it is asked to sit at. A text box, whose ascent is normally the deeper half, is moved
     /// *down* by this value rather than up — which is not what the name suggests, and is what the
     /// section asks for.
+    ///
+    /// `text-top` and `text-bottom` need them for the same reason: the box that is lined up with the
+    /// parent's content area — the font's own box, `CONTENT_ABOVE` of an em above its baseline and
+    /// what is left of the em below — is the same box §10.8.1 says to align, whose height is the box's
+    /// own `line-height` for a run of text and its margin box for anything else. Either value asks
+    /// where the parent's font ends, which a box with more to it than that has to come down to reach.
     fn box_rise(&self, asked: VerticalAlign, against: usize, own: (f32, f32)) -> f32 {
         match asked {
             VerticalAlign::Sub => -SUB_SHIFT * self.node(against).style.font.size,
@@ -2150,6 +2186,10 @@ impl Flow<'_> {
             VerticalAlign::Length(px) => px,
             VerticalAlign::Middle => {
                 (own.1 - own.0) / 2.0 + X_HEIGHT * self.node(against).style.font.size / 2.0
+            }
+            VerticalAlign::TextTop => CONTENT_ABOVE * self.node(against).style.font.size - own.0,
+            VerticalAlign::TextBottom => {
+                own.1 - (1.0 - CONTENT_ABOVE) * self.node(against).style.font.size
             }
             // `baseline` is where the breaker already puts a box. `top` and `bottom` ask for an edge
             // of the line rather than a distance off its baseline, and [`Edge::of`] takes them up
@@ -4320,7 +4360,7 @@ impl Flow<'_> {
                         deco[r] = (outer - content).max(0.0);
                     }
                     let st = self.tree.node(slot.cell).style.clone();
-                    if st.vertical_align == VerticalAlign::Baseline
+                    if cell_align(st.vertical_align) == VerticalAlign::Baseline
                         && len_v(&st.height, &self.ctx(&st, cb)).is_none()
                     {
                         if let Some(reach) = reach {
@@ -5347,7 +5387,9 @@ impl Flow<'_> {
             .iter()
             .zip(boxes.iter())
             .filter(|(s, _)| s.stays())
-            .filter(|(s, _)| self.tree.node(s.cell).style.vertical_align == VerticalAlign::Baseline)
+            .filter(|(s, _)| {
+                cell_align(self.tree.node(s.cell).style.vertical_align) == VerticalAlign::Baseline
+            })
             .filter_map(|(_, cell)| first_baseline(cell))
             .reduce(f32::max);
         // A row whose height `tally_rows` settled was grown for this up there, its runs summed
@@ -5359,7 +5401,7 @@ impl Flow<'_> {
         if !tally.grown {
             for (i, cell) in boxes.iter().enumerate() {
                 let st = self.tree.node(slots[i].cell).style.clone();
-                if !slots[i].stays() || st.vertical_align != VerticalAlign::Baseline {
+                if !slots[i].stays() || cell_align(st.vertical_align) != VerticalAlign::Baseline {
                     continue;
                 }
                 if len_v(&st.height, &self.ctx(&st, cb)).is_some() {
@@ -5445,7 +5487,7 @@ impl Flow<'_> {
                 // A cell with nothing in it has nothing to move.
                 None => 0.0,
             };
-            let dy = match st.vertical_align {
+            let dy = match cell_align(st.vertical_align) {
                 // The cell's box begins at the top of the row, so there is nothing to add. What the
                 // line breaker reads for these values is the business of the lines *inside* the cell,
                 // and the value written on the cell never reaches them — see `align_box`.
@@ -5459,10 +5501,10 @@ impl Flow<'_> {
                 // On the row's baseline, the room below it having been grown to reach that far
                 // above. What the clamp holds back is therefore the one cell the row is not free to
                 // stretch: the one the page gave a height to, whose words stop at the bottom of the
-                // box it was told to keep. `sub`, `super` and a length ride this same baseline —
-                // §17.5.3 says those values "do not apply to cells; the cell is aligned at the
-                // baseline instead" — and `text-top` and `text-bottom` arrive here already turned to
-                // `baseline` for the same reason.
+                // box it was told to keep. `sub`, `super`, `text-top`, `text-bottom` and a length ride
+                // this same baseline: §17.5.3 says those values "do not apply to cells; the cell is
+                // aligned at the baseline instead", and [`cell_align`] is what says it here as well as
+                // at the two places above that gather the baseline they are put on.
                 _ => row_base.map_or(0.0, |base| {
                     first_baseline(cell).map_or(0.0, |first| (base - first).clamp(0.0, room))
                 }),
@@ -7740,6 +7782,144 @@ mod tests {
         );
     }
 
+    /// §CSS21 §10.8.1: `text-top` "align[s] the top of the box with the top of the parent's content
+    /// area" — not with the top of the line, which is the edge `top` reaches for, and not with
+    /// anything the box's own `line-height` makes. This engine's content area is the font's em box,
+    /// four fifths of the font above the baseline and the rest of the em below, so a box of
+    /// `line-height: 20px` told `text-top` in text set at 15px has its top twelve above the baseline
+    /// the line was given and the eight its height leaves hanging below it.
+    #[test]
+    fn a_box_told_its_text_top_lines_its_top_with_the_font_it_was_aligned_against() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let (_, _, plain_words) = one_line(&plain.1, &plain.0, "d");
+        let (doc, root, _) = layout(html, &format!("{base}#s{{vertical-align:text-top}}"), 400.0);
+        let d = by_id(&root, &doc, "d");
+        let (_, _, words) = one_line(&root, &doc, "d");
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        assert!(
+            (line_base - words[1].y - 12.0).abs() < 0.01,
+            "top at {} against a baseline at {line_base}: {words:?}",
+            words[1].y
+        );
+        // The twelve is where the parent's font ends rather than where the box does: three below the
+        // baseline is the em's own fifth, and the five past that is the box's own doing.
+        assert!(
+            (words[1].bottom() - line_base - 8.0).abs() < 0.01,
+            "the box hangs below the area it was lined up with: {words:?}"
+        );
+        assert_eq!(words[1].h, plain_words[1].h, "the box was stretched");
+        assert_eq!(
+            words[0].y, words[2].y,
+            "the words outside it parted: {words:?}"
+        );
+    }
+
+    /// The other edge of the same area, read the same way: `text-bottom` "align[s] the bottom of the
+    /// box with the bottom of the parent's content area". A box with more below its baseline than the
+    /// parent's font has goes *up* until its bottom stands where the font's does — three below the
+    /// baseline here — which is the opposite direction from the one the name suggests.
+    #[test]
+    fn a_box_told_its_text_bottom_lines_its_bottom_with_the_font_it_was_aligned_against() {
+        let html = "<div id=d>ab<span id=s>cd</span><span id=b>ef</span></div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}#b{line-height:60px}";
+        let plain = layout(html, base, 400.0);
+        let (plain_h, _, plain_words) = one_line(&plain.1, &plain.0, "d");
+        let (doc, root, _) = layout(
+            html,
+            &format!("{base}#s{{vertical-align:text-bottom}}"),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let (h, _, words) = one_line(&root, &doc, "d");
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        assert!(
+            (words[1].bottom() - line_base - 3.0).abs() < 0.01,
+            "bottom at {} against a baseline at {line_base}: {words:?}",
+            words[1].bottom()
+        );
+        // The line was already as tall as the tall span beside it made it, and a box seventeen above
+        // the baseline still stands inside that.
+        assert_eq!(h, plain_h, "the line is {h} against {plain_h}");
+        assert_eq!(
+            (words[0], words[2]),
+            (plain_words[0], plain_words[2]),
+            "a word that asked for nothing was moved"
+        );
+    }
+
+    /// For a picture it is the margin box that gets lined up with the parent's content area, as
+    /// §CSS21 §10.8.1 says of "all other elements", and a box taller than that area is *lowered* by
+    /// either value rather than lifted: a 30px picture told `text-top` brings its top down to twelve
+    /// above the baseline and leaves eighteen below, and told `text-bottom` it stands its bottom three
+    /// below — twenty-seven above the baseline, where it had been thirty.
+    #[test]
+    fn a_picture_told_its_text_edge_is_measured_by_its_margin_box() {
+        let html = "<div id=d>ab<img id=i>cd</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}#i{width:10px;height:30px}";
+        let (doc, root, _) = layout(html, &format!("{base}#i{{vertical-align:text-top}}"), 400.0);
+        let d = by_id(&root, &doc, "d");
+        let up = by_id(&root, &doc, "i").rect;
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        assert!(
+            (line_base - up.y - 12.0).abs() < 0.01,
+            "top at {} against a baseline at {line_base}: {up:?}",
+            up.y
+        );
+        assert!(
+            (up.bottom() - line_base - 18.0).abs() < 0.01,
+            "{up:?} against a baseline at {line_base}"
+        );
+        assert_eq!(up.h, 30.0, "the box was stretched");
+        let (doc, root, _) = layout(
+            html,
+            &format!("{base}#i{{vertical-align:text-bottom}}"),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let down = by_id(&root, &doc, "i").rect;
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        assert!(
+            (down.bottom() - line_base - 3.0).abs() < 0.01,
+            "bottom at {} against a baseline at {line_base}: {down:?}",
+            down.bottom()
+        );
+        assert!(
+            (line_base - down.y - 27.0).abs() < 0.01,
+            "{down:?} against a baseline at {line_base}"
+        );
+    }
+
+    /// "The parent's content area" is the box a word was written *in*, standing where that box was
+    /// put: inside a span raised by `super`, the top to line up with is twelve above the span's own
+    /// raised baseline, five above the one the line was given.
+    #[test]
+    fn a_text_edge_inside_a_raised_box_rides_the_lift_it_was_given() {
+        let html = "<div id=d>ab<span id=s>cd<span id=t>ef</span></span><span id=b>gh</span></div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}#b{line-height:60px}";
+        let (doc, root, _) = layout(
+            html,
+            &format!("{base}#s{{vertical-align:super}}#t{{vertical-align:text-top}}"),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let (_, _, words) = one_line(&root, &doc, "d");
+        assert_eq!(words.len(), 4, "{words:?}");
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        // The span rides a third of the block's 15px above the line's baseline…
+        assert!(
+            (words[0].y - words[1].y - 5.0).abs() < 0.01,
+            "the lift is not the one expected: {words:?}"
+        );
+        // …and the word inside it is lined up with the area of that raised box.
+        assert!(
+            (line_base - words[2].y - 17.0).abs() < 0.01,
+            "top at {} against a baseline at {line_base}: {words:?}",
+            words[2].y
+        );
+    }
+
     #[test]
     fn an_inline_block_rides_the_line_and_lifts_it() {
         let (doc, root, _) = layout(
@@ -9506,7 +9686,7 @@ mod tests {
     /// §17.5.3 ends its list of `vertical-align` values by withdrawing several of them: `sub`,
     /// `super`, `text-top`, `text-bottom` and a length "do not apply to cells; the cell is aligned at
     /// the baseline instead". Every one of them therefore lands its cell on the row's one baseline,
-    /// which is what the arm of this engine's match that has no case of its own has always done — the
+    /// which is what `cell_align` answers before any of the three readings of a cell's value — the
     /// section's own answer rather than a value nobody read past.
     ///
     /// None of them grows the row: each of these cells is one line tall beside a cell of one line
@@ -9515,8 +9695,8 @@ mod tests {
     #[test]
     fn a_value_a_cell_may_not_use_puts_it_on_the_row_baseline() {
         let (doc, root, _) = layout(
-            "<table id=t><tr id=r><td id=big>big</td><td id=sub>s</td><td id=sup>s</td><td id=off>s</td><td id=tt>s</td></tr></table>",
-            "tr{vertical-align:baseline}#big{font-size:32px}#sub{vertical-align:sub}#sup{vertical-align:super}#off{vertical-align:6px}#tt{vertical-align:text-top}",
+            "<table id=t><tr id=r><td id=big>big</td><td id=sub>s</td><td id=sup>s</td><td id=off>s</td><td id=tt>s</td><td id=tb>s</td></tr></table>",
+            "tr{vertical-align:baseline}#big{font-size:32px}#sub{vertical-align:sub}#sup{vertical-align:super}#off{vertical-align:6px}#tt{vertical-align:text-top}#tb{vertical-align:text-bottom}",
             400.0,
         );
         let baseline = |id: &str| {
@@ -9526,7 +9706,7 @@ mod tests {
                 .expect("a cell of one word has a line of its own");
             line.rect.y + line.baseline
         };
-        for id in ["sub", "sup", "off", "tt"] {
+        for id in ["sub", "sup", "off", "tt", "tb"] {
             assert!(
                 (baseline(id) - baseline("big")).abs() < 0.01,
                 "#{id} written on the same baseline as the cell beside it, the value it was given \
@@ -9541,6 +9721,93 @@ mod tests {
             "and the row no taller than the tallest of them, the room having been there already: \
              {row:?} {big:?}"
         );
+    }
+
+    /// The other half of the same sentence: a cell the section has just aligned at the baseline is one
+    /// of the cells the row measures *that* over — §17.5.3 sets a row's baseline at the deepest of the
+    /// baselines of the cells riding it, and this cell is now one of them however the page spelled the
+    /// ask. That is only worth writing down now the value reaching the layout is the one the page
+    /// spelled rather than `baseline`: a cell told `text-top` at 32px is still the deepest thing in its
+    /// row and still sets the baseline the 12px cell beside it is brought down to ride. Read as its own
+    /// value instead, it would be left out of the gathering, the row's baseline would be the shallow
+    /// one, and the deep cell — never allowed to reach *up* — would be the one written too high.
+    #[test]
+    fn a_refused_value_still_puts_its_cell_among_those_that_set_the_baseline() {
+        for value in ["sub", "super", "6px", "text-top", "text-bottom"] {
+            let (doc, root, _) = layout(
+                "<table id=t><tr id=r><td id=big>big</td><td id=small>small</td></tr></table>",
+                &format!(
+                    "tr{{vertical-align:baseline}}#big{{font-size:32px;vertical-align:{value}}}#small{{font-size:12px}}"
+                ),
+                400.0,
+            );
+            let line = |id: &str| {
+                by_id(&root, &doc, id)
+                    .lines
+                    .first()
+                    .copied()
+                    .expect("a cell of one word has a line of its own")
+            };
+            let (big, small) = (line("big"), line("small"));
+            assert!(
+                ((big.rect.y + big.baseline) - (small.rect.y + small.baseline)).abs() < 0.01,
+                "#{value} written on the deep cell, and the shallow one came down to its baseline \
+                 rather than the deep cell being left above it: {big:?} {small:?}"
+            );
+            assert!(
+                small.rect.y > big.rect.y,
+                "which is how the shallow cell came to be brought down, and so which of the two \
+                 the row took its baseline from: {value} {big:?} {small:?}"
+            );
+        }
+    }
+
+    /// And a cell the section has aligned at the baseline is still one of the cells the row *grows*
+    /// for: §17.5.3 makes the row's MIN depend on "cell box heights and cell box alignment", and this
+    /// cell's alignment is now the baseline however the page spelled the ask, so its deep first line
+    /// asks the row for the same 39px the `baseline` cell of
+    /// `a_cell_that_cannot_reach_the_rows_baseline_grows_the_row` asks for. Read as its own value it
+    /// would be left out of both halves of that question — the row measured ahead of itself and the row
+    /// as it is laid out — and the five lines would be clamped at the bottom of a row too short for
+    /// them, as they were before that commit.
+    #[test]
+    fn a_refused_value_still_asks_the_row_to_grow_for_its_baseline() {
+        for value in ["sub", "super", "6px", "text-top", "text-bottom"] {
+            let (doc, root, _) = layout(
+                "<table id=t><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
+                &format!(
+                    "tr{{vertical-align:baseline}}#deep{{padding-top:40px;vertical-align:{value}}}#deep,#many{{width:60px}}"
+                ),
+                400.0,
+            );
+            let baseline = |id: &str| {
+                let line = by_id(&root, &doc, id)
+                    .lines
+                    .first()
+                    .expect("a cell of words has a line of its own");
+                line.rect.y + line.baseline
+            };
+            let (row, deep, many) = (
+                by_id(&root, &doc, "r").rect,
+                by_id(&root, &doc, "deep").rect,
+                by_id(&root, &doc, "many").rect,
+            );
+            assert!(
+                (baseline("deep") - baseline("many")).abs() < 0.01,
+                "#{value} on the deep cell, and the five lines were held short of its baseline: {} \
+                 against {}",
+                baseline("deep"),
+                baseline("many")
+            );
+            assert!(
+                (row.h - 137.0).abs() < 0.01,
+                "the row grown by the 39 the refused value still asks for: {value} {row:?}"
+            );
+            assert!(
+                (deep.h - row.h).abs() < 0.01 && (many.h - row.h).abs() < 0.01,
+                "and both cells filled to it: {deep:?} {many:?} in {row:?}"
+            );
+        }
     }
 
     /// A row grown for the baseline its cells ride is grown *before* the run of rows a cell reaching

@@ -2279,12 +2279,13 @@ const VERTICAL_ALIGN: &[(&str, VerticalAlign)] = &[
     ("bottom", VerticalAlign::Bottom),
     ("sub", VerticalAlign::Sub),
     ("super", VerticalAlign::Super),
-    // Two of the values §CSS21 §17.5.3 refuses to a table cell — "these values do not apply to
-    // cells; the cell is aligned at the baseline instead" — which is the answer they get from the
-    // layout. An *inline* box riding one wants the strut's top or bottom, which is the line box's
-    // business and not yet this engine's.
-    ("text-top", VerticalAlign::Baseline),
-    ("text-bottom", VerticalAlign::Baseline),
+    // The remaining values §CSS21 §17.5.3 refuses to a table cell — "these values do not apply to
+    // cells; the cell is aligned at the baseline instead" — arrive as what they are rather than as
+    // the answer one kind of box gives them: an *inline* box set to one wants the content area of
+    // the box it is aligned against, which is the line breaker's business, and the cell's refusal is
+    // the layout's. It is kept with the rest of the cell's reading of the property — `cell_align`.
+    ("text-top", VerticalAlign::TextTop),
+    ("text-bottom", VerticalAlign::TextBottom),
 ];
 
 const WEIGHT: &[(&str, u16)] = &[
