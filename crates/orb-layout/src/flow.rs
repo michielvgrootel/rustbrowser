@@ -2051,7 +2051,9 @@ impl Flow<'_> {
     /// parent's baseline rather than lifting it a second time. Only a value that differs from the
     /// one above it is a further lift: a `<span>` raised for `super` lifts the `<em>` written inside
     /// it by that much, and an `<em>` inside it set to `sub` comes back down by a fifth of the
-    /// span's font on top of the lift it is riding.
+    /// span's font on top of the lift it is riding. What counts as in force above the first inline is
+    /// the value the line's own box was given, so what a block or a cell was told moves *that* box
+    /// and not the words written inside it.
     ///
     /// `top` and `bottom` stop the adding rather than joining in: such a box is aligned with the
     /// line box and with nothing it was written in, which is why §CSS21 §10.8.1 leaves a box told an
@@ -2071,9 +2073,14 @@ impl Flow<'_> {
         let mut pin: Option<(usize, Edge)> = None;
         // The box a word is aligned against starts out being the block it was written in, which is
         // not itself aligned by this property: §CSS21 §10.8.1 applies it to inline-level and
-        // table-cell boxes, so whatever the block was told holds its own line still.
+        // table-cell boxes, so whatever the block was told holds its own line still. And what the
+        // block was told counts as already in force, because this engine inherits the property —
+        // that is how a `<td>` comes to carry its row's `middle` — so the first inline written into
+        // a block that was told something arrives carrying that value without having asked for it.
+        // Reading it as its own ask would move the words inside a cell the row had already moved,
+        // and inside a `<div>` the section says nothing moves at all.
         let mut against = container;
-        let mut in_force = VerticalAlign::Baseline;
+        let mut in_force = self.node(container).style.vertical_align;
         for &inline in chain {
             let asked = self.node(inline).style.vertical_align;
             if asked != in_force {
@@ -7232,22 +7239,53 @@ mod tests {
     }
 
     /// The property applies to inline-level and table-cell boxes, so a value written on the block
-    /// that holds a line lifts nothing written straight into that block. What does ride is the inline
-    /// child, which inherited the value — the same way a row's `middle` reaches its cells — and is
-    /// lifted the once by it.
+    /// that holds a line moves nothing written inside it: not the words written straight into the
+    /// block, and not the inline child that only inherited the value on its way down. That second
+    /// half is the part a line has to get right here, this engine inheriting `vertical-align` so
+    /// that a row's `middle` reaches its cells — an inherited copy is the holding box's own reading
+    /// of itself, and CSS sets a box that was told nothing on its parent's baseline.
     #[test]
-    fn a_value_written_on_the_block_lifts_no_word_written_straight_into_it() {
-        let (doc, root, _) = layout(
-            "<div id=d>ab<span id=s>cd</span>ef</div>",
-            "#d{width:400px;font-size:15px;line-height:20px;vertical-align:super}",
+    fn a_value_written_on_the_block_moves_no_word_written_inside_it() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout(html, base, 400.0);
+        let want = one_line(&plain.1, &plain.0, "d");
+        for rule in [
+            "vertical-align:super",
+            "vertical-align:sub",
+            "vertical-align:top",
+            "vertical-align:bottom",
+            "vertical-align:12px",
+        ] {
+            let moved = layout(html, &format!("{base}#d{{{rule}}}"), 400.0);
+            let got = one_line(&moved.1, &moved.0, "d");
+            assert_eq!(got, want, "{rule} moved a line its block was told about");
+        }
+        // What the inline itself was told still counts, whichever way it points, and it is measured
+        // off the font of the block the word was written into: `sub` a fifth of those 15px.
+        let down = layout(
+            html,
+            &format!("{base}#d{{vertical-align:super}}#s{{vertical-align:sub}}"),
             400.0,
         );
-        let (_, _, words) = one_line(&root, &doc, "d");
-        assert_eq!(words.len(), 3, "fragments: {words:?}");
-        // `ab` and `ef` are written into the block itself and keep the baseline the line was given;
-        // the word inside the span rides five above it, for the value that span carries.
-        assert_eq!(words[0].y, words[2].y, "{words:?}");
-        assert!((words[0].y - words[1].y - 5.0).abs() < 0.01, "{words:?}");
+        let (_, _, words) = one_line(&down.1, &down.0, "d");
+        assert!(
+            (words[1].y - words[0].y - 3.0).abs() < 0.01,
+            "the span's own value was not read: {words:?}"
+        );
+        // And a box told an edge goes to the edge of its line, whatever its block was told to do.
+        let up = layout(
+            html,
+            &format!("{base}#d{{vertical-align:super}}#s{{vertical-align:top}}"),
+            400.0,
+        );
+        let d = by_id(&up.1, &up.0, "d");
+        let (_, _, words) = one_line(&up.1, &up.0, "d");
+        assert!(
+            (words[1].y - d.lines[0].rect.y).abs() < 0.01,
+            "{words:?} in {:?}",
+            d.lines
+        );
     }
 
     /// A `<length>` is the distance the author measures themselves: "Raise (positive value) or
