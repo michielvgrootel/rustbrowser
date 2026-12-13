@@ -976,6 +976,11 @@ pub enum VerticalAlign {
     Sub,
     Super,
     Length(f32),
+    /// A `<percentage>`, kept the share it is instead of folded to pixels: §CSS21 §10.8.1 takes it
+    /// of the `line-height` of the element itself, and the cascade applies one declaration at a
+    /// time, so folding it there would answer for whichever of the two properties the page wrote
+    /// first. The layout folds it, both having settled by then.
+    Percent(f32),
 }
 
 /// Which of §CSS21 §17.5.2's two column algorithms lays a table out.

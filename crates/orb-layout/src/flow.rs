@@ -39,11 +39,11 @@
 //!
 //! ## Not here yet
 //!
-//! `word-break: break-all` and hyphenation, and one value of `vertical-align`: a `<percentage>`
-//! never reaches the line breaker at all, the cascade folding lengths to pixels and having no
-//! line-height to fold a percentage against. The rest of the property is read — `sub`, `super`, a
-//! `<length>` and `middle` move a box off the baseline its line was given, `text-top` and
-//! `text-bottom` line one edge of a box up with the content area of the box it is aligned against,
+//! `word-break: break-all` and hyphenation. Nothing of `vertical-align` is left unread: `sub`,
+//! `super`, a `<length>` and `middle` move a box off the baseline its line was given, a
+//! `<percentage>` moves it by a share of the line-height of the box the value was written on,
+//! `text-top` and `text-bottom` line one edge of a box up with the content area of the box it is
+//! aligned against,
 //! `top` and `bottom` pin a box and everything written inside it to an edge of that line, and the
 //! line makes room for whatever has been moved. A table cell reads the values that name an edge or a
 //! middle against its *row* rather than its line and is aligned at the baseline for the rest of them,
@@ -1483,12 +1483,16 @@ const X_HEIGHT: f32 = 1.0 / 2.0;
 ///
 /// §CSS21 §10.8.1 points `text-top` and `text-bottom` at "the top of the parent's content area" and
 /// "the bottom of the parent's content area", §10.6.1 being where a text box's content area is
-/// defined: the font's own box, one `font-size` tall, as distinct from the box its `line-height`
-/// makes and from the line box the two values that name an edge are aligned with. Where inside that
-/// box the baseline sits the section leaves to the font, and this engine reads no such metric off a
-/// face, so the figure is written down here as the two script positions and the x-height were. Four
-/// fifths of the em is what `crate::text` takes for a Latin face when a run shapes nothing at all,
-/// which keeps the two of them saying the same thing about where a font's baseline stands.
+/// spoken of — and spoken of no further than this: "The height of the content area should be based
+/// on the font, but this specification does not specify how. A UA may, e.g., use the em-box or the
+/// maximum ascender and descender of the font." The em box is the reading this engine takes, one
+/// `font-size` tall, as distinct from the box its `line-height` makes and from the line box the two
+/// values that name an edge are aligned with. Where inside that box the baseline stands is the
+/// section's own freedom again, and no metric is read off a face here, so the figure is written down
+/// as the two script positions and the x-height were. Four fifths of an em above the baseline is the
+/// ascent `crate::text` gives a Latin face when a run shapes nothing at all, which keeps the two of
+/// them saying the same thing about where a font's baseline stands; the fifth left below it is this
+/// box's doing rather than that fallback's, an em box being one em tall end to end.
 const CONTENT_ABOVE: f32 = 4.0 / 5.0;
 
 /// Which edge of the line box a box is pinned to.
@@ -1521,18 +1525,20 @@ impl Edge {
 
 /// What a table cell makes of a value of `vertical-align`.
 ///
-/// §CSS21 §17.5.3 takes several of the values back from a cell: "these values do not apply to cells;
-/// the cell is aligned at the baseline instead". A cell told one of them is put on the row's baseline
-/// — and put there as one of the cells that *set* it, since the row measures that baseline over the
-/// cells aligned at the baseline and the section has just aligned this one there, however the page
-/// spelled the ask. Every reading of a cell's value therefore asks its question of this.
+/// §CSS21 §17.5.3 takes several of the values back from a cell — "sub, super, text-top, text-bottom,
+/// \<length\>, \<percentage\>: These values do not apply to cells; the cell is aligned at the baseline
+/// instead". A cell told one of them is put on the row's baseline — and put there as one of the cells
+/// that *set* it, since the row measures that baseline over the cells aligned at the baseline and the
+/// section has just aligned this one there, however the page spelled the ask. Every reading of a
+/// cell's value therefore asks its question of this.
 fn cell_align(asked: VerticalAlign) -> VerticalAlign {
     match asked {
         VerticalAlign::Sub
         | VerticalAlign::Super
         | VerticalAlign::TextTop
         | VerticalAlign::TextBottom
-        | VerticalAlign::Length(_) => VerticalAlign::Baseline,
+        | VerticalAlign::Length(_)
+        | VerticalAlign::Percent(_) => VerticalAlign::Baseline,
         other => other,
     }
 }
@@ -2109,8 +2115,9 @@ impl Flow<'_> {
     /// *inside* it, whose raises and lowers stay on as offsets off the subtree's own baseline. A
     /// table cell's reading of the three values that name an edge or a middle is elsewhere — see
     /// `table_children`, where a cell is moved against its whole row. A `<length>` reaches this match
-    /// already folded to pixels by the cascade, which has no reference to fold a `<percentage>`
-    /// against and so declines `vertical-align: 50%` before it gets here.
+    /// already folded to pixels by the cascade; a `<percentage>` arrives the share it was written as
+    /// and is folded here, the cascade having applied one declaration at a time and `line-height`
+    /// possibly being the next one.
     fn align_box(
         &self,
         container: usize,
@@ -2140,7 +2147,7 @@ impl Flow<'_> {
                         pin = Some((inline, edge));
                         rise = 0.0;
                     }
-                    None => rise += self.box_rise(asked, against, own),
+                    None => rise += self.box_rise(asked, against, inline, own),
                 }
                 in_force = asked;
             }
@@ -2156,7 +2163,7 @@ impl Flow<'_> {
                         pin = Some((owner, edge));
                         rise = 0.0;
                     }
-                    None => rise += self.box_rise(asked, against, own),
+                    None => rise += self.box_rise(asked, against, owner, own),
                 }
             }
         }
@@ -2165,7 +2172,10 @@ impl Flow<'_> {
 
     /// What one value of `vertical-align` asks of the box a word is aligned against — whose font the
     /// two script positions, `middle` and the two values that name the parent's content area are
-    /// measured from — for a box whose own ascent and descent are `own`.
+    /// measured from — for a box whose own ascent and descent are `own`. `asking` is the box that was
+    /// told the value, and that is whose `line-height` a `<percentage>` is a share of: §10.8.1's
+    /// "Percentages: refer to the 'line-height' of the element itself" names the box the value was
+    /// written on, this engine having collapsed a chain of boxes into the one box its fragment makes.
     ///
     /// `middle` is the one value that needs the box's own metrics, because it asks for the *middle* of
     /// a box rather than for anywhere off its baseline: the midpoint sits half the box's height away
@@ -2179,11 +2189,21 @@ impl Flow<'_> {
     /// what is left of the em below — is the same box §10.8.1 says to align, whose height is the box's
     /// own `line-height` for a run of text and its margin box for anything else. Either value asks
     /// where the parent's font ends, which a box with more to it than that has to come down to reach.
-    fn box_rise(&self, asked: VerticalAlign, against: usize, own: (f32, f32)) -> f32 {
+    fn box_rise(
+        &self,
+        asked: VerticalAlign,
+        against: usize,
+        asking: usize,
+        own: (f32, f32),
+    ) -> f32 {
         match asked {
             VerticalAlign::Sub => -SUB_SHIFT * self.node(against).style.font.size,
             VerticalAlign::Super => SUPER_SHIFT * self.node(against).style.font.size,
             VerticalAlign::Length(px) => px,
+            // The share the cascade left, folded against the line-height of the box that was told:
+            // `line_box()` is the written `line-height` or, for `normal`, the 1.2 em the text engine
+            // makes its line boxes from — the box a run of words is measured by either way.
+            VerticalAlign::Percent(p) => p * self.node(asking).style.font.line_box(),
             VerticalAlign::Middle => {
                 (own.1 - own.0) / 2.0 + X_HEIGHT * self.node(against).style.font.size / 2.0
             }
@@ -7365,9 +7385,9 @@ mod tests {
 
     /// A `<length>` is the distance the author measures themselves: "Raise (positive value) or
     /// lower (negative value) the box by this distance", and the line grows on whichever side the
-    /// box was sent to. A `<percentage>` is a different story — it asks for the element's own
-    /// line-height, which the cascade has no figure for at computed-value time, so it never reaches
-    /// the breaker to be measured at all.
+    /// box was sent to. A `<percentage>` is the same move measured off the box the value was written
+    /// on rather than off the page — see
+    /// [`a_percentage_is_a_share_of_the_line_height_of_the_box_it_was_written_on`].
     #[test]
     fn a_length_moves_the_box_the_distance_it_names() {
         let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
@@ -7397,6 +7417,126 @@ mod tests {
                 "{rule}: baseline {line_base} against {plain_base}"
             );
         }
+    }
+
+    /// A `<percentage>` asks for the same move as a `<length>` and measures it off the box the value
+    /// was written on: "Raise (positive value) or lower (negative value) the box by this distance (a
+    /// percentage of the 'line-height' value)", the property's own table adding "Percentages: refer
+    /// to the 'line-height' of the element itself". Four figures hold that to be so, every one of them
+    /// the span's own line-height and not the figure its line happens to stand at: half of the 40px the
+    /// page gave the span, the same 40px written *after* the alignment (the cascade applies one
+    /// declaration at a time, which is why the share is kept a share until the layout folds it), half
+    /// of the 20px the span inherited from the block it was written into — a written `line-height` is
+    /// inherited as a length, so that figure *is* the element's own — and half of `normal`, the 1.2 em
+    /// the text engine makes its line boxes from, which is one of the two readings §10.6.1 leaves a UA.
+    /// What the line then makes of the move is what it has made of a raised or a lowered box since
+    /// `4`; `a_length_moves_the_box_the_distance_it_names` holds that half.
+    #[test]
+    fn a_percentage_is_a_share_of_the_line_height_of_the_box_it_was_written_on() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        for (own, rule, distance, growth) in [
+            (
+                "line-height:40px",
+                "line-height:40px;vertical-align:50%",
+                20.0,
+                Some(10.0),
+            ),
+            (
+                "line-height:40px",
+                "vertical-align:-50%;line-height:40px",
+                -20.0,
+                Some(10.0),
+            ),
+            // The two that follow move a box the line already had room for. How much more the line
+            // asks for then is the font's own ascent and descent, which this engine reads off a face
+            // rather than writing down — so the share is what these two measure.
+            (
+                "font-size:10px",
+                "font-size:10px;vertical-align:50%",
+                10.0,
+                None,
+            ),
+            (
+                "line-height:normal;font-size:10px",
+                "line-height:normal;font-size:10px;vertical-align:50%",
+                6.0,
+                None,
+            ),
+        ] {
+            // The same box standing where the line put it: the share is all that moves here.
+            let still = layout(html, &format!("{base}#s{{{own}}}"), 400.0);
+            let (still_h, _, _) = one_line(&still.1, &still.0, "d");
+            let still_base = {
+                let d = by_id(&still.1, &still.0, "d");
+                d.lines[0].rect.y + d.lines[0].baseline
+            };
+            let mut still_raised = Vec::new();
+            baselines(by_id(&still.1, &still.0, "s"), &mut still_raised);
+            assert_eq!(still_raised.len(), 1, "the span holds one run of words");
+            assert!(
+                (still_base - still_raised[0]).abs() < 0.01,
+                "{own}: the box standing still was not left on its line's baseline: {} against {}",
+                still_raised[0],
+                still_base
+            );
+            let moved = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
+            let (h, _, _) = one_line(&moved.1, &moved.0, "d");
+            let line_base = {
+                let d = by_id(&moved.1, &moved.0, "d");
+                d.lines[0].rect.y + d.lines[0].baseline
+            };
+            let mut raised = Vec::new();
+            baselines(by_id(&moved.1, &moved.0, "s"), &mut raised);
+            assert_eq!(raised.len(), 1, "the span holds one run of words");
+            // The span's own baseline against the line's, which is the move whoever reads the line
+            // sees — the line's baseline having moved with the room the line had to make.
+            assert!(
+                (line_base - raised[0] - distance).abs() < 0.01,
+                "{rule}: its baseline at {} against the line's {}",
+                raised[0],
+                line_base
+            );
+            if let Some(growth) = growth {
+                assert!(
+                    (h - still_h - growth).abs() < 0.01,
+                    "{rule}: the line being {h} where the box standing still made {still_h}"
+                );
+            }
+            // The share moves the box and does not resize it, whatever room the line had to make.
+            assert_eq!(
+                by_id(&moved.1, &moved.0, "s").rect.h,
+                by_id(&still.1, &still.0, "s").rect.h,
+                "{rule}: the box the share was paid with"
+            );
+        }
+    }
+
+    /// The share is a share of the box the value was *written on*, which is not always the box it
+    /// ends up moving: "Percentages: refer to the 'line-height' of the element itself", and the
+    /// element here is the outer span. The word inside is measured by the 20px its own span gives it,
+    /// so a share taken off the box being moved would pay 10 where the box that was told pays 20 —
+    /// and pays it once, the inner span having inherited the very same value rather than asking for
+    /// a second lift.
+    #[test]
+    fn a_percentage_is_a_share_of_the_box_it_was_written_on_and_not_of_the_one_it_moves() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=o>in<span id=i>x</span>er</span>ef</div>",
+            "#d{width:400px;font-size:15px;line-height:20px}#o{line-height:40px;vertical-align:50%}#i{line-height:20px}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+        let mut raised = Vec::new();
+        baselines(by_id(&root, &doc, "i"), &mut raised);
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(
+            (line_base - raised[0] - 20.0).abs() < 0.01,
+            "half of the 40px the outer span was told, and not half of the 20px the word stands on: \
+             {} against {}",
+            raised[0],
+            line_base
+        );
     }
 
     /// A raised box takes the baseline of everything written inside it along with it: §CSS21 §10.8.1
@@ -9684,10 +9824,10 @@ mod tests {
     }
 
     /// §17.5.3 ends its list of `vertical-align` values by withdrawing several of them: `sub`,
-    /// `super`, `text-top`, `text-bottom` and a length "do not apply to cells; the cell is aligned at
-    /// the baseline instead". Every one of them therefore lands its cell on the row's one baseline,
-    /// which is what `cell_align` answers before any of the three readings of a cell's value — the
-    /// section's own answer rather than a value nobody read past.
+    /// `super`, `text-top`, `text-bottom`, a length and a percentage "do not apply to cells; the cell
+    /// is aligned at the baseline instead". Every one of them therefore lands its cell on the row's one
+    /// baseline, which is what `cell_align` answers before any of the four readings of a cell's value —
+    /// the section's own answer rather than a value nobody read past.
     ///
     /// None of them grows the row: each of these cells is one line tall beside a cell of one line
     /// twice over, and the room to reach the taller baseline was there before the row was asked for
@@ -9695,8 +9835,8 @@ mod tests {
     #[test]
     fn a_value_a_cell_may_not_use_puts_it_on_the_row_baseline() {
         let (doc, root, _) = layout(
-            "<table id=t><tr id=r><td id=big>big</td><td id=sub>s</td><td id=sup>s</td><td id=off>s</td><td id=tt>s</td><td id=tb>s</td></tr></table>",
-            "tr{vertical-align:baseline}#big{font-size:32px}#sub{vertical-align:sub}#sup{vertical-align:super}#off{vertical-align:6px}#tt{vertical-align:text-top}#tb{vertical-align:text-bottom}",
+            "<table id=t><tr id=r><td id=big>big</td><td id=sub>s</td><td id=sup>s</td><td id=off>s</td><td id=tt>s</td><td id=tb>s</td><td id=pc>s</td></tr></table>",
+            "tr{vertical-align:baseline}#big{font-size:32px}#sub{vertical-align:sub}#sup{vertical-align:super}#off{vertical-align:6px}#tt{vertical-align:text-top}#tb{vertical-align:text-bottom}#pc{vertical-align:50%}",
             400.0,
         );
         let baseline = |id: &str| {
@@ -9706,7 +9846,7 @@ mod tests {
                 .expect("a cell of one word has a line of its own");
             line.rect.y + line.baseline
         };
-        for id in ["sub", "sup", "off", "tt", "tb"] {
+        for id in ["sub", "sup", "off", "tt", "tb", "pc"] {
             assert!(
                 (baseline(id) - baseline("big")).abs() < 0.01,
                 "#{id} written on the same baseline as the cell beside it, the value it was given \
@@ -9733,7 +9873,7 @@ mod tests {
     /// one, and the deep cell — never allowed to reach *up* — would be the one written too high.
     #[test]
     fn a_refused_value_still_puts_its_cell_among_those_that_set_the_baseline() {
-        for value in ["sub", "super", "6px", "text-top", "text-bottom"] {
+        for value in ["sub", "super", "6px", "text-top", "text-bottom", "50%"] {
             let (doc, root, _) = layout(
                 "<table id=t><tr id=r><td id=big>big</td><td id=small>small</td></tr></table>",
                 &format!(
@@ -9772,7 +9912,7 @@ mod tests {
     /// them, as they were before that commit.
     #[test]
     fn a_refused_value_still_asks_the_row_to_grow_for_its_baseline() {
-        for value in ["sub", "super", "6px", "text-top", "text-bottom"] {
+        for value in ["sub", "super", "6px", "text-top", "text-bottom", "50%"] {
             let (doc, root, _) = layout(
                 "<table id=t><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
                 &format!(

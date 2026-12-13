@@ -1801,6 +1801,45 @@ mod tests {
         );
     }
 
+    /// §10.8.1 makes a `<percentage>` a share of the element's own `line-height` — "Percentages:
+    /// refer to the 'line-height' of the element itself" — and the cascade is the one place that
+    /// cannot answer that: it applies a declaration as it comes to it, and the `line-height` may be
+    /// the declaration written next. So the share comes through as a share, whichever order the two
+    /// were written in, while a `<length>` is folded to pixels as every other length is.
+    #[test]
+    fn a_percentage_of_line_height_is_kept_a_share() {
+        for css in [
+            "#p{vertical-align:50%;line-height:40px}",
+            "#p{line-height:40px;vertical-align:50%}",
+        ] {
+            let doc = styled("<p id=p>x</p>", &au(css));
+            assert_eq!(
+                of(&doc, "p").vertical_align,
+                VerticalAlign::Percent(0.5),
+                "{css}: the layout folds the share, both properties having settled by then"
+            );
+        }
+        let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:-25%}"));
+        assert_eq!(
+            of(&doc, "p").vertical_align,
+            VerticalAlign::Percent(-0.25),
+            "and a share below the baseline is still a share"
+        );
+        let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:6px}"));
+        assert_eq!(
+            of(&doc, "p").vertical_align,
+            VerticalAlign::Length(6.0),
+            "a length has no such problem and stays a length"
+        );
+        let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:calc(4px + 50%)}"));
+        assert_eq!(
+            of(&doc, "p").vertical_align,
+            VerticalAlign::Baseline,
+            "a sum with a percent term in it has no reference to fold against, so the declaration is \
+             invalid and the initial value stands"
+        );
+    }
+
     /// The table attributes of §15.3.8, each read into the property it is a hint for: the two
     /// ways HTML writes a length, the colours with their `#` left off, and the one attribute
     /// (`cellpadding`) that has to leave the element it was written on to reach the cells.

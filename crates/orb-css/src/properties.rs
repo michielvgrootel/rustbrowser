@@ -2356,6 +2356,13 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             if let Some(a) = values::kw(t, VERTICAL_ALIGN) {
                 style.vertical_align = a;
                 true
+            } else if let Some(Length::Percent(p)) = ctx.len(t) {
+                // A share of the element's own line-height, and kept a share: the declarations of a
+                // block are applied one at a time, so folding it here would answer for whichever of
+                // `vertical-align` and `line-height` was written first, and `Length::resolve`
+                // declines a percentage anyway for want of a reference. `box_rise` folds it.
+                style.vertical_align = VerticalAlign::Percent(p);
+                true
             } else {
                 match ctx.px(t) {
                     Some(p) => {
