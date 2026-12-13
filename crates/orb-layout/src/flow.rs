@@ -1214,9 +1214,9 @@ impl Flow<'_> {
 fn len_v(len: &Length, ctx: &ResolveCtx) -> Option<f32> {
     match *len {
         Length::Percent(p) => ctx.containing_h.map(|h| p * h),
-        Length::Calc { px, percent } if percent != 0.0 => {
-            ctx.containing_h.map(|h| px + percent * h)
-        }
+        Length::Calc { px, em, percent } if percent != 0.0 => ctx
+            .containing_h
+            .map(|h| px + em * ctx.font_size + percent * h),
         other => other.resolve(ctx),
     }
 }
@@ -2233,11 +2233,11 @@ impl Flow<'_> {
     /// folded here rather than by the cascade: a declaration applied before the `font-size` written
     /// beside it would otherwise be measured by a font the box never ended up wearing.
     ///
-    /// What arrives is only what the parser left standing: an `em` written on its own travels whole and
-    /// is measured as just described, while one written inside a `calc` has been folded to pixels
-    /// already, [`Length::Calc`] carrying nothing but a pixel figure and a share. Every `calc` of every
-    /// property is folded that way, so the term answers for whichever font the declaration was applied
-    /// under — a shape of those two terms, not of this fold.
+    /// What arrives is only what the parser left standing, and the parser leaves the `em` of a sum
+    /// whole: [`Length::Calc`] carries a pixel figure, an `em` and a share, so `calc(1em + 50%)` has
+    /// its two relative terms taken off their own two figures here — the box's font and its line box —
+    /// exactly as a plain `1em` and a plain `50%` would be. A `rem` is the term the cascade still
+    /// folds, the root's font being settled before any descendant is styled.
     #[inline]
     fn len_line(&self, len: &Length, asking: usize) -> f32 {
         let st = &self.node(asking).style;
@@ -2254,7 +2254,7 @@ impl Flow<'_> {
         };
         match *len {
             Length::Percent(p) => p * line,
-            Length::Calc { px, percent } => px + percent * line,
+            Length::Calc { px, em, percent } => px + em * ctx.font_size + percent * line,
             other => other.resolve(&ctx).unwrap_or(0.0),
         }
     }
@@ -7582,14 +7582,13 @@ mod tests {
 
     /// `calc()` is no third value of this property: it is the same distance written in pieces, and
     /// §CSS21 §10.8.1 gives each piece its own measure — the pixels it names, a share of the element's
-    /// own `line-height`, an `em` of the element's own font, added up into one rise. Four distances say
+    /// own `line-height`, an `em` of the element's own font, added up into one rise. Distances say
     /// so, every one of them landing a box where the same distance written as a single figure lands it,
     /// and written on either side of the `line-height` or `font-size` it is measured by besides: the
     /// cascade keeps the distance whole precisely so that the figure written *after* it is the one
-    /// measured by. One term does not travel whole — an `em` inside a `calc` has nowhere left to live
-    /// once the parser has folded the sum down to its two terms, so it arrives as the pixels of
-    /// whichever font the declaration happened to be applied under. That is `Length::Calc`'s shape,
-    /// which every property shares, and not this one's to settle.
+    /// measured by. An `em` written inside a `calc` travels with the rest, and that is what the sum is
+    /// folded for: `calc(1em + 50%)` takes its `em` off the font this very box ended up wearing and its
+    /// share off that box's own line box, whichever of the two declarations came first.
     #[test]
     fn a_distance_written_in_pieces_takes_each_piece_where_it_belongs() {
         let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
@@ -7602,6 +7601,18 @@ mod tests {
             // An `em` is the font of the box the value stands on — the span's own 30px, not the 15px
             // it was written into, and the same figure however the two declarations were ordered.
             ("font-size:30px", "2em", "60px", 60.0),
+            // The same `em` written inside a sum is the same term: folded here, off the span's own
+            // final font, and not folded in the cascade under the 15px still in force there.
+            ("font-size:30px", "calc(2em)", "60px", 60.0),
+            ("font-size:30px", "calc(1em + 4px)", "34px", 34.0),
+            // Two relative terms in one distance, each off its own figure: the 30px font the span
+            // ended up wearing and the 40px line box it was given, neither of them the block's.
+            (
+                "font-size:30px;line-height:40px",
+                "calc(1em + 50%)",
+                "50px",
+                50.0,
+            ),
         ] {
             let whole = layout(
                 html,
@@ -8689,7 +8700,7 @@ mod tests {
     }
 
     #[test]
-    fn calc_mixes_pixels_and_a_vertical_percent() {
+    fn calc_mixes_pixels_an_em_and_a_vertical_percent() {
         let (doc, root, _) = layout(
             "<div id=o><div id=a></div><div id=b></div></div>",
             "#o{height:200px}#a{height:calc(50% + 10px)}#b{height:10px;min-height:calc(50% - 20px)}",
@@ -8697,6 +8708,18 @@ mod tests {
         );
         assert_eq!(by_id(&root, &doc, "a").rect.h, 110.0);
         assert_eq!(by_id(&root, &doc, "b").rect.h, 80.0);
+        // An `em` term joins the sum and keeps its own reference with it: the font of the box the
+        // height was written on, measured here where that font has long since settled.
+        let (doc, root, _) = layout(
+            "<div id=o><div id=a></div></div>",
+            "#o{height:200px}#a{height:calc(50% + 2em);font-size:30px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "a").rect.h,
+            160.0,
+            "half the 200px block it stands in, and two of this box's own 30px font"
+        );
     }
 
     #[test]

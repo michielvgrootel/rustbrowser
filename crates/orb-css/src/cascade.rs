@@ -1806,7 +1806,9 @@ mod tests {
     /// cannot answer that: it applies a declaration as it comes to it, and the `line-height` may be
     /// the declaration written next. So a distance with a share in it comes through the way it was
     /// written, whichever order the two were written in and whether the share rides alone or carries
-    /// the pixels of a `calc` sum with it.
+    /// the pixels of a `calc` sum with it. An `em` term of such a sum waits through the same pass,
+    /// for the same reason: it is the font of this very box, which the order of two declarations has
+    /// more say over than the cascade knows.
     #[test]
     fn a_percentage_of_line_height_is_kept_a_share() {
         for css in [
@@ -1831,6 +1833,7 @@ mod tests {
             of(&doc, "p").vertical_align,
             VerticalAlign::Length(Length::Calc {
                 px: 4.0,
+                em: 0.0,
                 percent: 0.5
             }),
             "§10.8.1 has one value for the distance and one reference for the share in it, so the sum \
@@ -1841,6 +1844,7 @@ mod tests {
             of(&doc, "p").vertical_align,
             VerticalAlign::Length(Length::Calc {
                 px: -2.0,
+                em: 0.0,
                 percent: 0.5
             }),
             "the share first and the pixels subtracted both come out the same sum"
@@ -1862,6 +1866,22 @@ mod tests {
             "an `em` waits for the same pass, being the font of this very box — which the cascade \
              has only half settled at this point"
         );
+        for css in [
+            "#p{vertical-align:calc(1em + 50%);font-size:30px}",
+            "#p{font-size:30px;vertical-align:calc(1em + 50%)}",
+        ] {
+            let doc = styled("<p id=p>x</p>", &au(css));
+            assert_eq!(
+                of(&doc, "p").vertical_align,
+                VerticalAlign::Length(Length::Calc {
+                    px: 0.0,
+                    em: 1.0,
+                    percent: 0.5
+                }),
+                "{css}: an `em` written inside a sum waits for this box's own font exactly as one \
+                 written alone does, so the order of the two declarations changes nothing"
+            );
+        }
         for value in ["auto", "max-content", "fit-content"] {
             let doc = styled(
                 "<p id=p>x</p>",

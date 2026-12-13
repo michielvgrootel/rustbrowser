@@ -271,9 +271,13 @@ pub enum Length {
     Vh(f32),
     Vmin(f32),
     Vmax(f32),
-    /// `calc()` that could not be fully folded: px + percent (0..1).
+    /// `calc()` that could not be fully folded: px + em + percent (0..1), each term kept for the
+    /// reference it belongs to. `rem` and the viewport terms fold at the cascade, where the root's
+    /// font and the viewport are already settled; an `em` is not folded there because the element's
+    /// own font is still being settled — the cascade applies one declaration at a time.
     Calc {
         px: f32,
+        em: f32,
         percent: f32,
     },
     /// `fit-content` / `max-content` / `min-content`.
@@ -336,7 +340,7 @@ impl Length {
             Length::Vh(v) => Some(v * ctx.viewport_h / 100.0),
             Length::Vmin(v) => Some(v * ctx.viewport_w.min(ctx.viewport_h) / 100.0),
             Length::Vmax(v) => Some(v * ctx.viewport_w.max(ctx.viewport_h) / 100.0),
-            Length::Calc { px, percent } => {
+            Length::Calc { px, em, percent } => {
                 let base = if percent == 0.0 {
                     0.0
                 } else if ctx.containing_w > 0.0 {
@@ -344,7 +348,7 @@ impl Length {
                 } else {
                     ctx.containing_h.map(|h| percent * h)?
                 };
-                Some(px + base)
+                Some(px + em * ctx.font_size + base)
             }
         }
     }
@@ -1607,10 +1611,32 @@ mod tests {
         assert_eq!(
             Length::Calc {
                 px: 10.0,
+                em: 0.0,
                 percent: 0.25
             }
             .resolve(&c),
             Some(260.0)
+        );
+        // the `em` term of a sum waits for the font a lone `em` would have taken
+        assert_eq!(
+            Length::Calc {
+                px: 10.0,
+                em: 1.5,
+                percent: 0.0
+            }
+            .resolve(&c),
+            Some(34.0),
+            "ten plus one and a half of this box's 16px font"
+        );
+        assert_eq!(
+            Length::Calc {
+                px: 4.0,
+                em: 2.0,
+                percent: 0.25
+            }
+            .resolve(&c),
+            Some(286.0),
+            "each of the three terms off its own figure"
         );
         // percentage against an indefinite block is `auto`
         let mut ind = ctx();

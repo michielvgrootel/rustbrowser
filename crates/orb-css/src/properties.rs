@@ -70,7 +70,6 @@ impl Default for ValueCtx {
 impl ValueCtx {
     fn lref(&self) -> LengthRef {
         LengthRef {
-            em_px: self.font_size,
             rem_px: self.root_font_size,
             vw: self.viewport_w,
             vh: self.viewport_h,
@@ -1579,8 +1578,12 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
     }
     match ctx.len(raw)? {
         Length::Percent(p) if signed || p >= 0.0 => Some(AxisOffset { px: 0.0, share: p }),
-        Length::Calc { px, percent } if signed || (px >= 0.0 && percent >= 0.0) => {
-            Some(AxisOffset { px, share: percent })
+        // An `em` term of a sum is folded here rather than carried: an offset holds pixels and a
+        // share, with nowhere for a third term to wait, and the font it takes is the one the cascade
+        // settled for this element — the figure the parser would have folded it under.
+        Length::Calc { px, em, percent } => {
+            let px = px + em * ctx.font_size;
+            (signed || (px >= 0.0 && percent >= 0.0)).then_some(AxisOffset { px, share: percent })
         }
         _ => None,
     }
@@ -2706,7 +2709,8 @@ fn decoration_offset(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
 fn font_relative(ctx: &ValueCtx, t: &str) -> Option<f32> {
     match ctx.len(t)? {
         Length::Percent(p) => Some(p * ctx.font_size),
-        Length::Calc { px, percent } => Some(px + percent * ctx.font_size),
+        // Both terms of a sum take this reference, so an `em` joined to a share simply adds to it.
+        Length::Calc { px, em, percent } => Some(px + (em + percent) * ctx.font_size),
         other => other.resolve(&ctx.resolve_ctx()),
     }
 }
@@ -2987,7 +2991,8 @@ mod tests {
         assert_eq!(
             s.width,
             Length::Calc {
-                px: -32.0,
+                px: 0.0,
+                em: -2.0,
                 percent: 1.0
             }
         );

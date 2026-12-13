@@ -188,12 +188,12 @@ pub fn abs_px(num: f32, unit: &str) -> Option<f32> {
     })
 }
 
-/// What the relative units in a `calc()` fold against. `em`/`rem` need a font
-/// size and viewport units a viewport; where those are not known yet the terms
-/// stay unresolved instead of being guessed at.
+/// What the relative terms of a `calc()` fold against. `rem` needs the root's font and the viewport
+/// units a viewport; where those are not known yet the terms stay unresolved instead of being guessed
+/// at. An `em` is not among them: it belongs to the element the declaration lands on, whose own font
+/// the cascade has often not settled yet, so it travels to layout as a term of its own.
 #[derive(Clone, Copy, Debug)]
 pub struct LengthRef {
-    pub em_px: f32,
     pub rem_px: f32,
     pub vw: f32,
     pub vh: f32,
@@ -204,7 +204,6 @@ impl Default for LengthRef {
     /// sheet, where neither the element nor the window is known.
     fn default() -> Self {
         LengthRef {
-            em_px: 16.0,
             rem_px: 16.0,
             vw: 0.0,
             vh: 0.0,
@@ -252,12 +251,13 @@ impl Calc {
 
     /// Fold into the [`Length`] the style struct can hold.
     ///
-    /// `em`/`rem` become pixels (their reference is known at cascade time),
-    /// `px + %` stays a [`Length::Calc`] so layout can still resolve the
-    /// percentage against the containing block, and a lone viewport term keeps
-    /// its unit while the viewport is unknown.
+    /// `rem` becomes pixels and the viewport terms follow it where a viewport is known (both
+    /// references are settled at cascade time); an `em` is kept as a term — alone it keeps its unit,
+    /// with anything else it stays a [`Length::Calc`] — so layout can measure it against the font of
+    /// the element the value lands on, and the percentage likewise stays a share for the containing
+    /// block to settle.
     pub fn into_length(self, r: &LengthRef) -> Length {
-        let mut px = self.px + self.em * r.em_px + self.rem * r.rem_px;
+        let mut px = self.px + self.rem * r.rem_px;
         let kinds = [
             (self.vw != 0.0),
             (self.vh != 0.0),
@@ -267,7 +267,7 @@ impl Calc {
         .iter()
         .filter(|k| **k)
         .count();
-        if kinds == 1 && px == 0.0 && self.percent == 0.0 {
+        if kinds == 1 && px == 0.0 && self.percent == 0.0 && self.em == 0.0 {
             if self.vw != 0.0 {
                 return Length::Vw(self.vw);
             }
@@ -287,12 +287,28 @@ impl Calc {
                 + self.vmin * r.vw.min(r.vh) / 100.0
                 + self.vmax * r.vw.max(r.vh) / 100.0;
         }
+        if self.em != 0.0 {
+            // An `em` waits for the font of the element the value lands on. The cascade applies one
+            // declaration at a time, so a `font-size` written beside this sum may not have landed when
+            // the sum is applied, and the term is measured by the font the element ends up wearing.
+            // Alone it arrives as the same [`Length::Em`] a plain `2em` does; with anything else it
+            // stays the sum it was written as, each term keeping its own reference.
+            if px == 0.0 && self.percent == 0.0 {
+                return Length::Em(self.em);
+            }
+            return Length::Calc {
+                px,
+                em: self.em,
+                percent: self.percent,
+            };
+        }
         if self.percent != 0.0 {
             return if px == 0.0 {
                 Length::Percent(self.percent)
             } else {
                 Length::Calc {
                     px,
+                    em: 0.0,
                     percent: self.percent,
                 }
             };
@@ -713,16 +729,29 @@ mod tests {
 
     #[test]
     fn calc_folds_like_terms() {
-        let em = LengthRef {
-            em_px: 16.0,
-            ..Default::default()
-        };
         assert_eq!(
-            parse_length_at("calc(100% - 2em)", &em),
+            parse_length_at("calc(100% - 2em)", &LengthRef::default()),
             Some(Length::Calc {
-                px: -32.0,
+                px: 0.0,
+                em: -2.0,
                 percent: 1.0
-            })
+            }),
+            "the `em` of a sum keeps its own reference, which is the font the element ends up \
+             wearing and which the cascade has often not settled when the sum is applied"
+        );
+        assert_eq!(
+            parse_length("calc(2em)"),
+            Some(Length::Em(2.0)),
+            "an `em` alone arrives as the same length a plain `2em` does"
+        );
+        assert_eq!(
+            parse_length("calc(2em + 4px)"),
+            Some(Length::Calc {
+                px: 4.0,
+                em: 2.0,
+                percent: 0.0
+            }),
+            "pixels joined to an `em` is a sum of two terms, not one folded figure"
         );
         assert_eq!(parse_length("calc(10px + 4px)"), Some(Length::Px(14.0)));
         assert_eq!(parse_length("calc(2 * 8px)"), Some(Length::Px(16.0)));
@@ -735,6 +764,15 @@ mod tests {
         assert_eq!(
             parse_length_at("calc(10px + 50vh)", &vp),
             Some(Length::Px(410.0))
+        );
+        assert_eq!(
+            parse_length_at("calc(2em + 50vh)", &vp),
+            Some(Length::Calc {
+                px: 400.0,
+                em: 2.0,
+                percent: 0.0
+            }),
+            "the viewport term folds against a viewport that is known while the `em` waits"
         );
         assert_eq!(parse_length("min(10px, 20px)"), Some(Length::Px(10.0)));
         assert_eq!(parse_length("max(10px, 20px)"), Some(Length::Px(20.0)));
