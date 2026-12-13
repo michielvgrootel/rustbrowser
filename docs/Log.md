@@ -8,7 +8,7 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
-## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/aa3b05a) — An inline told a distance in pieces is moved by what the pieces add up to, each off its own measure
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/cadd321) — An inline told a distance in pieces is moved by what the pieces add up to, each off its own measure
 
 `b` ended with the property reading every value it has and turning one way of writing two of them away:
 `vertical-align: calc(4px + 50%)` reached the parser as a `Length::Calc`, [`Length::resolve`] declined
@@ -82,7 +82,7 @@ values to a baseline. Written out and painted at 500×200, the four boxes of `50
 `calc(50% - 2px)` and `calc(4px - 50%)` sit 20, 24 and 18 above the baseline they were standing on and 16
 below it, to the pixel. 290 layout tests, 878 workspace, fmt clean.
 
-## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b345632) — An inline told a percentage is moved by that share of the line-height of the box it was told
+## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/338802f) — An inline told a percentage is moved by that share of the line-height of the box it was told
 
 The value `4` handed on and `c` named last, and the only one of the property's ten whose reference is
 another property: "Raise (positive value) or lower (negative value) the box by this distance (a
@@ -150,7 +150,7 @@ leaves not a fifth but whatever the *line box* leaves under its 0.8 em ascent, w
 that box being one em tall end to end; both are the engine's own figures, as `CONTENT_ABOVE`'s doc now
 says. The same wording is in `c`'s own message, which is history and stays as it was written.
 
-## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) — An inline told text-top or text-bottom is lined with the font it was aligned against
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/500ac9c) — An inline told text-top or text-bottom was lined with the font it was aligned against
 
 The last two keywords §CSS21 §10.8.1 has, and the pair that turns out not to be about the line box at
 all: "Align the bottom of the box with the bottom of the parent's content area", and the same sentence
@@ -394,7 +394,7 @@ inline set to one rode on (`the_values_that_name_a_line_box_edge_ride_the_baseli
 was here to be changed rather than to agree — `8` took the two that name an edge, `2` the one that names
 a middle, and the test with them); `text-top` and `text-bottom` arrived from the cascade's keyword
 table already turned into `baseline`, which is how they stood until
-[`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) read them for a line and left the
+[`c`](https://github.com/michielvgrootel/rustbrowser/commit/500ac9c) read them for a line and left the
 cell's refusal to the layout; and a `<percentage>` never reaching the breaker, the cascade folding
 lengths to pixels at computed-value time and having nothing to fold a percentage against — "what is
 missing there is a reference rather than a reading", which is exactly how it turned out: `b` found the
@@ -656,7 +656,7 @@ sentence refuses joining them with `b`. The keyword table in
 `orb_css::properties` had `text-top` and `text-bottom` arriving at `baseline` because the strut's metrics
 are not here — the right answer for a cell for the wrong reason, and still a line box's own business for
 an inline one.
-[`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) took the two halves apart: those
+[`c`](https://github.com/michielvgrootel/rustbrowser/commit/500ac9c) took the two halves apart: those
 keywords arrive as themselves now and are read by the line against the font's content area, while the
 cell's refusal became `cell_align`'s to give at each of the four places a cell's value is asked.
 
