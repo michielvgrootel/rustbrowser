@@ -39,13 +39,14 @@
 //!
 //! ## Not here yet
 //!
-//! `word-break: break-all` and hyphenation, and the three values of `vertical-align` that name an
-//! edge of the line box rather than a distance off its baseline: an inline set to `top`, `middle` or
-//! `bottom` rides the baseline its line was given, and only a cell reads those three. `sub`, `super`
-//! and a length are read by both — a line makes room for a box its `vertical-align` has moved, and
-//! everything written inside that box moves with it. A `<percentage>` never reaches the line breaker:
-//! the cascade folds lengths to pixels and has no line-height to fold a percentage against. Each
-//! remaining gap is marked where it would go. A table's rows
+//! `word-break: break-all` and hyphenation, and three of the values of `vertical-align`: an inline
+//! set to `middle` still rides the baseline its line was given, `text-top` and `text-bottom` reach
+//! the breaker as `baseline`, and a `<percentage>` never reaches it at all — the cascade folds
+//! lengths to pixels and has no line-height to fold a percentage against. `top` and `bottom` pin an
+//! inline and everything written inside it to an edge of its line, and `sub`, `super` and a length
+//! move it off its baseline; a line makes room for a box `vertical-align` has moved, and everything
+//! written inside that box moves with it. `middle` is read today only by a table cell, against its
+//! whole row. Each remaining gap is marked where it would go. A table's rows
 //! and columns are laid out (§17.4-17.5), cells and all, across as many of them as a `colspan` or
 //! `rowspan` reaches, and a table's borders are settled by either of §17.6's models: the separated one
 //! as each box paints its own, the collapsing one line by line before a box of the table is measured.
@@ -1467,6 +1468,48 @@ impl Flow<'_> {
 const SUB_SHIFT: f32 = 1.0 / 5.0;
 const SUPER_SHIFT: f32 = 1.0 / 3.0;
 
+/// Which edge of the line box a box is pinned to.
+///
+/// `vertical-align: top` and `bottom` are the two values that name an edge rather than a distance
+/// off a baseline, and §CSS21 §10.8.1 aligns neither the box that was told nor a fixed offset from
+/// the baseline, but the *aligned subtree*: "The aligned subtree of an inline element contains that
+/// element and the aligned subtrees of all children inline elements whose computed 'vertical-align'
+/// value is not 'top' or 'bottom'. The top of the aligned subtree is the highest of the tops of the
+/// boxes in the subtree, and the bottom is analogous." A box told an edge therefore takes the words
+/// written inside it along — including whatever those words were separately raised or lowered — and
+/// leaves out any child that was told an edge of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edge {
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    /// Which edge of the line box a value of `vertical-align` names, and `None` for the values that
+    /// name a distance off a baseline instead.
+    fn of(asked: VerticalAlign) -> Option<Edge> {
+        match asked {
+            VerticalAlign::Top => Some(Edge::Top),
+            VerticalAlign::Bottom => Some(Edge::Bottom),
+            _ => None,
+        }
+    }
+}
+
+/// The room a fragment asks of the line it was placed on: how far above its baseline the box
+/// reaches, and how far below.
+///
+/// A raised box reaches further above the baseline and a lowered one further below, with the rest
+/// of the line riding along. A fragment pinned to an edge of the line asks for nothing here — what
+/// it needs is the room of the whole aligned subtree it carries, and the line cannot know that
+/// until the last fragment has been put on it (§CSS21 §10.8).
+fn line_room(f: &Frag) -> (f32, f32) {
+    if f.pin.is_some() {
+        return (0.0, 0.0);
+    }
+    (f.asc + f.rise, (f.desc - f.rise).max(0.0))
+}
+
 /// A fragment placed on a line, before it becomes a box.
 #[derive(Clone, Copy, Debug)]
 struct Frag {
@@ -1482,10 +1525,14 @@ struct Frag {
     /// ascent and a descent.
     atomic: Option<(usize, f32)>,
     /// How far the box this fragment belongs to is raised off the baseline the line was given —
-    /// negative when `vertical-align` lowers it. [`Flow::align_rise`] works the figure out of every
+    /// negative when `vertical-align` lowers it. [`Flow::align_box`] works the figure out of every
     /// inline box the fragment was written in, and the line is sized around the box where that puts
     /// it rather than around the one where it started (§CSS21 §10.8.1).
     rise: f32,
+    /// The edge of the line box this fragment is pinned to, with the box that was told so — set by
+    /// `vertical-align: top` and `bottom`, which move a whole aligned subtree rather than a box on
+    /// its own and take the place of [`Frag::rise`] where they are set (§CSS21 §10.8.1).
+    pin: Option<(usize, Edge)>,
 }
 
 /// An inline element opened on the current line, collecting its fragments.
@@ -1705,7 +1752,7 @@ impl Flow<'_> {
                         let (w, a, d, owner) = (*w, *a, *d, *owner);
                         // Where the `vertical-align` of the boxes this word was written in puts it
                         // off the baseline, before the line is sized around it (§CSS21 §10.8.1).
-                        let rise = self.align_rise(container, chain_of(&atoms[i]), None);
+                        let (rise, pin) = self.align_box(container, chain_of(&atoms[i]), None);
                         let too_wide = x + w > line_x + line_w + 0.5;
                         // Which word `overflow-wrap` lets be cut here. `break-word` cuts only a
                         // word no line of this width would hold, so one that merely does not fit
@@ -1734,7 +1781,7 @@ impl Flow<'_> {
                             if let Some((hw, ha, hd)) = cut {
                                 // Where one atom stood there are now two: the head this line ends
                                 // with, and the tail the next line starts from.
-                                frags.push(Frag {
+                                let head = Frag {
                                     atom: i,
                                     x,
                                     w: hw,
@@ -1742,9 +1789,12 @@ impl Flow<'_> {
                                     desc: hd,
                                     atomic: None,
                                     rise,
-                                });
-                                asc = asc.max(ha + rise);
-                                desc = desc.max((hd - rise).max(0.0));
+                                    pin,
+                                };
+                                let (up, down) = line_room(&head);
+                                asc = asc.max(up);
+                                desc = desc.max(down);
+                                frags.push(head);
                                 x += hw;
                                 i += 1;
                                 break;
@@ -1752,7 +1802,7 @@ impl Flow<'_> {
                         }
                         // Nothing here will cut it: the word rides over the edge of the line,
                         // which is what `overflow-wrap: normal` asks for.
-                        frags.push(Frag {
+                        let word = Frag {
                             atom: i,
                             x,
                             w,
@@ -1760,12 +1810,15 @@ impl Flow<'_> {
                             desc: d,
                             atomic: None,
                             rise,
-                        });
+                            pin,
+                        };
                         // The line is sized around the box where its `vertical-align` puts it: a
                         // raised one reaches further above the baseline, a lowered one further
                         // below, and the other fragments ride that much further down with it.
-                        asc = asc.max(a + rise);
-                        desc = desc.max((d - rise).max(0.0));
+                        let (up, down) = line_room(&word);
+                        asc = asc.max(up);
+                        desc = desc.max(down);
+                        frags.push(word);
                         x += w;
                         i += 1;
                     }
@@ -1781,11 +1834,12 @@ impl Flow<'_> {
                         // A picture or an `inline-block` is aligned by the property written on
                         // itself: for a box of this kind §CSS21 §10.8.1 aligns the margin box, which
                         // for the line breaker is the same baseline distance as any other.
-                        let rise = self.align_rise(container, chain_of(&atoms[i]), Some(owner));
+                        let (rise, pin) =
+                            self.align_box(container, chain_of(&atoms[i]), Some(owner));
                         if x + w > line_x + line_w + 0.5 && wraps && !frags.is_empty() {
                             break;
                         }
-                        frags.push(Frag {
+                        let held = Frag {
                             atom: i,
                             x,
                             w,
@@ -1793,9 +1847,12 @@ impl Flow<'_> {
                             desc: (h - b).max(0.0),
                             atomic: Some((owner, h)),
                             rise,
-                        });
-                        asc = asc.max(b + rise);
-                        desc = desc.max(((h - b).max(0.0) - rise).max(0.0));
+                            pin,
+                        };
+                        let (up, down) = line_room(&held);
+                        asc = asc.max(up);
+                        desc = desc.max(down);
+                        frags.push(held);
                         x += w;
                         i += 1;
                     }
@@ -1859,6 +1916,40 @@ impl Flow<'_> {
                 }
                 continue;
             }
+            // --- pin the boxes that name an edge of the line -----------------
+            // `top` and `bottom` align a whole aligned subtree with an edge of the line box, so the
+            // line cannot be sized off one fragment at a time: every fragment the subtree carries is
+            // measured first, each at the distance it reaches above or below the baseline the
+            // subtree's own box rides. What the line then makes is the room that subtree needs and
+            // not one pixel more — §CSS21 §10.8 asks that a box aligned `top` or `bottom` "must be
+            // aligned so as to minimize the line box height" — and the room the line is short of
+            // goes on the far side of it: a subtree pinned to the top takes the line downward, one
+            // pinned to the bottom takes it upward, and the words left standing on the baseline ride
+            // whatever baseline comes of that.
+            let mut pins: Vec<(usize, f32, f32)> = Vec::new();
+            for f in &frags {
+                if let Some((root, _)) = f.pin {
+                    let up = f.asc + f.rise;
+                    let down = (f.desc - f.rise).max(0.0);
+                    match pins.iter_mut().find(|p| p.0 == root) {
+                        Some(p) => {
+                            p.1 = p.1.max(up);
+                            p.2 = p.2.max(down);
+                        }
+                        None => pins.push((root, up, down)),
+                    }
+                }
+            }
+            for f in &frags {
+                if let Some((root, edge)) = f.pin {
+                    if let Some(p) = pins.iter().find(|p| p.0 == root) {
+                        match edge {
+                            Edge::Top => desc = desc.max(p.1 + p.2 - asc),
+                            Edge::Bottom => asc = asc.max(p.1 + p.2 - desc),
+                        }
+                    }
+                }
+            }
             // --- align and build boxes ---------------------------------------
             // The used width ignores the trailing space, which is why
             // right-aligned text does not sit out in the margin.
@@ -1874,14 +1965,18 @@ impl Flow<'_> {
             let line_h = asc + desc;
             let mut open: Vec<Frame> = Vec::new();
             for f in frags {
-                let r = Rect::new(
-                    f.x + shift,
-                    // Off the baseline by whatever the box's `vertical-align` asked for; the line
-                    // above was sized around the box already standing there.
-                    cursor + asc - f.asc - f.rise,
-                    f.w,
-                    (f.asc + f.desc).max(0.0),
-                );
+                // Off the baseline by whatever the box's `vertical-align` asked for — unless the
+                // value named an edge of the line, in which case the whole subtree the box carries
+                // hangs from that edge and the fragment keeps only the offset written inside it.
+                let y = match f.pin {
+                    None => cursor + asc - f.asc - f.rise,
+                    Some((root, edge)) => match pins.iter().find(|p| p.0 == root) {
+                        Some(p) if edge == Edge::Top => cursor + p.1 - f.asc - f.rise,
+                        Some(p) => cursor + asc + desc - p.2 - f.asc - f.rise,
+                        None => cursor + asc - f.asc - f.rise,
+                    },
+                };
+                let r = Rect::new(f.x + shift, y, f.w, (f.asc + f.desc).max(0.0));
                 max_right = max_right.max(r.right());
                 max_bottom = max_bottom.max(r.bottom());
                 let leaf = match f.atomic {
@@ -1942,8 +2037,9 @@ impl Flow<'_> {
         }
     }
 
-    /// How far the inline boxes an atom was written in are raised off the baseline its line was
-    /// given — negative when `vertical-align` lowers the box instead (§CSS21 §10.8.1).
+    /// Where `vertical-align` puts the box an atom belongs to: how far off the baseline its line was
+    /// given the box ends up — negative when `vertical-align` lowers the box — and the edge of the
+    /// line box it is pinned to instead, together with the box that asked for it (§CSS21 §10.8.1).
     ///
     /// The lifts of the boxes in the chain add up, because a raised box takes the baseline of
     /// everything written inside it along with it: §CSS21 §10.8.1 aligns a `baseline` box with "the
@@ -1957,13 +2053,22 @@ impl Flow<'_> {
     /// it by that much, and an `<em>` inside it set to `sub` comes back down by a fifth of the
     /// span's font on top of the lift it is riding.
     ///
-    /// `top`, `middle` and `bottom` are not read here: those name edges of the line box rather than
-    /// a distance off its baseline, and this engine answers them only for a table cell — see
-    /// `table_children`, where a cell is moved against its whole row. A `<length>` reaches this
+    /// `top` and `bottom` stop the adding rather than joining in: such a box is aligned with the
+    /// line box and with nothing it was written in, which is why §CSS21 §10.8.1 leaves a box told an
+    /// edge out of the aligned subtree above it. What the box does take along is what was written
+    /// *inside* it, whose raises and lowers stay on as offsets off the subtree's own baseline.
+    /// `middle` is still not read here, and neither is a table cell's answer to any of the three —
+    /// see `table_children`, where a cell is moved against its whole row. A `<length>` reaches this
     /// match already folded to pixels by the cascade, which has no reference to fold a
     /// `<percentage>` against and so declines `vertical-align: 50%` before it gets here.
-    fn align_rise(&self, container: usize, chain: &[usize], atomic: Option<usize>) -> f32 {
+    fn align_box(
+        &self,
+        container: usize,
+        chain: &[usize],
+        atomic: Option<usize>,
+    ) -> (f32, Option<(usize, Edge)>) {
         let mut rise = 0.0;
+        let mut pin: Option<(usize, Edge)> = None;
         // The box a word is aligned against starts out being the block it was written in, which is
         // not itself aligned by this property: §CSS21 §10.8.1 applies it to inline-level and
         // table-cell boxes, so whatever the block was told holds its own line still.
@@ -1972,7 +2077,15 @@ impl Flow<'_> {
         for &inline in chain {
             let asked = self.node(inline).style.vertical_align;
             if asked != in_force {
-                rise += self.box_rise(asked, against);
+                match Edge::of(asked) {
+                    Some(edge) => {
+                        // The aligned subtree starts here, and whatever was raised above it is
+                        // left behind with the subtree it belonged to.
+                        pin = Some((inline, edge));
+                        rise = 0.0;
+                    }
+                    None => rise += self.box_rise(asked, against),
+                }
                 in_force = asked;
             }
             against = inline;
@@ -1982,10 +2095,16 @@ impl Flow<'_> {
             // or inside the block, when the chain never opened.
             let asked = self.node(owner).style.vertical_align;
             if asked != in_force {
-                rise += self.box_rise(asked, against);
+                match Edge::of(asked) {
+                    Some(edge) => {
+                        pin = Some((owner, edge));
+                        rise = 0.0;
+                    }
+                    None => rise += self.box_rise(asked, against),
+                }
             }
         }
-        rise
+        (rise, pin)
     }
 
     /// What one value of `vertical-align` asks of the box a word is aligned against, whose font the
@@ -1995,8 +2114,9 @@ impl Flow<'_> {
             VerticalAlign::Sub => -SUB_SHIFT * self.node(against).style.font.size,
             VerticalAlign::Super => SUPER_SHIFT * self.node(against).style.font.size,
             VerticalAlign::Length(px) => px,
-            // `baseline` is where the breaker already puts a box; the line box's own values and the
-            // cell's are not this match's to answer for.
+            // `baseline` is where the breaker already puts a box. `top` and `bottom` ask for an edge
+            // of the line rather than a distance off its baseline, and [`Edge::of`] takes them up
+            // before this match; `middle` and the cell's reading of all three are still for elsewhere.
             _ => 0.0,
         }
     }
@@ -7269,29 +7389,170 @@ mod tests {
         }
     }
 
-    /// `top`, `middle` and `bottom` name edges of the line box rather than a distance off its
-    /// baseline, and this engine answers those three only where a box is measured against a whole
-    /// row — see `a_cell_puts_its_words_where_it_asks_in_its_row`. On an inline they still ride the
-    /// baseline the line was given, which is what this pins down for as long as that is what the
-    /// breaker does.
+    /// §CSS21 §10.8.1: `top` and `bottom` align a box with an edge of the line box rather than with
+    /// a distance off its baseline. In a line taller than the box — the line a 60px line-height
+    /// beside it made — the box that asked for the top is at the top of it and the box that asked
+    /// for the bottom at the bottom, while the words that asked for nothing are left on the baseline
+    /// they were given. The line was tall enough for the box already, so it grows by nothing: §10.8
+    /// asks that a box aligned to an edge "must be aligned so as to minimize the line box height".
     #[test]
-    fn the_values_that_name_a_line_box_edge_ride_the_baseline_on_an_inline() {
-        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
-        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+    fn a_box_pinned_to_an_edge_of_its_line_is_put_there() {
+        let html = "<div id=d>ab<span id=s>cd</span><span id=b>ef</span></div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}#b{line-height:60px}";
         let plain = layout(html, base, 400.0);
-        let want = one_line(&plain.1, &plain.0, "d");
-        for rule in [
-            "vertical-align:top",
-            "vertical-align:middle",
-            "vertical-align:bottom",
+        let (plain_h, plain_base, plain_words) = one_line(&plain.1, &plain.0, "d");
+        for (rule, to_top) in [
+            ("vertical-align:top", true),
+            ("vertical-align:bottom", false),
         ] {
-            let rode = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
-            let got = one_line(&rode.1, &rode.0, "d");
+            let (doc, root, _) = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
+            let d = by_id(&root, &doc, "d");
+            let (h, line_base, words) = one_line(&root, &doc, "d");
+            assert_eq!(words.len(), 3, "{rule}: {words:?}");
+            // The pinned box reaches the edge it was told, and no further.
+            let line = d.lines[0].rect;
+            let near = if to_top {
+                words[1].y - line.y
+            } else {
+                line.bottom() - words[1].bottom()
+            };
+            assert!(near.abs() < 0.01, "{rule}: {words:?} in {line:?}");
+            // It was moved, not stretched.
+            assert_eq!(words[1].h, plain_words[1].h, "{rule} stretched the box");
+            // Nothing else about the line changed. The room was already there for the asking, so a
+            // breaker that grew the line for an edge-aligned box would be leaving it more than the
+            // box asked for.
+            assert_eq!(h, plain_h, "{rule} grew the line: {h} against {plain_h}");
             assert_eq!(
-                got, want,
-                "{rule} moved a box the line breaker does not align"
+                line_base, plain_base,
+                "{rule} moved the baseline of a line that had the room"
+            );
+            assert_eq!(
+                (words[0], words[2]),
+                (plain_words[0], plain_words[2]),
+                "{rule} moved a word that asked for nothing"
             );
         }
+    }
+
+    /// A box no taller line was waiting for still gets its edge, and the line grows to hold it — by
+    /// as much as the box needs and not one pixel more, on the side away from the edge it was pinned
+    /// to. A box pinned to the top leaves the words of the line where they were and takes the room
+    /// below them; a box pinned to the bottom moves them down by all of it, the baseline going with
+    /// them. Standing on the baseline, the same 40px box would have made a 50px line.
+    #[test]
+    fn a_box_pinned_to_an_edge_grows_the_line_the_way_away_from_it() {
+        let strut = "#d{width:400px;font-size:15px;line-height:20px}";
+        let plain = layout("<div id=d>ab</div>", strut, 400.0);
+        let (plain_h, _, plain_words) = one_line(&plain.1, &plain.0, "d");
+        assert_eq!(plain_h, 20.0, "the line the block was given");
+        let html = "<div id=d>ab<span id=i></span>cd</div>";
+        let base = &format!("{strut}#i{{display:inline-block;width:10px;height:40px}}");
+        for (rule, down) in [("vertical-align:top", 0.0), ("vertical-align:bottom", 20.0)] {
+            let (doc, root, _) = layout(html, &format!("{base}#i{{{rule}}}"), 400.0);
+            let d = by_id(&root, &doc, "d");
+            let (h, _, words) = one_line(&root, &doc, "d");
+            // As tall as the box it had to hold, which is the least a line holding it can be.
+            assert_eq!(h, 40.0, "{rule}: the line is {h} tall");
+            let i = by_id(&root, &doc, "i");
+            let edge = if rule.ends_with("top") {
+                i.rect.y - d.lines[0].rect.y
+            } else {
+                d.lines[0].rect.bottom() - i.rect.bottom()
+            };
+            assert!(edge.abs() < 0.01, "{rule}: {i:?} in {:?}", d.lines);
+            // Forty of line out of the twenty of strut: the room the box asked for went all of one
+            // way, and the way is the one away from the edge it was pinned to.
+            assert!(
+                (words[0].y - plain_words[0].y - down).abs() < 0.01,
+                "{rule}: {words:?} against {:?}",
+                plain_words[0]
+            );
+        }
+    }
+
+    /// What a box pinned to an edge takes along with it is everything written inside it: §CSS21
+    /// §10.8.1 measures the aligned subtree by "the highest of the tops of the boxes in the subtree",
+    /// so it is the word inside that was separately raised which reaches the edge of the line, and
+    /// the rest of the subtree hangs by the offset that word asked for. The words outside it ride the
+    /// baseline the pinning left alone.
+    #[test]
+    fn an_edge_pin_takes_the_words_written_inside_it_along() {
+        let html = "<div id=d>ab<span id=o>cd<span id=i>ef</span></span>gh</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        let (doc, root, _) = layout(
+            html,
+            &format!("{base}#o{{vertical-align:top}}#i{{vertical-align:super}}"),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let (h, _, words) = one_line(&root, &doc, "d");
+        assert_eq!(words.len(), 4, "{words:?}");
+        // The subtree is as tall as its tallest box plus the lift of the box that reaches above it:
+        // the twenty of line-height and the five the raised word was told, and the line is that
+        // tall because it has nothing else to hold.
+        assert_eq!(h, 25.0, "the line is {h} tall");
+        assert!(
+            (words[2].y - d.lines[0].rect.y).abs() < 0.01,
+            "the raised word is the one that reaches the top: {words:?} in {:?}",
+            d.lines
+        );
+        assert!(
+            (words[1].y - words[2].y - 5.0).abs() < 0.01,
+            "the rest of the subtree hangs five below it: {words:?}"
+        );
+        let plain = layout(html, base, 400.0);
+        let (_, _, plain_words) = one_line(&plain.1, &plain.0, "d");
+        assert_eq!(
+            (words[0], words[3]),
+            (plain_words[0], plain_words[3]),
+            "a word outside the pinned subtree was moved"
+        );
+    }
+
+    /// A box that was told an edge is left out of the aligned subtree above it — §10.8.1 counts only
+    /// "children inline elements whose computed 'vertical-align' value is not 'top' or 'bottom'" —
+    /// so it rides the line box and not the lift its parent was given. The lift goes on undisturbed
+    /// for everything else in that parent.
+    #[test]
+    fn a_box_told_an_edge_is_left_out_of_the_lift_above_it() {
+        let html = "<div id=d>ab<span id=s>cd<span id=t>ef</span></span><span id=b>gh</span></div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}#b{line-height:60px}";
+        let lifted = layout(html, &format!("{base}#s{{vertical-align:super}}"), 400.0);
+        let (lift_h, _, lift_words) = one_line(&lifted.1, &lifted.0, "d");
+        let (doc, root, _) = layout(
+            html,
+            &format!("{base}#s{{vertical-align:super}}#t{{vertical-align:top}}"),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let (h, _, words) = one_line(&root, &doc, "d");
+        // With nothing written on it, the word inside the raised span rides that lift with the rest.
+        assert_eq!(
+            (lift_words[1].y, lift_words[1].h),
+            (lift_words[2].y, lift_words[2].h),
+            "the lift reaches every word in the span"
+        );
+        // Told `top`, it leaves the lift behind and goes to the top of the line — a top the tall
+        // span beside the lift made, rather than the lift.
+        assert!(
+            (words[2].y - d.lines[0].rect.y).abs() < 0.01,
+            "{words:?} in {:?}",
+            d.lines
+        );
+        assert!(
+            words[2].y < words[1].y,
+            "the pinned word sits above the lifted one: {words:?}"
+        );
+        // The lift it was left out of stands untouched for the word that stayed inside it, and the
+        // pinned box disturbs the line no more than the box it replaced: the tall span beside it had
+        // already made the line as tall as both.
+        assert_eq!(
+            (words[1].y, words[1].h),
+            (lift_words[1].y, lift_words[1].h),
+            "the span's own word was moved"
+        );
+        assert_eq!(h, lift_h, "the line is {h} against {lift_h}");
     }
 
     #[test]
