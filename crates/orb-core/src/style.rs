@@ -975,12 +975,18 @@ pub enum VerticalAlign {
     TextBottom,
     Sub,
     Super,
-    Length(f32),
-    /// A `<percentage>`, kept the share it is instead of folded to pixels: §CSS21 §10.8.1 takes it
-    /// of the `line-height` of the element itself, and the cascade applies one declaration at a
-    /// time, so folding it there would answer for whichever of the two properties the page wrote
-    /// first. The layout folds it, both having settled by then.
-    Percent(f32),
+    /// `<length>` and `<percentage>`: "Raise (positive value) or lower (negative value) the box by
+    /// this distance (a percentage of the 'line-height' value)", the property's table adding
+    /// "Percentages: refer to the 'line-height' of the element itself".
+    ///
+    /// The distance travels as the `Length` the page wrote instead of being folded to pixels like the
+    /// `f32` fields usually are, because a percentage in one is measured off the box's own
+    /// `line-height`: the cascade applies one declaration as it comes to it, so folding there would
+    /// answer for whichever of `line-height` and `vertical-align` the page happened to write first —
+    /// and a `calc` sum has a pixel term to keep alongside the share. The layout folds it, both
+    /// properties having settled by then — `orb_layout`'s `len_line`, read by `box_rise` where every
+    /// value of this property is folded into the rise a box is given.
+    Length(Length),
 }
 
 /// Which of §CSS21 §17.5.2's two column algorithms lays a table out.

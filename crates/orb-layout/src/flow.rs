@@ -40,8 +40,9 @@
 //! ## Not here yet
 //!
 //! `word-break: break-all` and hyphenation. Nothing of `vertical-align` is left unread: `sub`,
-//! `super`, a `<length>` and `middle` move a box off the baseline its line was given, a
-//! `<percentage>` moves it by a share of the line-height of the box the value was written on,
+//! `super` and `middle` move a box off the baseline its line was given, a `<length>` and a
+//! `<percentage>` — a `calc` sum of the two included — move it by just that distance, a share in
+//! such a distance being taken of the line-height of the box the value was written on,
 //! `text-top` and `text-bottom` line one edge of a box up with the content area of the box it is
 //! aligned against,
 //! `top` and `bottom` pin a box and everything written inside it to an edge of that line, and the
@@ -1537,8 +1538,7 @@ fn cell_align(asked: VerticalAlign) -> VerticalAlign {
         | VerticalAlign::Super
         | VerticalAlign::TextTop
         | VerticalAlign::TextBottom
-        | VerticalAlign::Length(_)
-        | VerticalAlign::Percent(_) => VerticalAlign::Baseline,
+        | VerticalAlign::Length(_) => VerticalAlign::Baseline,
         other => other,
     }
 }
@@ -2114,10 +2114,10 @@ impl Flow<'_> {
     /// edge out of the aligned subtree above it. What the box does take along is what was written
     /// *inside* it, whose raises and lowers stay on as offsets off the subtree's own baseline. A
     /// table cell's reading of the three values that name an edge or a middle is elsewhere — see
-    /// `table_children`, where a cell is moved against its whole row. A `<length>` reaches this match
-    /// already folded to pixels by the cascade; a `<percentage>` arrives the share it was written as
-    /// and is folded here, the cascade having applied one declaration at a time and `line-height`
-    /// possibly being the next one.
+    /// `table_children`, where a cell is moved against its whole row. A `<length>` and a
+    /// `<percentage>` reach this match the way the page wrote them, `calc` and all, and are folded
+    /// here: the cascade applies one declaration as it comes to it, and the `line-height` a share in
+    /// such a distance is a share *of* may well be the next declaration written.
     fn align_box(
         &self,
         container: usize,
@@ -2176,6 +2176,10 @@ impl Flow<'_> {
     /// told the value, and that is whose `line-height` a `<percentage>` is a share of: §10.8.1's
     /// "Percentages: refer to the 'line-height' of the element itself" names the box the value was
     /// written on, this engine having collapsed a chain of boxes into the one box its fragment makes.
+    /// The distance itself arrives whole, `calc` and all, and [`len_line`] folds it from that one box:
+    /// its share of the line-height, its `em` of that box's own font, its pixels added to both — which
+    /// is why a box told `vertical-align` *before* it was told a `line-height` or a `font-size` is
+    /// still measured by what it ended up with.
     ///
     /// `middle` is the one value that needs the box's own metrics, because it asks for the *middle* of
     /// a box rather than for anywhere off its baseline: the midpoint sits half the box's height away
@@ -2199,11 +2203,7 @@ impl Flow<'_> {
         match asked {
             VerticalAlign::Sub => -SUB_SHIFT * self.node(against).style.font.size,
             VerticalAlign::Super => SUPER_SHIFT * self.node(against).style.font.size,
-            VerticalAlign::Length(px) => px,
-            // The share the cascade left, folded against the line-height of the box that was told:
-            // `line_box()` is the written `line-height` or, for `normal`, the 1.2 em the text engine
-            // makes its line boxes from — the box a run of words is measured by either way.
-            VerticalAlign::Percent(p) => p * self.node(asking).style.font.line_box(),
+            VerticalAlign::Length(len) => self.len_line(&len, asking),
             VerticalAlign::Middle => {
                 (own.1 - own.0) / 2.0 + X_HEIGHT * self.node(against).style.font.size / 2.0
             }
@@ -2215,6 +2215,47 @@ impl Flow<'_> {
             // of the line rather than a distance off its baseline, and [`Edge::of`] takes them up
             // before this match; a table cell's reading of the three is elsewhere.
             _ => 0.0,
+        }
+    }
+
+    /// The distance of a `vertical-align` — §CSS21 §10.8.1's `<length>` and `<percentage>` travel
+    /// together as the one [`Length`] the page wrote, the percentage being "a percentage of the
+    /// 'line-height' value" of the box the value stands on.
+    ///
+    /// [`Length::resolve`] reads a percentage against a containing block, which is right for used
+    /// lengths and wrong here: the reference this property names is the box's own line box, and it is
+    /// never indefinite the way a percentage height is — `normal` makes one too, the 1.2 em the text
+    /// engine measures a run's own line box by. So the percent terms, alone or as the share of a
+    /// `calc` sum, are taken of that figure before `resolve` is reached, exactly as [`len_v`] takes
+    /// them of the containing block's height for the vertical used lengths; and what is left of the
+    /// distance is measured by the box itself — an `em` of the font that box was given, `rem` of the
+    /// root's, the viewport units of the viewport — which is the other half of why the distance is
+    /// folded here rather than by the cascade: a declaration applied before the `font-size` written
+    /// beside it would otherwise be measured by a font the box never ended up wearing.
+    ///
+    /// What arrives is only what the parser left standing: an `em` written on its own travels whole and
+    /// is measured as just described, while one written inside a `calc` has been folded to pixels
+    /// already, [`Length::Calc`] carrying nothing but a pixel figure and a share. Every `calc` of every
+    /// property is folded that way, so the term answers for whichever font the declaration was applied
+    /// under — a shape of those two terms, not of this fold.
+    #[inline]
+    fn len_line(&self, len: &Length, asking: usize) -> f32 {
+        let st = &self.node(asking).style;
+        // The two containing-block fields of the context go unread: every percent term is taken of
+        // `line` in the match below before `resolve` is reached, and no other unit reads them.
+        let line = st.font.line_box();
+        let ctx = ResolveCtx {
+            containing_w: 0.0,
+            containing_h: None,
+            font_size: st.font.size,
+            root_font_size: self.root_font,
+            viewport_w: self.viewport.w,
+            viewport_h: self.viewport.h,
+        };
+        match *len {
+            Length::Percent(p) => p * line,
+            Length::Calc { px, percent } => px + percent * line,
+            other => other.resolve(&ctx).unwrap_or(0.0),
         }
     }
 
@@ -7539,6 +7580,65 @@ mod tests {
         );
     }
 
+    /// `calc()` is no third value of this property: it is the same distance written in pieces, and
+    /// §CSS21 §10.8.1 gives each piece its own measure — the pixels it names, a share of the element's
+    /// own `line-height`, an `em` of the element's own font, added up into one rise. Four distances say
+    /// so, every one of them landing a box where the same distance written as a single figure lands it,
+    /// and written on either side of the `line-height` or `font-size` it is measured by besides: the
+    /// cascade keeps the distance whole precisely so that the figure written *after* it is the one
+    /// measured by. One term does not travel whole — an `em` inside a `calc` has nowhere left to live
+    /// once the parser has folded the sum down to its two terms, so it arrives as the pixels of
+    /// whichever font the declaration happened to be applied under. That is `Length::Calc`'s shape,
+    /// which every property shares, and not this one's to settle.
+    #[test]
+    fn a_distance_written_in_pieces_takes_each_piece_where_it_belongs() {
+        let html = "<div id=d>ab<span id=s>cd</span>ef</div>";
+        let base = "#d{width:400px;font-size:15px;line-height:20px}";
+        for (own, sum, figure, distance) in [
+            ("line-height:40px", "calc(4px + 50%)", "24px", 24.0),
+            ("line-height:40px", "calc(50% + 4px)", "24px", 24.0),
+            // Pixels the wrong side of a minus sign: the share carries the box down past them.
+            ("line-height:40px", "calc(4px - 50%)", "-16px", -16.0),
+            // An `em` is the font of the box the value stands on — the span's own 30px, not the 15px
+            // it was written into, and the same figure however the two declarations were ordered.
+            ("font-size:30px", "2em", "60px", 60.0),
+        ] {
+            let whole = layout(
+                html,
+                &format!("{base}#s{{{own};vertical-align:{figure}}}"),
+                400.0,
+            );
+            let whole = one_line(&whole.1, &whole.0, "d");
+            for rule in [
+                format!("{own};vertical-align:{sum}"),
+                format!("vertical-align:{sum};{own}"),
+            ] {
+                let moved = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
+                let d = by_id(&moved.1, &moved.0, "d");
+                let line_base = d.lines[0].rect.y + d.lines[0].baseline;
+                let mut raised = Vec::new();
+                baselines(by_id(&moved.1, &moved.0, "s"), &mut raised);
+                assert_eq!(raised.len(), 1, "{rule}: the span holds one run of words");
+                // The span's own baseline against the line's — measured there rather than off the top
+                // of a box, since a sum can be written on a box of quite another font and line-height
+                // from the line around it. The figure being what the sum names is also what says the
+                // declaration was read at all: one thrown away would leave the box standing where the
+                // line put it.
+                assert!(
+                    (line_base - raised[0] - distance).abs() < 0.01,
+                    "{rule}: its baseline at {} against the line's {}",
+                    raised[0],
+                    line_base
+                );
+                assert_eq!(
+                    one_line(&moved.1, &moved.0, "d"),
+                    whole,
+                    "{rule}: not the line the same distance written as {figure} makes"
+                );
+            }
+        }
+    }
+
     /// A raised box takes the baseline of everything written inside it along with it: §CSS21 §10.8.1
     /// sets a `baseline` box on "the baseline of the parent box", and the parent box of a word inside
     /// a raised span is that span, not the line. The `<em>` here was told nothing — this engine
@@ -7633,7 +7733,14 @@ mod tests {
         let base = "#d{width:400px;font-size:15px;line-height:20px}";
         let plain = layout(html, base, 400.0);
         let want = one_line(&plain.1, &plain.0, "d");
-        for rule in ["vertical-align:baseline", "vertical-align:0px"] {
+        for rule in [
+            "vertical-align:baseline",
+            "vertical-align:0px",
+            // The bare zero and the zero the section itself writes both come through as a distance
+            // of nothing, `0` being the one figure that parses to no unit at all.
+            "vertical-align:0",
+            "vertical-align:0cm",
+        ] {
             let kept = layout(html, &format!("{base}#s{{{rule}}}"), 400.0);
             let got = one_line(&kept.1, &kept.0, "d");
             assert_eq!(got.0, want.0, "{rule} grew the line");
@@ -9827,7 +9934,9 @@ mod tests {
     /// `super`, `text-top`, `text-bottom`, a length and a percentage "do not apply to cells; the cell
     /// is aligned at the baseline instead". Every one of them therefore lands its cell on the row's one
     /// baseline, which is what `cell_align` answers before any of the four readings of a cell's value —
-    /// the section's own answer rather than a value nobody read past.
+    /// the section's own answer rather than a value nobody read past. A `calc` sum of a length and a
+    /// share is one of them too, the section having drawn the line at the distance rather than at how
+    /// the page wrote it.
     ///
     /// None of them grows the row: each of these cells is one line tall beside a cell of one line
     /// twice over, and the room to reach the taller baseline was there before the row was asked for
@@ -9873,7 +9982,15 @@ mod tests {
     /// one, and the deep cell — never allowed to reach *up* — would be the one written too high.
     #[test]
     fn a_refused_value_still_puts_its_cell_among_those_that_set_the_baseline() {
-        for value in ["sub", "super", "6px", "text-top", "text-bottom", "50%"] {
+        for value in [
+            "sub",
+            "super",
+            "6px",
+            "text-top",
+            "text-bottom",
+            "50%",
+            "calc(6px + 50%)",
+        ] {
             let (doc, root, _) = layout(
                 "<table id=t><tr id=r><td id=big>big</td><td id=small>small</td></tr></table>",
                 &format!(
@@ -9912,7 +10029,15 @@ mod tests {
     /// them, as they were before that commit.
     #[test]
     fn a_refused_value_still_asks_the_row_to_grow_for_its_baseline() {
-        for value in ["sub", "super", "6px", "text-top", "text-bottom", "50%"] {
+        for value in [
+            "sub",
+            "super",
+            "6px",
+            "text-top",
+            "text-bottom",
+            "50%",
+            "calc(6px + 50%)",
+        ] {
             let (doc, root, _) = layout(
                 "<table id=t><tr id=r><td id=deep>deep</td><td id=many>one<br>two<br>three<br>four<br>five</td></tr></table>",
                 &format!(

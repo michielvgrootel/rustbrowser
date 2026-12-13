@@ -1804,8 +1804,9 @@ mod tests {
     /// §10.8.1 makes a `<percentage>` a share of the element's own `line-height` — "Percentages:
     /// refer to the 'line-height' of the element itself" — and the cascade is the one place that
     /// cannot answer that: it applies a declaration as it comes to it, and the `line-height` may be
-    /// the declaration written next. So the share comes through as a share, whichever order the two
-    /// were written in, while a `<length>` is folded to pixels as every other length is.
+    /// the declaration written next. So a distance with a share in it comes through the way it was
+    /// written, whichever order the two were written in and whether the share rides alone or carries
+    /// the pixels of a `calc` sum with it.
     #[test]
     fn a_percentage_of_line_height_is_kept_a_share() {
         for css in [
@@ -1815,29 +1816,63 @@ mod tests {
             let doc = styled("<p id=p>x</p>", &au(css));
             assert_eq!(
                 of(&doc, "p").vertical_align,
-                VerticalAlign::Percent(0.5),
+                VerticalAlign::Length(Length::Percent(0.5)),
                 "{css}: the layout folds the share, both properties having settled by then"
             );
         }
         let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:-25%}"));
         assert_eq!(
             of(&doc, "p").vertical_align,
-            VerticalAlign::Percent(-0.25),
+            VerticalAlign::Length(Length::Percent(-0.25)),
             "and a share below the baseline is still a share"
-        );
-        let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:6px}"));
-        assert_eq!(
-            of(&doc, "p").vertical_align,
-            VerticalAlign::Length(6.0),
-            "a length has no such problem and stays a length"
         );
         let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:calc(4px + 50%)}"));
         assert_eq!(
             of(&doc, "p").vertical_align,
-            VerticalAlign::Baseline,
-            "a sum with a percent term in it has no reference to fold against, so the declaration is \
-             invalid and the initial value stands"
+            VerticalAlign::Length(Length::Calc {
+                px: 4.0,
+                percent: 0.5
+            }),
+            "§10.8.1 has one value for the distance and one reference for the share in it, so the sum \
+             is kept whole rather than thrown away for want of a figure to fold it against"
         );
+        let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:calc(50% - 2px)}"));
+        assert_eq!(
+            of(&doc, "p").vertical_align,
+            VerticalAlign::Length(Length::Calc {
+                px: -2.0,
+                percent: 0.5
+            }),
+            "the share first and the pixels subtracted both come out the same sum"
+        );
+        let doc = styled("<p id=p>x</p>", &au("#p{vertical-align:6px}"));
+        assert_eq!(
+            of(&doc, "p").vertical_align,
+            VerticalAlign::Length(Length::Px(6.0)),
+            "a length with no share in it resolves the same wherever it is folded, and travels as \
+             the distance it is"
+        );
+        let doc = styled(
+            "<p id=p>x</p>",
+            &au("#p{vertical-align:2em;font-size:30px}"),
+        );
+        assert_eq!(
+            of(&doc, "p").vertical_align,
+            VerticalAlign::Length(Length::Em(2.0)),
+            "an `em` waits for the same pass, being the font of this very box — which the cascade \
+             has only half settled at this point"
+        );
+        for value in ["auto", "max-content", "fit-content"] {
+            let doc = styled(
+                "<p id=p>x</p>",
+                &au(&format!("#p{{vertical-align:{value}}}")),
+            );
+            assert_eq!(
+                of(&doc, "p").vertical_align,
+                VerticalAlign::Baseline,
+                "`{value}` is no distance, so the declaration is dropped and the initial value stands"
+            );
+        }
     }
 
     /// The table attributes of §15.3.8, each read into the property it is a hint for: the two

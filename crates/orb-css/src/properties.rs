@@ -2356,20 +2356,20 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             if let Some(a) = values::kw(t, VERTICAL_ALIGN) {
                 style.vertical_align = a;
                 true
-            } else if let Some(Length::Percent(p)) = ctx.len(t) {
-                // A share of the element's own line-height, and kept a share: the declarations of a
-                // block are applied one at a time, so folding it here would answer for whichever of
-                // `vertical-align` and `line-height` was written first, and `Length::resolve`
-                // declines a percentage anyway for want of a reference. `box_rise` folds it.
-                style.vertical_align = VerticalAlign::Percent(p);
-                true
             } else {
-                match ctx.px(t) {
-                    Some(p) => {
-                        style.vertical_align = VerticalAlign::Length(p);
+                match ctx.len(t) {
+                    // A distance, kept the `Length` the page wrote rather than folded to pixels:
+                    // §10.8.1 measures a percentage in one off "the 'line-height' of the element
+                    // itself", which this pass cannot know — it applies a declaration as it comes to
+                    // it, and `line-height` may be the next one — and `calc(4px + 50%)` is the same
+                    // ask with a pixel term riding alongside the share. `orb_layout`'s `len_line`
+                    // folds either, both properties having settled by then. `auto` and the intrinsic
+                    // keywords a length parses to are no distance at all.
+                    Some(len) if !matches!(len, Length::Auto | Length::Intrinsic(_)) => {
+                        style.vertical_align = VerticalAlign::Length(len);
                         true
                     }
-                    None => false,
+                    _ => false,
                 }
             }
         }
