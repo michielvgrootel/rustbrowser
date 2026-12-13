@@ -1,19 +1,67 @@
 # Log
 
-One entry per commit that changed how the engine behaves, newest first. The letter in brackets is
-the commit's first character — it links to the commit — and the words after the dash are that
-commit's subject, so an entry can be found from `git log` as easily as from here.
+One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
+first character of the commit's address and the words after the dash are that commit's subject, so an
+entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
+eight newest entries kept the letter their address carried when they were written while their links moved
+on to the new one — so it is the link that says which commit an entry is, and why two of them can show
+`8` at once.
 
-One part of that promise needs saying out loud. The seven newest entries — `a`, `b`, `c`, `2`,
-`5`, `8` and `4`, which is the `vertical-align` work and nothing older — are in the past tense,
-because the fourteen commits behind them were reworded into the past tense after they had been
-written, and each heading follows its own message. Nothing below `4` changes tense, and no commit
-moved either: each one the rewording touched carries the tree it carried before, and the commit that
-moved this file's links to the new addresses records how that was checked.
+One part of that promise needs saying out loud. The eight newest entries — `8`, `a`, `b`, `c`, `2`, `5`,
+`8` and `4`, the `vertical-align` work and the `calc` term it left behind, and nothing older — keep the
+past tense. Fourteen of the commits behind them were reworded into the past tense after they had been
+written, each heading following its own message, and the newest entry's commit was written that way from
+the start. Nothing below `4` changes tense. No commit moved either: each one the rewording touched
+carries the tree it carried before, and the commit that moved this file's links to the new addresses
+records how that was checked.
 
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/83462f6) — A `calc`'s `em` was given a slot of its own, to be measured by the font of the box it lands on
+
+`a` ended with one term of the distance still folded too early to be right: an `em` written on its own
+travelled whole and was measured by the font the box ended up wearing, while the same `em` written inside
+a `calc` had been multiplied out in the parser and answered for whichever font was in force the moment
+the declaration was applied. The sum's shape was at fault rather than the property, and the note above
+said what mending it would cost — a third slot on `Length` and a revisit to everywhere one is resolved.
+The slot is `Length::Calc { px, em, percent }`, and this is the revisit.
+
+**The parser stops answering the question early.** `values::Calc::into_length` folded `em` and `rem`
+into the pixel slot together, though only one of their two references is settled when a declaration is
+applied: the root's font is, and the element's own is exactly what a declaration written beside it may
+still change. The term is kept now, a lone `em` arriving as the `Length::Em` a plain `2em` arrives as and
+a sum keeping it as one of its terms, so each is measured where its reference is; `calc_folds_like_terms`
+holds the three shapes a sum with an `em` in it comes out as. `LengthRef` lost `em_px`, the fold that
+read it being the only thing that did, while `rem` and the viewport terms stay folded where their
+references are settled before they are wanted.
+
+**Every reader of a sum was revisited.** [`Length::resolve`] takes the term off `ctx.font_size` as the
+`Length::Em` arm beside it always did, so the properties that only ever ask that question — widths,
+margins, padding, the insets — gained the late measurement without a line of their own. `len_v` answers a
+percentage height itself, that being the one reference `resolve` must not be given, and its arm now adds
+the term to the share: `height: calc(50% + 2em)` on a box told `font-size: 30px` is 160 in a 200px block
+(`calc_mixes_pixels_an_em_and_a_vertical_percent`, was `..._and_a_vertical_percent`). `len_line` takes
+the term off that same font and the share off that box's own line box, the pair §10.8.1 names, so
+`calc(1em + 50%)` on such a box is thirty and twenty — and where it used to be thirty of a font the page
+had not finished writing. `a_distance_written_in_pieces_takes_each_piece_where_it_belongs` carries it now
+beside `calc(1em + 4px)` and `calc(2em)`, each written on either side of the `font-size` it is measured
+by and asked to land the box where the same distance written as one figure lands it.
+
+**Two readers fold where they stand**, having nowhere to carry a third term: `axis_offset` keeps pixels
+and a share for the painter of `background-position` and `object-position`, and `font_relative` — a
+rule's weight and the stand-off of its underline — takes both relative terms off one font in any case.
+Each multiplies the term by `ValueCtx::font_size`, which is the figure the parser used to, so neither
+moved: those two properties settle their percentage in the same breath as the term, which is precisely
+what the others cannot.
+
+Five ways the mending could have been left half done, each caught: the term dropped from `len_line`; the
+term read off the line box while the share was read off the font; the term dropped from `resolve`; the
+term dropped from `len_v`; and the term folded back in the parser as it was, which fails six tests at
+once. What moved is the order of two declarations: a `calc` already read under the right font lands where
+it landed, and one read under a font half settled now waits for the one its box wears. 290 layout tests,
+878 workspace, fmt clean.
 
 ## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/393ff83) — An inline told a distance in pieces was moved by what the pieces added up to, each off its own measure
 
@@ -55,18 +103,22 @@ whichever `font-size` had landed by the time the declaration was applied, so `#s
 font-size:30px}` moved its box 30 and `#s{font-size:30px;vertical-align:2em}` the same box 60. Kept
 whole, the `em` is the font the box ended up wearing either way — `b`'s reason, one unit further along.
 `a_distance_written_in_pieces_takes_each_piece_where_it_belongs` writes four distances, `calc(4px + 50%)`,
-`calc(50% + 4px)`, `calc(4px - 50%)` and a plain `2em`, and asks of each that it land a box where the same
-distance written as one figure lands it, and on either side of the `line-height` or `font-size` it is
-measured by. That comparison alone would have passed vacuously had a declaration simply gone unread — two
-boxes left standing where the line put them sit together very well — so each case also asks that the
-box's own baseline sit the named distance off the line's.
+`calc(50% + 4px)`, `calc(4px - 50%)` and a plain `2em` — `8` has since put three more in the same table —
+and asks of each that it land a box where the same distance written as one figure lands it, and on either
+side of the `line-height` or `font-size` it is measured by. That comparison alone would have passed
+vacuously had a declaration simply gone unread — two boxes left standing where the line put them sit
+together very well — so each case also asks that the box's own baseline sit the named distance off the
+line's.
 
-**An `em` inside a `calc` is the term that does not travel**, and it is not this property's to settle:
-`Length::Calc` has two slots, and `values::Calc::into_length` folds the font-relative ones into the pixel
-one while the declaration is still being applied. `calc(1em + 50%)` therefore answers for whichever
-font was in force at that moment, whichever order the page wrote, and making it wait would mean giving
-`Length` a third slot and revisiting everywhere one is resolved. Every `calc` of every property is folded
-that way; `len_line`'s doc and the test's say so out loud rather than let the next reader rediscover it.
+**An `em` inside a `calc` was the term that did not travel**, and it was not this property's to settle:
+`Length::Calc` had two slots, and `values::Calc::into_length` folded the font-relative ones into the pixel
+one while the declaration was still being applied. `calc(1em + 50%)` therefore answered for whichever font
+was in force at that moment, whichever order the page wrote, and making it wait would have meant giving
+`Length` a third slot and revisiting everywhere one is resolved — which
+[`8`](https://github.com/michielvgrootel/rustbrowser/commit/83462f6) has since done, slot given and every
+reader of one revisited, so the term waits now. Every `calc` of every property was folded that way;
+`len_line`'s doc and the test's said so out loud rather than let the next reader rediscover it, and both
+have since said the opposite.
 
 **A cell is refused a distance by the same arm as ever** — §17.5.3's "sub, super, text-top,
 text-bottom, \<length\>, \<percentage\>: These values do not apply to cells" — and `cell_align` is one arm
