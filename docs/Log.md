@@ -8,21 +8,91 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b345632) — An inline told a percentage is moved by that share of the line-height of the box it was told
+
+The value `4` handed on and `c` named last, and the only one of the property's ten whose reference is
+another property: "Raise (positive value) or lower (negative value) the box by this distance (a
+percentage of the 'line-height' value)", its table adding "Percentages: refer to the 'line-height' of
+the element itself". What was missing was a place rather than a reading. §10.8.1 goes on to ask for
+"for <percentage> and <length> the absolute length" as the *computed* value, which only a cascade that
+settles a block's properties in one go could store: this one applies a declaration as it comes to it —
+`em` works that way, and `ctx.font_size` is refreshed as soon as `font-size` lands for exactly that
+reason — so folding a share there would answer for whichever of `line-height` and `vertical-align` the
+page happened to write first, and `vertical-align: 100%; line-height: 30px`, one way of writing a
+superscript, would be lifted by the line-height it inherited rather than the one it was about to be
+given. So the share is kept whole, as `VerticalAlign::Percent(f32)`, and `box_rise` folds it in the one
+match that already reads the other six values; `ctx.px` goes on folding a `<length>` as it always did.
+
+**The share belongs to the box that was told.** `box_rise` is given two boxes now: `against`, whose
+font the two script positions, `middle` and the two text edges are measured from, and `asking`, the box
+the value stands on, whose `line_box()` the share is taken of. Nothing but a nesting tells them apart,
+so `a_percentage_is_a_share_of_the_box_it_was_written_on_and_not_of_the_one_it_moves` writes `50%` on
+an outer span of `line-height: 40px` whose words are written in a span standing on 20px, and asks for
+the word to ride 20 — the 10 that reading `own`, the ascent and descent `2` carried in for `middle`,
+would pay is the box the fragment *moves* rather than the box §10.8.1 names, and every other test in
+the property would have stood either way. `normal` takes the reading the section leaves open and
+becomes the 1.2 em `FontSpec::line_box()` makes of a font, which is also the figure a run's own line
+box is measured by; a written `line-height` comes down the tree as the length it was folded to, so a
+share on a span inside a block of 20px lines is a share of 20 whether or not the span says anything
+about its lines. A *numeric* line-height folds the same way here, at its element's own size, which is
+this engine's reading of `line-height` rather than the section's and long predates this commit; a
+percentage written under such a parent shares that fate.
+
+**A cell is refused the share, and a sum with a percent term in it never arrives.** §17.5.3's list of
+what a cell may not use — "sub, super, text-top, text-bottom, \<length\>, \<percentage\>: These values
+do not apply to cells; the cell is aligned at the baseline instead" — takes the percentage in with the
+rest, so `cell_align` refuses it at each of the four places a cell's value is asked and the cell still
+shares the row's baseline as one of the cells that *set* it, the two tests of that refusal now
+carrying a sixth value each. `calc(4px + 50%)` stays an invalid declaration whole: the percent term
+wants the element's line-height and [`Length::resolve`] is handed a containing block, so the sum
+arrives as nothing and the initial value stands, the share alone crossing into the layout.
+
+Verified by 3 new tests and two widened, 289 layout and 877 workspace, fmt clean, and by mutation:
+eight ways the code was written wrong, every one caught. The value left unread; the share taken off the
+box *aligned against* rather than the box told, off the font rather than off its line box, and off the
+box being moved instead of the box that was told; the share of the wrong sign; the cell's refusal left
+out of `cell_align`; the share folded in the cascade against the font; and the share kept as `50.0`
+rather than `0.5`. The refusal mutation fails the two tests that ask a row what it *does* — gathering
+its baseline over the cells riding it, and growing for the deepest of them — and not the one that pins
+six refused values to that one baseline, an unmapped percentage falling in the `dy` and the placement
+match into the arm `baseline` already sits in. That is the equivalence `c` wrote up for the five
+refusals before it, and the reason both of those tests are written round the row rather than the match.
+
+Nothing of the property is unread now. What is left is a sum rather than a value: a `<length>` added to
+a `<percentage>` has no reader anywhere in this engine, `line-height` not being among the references
+`Length::resolve` is given.
+
+**And a correction to two sentences of `c`, which stand corrected in its entry.** It said §10.6.1
+defines a content area as the font's own box one `font-size` tall, and that the no-shape fallback in
+`crate::text` leaves a fifth of an em below its baseline. The section defines nothing so tidy — "The
+height of the content area should be based on the font, but this specification does not specify how. A
+UA may, e.g., use the em-box or the maximum ascender and descender of the font" — and the fallback
+leaves not a fifth but whatever the *line box* leaves under its 0.8 em ascent, which is 0.4 em under a
+1.2 em `normal`. The em box is one of the two readings the section permits and the fifth follows from
+that box being one em tall end to end; both are the engine's own figures, as `CONTENT_ABOVE`'s doc now
+says. The same wording is in `c`'s own message, which is history and stays as it was written.
+
 ## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) — An inline told text-top or text-bottom is lined with the font it was aligned against
 
 The last two keywords §CSS21 §10.8.1 has, and the pair that turns out not to be about the line box at
-all: "Align the bottom [top] of the box's content area with the top [bottom] of the parent's content
-area", a content area being what §10.6.1 says one is — the font's own box, one `font-size` tall, neither
-the box a `line-height` makes nor the line box that `8`'s two values are pinned to. Three pairs of edges
-had to be told apart in this property. These are the pair that neither `8`, which pins an aligned subtree
+all: "Align the bottom of the box with the bottom of the parent's content area", and the same sentence
+with `text-top` and the top in the place of both. A content area is the font's own box, and §10.6.1
+stops short of saying how tall that box is — "The height of the content area should be based on the
+font, but this specification does not specify how. A UA may, e.g., use the em-box or the maximum
+ascender and descender of the font" — so the em box, one `font-size` tall, is the reading this engine
+takes: neither the box a `line-height` makes nor the line box that `8`'s two values are pinned to.
+Three pairs of edges had to be told apart in this property. These are the pair that neither `8`, which
+pins an aligned subtree
 to a line, nor `2`, which measures a box's midpoint against a font, could have answered: what is wanted
 is one edge of a box level with one edge of a font, and nothing of the line either edge stands in.
 
-Where inside that em box the baseline sits the section leaves to the font, and this engine reads no
+Where inside that em box the baseline stands the section leaves open as well, and this engine reads no
 metric off a face, so `CONTENT_ABOVE` joins `SUB_SHIFT`, `SUPER_SHIFT` and `X_HEIGHT` as a figure written
-down here rather than measured — four fifths of an em above the baseline and the fifth below it, which is
-what `crate::text` takes for a Latin face when a run shapes nothing at all, the two now saying the same
-thing about where a font stands. `box_rise` is handed the box's own ascent and descent, which is what `2`
+down here rather than measured: four fifths of an em above the baseline, which is the ascent
+`crate::text` gives a Latin face when a run shapes nothing at all, the two now saying the same thing
+about where a font stands; and a fifth below it, which follows from that box being one em tall end to
+end rather than from the fallback, whose baseline has the whole 0.4 em of a 1.2 em `normal` line box
+left under it. `box_rise` is handed the box's own ascent and descent, which is what `2`
 carried in for `middle`, and answers the font it is aligned against times four fifths less that ascent,
 and that descent less a fifth of the same font. The *aligned-against* font both times, which the new
 tests hold to the way `a_middle_is_measured_off_the_font_a_box_is_aligned_against` holds `middle`: inside
@@ -72,8 +142,9 @@ fail the four line tests. The cell's value read raw fails where the row's baseli
 nowhere at the `dy`, that match answering a refused value out of its catch-all arm — the wrap there says
 the rule rather than paying for it — and read raw at either half of the growth question it fails nothing
 either, the other half growing the row regardless; only the two of them broken together come out as the
-shortage the growth test measures. A `<percentage>` is the one value left: the cascade folds lengths to
-pixels at computed-value time and has no line-height to fold a percentage against.
+shortage the growth test measures. Left undone when this was written, and taken up by `b` above: the
+`<percentage>`, which the cascade folds to nothing at all for want of a line-height to fold it against —
+a share of the element's own `line-height` wanting the layout's reference rather than the cascade's.
 
 
 ## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/2ab1283) — An inline set to middle is put by its midpoint on the half x-height, usually a move down
@@ -246,10 +317,12 @@ was here to be changed rather than to agree — `8` took the two that name an ed
 a middle, and the test with them); `text-top` and `text-bottom` arrived from the cascade's keyword
 table already turned into `baseline`, which is how they stood until
 [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) read them for a line and left the
-cell's refusal to the layout; and a `<percentage>` never reaches the breaker, the cascade folding lengths
-to pixels at computed-value time and having nothing to fold a percentage against. §10.8.1 would have a
-percentage take the element's own line-height, so what is missing there is a reference rather than a
-reading. `baseline` and `0px` are pinned as leaving a line exactly as the strut made it
+cell's refusal to the layout; and a `<percentage>` never reaching the breaker, the cascade folding
+lengths to pixels at computed-value time and having nothing to fold a percentage against — "what is
+missing there is a reference rather than a reading", which is exactly how it turned out: `b` found the
+reference where the layout reads the other six values, the element's own line-height folded from the
+share the cascade passes down. `baseline` and `0px` are pinned as leaving a line exactly as the strut
+made it
 (`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must`), and the corner stands where the
 note `d` left it.
 
@@ -500,7 +573,8 @@ cell's `vertical-align` this engine did without, "which CSS sets *beside* that b
 it". CSS sets nothing of the kind for a cell: "These values do not apply to cells; the cell is aligned at
 the baseline instead." The default arm of the match has been the section's own answer since the day it
 was written; it says so now, and the four refused keywords and a length are held on the row's one
-baseline by `a_value_a_cell_may_not_use_puts_it_on_the_row_baseline`. The keyword table in
+baseline by `a_value_a_cell_may_not_use_puts_it_on_the_row_baseline`, the `<percentage>` that same
+sentence refuses joining them with `b`. The keyword table in
 `orb_css::properties` had `text-top` and `text-bottom` arriving at `baseline` because the strut's metrics
 are not here — the right answer for a cell for the wrong reason, and still a line box's own business for
 an inline one.
