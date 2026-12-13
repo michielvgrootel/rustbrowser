@@ -4,6 +4,13 @@ One entry per commit that changed how the engine behaves, newest first. The lett
 the commit's first character — it links to the commit — and the words after the dash are that
 commit's subject, so an entry can be found from `git log` as easily as from here.
 
+That promise has one deliberate exception. `c`'s message was put into the past tense after the
+commit had been written, and its heading follows the message rather than the tense the rest of
+this file and `git log` use. The commit itself did not move — its tree is the tree that was
+there before, and the commit that moved this file's links to the new addresses records how that
+was checked — only the telling of it did, so a heading in the past tense here is what `git log`
+says as well.
+
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
