@@ -8,6 +8,120 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/2ab1283) — An inline set to middle is put by its midpoint on the half x-height, usually a move down
+
+The last value the breaker was handed and did not use, and the only one of the seven that asks for a
+measurement of the box rather than a distance off a baseline: "Align the vertical midpoint of the box
+with the baseline of the parent box plus half the x-height of the parent." So `box_rise` is given the
+box's own ascent and descent, and `align_box` carries them down from the fill loop — a word's box being
+the one its `line-height` makes, a picture's its margin box split by the baseline `measure_atomic`
+handed back, which is the box §10.8.1 says to align for "all other elements".
+
+The engine has no x-height. What the measurer returns is a line box's ascent and descent, which is
+nothing a lowercase `x` reaches, so `X_HEIGHT` joins `SUB_SHIFT` and `SUPER_SHIFT` as a figure written
+down here rather than read off a metric: half the em, of which `middle` takes the half, a quarter of the
+font above the baseline the box was aligned against. *Against*, which the section fixes and which this
+engine could easily have got wrong now that the box's own metrics are in the same function — a 9px span
+in a 15px line rides 3.75, not the 2.25 its own font would have asked for
+(`a_middle_is_measured_off_the_font_a_box_is_aligned_against`, mirroring the same wording for the two
+script positions). Inside a box that was itself raised the midpoint is set off that box's raised
+baseline rather than the line's: the five the `super` asked for, with the quarter of the font over the
+top of them (`a_middle_inside_a_raised_box_rides_the_lift_it_was_given`).
+
+What measuring a midpoint amounts to is worth saying plainly, because it is the opposite of what the
+name suggests: a text box, whose ascent is normally the deeper half of its box, is moved *down* by this
+value until its middle clears the baseline by the quarter font, and a picture standing on its baseline
+comes down by half its height less that quarter — six and a quarter for the 20px one the test measures,
+where reading `middle` as a lift would have sent it up by very near the same
+(`a_box_whose_middle_is_below_its_baseline_is_lowered_by_it`,
+`a_box_told_its_middle_sits_on_the_half_x_height_of_its_parent` for the box moved and the line around it
+left the same height and baseline it had).
+
+`middle` is the reason `5` had to come first. A cell's own `middle` reaches its words by inheritance in
+this engine, and a cell's middle is §17.5.3's — the middle of the room its *row* left, which
+`table_children` goes on settling. Read here with the inherited copy still counting as the words' own
+ask, `middle` would have lifted a centred cell's words a second time inside the line they are written
+on.
+
+Four tests, and the formula fails all four however it is written wrong: left unread, read as a plain
+lift of half the x-height, measured off the whole of the x-height, and with the box's own half taken the
+other way. 281 layout tests, 868 workspace.
+
+## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/555f20b) — A value written on the box holding a line stays with that box, and does not reach its words
+
+A correction to one clause of `4`, and the smaller kind of change: no new value is read, one that was
+being read too widely stops.
+
+`vertical-align` is not inherited — §10.8.1's own table says so, its initial value being `baseline` —
+and this engine inherits it anyway, because that is how a `<tr>`'s HTML `middle` arrives at a `<td>` at
+all. `4` read an inherited copy as the box's own ask, which is right one level down a chain, where the
+copy came from an inline that really was aligned, and wrong at the top of one: the box carrying the
+value there is a block or a cell, and the property applies to neither. So the words inside a cell told
+`middle` were about to be lifted a second time as soon as the line breaker read `middle` at all, and a
+`vertical-align: top` written on a `<div>` pinned the words of its first line to the top of that line.
+
+`align_box` now begins its walk with the holding box's own value already in force, so the first inline
+written into a block that was told something is a box that was told nothing. A cell's words stay on the
+baseline of the line they are written on while the row moves the cell around them; what a block was told
+moves nothing, which is what §10.8.1 says of a box that is neither inline-level nor a cell. What an
+inline was told itself still counts, whichever way it points, and is still measured off the font of the
+box it is aligned against.
+
+`a_value_written_on_the_block_moves_no_word_written_inside_it` (was
+`..._lifts_no_word_written_straight_into_it`, whose expectation was the thing that changed) walks
+`super`, `sub`, `top`, `bottom` and a `<length>` on the block and asks each time for a line that never
+moved, then keeps the two cases that should still move: a span told `sub` inside a block told `super`
+comes down a fifth of the *block's* 15px, and a span told `top` goes to the top of its line whatever its
+block was told. Verified by mutation: seeding the walk with CSS's initial value rather than the holding
+box's own fails that test and no other. 277 layout tests, 864 workspace.
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8e30c5e) — An inline set to top or bottom is pinned to that edge of its line, and the line grows away from it
+
+The two values that were left behind are not aligned with a baseline at all, which is why they could
+not come in with `4`. §10.8.1 aligns them with the line box, and what it aligns is not the box that was
+told but that box's *aligned subtree*: "The aligned subtree of an inline element contains that element
+and the aligned subtrees of all children inline elements whose computed 'vertical-align' value is not
+'top' or 'bottom'. The top of the aligned subtree is the highest of the tops of the boxes in the
+subtree, and the bottom is analogous." Two consequences for a line breaker, and they pull in opposite
+directions: a box told an edge is not carried along by the lift it was written into, and everything
+written inside it that was not told an edge is.
+
+**A fragment is pinned rather than raised.** `Edge` is the small type for the two values,
+`Frag::pin` carries the subtree's root and the edge it goes to, and `align_rise` became `align_box`
+because it now hands back a rise *and* a pin. Where a value naming an edge turns up in a chain the
+adding stops there, the subtree above that box having left it out; the raises and lowers written
+*below* it stay on as offsets off the subtree's own baseline
+(`a_box_told_an_edge_is_left_out_of_the_lift_above_it` holds both halves — the pinned word goes to the
+top of the line while the word beside it in the same raised span stays lifted).
+
+**The line is measured once the whole subtree is in.** A pinned fragment asks the fill loop for
+nothing — `line_room` hands back zero for it — because the room a pinned box needs is the room of its
+subtree, and that is not known until the last fragment is on the line. Each subtree is then measured
+from the baseline its own box rides, highest top and lowest bottom, and the line is grown to the height
+that reaches and not one pixel more, on the side away from the edge. That is §10.8's "In case they are
+aligned 'top' or 'bottom', they must be aligned so as to minimize the line box height": the 40px box
+told `bottom` makes a 40px line where standing on its baseline it would have made one of 50, and the
+words of the line come down the twenty that the growth is worth; told `top`, the same box takes the
+line downward and leaves the baseline where the strut put it, the words beside it never knowing
+(`a_box_pinned_to_an_edge_grows_the_line_the_way_away_from_it`, and
+`a_box_pinned_to_an_edge_of_its_line_is_put_there` for the line that was tall enough already, where
+the box moves and nothing else — not the height, not the baseline, not a neighbour).
+`an_edge_pin_takes_the_words_written_inside_it_along` is the subtree rule made visible: a `super`
+written inside a box told `top` is the box that reaches the edge of the line, and the rest of the
+subtree hangs the five below it that the word was told.
+
+Where the section leaves a freedom the engine takes a side. §10.8 goes on: "If such boxes are tall
+enough, there are multiple solutions and CSS 2.2 does not define the position of the line box's
+baseline." This breaker does not hunt for the tallest arrangement either — it grows the one side and
+leaves the other to the strut and to the boxes standing on their baselines. And since it keeps fragment
+boxes rather than inline boxes, an aligned subtree is measured by the fragments written in it rather
+than by the height of the box that was told; for the common case of one run inside one span those are
+the same figure.
+
+Verified by mutation: taking the room back away, leaving a pinned box on the baseline, measuring a
+subtree without the offsets written inside it, and growing the far side of the line each fail a test.
+277 layout tests, 864 workspace.
+
 ## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/49f6228) — An inline set to sub, super or a length is
 lifted off its baseline, and its line grows around it
 
@@ -20,7 +134,8 @@ baseline the line handed out, and the section's "Raise (positive value) or lower
 box by this distance" was written and ignored.
 
 **A fragment carries how far its box was moved, and the line is measured around it.** `Frag::rise` is
-that distance, `align_rise` works it out and `box_rise` is the one value's share of it: `sub` a fifth of
+that distance, `align_rise` works it out and `box_rise` is the one value's share of it (`align_rise` is
+`align_box` since `8`, the method having gained a second thing to hand back): `sub` a fifth of
 the font the box is aligned against below, `super` a third above, a `<length>` exactly what the page
 named. Which font the two script positions are measured off is the part the section fixes — the box is
 aligned against "the parent's box", so a 9px span set to `super` inside a 15px line rides five, not
@@ -48,21 +163,24 @@ difference. `a_raised_box_lifts_what_is_written_inside_it` asks for the same val
 deep and gets one lift; `a_value_written_inside_a_raised_box_adds_to_the_lift_it_is_riding` asks for
 `sub` inside `super` and gets five up and three down, which is neither value alone. The block holding
 the line is never asked, the property applying to inline-level and table-cell boxes
-(`a_value_written_on_the_block_lifts_no_word_written_straight_into_it`), and an atomic box is aligned by
+(`a_value_written_on_the_block_lifts_no_word_written_straight_into_it`, renamed and widened by `5` to
+`a_value_written_on_the_block_moves_no_word_written_inside_it` when the inherited copy stopped counting),
+and an atomic box is aligned by
 the value written on itself, its margin box being what moves
 (`a_raised_picture_rides_the_line_it_was_placed_on` — a 10px picture raised five still stands inside the
 20px line it was given, and a 20px one raised reaches the top of the line it made for itself).
 
-Left undone, and by choice: `top`, `middle` and `bottom` still name edges of the line box rather than a
-distance off its baseline, and this engine answers those three only for a cell, so an inline set to one
-rides on (`the_values_that_name_a_line_box_edge_ride_the_baseline_on_an_inline`, which is here to be
-changed rather than to agree); `text-top` and `text-bottom` arrive from the cascade's keyword table
-already turned into `baseline`; and a `<percentage>` never reaches the breaker, the cascade folding
-lengths to pixels at computed-value time and having nothing to fold a percentage against. §10.8.1
-would have a percentage take the element's own line-height, so what is missing there is a reference
-rather than a reading. `baseline` and `0px` are pinned as leaving a line exactly as the strut made it
-(`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must`), and the corner stands where the
-note `d` left it.
+Left undone, and by choice, when this was written: `top`, `middle` and `bottom` named edges of the line
+box rather than a distance off its baseline, and this engine answered those three only for a cell, so an
+inline set to one rode on (`the_values_that_name_a_line_box_edge_ride_the_baseline_on_an_inline`, which
+was here to be changed rather than to agree — `8` took the two that name an edge, `2` the one that names
+a middle, and the test with them); `text-top` and `text-bottom` arrive from the cascade's keyword table
+already turned into `baseline`, and still do; and a `<percentage>` never reaches the breaker, the
+cascade folding lengths to pixels at computed-value time and having nothing to fold a percentage
+against. §10.8.1 would have a percentage take the element's own line-height, so what is missing there is
+a reference rather than a reading. `baseline` and `0px` are pinned as leaving a line exactly as the strut
+made it (`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must`), and the corner stands
+where the note `d` left it.
 
 Verified by 10 new tests, 274 layout and 861 workspace, fmt clean, and by mutation. Taking the lift out
 wholly fails eight of the ten, and the two that survive are the two that ask for nothing; asking the
