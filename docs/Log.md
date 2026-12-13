@@ -8,7 +8,76 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) — An inline told text-top or text-bottom is lined with the font it was aligned against
+
+The last two keywords §CSS21 §10.8.1 has, and the pair that turns out not to be about the line box at
+all: "Align the bottom [top] of the box's content area with the top [bottom] of the parent's content
+area", a content area being what §10.6.1 says one is — the font's own box, one `font-size` tall, neither
+the box a `line-height` makes nor the line box that `8`'s two values are pinned to. Three pairs of edges
+had to be told apart in this property. These are the pair that neither `8`, which pins an aligned subtree
+to a line, nor `2`, which measures a box's midpoint against a font, could have answered: what is wanted
+is one edge of a box level with one edge of a font, and nothing of the line either edge stands in.
+
+Where inside that em box the baseline sits the section leaves to the font, and this engine reads no
+metric off a face, so `CONTENT_ABOVE` joins `SUB_SHIFT`, `SUPER_SHIFT` and `X_HEIGHT` as a figure written
+down here rather than measured — four fifths of an em above the baseline and the fifth below it, which is
+what `crate::text` takes for a Latin face when a run shapes nothing at all, the two now saying the same
+thing about where a font stands. `box_rise` is handed the box's own ascent and descent, which is what `2`
+carried in for `middle`, and answers the font it is aligned against times four fifths less that ascent,
+and that descent less a fifth of the same font. The *aligned-against* font both times, which the new
+tests hold to the way `a_middle_is_measured_off_the_font_a_box_is_aligned_against` holds `middle`: inside
+a parent that was itself raised, the edge rides the parent's lift, so a box whose parent is a `super`
+puts its top 12 above the baseline the `super` left its parent on and 17 above the line's
+(`a_text_edge_inside_a_raised_box_rides_the_lift_it_was_given`). What the box is measured by is what
+`middle` settled: a word's own box is the one its `line-height` makes, a picture's or `inline-block`'s its
+margin box, which is what the section asks of an atomic inline and what `measure_atomic` already splits
+the baseline from (`a_picture_told_its_text_edge_is_measured_by_its_margin_box`).
+
+Neither value is a lift, which is worth saying as plainly as `middle`'s opposite-of-its-name was. A box
+told `text-top` in a line of its own lifts until its top reaches the em top — 12 above the baseline of a
+15px font, its own 20px `line-height` box then hanging 8 below that baseline, the box moved being a
+line-height box and the edge it was lined with belonging to an em box. A box told `text-bottom` can go
+*further down*: where the line's baseline was put by a neighbour's bigger font, that font's em bottom sits
+below the baseline, and the box has to be sunk to reach it
+(`a_box_told_its_text_bottom_lines_its_bottom_with_the_font_it_was_aligned_against`, under a neighbour
+standing on a 60px `line-height`). So the value that names a *top* is the one that only ever lifts, and
+the room the line makes for either is the room `line_room` has asked for a raised box since `4`.
+
+The cell's half of §17.5.3 moved out of the cascade and in here. `orb_css::properties` had `text-top` and
+`text-bottom` arriving already turned into `baseline` — that being the answer §17.5.3 makes a cell give,
+pre-paid in a keyword table that cannot know what kind of box the value lands on: right for the box the
+section is speaking of, and the price of the inline's answer everywhere else. `7` had already called it
+the right answer for the wrong reason. The two arrive as themselves now, and the refusal is what
+`cell_align` answers — the question every reading of a cell's value puts, of which there are four: the
+`dy` match that drops a box into the room the row left, which is the same match that reads `top`,
+`middle` and `bottom` for a cell; the row's baseline gathered over the cells that ride it; and the *two*
+halves of the question a cell asks its row to grow for that baseline, `tally_rows` measuring ahead and
+`place_row` laying out.
+
+Two tests were written for the refusal rather than one, because a row does two things with a baseline.
+`a_refused_value_still_puts_its_cell_among_those_that_set_the_baseline` has a 32px cell told each refused
+value beside a 12px one: the two share a baseline, and it is the shallow cell that comes down, which says
+the row took its baseline from the refused cell rather than from somewhere that cell never asked to stand.
+`a_refused_value_still_asks_the_row_to_grow_for_its_baseline` makes the deep cell's depth a 40px padding
+instead, where the room is *not* already there and the row has to be grown to 137 for the five lines
+beside it — and the row is grown that much whatever the page spelled the ask as. The old
+`a_value_a_cell_may_not_use_puts_it_on_the_row_baseline` gained the keyword the cascade had stopped
+folding, and still pins all five refusals to one baseline in a row nobody grew.
+
+Verified by 6 new tests and one widened, 287 layout and 874 workspace, fmt clean, and by mutation: nine
+ways the code was written wrong, run as ten. The two values left unread, the top edge taken off the em
+bottom and the bottom off the em top, both read as a lift with the box's own metrics thrown away, the
+figure dropped to three quarters of an em, and the keywords folded back to `baseline` by the cascade each
+fail the four line tests. The cell's value read raw fails where the row's baseline is gathered and fails
+nowhere at the `dy`, that match answering a refused value out of its catch-all arm — the wrap there says
+the rule rather than paying for it — and read raw at either half of the growth question it fails nothing
+either, the other half growing the row regardless; only the two of them broken together come out as the
+shortage the growth test measures. A `<percentage>` is the one value left: the cascade folds lengths to
+pixels at computed-value time and has no line-height to fold a percentage against.
+
+
 ## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/2ab1283) — An inline set to middle is put by its midpoint on the half x-height, usually a move down
+
 
 The last value the breaker was handed and did not use, and the only one of the seven that asks for a
 measurement of the box rather than a distance off a baseline: "Align the vertical midpoint of the box
@@ -174,13 +243,15 @@ Left undone, and by choice, when this was written: `top`, `middle` and `bottom` 
 box rather than a distance off its baseline, and this engine answered those three only for a cell, so an
 inline set to one rode on (`the_values_that_name_a_line_box_edge_ride_the_baseline_on_an_inline`, which
 was here to be changed rather than to agree — `8` took the two that name an edge, `2` the one that names
-a middle, and the test with them); `text-top` and `text-bottom` arrive from the cascade's keyword table
-already turned into `baseline`, and still do; and a `<percentage>` never reaches the breaker, the
-cascade folding lengths to pixels at computed-value time and having nothing to fold a percentage
-against. §10.8.1 would have a percentage take the element's own line-height, so what is missing there is
-a reference rather than a reading. `baseline` and `0px` are pinned as leaving a line exactly as the strut
-made it (`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must`), and the corner stands
-where the note `d` left it.
+a middle, and the test with them); `text-top` and `text-bottom` arrived from the cascade's keyword
+table already turned into `baseline`, which is how they stood until
+[`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) read them for a line and left the
+cell's refusal to the layout; and a `<percentage>` never reaches the breaker, the cascade folding lengths
+to pixels at computed-value time and having nothing to fold a percentage against. §10.8.1 would have a
+percentage take the element's own line-height, so what is missing there is a reference rather than a
+reading. `baseline` and `0px` are pinned as leaving a line exactly as the strut made it
+(`a_box_that_asks_for_nothing_disturbs_the_line_no_more_than_it_must`), and the corner stands where the
+note `d` left it.
 
 Verified by 10 new tests, 274 layout and 861 workspace, fmt clean, and by mutation. Taking the lift out
 wholly fails eight of the ten, and the two that survive are the two that ask for nothing; asking the
@@ -433,9 +504,12 @@ baseline by `a_value_a_cell_may_not_use_puts_it_on_the_row_baseline`. The keywor
 `orb_css::properties` had `text-top` and `text-bottom` arriving at `baseline` because the strut's metrics
 are not here — the right answer for a cell for the wrong reason, and still a line box's own business for
 an inline one.
+[`c`](https://github.com/michielvgrootel/rustbrowser/commit/c2f6bc3) took the two halves apart: those
+keywords arrive as themselves now and are read by the line against the font's content area, while the
+cell's refusal became `cell_align`'s to give at each of the four places a cell's value is asked.
 
-Left undone when this was written and since taken up in `3`: a row grown after `tally_rows` settled it
-outran the one box measured across it, a `rowspan` written in the row above keeping the run it was
+Left undone when this was written and since taken up in `3` above: a row grown after `tally_rows` settled
+it outran the one box measured across it, a `rowspan` written in the row above keeping the run it was
 measured for and stopping 39px short of the bottom of the row that grew. It was the same shape of
 problem that had made `tally_rows` settle a reaching cell's run ahead of its rows, and `3` closed it
 the same way — by growing the row where the runs are counted, and holding the one test that had been
