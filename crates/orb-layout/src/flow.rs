@@ -2819,10 +2819,14 @@ impl Flow<'_> {
 /// §17.6.1's separated border model, the one a table keeps unless it was given §17.6.2's collapsing
 /// one. The property is one
 /// length or two (`border-spacing: 6px 2px`), which the cascade has already folded into
-/// the pair.
+/// the pair — as the lengths the page wrote them in, to be weighed here.
 ///
-/// Both are read as no less than nothing: a negative gap would start a cell behind the one
-/// before it, and [`orb_css::properties`] already refuses to store one. The initial value
+/// Both are weighed by the table's own settled font — the size its borders and cells are drawn
+/// at — because the cascade that applied the declaration had only a font half settled to go by,
+/// and a page may write `font-size` after `border-spacing` as readily as before it. Both are also
+/// read as no less than nothing: a negative gap would start a cell behind the one
+/// before it, and one whose sign only the font can settle is no gap on a table small enough for
+/// it. The initial value
 /// is zero, so a `display: table` written onto a `<div>` is gapless until asked; an HTML
 /// `<table>` gets its two pixels from the user-agent sheet.
 fn border_spacing(st: &ComputedStyle) -> (f32, f32) {
@@ -2831,7 +2835,10 @@ fn border_spacing(st: &ComputedStyle) -> (f32, f32) {
     if st.border_collapse == BorderCollapse::Collapse {
         return (0.0, 0.0);
     }
-    (st.border_spacing_x.max(0.0), st.border_spacing_y.max(0.0))
+    (
+        st.border_spacing_x.off_font(st.font.size).max(0.0),
+        st.border_spacing_y.off_font(st.font.size).max(0.0),
+    )
 }
 
 /// One line of a collapsing table — the line between two boxes of it, which §17.6.2.1 has those
@@ -10582,6 +10589,30 @@ mod tests {
             (t.w - columns).abs() < 0.01,
             "the gaps of a two-column table are part of the width it asks for: {t:?} {columns}"
         );
+    }
+
+    /// §17.6.1's gap is weighed by the table's own settled font, not by the font the cascade
+    /// happened to have written when the declaration was applied: `border-spacing: 1em` above
+    /// `font-size: 30px` and below it part a table's cells by the same 30px. A page may write
+    /// either order as readily as the other, and both mean the distance it asked for.
+    #[test]
+    fn a_table_written_before_its_own_size_parts_its_cells_as_much_as_after_it() {
+        for css in [
+            "#t{border-spacing:1em;font-size:30px}",
+            "#t{font-size:30px;border-spacing:1em}",
+        ] {
+            let (doc, root, _) = layout(
+                "<table id=t><tr><td id=a>one</td><td id=b>two</td></tr></table>",
+                css,
+                400.0,
+            );
+            let a = by_id(&root, &doc, "a").rect;
+            let b = by_id(&root, &doc, "b").rect;
+            assert!(
+                (a.x - 30.0).abs() < 0.01 && (b.x - (a.x + a.w + 30.0)).abs() < 0.01,
+                "1em of the table's 30px parts its cells by 30px either way: {css}"
+            );
+        }
     }
 
     /// The other half of the same property, asked for separately (`border-spacing: h v`):

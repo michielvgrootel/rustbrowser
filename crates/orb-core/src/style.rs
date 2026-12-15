@@ -1368,13 +1368,17 @@ pub struct ComputedStyle {
     /// The gap a table leaves between its cells, and between its cells and its own
     /// border (§CSS21 §17.6.1) — the separated border model, which is the only one this
     /// engine lays out. One property written as one or two lengths (`border-spacing: h v`),
-    /// held as two axes the way `overflow` is held as two.
+    /// held as two axes the way `overflow` is held as two, and as the lengths the page wrote
+    /// them in: an `em` is weighed by the table's own settled font when the layout reads the
+    /// pair, the way [`border_widths`] is, and a negative one — a real distance the page
+    /// wrote, as [`outline_offset`] keeps its negatives — is read as no gap there rather than
+    /// stored as one.
     ///
     /// Zero, which is the CSS initial value: the two pixels an HTML table comes with are
     /// the user-agent sheet's doing, so a `display: table` written on a `<div>` is gapless
     /// and a `<table>` is not.
-    pub border_spacing_x: f32,
-    pub border_spacing_y: f32,
+    pub border_spacing_x: Length,
+    pub border_spacing_y: Length,
     /// Which border model the table's borders follow (§CSS21 §17.6). The spacing above only means
     /// something to `separate`: §17.6.2 is blunt that a collapsing table's `border-spacing` "is
     /// ignored (treated as '0')", that the table "has no padding of its own", and that the border
@@ -1574,8 +1578,8 @@ impl Default for ComputedStyle {
             // The initial `border-spacing` is no gap at all: a table of CSS's own making —
             // a `display: table` written onto a `<div>` — has its cells touching. The two
             // pixels an HTML table comes with are the user-agent sheet's doing.
-            border_spacing_x: 0.0,
-            border_spacing_y: 0.0,
+            border_spacing_x: Length::Zero,
+            border_spacing_y: Length::Zero,
             // Every table starts in §17.6.1's separated model; the collapsing one is what a page
             // asks for by name, and nothing in the user-agent sheet asks for it.
             border_collapse: BorderCollapse::Separate,

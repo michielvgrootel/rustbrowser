@@ -1135,27 +1135,28 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         // The gap of the separated border model (§CSS21 §17.6.1) — the gap `border-collapse:
         // collapse` takes away again, which is the layout's business rather than this one's. One
         // length for both axes, or a horizontal and a vertical, and `<length>`s only: a percentage
-        // of nothing means nothing here, which `px_into` already refuses.
+        // of nothing means nothing here, which [`parting`] refuses along with any other share.
         "border-spacing" => {
             let parts = values::split_ws(t);
             if parts.is_empty() || parts.len() > 2 {
                 return Some(false);
             }
-            let x = match ctx.px(parts[0]) {
+            let x = match parting(ctx, parts[0]) {
                 Some(x) => x,
                 None => return Some(false),
             };
             let y = match parts.get(1) {
-                Some(second) => match ctx.px(second) {
+                Some(second) => match parting(ctx, second) {
                     Some(y) => y,
                     None => return Some(false),
                 },
                 None => x,
             };
-            // A negative gap would start a cell behind the one before it; that is read as
-            // no gap, so the layout that takes these two never has to think about it.
-            style.border_spacing_x = x.max(0.0);
-            style.border_spacing_y = y.max(0.0);
+            // A negative gap is a real distance the page wrote and travels whole; the layout is
+            // where it is read as no gap rather than an overlap, a font's business a `calc`'s
+            // sign makes it in any case.
+            style.border_spacing_x = x;
+            style.border_spacing_y = y;
             true
         }
         // Which of §CSS21 §17.5.2's two column algorithms the table is laid out by. Two keywords
@@ -2839,18 +2840,19 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// What the five properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
+/// What the six properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
 /// nothing that asks for a share of anything.
 ///
-/// Each of the five refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
 /// names no reference a `150%` would be taken of, [`indention`] because the reference §CSS21 §16.1
 /// names is the width of a box this value has no road to, [`shadowing`] because §CSS-TEXT-DECOR-3
 /// §5.4 gives a shadow's distances no percentage in the grammar at all, [`shading`] because
-/// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else, and
-/// [`offsetting`] because §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar — but what
+/// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`]
+/// because §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, and [`parting`] because
+/// §CSS21 §17.6.1 gives the separated model's gap `<length> {1,2}` and nothing else — but what
 /// they hold on to is the same handful of terms.
 ///
-/// A bare `1.5` is refused by all five: that spelling belongs to `line-height`, and a distance of
+/// A bare `1.5` is refused by all six: that spelling belongs to `line-height`, and a distance of
 /// one and a half pixels would be a wrong answer to a question the page never asked.
 fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
     match font_relative(ctx, t)? {
@@ -2943,6 +2945,23 @@ fn shading(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// half settled to go by. See [`orb_core::style::ComputedStyle::outline`], which answers the
 /// ring's four parts in pixels for the painter.
 fn offsetting(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    length_no_share(ctx, t)
+}
+
+/// `border-spacing`'s one or two `<length>`s (§CSS21 §17.6.1): the terms [`font_relative`] keeps,
+/// and no percentage, keyword or share of anything.
+///
+/// The grammar is `<length> {1,2}`, so this refusal is [`offsetting`]'s again in another property:
+/// a share of nothing means nothing here, and `medium` is no distance a page wrote. A negative gap
+/// is a real distance and travels whole — the layout reads it as no gap rather than an overlap,
+/// which is a reading rather than a refusal, and one a `calc`'s sign forces: `calc(1em - 4px)` is
+/// a gap on a table big enough for it and no gap on a smaller one, and only the font can say
+/// which.
+///
+/// What is kept is weighed by the table the gap is laid out at — the size its borders and cells
+/// are drawn at — because the cascade that applied the declaration had only a font half settled to
+/// go by. See orb-layout's `border_spacing`, which answers the pair in pixels for the layout.
+fn parting(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
@@ -4875,31 +4894,93 @@ mod tests {
     /// `border-spacing` (§CSS21 §17.6.1) is the gap of the separated border model, and one
     /// property rather than two: a single length parts the cells on both axes, a second
     /// gives the rows a gap of their own. Lengths only, since a share of nothing settles
-    /// nothing; and a negative one is read as no gap rather than as an overlap.
+    /// nothing; and a negative one is a real distance the page wrote, read as no gap by the
+    /// layout rather than refused here.
     #[test]
     fn border_spacing_folds_one_or_two_lengths_into_two_axes() {
         let s = applied(&["border-spacing: 6px"]);
-        assert_eq!(s.border_spacing_x, 6.0);
-        assert_eq!(s.border_spacing_y, 6.0, "one length sets both axes");
+        assert_eq!(s.border_spacing_x, Length::Px(6.0));
+        assert_eq!(
+            s.border_spacing_y,
+            Length::Px(6.0),
+            "one length sets both axes"
+        );
 
         let s = applied(&["border-spacing: 6px 2px"]);
-        assert_eq!(s.border_spacing_x, 6.0);
-        assert_eq!(s.border_spacing_y, 2.0, "the second belongs to the rows");
+        assert_eq!(s.border_spacing_x, Length::Px(6.0));
+        assert_eq!(
+            s.border_spacing_y,
+            Length::Px(2.0),
+            "the second belongs to the rows"
+        );
 
         // A keyword, a share, and an axis too many: none a value, so none a declaration.
         assert!(!verdict("border-spacing: medium"));
         assert!(!verdict("border-spacing: 10%"));
         assert!(!verdict("border-spacing: 4px 4px 4px"));
 
-        // No gap rather than a negative one, which would start a cell behind its neighbour.
+        // A negative gap is a real distance the page wrote and travels whole; the layout is
+        // where it is read as no gap rather than as an overlap.
         let s = applied(&["border-spacing: -8px"]);
-        assert_eq!(s.border_spacing_x, 0.0);
-        assert_eq!(s.border_spacing_y, 0.0);
+        assert_eq!(s.border_spacing_x, Length::Px(-8.0));
+        assert_eq!(s.border_spacing_y, Length::Px(-8.0));
 
         // `all:` reaches it, which is what the one entry among the known properties buys.
         let s = applied(&["border-spacing: 6px", "all: initial"]);
-        assert_eq!(s.border_spacing_x, 0.0);
-        assert_eq!(s.border_spacing_y, 0.0);
+        assert_eq!(s.border_spacing_x, Length::Zero);
+        assert_eq!(s.border_spacing_y, Length::Zero);
+    }
+
+    /// The two gaps reach the computed style as the lengths the page wrote them in, for the reason
+    /// a shadow's distances do: the cascade applies one declaration as it comes to it, and the
+    /// table's own font — what an `em` is a share of — is exactly what a declaration written
+    /// beside `border-spacing` may still change. §17.6.1's grammar is `<length> {1,2}` with no
+    /// percentage in it, so a share is a declaration to drop, and a negative one is a real
+    /// distance that travels whole to the layout, which reads it as no gap.
+    #[test]
+    fn a_border_spacing_keeps_the_lengths_the_page_wrote_in() {
+        let s = applied(&["border-spacing: 1em 2ex"]);
+        assert_eq!(
+            (s.border_spacing_x, s.border_spacing_y),
+            (Length::Em(1.0), Length::Ex(2.0)),
+            "an `em` is not weighed where it is written, whose font is still being written too"
+        );
+        let s = applied(&["border-spacing: calc(.1em + 2px) 3ch"]);
+        assert_eq!(
+            (s.border_spacing_x, s.border_spacing_y),
+            (
+                Length::Calc {
+                    px: 2.0,
+                    em: 0.1,
+                    percent: 0.0
+                },
+                Length::Ch(3.0)
+            ),
+            "a `calc` keeps the term a declaration cannot measure"
+        );
+        let s = applied(&["border-spacing: 1rem 2rem"]);
+        assert_eq!(
+            (s.border_spacing_x, s.border_spacing_y),
+            (Length::Px(16.0), Length::Px(32.0)),
+            "a `rem` belongs to the root, which is settled before anything is"
+        );
+
+        assert!(
+            !verdict("border-spacing: 10%"),
+            "the grammar has no percentage to take a share of"
+        );
+        assert!(
+            !verdict("border-spacing: 1.5"),
+            "a bare number is `line-height`'s spelling, and no distance here"
+        );
+        assert!(
+            !verdict("border-spacing: auto"),
+            "`auto` is no distance a page wrote"
+        );
+        assert!(
+            !verdict("border-spacing: medium"),
+            "no keyword either — a gap is not a `<line-width>`"
+        );
     }
 
     /// `border-collapse` (§CSS21 §17.6) is one of two keywords and nothing else: which of the two

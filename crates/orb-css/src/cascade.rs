@@ -1828,17 +1828,17 @@ mod tests {
         );
         assert_eq!(
             of(&doc, "table").border_spacing_x,
-            2.0,
+            Length::Px(2.0),
             "the gap an HTML table comes with"
         );
         assert_eq!(
             of(&doc, "table").border_spacing_y,
-            2.0,
+            Length::Px(2.0),
             "on both axes at once"
         );
         assert_eq!(
             of(&doc, "div").border_spacing_x,
-            0.0,
+            Length::Zero,
             "a table the page made of a `<div>` keeps its cells touching"
         );
 
@@ -1848,7 +1848,7 @@ mod tests {
             "<table><tr><td>c</td></tr></table>",
             &au("table{border-spacing:0}"),
         );
-        assert_eq!(of(&doc, "table").border_spacing_x, 0.0);
+        assert_eq!(of(&doc, "table").border_spacing_x, Length::Zero);
     }
 
     /// The other border model (§CSS21 §17.6.2) is asked for by name rather than given by the
@@ -1876,7 +1876,8 @@ mod tests {
         let table = of(&doc, "table");
         assert_eq!(table.border_collapse, BorderCollapse::Collapse);
         assert_eq!(
-            table.border_spacing_x, 2.0,
+            table.border_spacing_x,
+            Length::Px(2.0),
             "the gap is still what the sheet said, and still ignored"
         );
         assert_eq!(
@@ -1939,7 +1940,11 @@ mod tests {
     fn a_table_arrives_as_html_leaves_it() {
         let doc = styled("<table><tr><th>h</th><td>d</td></tr></table>", &[]);
         let table = of(&doc, "table");
-        assert_eq!(table.border_spacing_x, 2.0, "the gap every HTML table has");
+        assert_eq!(
+            table.border_spacing_x,
+            Length::Px(2.0),
+            "the gap every HTML table has"
+        );
         let cell = of(&doc, "td");
         assert_eq!(cell.padding.top, Length::Px(1.0), "§15.3.8's cell padding");
         assert_eq!(
@@ -1952,7 +1957,8 @@ mod tests {
         let doc = styled("<div class=t>x</div>", &au(".t{display:table}"));
         let div = of(&doc, "div");
         assert_eq!(
-            div.border_spacing_x, 0.0,
+            div.border_spacing_x,
+            Length::Zero,
             "a table of CSS's own making has no gap"
         );
         assert_eq!(
@@ -2104,11 +2110,13 @@ mod tests {
         );
         let table = of(&doc, "table");
         assert_eq!(
-            table.border_spacing_x, 6.0,
+            table.border_spacing_x,
+            Length::Px(6.0),
             "`cellspacing` is §17.6.1's gap"
         );
         assert_eq!(
-            table.border_spacing_y, 6.0,
+            table.border_spacing_y,
+            Length::Px(6.0),
             "one figure parts the rows as well"
         );
         assert_eq!(table.width, Length::Px(300.0), "a bare number is pixels");
@@ -2171,7 +2179,8 @@ mod tests {
         let table = of(&doc, "table");
         assert_eq!(table.width, Length::Auto, "so it is on a table's width too");
         assert_eq!(
-            table.border_spacing_x, 2.0,
+            table.border_spacing_x,
+            Length::Px(2.0),
             "`4px` is not a non-negative integer, so the sheet's 2px survives"
         );
     }
