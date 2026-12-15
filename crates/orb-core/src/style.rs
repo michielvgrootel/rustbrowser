@@ -581,7 +581,43 @@ impl Widths {
     }
 }
 
-/// Corner radii (elliptical radii collapse to the horizontal one).
+/// Four corner radii that have not been measured: `border-radius` and its four longhands, held as
+/// [`Length`]s so that an `em` is weighed by the font of the box the corners are drawn on. The
+/// cascade applies one declaration at a time, so a `font-size` written beside a radius may not
+/// have landed when the radius is; the fold belongs to whoever has the box's own font, which is
+/// [`Radii::at`]. Elliptical radii collapse to the horizontal one, the way [`Corners`] has always
+/// had them, and a percentage — whose reference is the box's own size, which the declaration has
+/// no road to — is refused by the parser rather than carried here.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Radii {
+    pub tl: Length,
+    pub tr: Length,
+    pub br: Length,
+    pub bl: Length,
+}
+
+impl Radii {
+    pub const ZERO: Radii = Radii {
+        tl: Length::Zero,
+        tr: Length::Zero,
+        br: Length::Zero,
+        bl: Length::Zero,
+    };
+
+    /// The four curves as pixels, `font` being the size of the box they are drawn on — the fold
+    /// [`Widths::at`] is to the border widths.
+    pub fn at(&self, font: f32) -> Corners {
+        Corners {
+            tl: self.tl.off_font(font),
+            tr: self.tr.off_font(font),
+            br: self.br.off_font(font),
+            bl: self.bl.off_font(font),
+        }
+    }
+}
+
+/// Corner radii in pixels (elliptical radii collapse to the horizontal one): the measured half of
+/// [`Radii`], what the display list carries and the painter draws with.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Corners {
     pub tl: f32,
@@ -1364,7 +1400,9 @@ pub struct ComputedStyle {
     /// Index order: top, right, bottom, left.
     pub border_styles: [BorderStyle; 4],
     pub border_colors: [Color; 4],
-    pub radii: Corners,
+    /// `border-radius`'s four corners, held as the lengths the page wrote them in and weighed by
+    /// this box's own font when the painter reads them — see [`Radii`].
+    pub radii: Radii,
     /// The gap a table leaves between its cells, and between its cells and its own
     /// border (§CSS21 §17.6.1) — the separated border model, which is the only one this
     /// engine lays out. One property written as one or two lengths (`border-spacing: h v`),
@@ -1574,7 +1612,7 @@ impl Default for ComputedStyle {
             border_widths: Widths::ZERO,
             border_styles: [BorderStyle::None; 4],
             border_colors: [Color::BLACK; 4],
-            radii: Corners::ZERO,
+            radii: Radii::ZERO,
             // The initial `border-spacing` is no gap at all: a table of CSS's own making —
             // a `display: table` written onto a `<div>` — has its cells touching. The two
             // pixels an HTML table comes with are the user-agent sheet's doing.

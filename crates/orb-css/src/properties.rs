@@ -13,11 +13,11 @@
 use orb_core::color::Color;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
-    BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display,
+    BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
     FlexDirection, Float, FontStyle, Length, LineHeight, ObjectFit, ObjectPosition, Overflow,
-    OverflowWrap, Pin, Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout,
-    TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace, Widths,
-    DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis, ResolveCtx, Sides, SkipInk,
+    TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -1059,10 +1059,11 @@ fn first_token(t: &str) -> &str {
         .unwrap_or("")
 }
 
-/// `border-radius: 10px 0 / 20px`. Corner radii are plain px in this engine, so
-/// a percentage (which needs the box's own size) is refused rather than guessed,
-/// and the vertical half of an elliptical radius is dropped.
-fn radii(ctx: &ValueCtx, t: &str) -> Option<Corners> {
+/// `border-radius: 10px 0 / 20px`. The four corners are kept as the lengths the page wrote them
+/// in, weighed later by the box's own font; a percentage (which needs the box's own size, a road
+/// the declaration has no to it) is refused rather than guessed, as it always has been, and the
+/// vertical half of an elliptical radius is dropped.
+fn radii(ctx: &ValueCtx, t: &str) -> Option<Radii> {
     let horiz = t.split('/').next()?.trim();
     let parts = values::split_ws(horiz);
     if parts.is_empty() || parts.len() > 4 {
@@ -1070,15 +1071,27 @@ fn radii(ctx: &ValueCtx, t: &str) -> Option<Corners> {
     }
     let mut v = Vec::with_capacity(parts.len());
     for p in parts {
-        v.push(ctx.px(p)?);
+        v.push(rounding(ctx, p)?);
     }
     let idx = index_map(v.len());
-    Some(Corners {
+    Some(Radii {
         tl: v[idx[0]],
         tr: v[idx[1]],
         br: v[idx[2]],
         bl: v[idx[3]],
     })
+}
+
+/// One `border-*-radius` longhand: a `<length>` kept the way [`rounding`] keeps it, into the one
+/// corner the longhand names.
+fn corner_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Length)) -> bool {
+    match rounding(ctx, t) {
+        Some(l) => {
+            set(l);
+            true
+        }
+        None => false,
+    }
 }
 
 fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
@@ -1128,10 +1141,10 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
             }
             None => false,
         },
-        "border-top-left-radius" => px_into(ctx, first_token(t), |p| style.radii.tl = p),
-        "border-top-right-radius" => px_into(ctx, first_token(t), |p| style.radii.tr = p),
-        "border-bottom-right-radius" => px_into(ctx, first_token(t), |p| style.radii.br = p),
-        "border-bottom-left-radius" => px_into(ctx, first_token(t), |p| style.radii.bl = p),
+        "border-top-left-radius" => corner_into(ctx, first_token(t), |l| style.radii.tl = l),
+        "border-top-right-radius" => corner_into(ctx, first_token(t), |l| style.radii.tr = l),
+        "border-bottom-right-radius" => corner_into(ctx, first_token(t), |l| style.radii.br = l),
+        "border-bottom-left-radius" => corner_into(ctx, first_token(t), |l| style.radii.bl = l),
         // The gap of the separated border model (§CSS21 §17.6.1) — the gap `border-collapse:
         // collapse` takes away again, which is the layout's business rather than this one's. One
         // length for both axes, or a horizontal and a vertical, and `<length>`s only: a percentage
@@ -2840,19 +2853,20 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// What the six properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
+/// What the seven properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
 /// nothing that asks for a share of anything.
 ///
-/// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// Each of the seven refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
 /// names no reference a `150%` would be taken of, [`indention`] because the reference §CSS21 §16.1
 /// names is the width of a box this value has no road to, [`shadowing`] because §CSS-TEXT-DECOR-3
 /// §5.4 gives a shadow's distances no percentage in the grammar at all, [`shading`] because
 /// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`]
-/// because §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, and [`parting`] because
-/// §CSS21 §17.6.1 gives the separated model's gap `<length> {1,2}` and nothing else — but what
-/// they hold on to is the same handful of terms.
+/// because §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, [`parting`] because
+/// §CSS21 §17.6.1 gives the separated model's gap `<length> {1,2}` and nothing else, and
+/// [`rounding`] because §CSS-BG-3 §4.4's percentage needs the box's own size, which this value has
+/// no road to either — but what they hold on to is the same handful of terms.
 ///
-/// A bare `1.5` is refused by all six: that spelling belongs to `line-height`, and a distance of
+/// A bare `1.5` is refused by all seven: that spelling belongs to `line-height`, and a distance of
 /// one and a half pixels would be a wrong answer to a question the page never asked.
 fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
     match font_relative(ctx, t)? {
@@ -2962,6 +2976,20 @@ fn offsetting(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// are drawn at — because the cascade that applied the declaration had only a font half settled to
 /// go by. See orb-layout's `border_spacing`, which answers the pair in pixels for the layout.
 fn parting(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    length_no_share(ctx, t)
+}
+
+/// `border-radius`'s `<length>` (§CSS-BG-3 §4.4): the terms [`font_relative`] keeps, and no
+/// percentage, keyword or share of anything.
+///
+/// A percentage is the one refusal here with a box's own size behind it — §4.4 does name a
+/// reference for a share of a corner, the box's width or height — and this engine still refuses
+/// one, as it always has: the reference belongs to the box the corner is drawn on, which the
+/// declaration has no road to, the reading [`indention`] takes of §16.1's width. What is kept is
+/// weighed by the box the corner is drawn on — the size its border and background are drawn at —
+/// because the cascade that applied the declaration had only a font half settled to go by. See
+/// [`orb_core::style::Radii::at`], which answers the four curves in pixels for the painter.
+fn rounding(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
@@ -5673,12 +5701,64 @@ mod tests {
         assert_eq!(s.border_widths.left, Length::Px(10.0));
         assert_eq!(
             s.radii,
-            Corners {
-                tl: 4.0,
-                tr: 8.0,
-                br: 4.0,
-                bl: 8.0
+            Radii {
+                tl: Length::Px(4.0),
+                tr: Length::Px(8.0),
+                br: Length::Px(4.0),
+                bl: Length::Px(8.0)
             }
+        );
+    }
+
+    /// The four corners reach the computed style as the lengths the page wrote them in, for the
+    /// reason a shadow's distances do: the cascade applies one declaration as it comes to it, and
+    /// the box's own font — what an `em` is a share of — is exactly what a declaration written
+    /// beside `border-radius` may still change. A percentage is refused as it always has been: its
+    /// reference is the box's own size, which the declaration has no road to (§CSS-BG-3 §4.4).
+    #[test]
+    fn a_border_radius_keeps_the_lengths_the_page_wrote_in() {
+        let s = applied(&["border-radius: 1em 2ex 3ch calc(.1em + 2px)"]);
+        assert_eq!(
+            (s.radii.tl, s.radii.tr, s.radii.br, s.radii.bl),
+            (
+                Length::Em(1.0),
+                Length::Ex(2.0),
+                Length::Ch(3.0),
+                Length::Calc {
+                    px: 2.0,
+                    em: 0.1,
+                    percent: 0.0
+                }
+            ),
+            "an `em` is not weighed where it is written, whose font is still being written too"
+        );
+        let s = applied(&["border-radius: 1rem"]);
+        assert_eq!(
+            (s.radii.tl, s.radii.tr, s.radii.br, s.radii.bl),
+            (
+                Length::Px(16.0),
+                Length::Px(16.0),
+                Length::Px(16.0),
+                Length::Px(16.0)
+            ),
+            "a `rem` belongs to the root, which is settled before anything is"
+        );
+
+        assert!(
+            !verdict("border-radius: 10%"),
+            "a percentage's reference is the box's own size, which the declaration has no road to"
+        );
+        assert!(
+            !verdict("border-radius: 1.5"),
+            "a bare number is `line-height`'s spelling, and no distance here"
+        );
+        assert!(
+            !verdict("border-radius: auto"),
+            "`auto` is no distance a page wrote"
+        );
+        assert!(
+            !verdict("border-radius: 4px 4px 4px 4px 4px"),
+            "and an axis too many is no corner"
         );
     }
     /// `<line-width>` is a length and not a share of anything, so a border's weight keeps an `em`

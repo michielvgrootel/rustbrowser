@@ -668,7 +668,7 @@ fn paint_list(
 fn ring_item(b: &LayoutBox, style: &ComputedStyle) -> Option<PaintItem> {
     let ring = style.outline()?;
     let stand = ring.width + ring.offset;
-    let radii = style.radii;
+    let radii = style.radii.at(style.font.size);
     Some(PaintItem::Border {
         rect: b.rect.outset(stand),
         widths: [ring.width; 4],
@@ -899,7 +899,7 @@ fn paint_backdrop(
     window: Rect,
     quads: &[MaskQuad],
 ) {
-    let radii = style.radii;
+    let radii = style.radii.at(style.font.size);
     // Which of the box's three areas the background is painted over and cut back to is the page's
     // doing (`background-clip`); the border, the shadows and the ring round it are asked of the box
     // itself, whatever the background was cut to.
@@ -972,7 +972,7 @@ fn paint_self(
     window: Rect,
     held: bool,
 ) {
-    let radii = style.radii;
+    let radii = style.radii.at(style.font.size);
     // The background half of the box's own paint. A box that cuts one of its layers to letters
     // cannot have it laid down here: the words the cut is made from belong to the boxes below this
     // one, and the walk has not been through them yet. `held` says the caller has that half, read
@@ -1446,7 +1446,7 @@ fn bg_box(b: &LayoutBox, style: &ComputedStyle, which: BgBox) -> (Rect, Corners)
         // gradient wants a box to run across and a tiling a box to count its copies over. The
         // cutting itself names no rect and is not this function's to answer — that is the work of
         // [`paint_layer`], which is where the glyphs go in.
-        BgBox::BorderBox | BgBox::Text => (b.rect, style.radii),
+        BgBox::BorderBox | BgBox::Text => (b.rect, style.radii.at(style.font.size)),
         BgBox::PaddingBox => (b.border, clip_radii(b)),
         BgBox::ContentBox => (b.content(), picture_radii(b, style)),
     }
@@ -1460,7 +1460,7 @@ fn bg_box(b: &LayoutBox, style: &ComputedStyle, which: BgBox) -> (Rect, Corners)
 fn picture_radii(b: &LayoutBox, style: &ComputedStyle) -> Corners {
     let (frame, into) = (b.rect, b.content());
     inner_radii(
-        style.radii,
+        style.radii.at(style.font.size),
         [
             into.y - frame.y,
             frame.right() - into.right(),
@@ -1492,7 +1492,7 @@ fn clip_radii(b: &LayoutBox) -> Corners {
     let Some(style) = b.style.as_ref() else {
         return Corners::ZERO;
     };
-    inner_radii(style.radii, painted_widths(style))
+    inner_radii(style.radii.at(style.font.size), painted_widths(style))
 }
 
 /// The order the children of `b` paint in, back to front: the same key hit testing
@@ -2253,6 +2253,36 @@ mod tests {
                 );
             }
             other => panic!("expected a border, got {other:?}"),
+        }
+    }
+
+    /// A radius written before the box's own size and one written after it now round the same
+    /// corner, because the curve is weighed by the font the box ends up wearing — the size its
+    /// background and border are drawn at — and not by the font the cascade happened to have
+    /// written when the declaration was applied (§CSS-BG-3 §4.4).
+    #[test]
+    fn a_radius_written_before_its_own_size_rounds_as_much_as_after_it() {
+        let before = display_list(&tree(
+            "<div></div>",
+            "div{margin:20px;width:20px;height:20px;background:#000003;border-radius:1em;font-size:30px}",
+            400.0,
+        ));
+        let after = display_list(&tree(
+            "<div></div>",
+            "div{margin:20px;width:20px;height:20px;background:#000003;font-size:30px;border-radius:1em}",
+            400.0,
+        ));
+        for (dl, order) in [(&before, "before"), (&after, "after")] {
+            match &dl.items[0] {
+                PaintItem::Fill { radii, .. } => {
+                    assert_eq!(
+                        *radii,
+                        Corners::all(30.0),
+                        "the {order} order rounds 1em of the font the box wears, 30px either way"
+                    );
+                }
+                other => panic!("expected a fill, got {other:?}"),
+            }
         }
     }
 
