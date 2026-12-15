@@ -6530,6 +6530,44 @@ mod tests {
         assert!(stats.line_boxes >= d.lines.len());
     }
 
+    /// §CSS21 §10.8 keeps a `<number>` line-height the number it is, so every box it reaches
+    /// multiplies its *own* size. `line-height: 1.5` is how the property is usually written, and a
+    /// nested change of size used to find the box above's pixels waiting for it: a 10px block under
+    /// a 40px one of `line-height: 2` was laid out on 80px lines.
+    #[test]
+    fn a_line_height_number_is_still_a_ratio_wherever_it_lands() {
+        let (doc, root, _) = layout(
+            "<div id=d><div id=i>text</div></div>",
+            "#d{font-size:40px;line-height:2}#i{font-size:10px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "i").rect.h,
+            20.0,
+            "two lines' worth of the box's own 10px, not the 80px its parent measures"
+        );
+    }
+
+    /// A length line-height is the other shape and inherits the other way: it has computed to an
+    /// absolute length on the box it was written on, so the box below takes that many pixels
+    /// instead of weighing the `em` again off its own smaller font. The order of the two
+    /// declarations that decide the figure is said to be irrelevant here, and now is.
+    #[test]
+    fn a_line_height_length_arrives_below_as_the_pixels_it_computed_to() {
+        for css in [
+            "#d{font-size:40px;line-height:2em}#i{font-size:10px}",
+            "#d{line-height:2em;font-size:40px}#i{font-size:10px}",
+        ] {
+            let (doc, root, _) = layout("<div id=d><div id=i>text</div></div>", css, 400.0);
+            assert_eq!(
+                by_id(&root, &doc, "i").rect.h,
+                80.0,
+                "{css}: the 80px the length computed to above, and not 2em of this box's own 10px — \
+                 while the two orders of the parent's declarations are now said nothing of"
+            );
+        }
+    }
+
     #[test]
     fn text_align_moves_the_line_without_moving_the_box() {
         let (doc, root, _) = layout("<div id=d>ab</div>", "#d{width:200px}", 400.0);

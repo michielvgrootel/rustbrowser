@@ -14,10 +14,10 @@ use orb_core::color::Color;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display,
-    FlexDirection, Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, OverflowWrap,
-    Pin, Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign,
-    TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace, Widths, DECO_OVERLINE,
-    DECO_THROUGH, DECO_UNDERLINE,
+    FlexDirection, Float, FontStyle, Length, LineHeight, ObjectFit, ObjectPosition, Overflow,
+    OverflowWrap, Pin, Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout,
+    TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace, Widths,
+    DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -2483,20 +2483,34 @@ fn next_weight(from: u16, steps: i32) -> u16 {
     LADDER[idx]
 }
 
-/// `line-height`: a bare number multiplies this element's own font size, a
-/// length is taken as px, and `normal` leaves it to the font metrics.
+/// `line-height`: §CSS21 §10.8 gives the property three shapes — the keyword, a bare number and a
+/// length — and this keeps all three, because they are not the same promise.
 fn line_height(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
     if t == "normal" {
-        style.font.line_height = None;
+        style.font.line_height = LineHeight::Normal;
         return true;
     }
-    if let Ok(n) = t.parse::<f32>() {
-        style.font.line_height = Some(n * style.font.size);
+    // A unitless number is read ahead of the length parser, which refuses it — a non-zero number
+    // with no unit is no length at all. It is kept as the ratio instead of being folded against
+    // `style.font.size` on the spot, for two reasons that are really one: the boxes that multiply
+    // it are every box it inherits into, not just this one, and this box's own size is not settled
+    // until the block has been read. `line-height: 2; font-size: 30px` is no different a
+    // declaration to write than the other way round, and both now mean 60px lines.
+    if let Some(n) = values::parse_float(t) {
+        if !n.is_finite() {
+            // A ratio travels into every box below, so a `NaN` or an infinity would travel with it.
+            return false;
+        }
+        style.font.line_height = LineHeight::Number(n);
         return true;
     }
-    match ctx.px(t) {
-        Some(p) => {
-            style.font.line_height = Some(p);
+    // A length or a percentage: [`font_relative`] keeps the font's terms unmeasured, folds the
+    // `rem` and viewport terms whose references are already settled, and — new here, since §10.8
+    // lists `<percentage>` among the values — lets a share through, which measures off this box's
+    // own size ("percentages refer to the current font size").
+    match font_relative(ctx, t) {
+        Some(l) => {
+            style.font.line_height = LineHeight::Length(l);
             true
         }
         None => false,
@@ -3107,7 +3121,16 @@ mod tests {
             s.text_indent, 10.0,
             "a px field, so it folds at this element's size"
         );
-        assert_eq!(s.font.line_height, Some(15.0));
+        assert_eq!(
+            s.font.line_height,
+            LineHeight::Number(1.5),
+            "a unitless line-height keeps the ratio it is, rather than the 15px this box happens to measure"
+        );
+        assert_eq!(
+            s.font.line_box(),
+            15.0,
+            "and the box it was written on measures it off its own size"
+        );
         // `rem` belongs to the root, whatever this element's size is.
         let s = applied(&["font-size: 40px", "margin: 1rem"]);
         assert_eq!(
@@ -3128,15 +3151,96 @@ mod tests {
         assert_eq!(s.font.size, 12.0);
         assert_eq!(
             s.font.line_height,
-            Some(24.0),
-            "the unitless number multiplies the size"
+            LineHeight::Number(2.0),
+            "the unitless number is kept as the ratio, which the size it rode with multiplies"
         );
+        assert_eq!(s.font.line_box(), 24.0, "12px of it is 24px of line");
         assert_eq!(s.font.weight, 700);
         assert_eq!(s.font.style, FontStyle::Italic);
         assert_eq!(s.font.families[0], "Times New Roman");
         assert_eq!(s.font.families[1], "serif");
         assert!(!verdict("font: italic bold"), "no size and no family list");
         assert!(!verdict("font: 12px"));
+    }
+
+    /// §CSS21 §10.8 gives `line-height` `<number> | <length> | <percentage> | normal`, and the
+    /// three non-keyword shapes are three different promises, so the parser keeps all three
+    /// rather than folding them into pixels on the spot.
+    #[test]
+    fn a_line_height_is_kept_in_the_shape_the_spec_wrote_it_in() {
+        assert_eq!(
+            applied(&["line-height: normal"]).font.line_height,
+            LineHeight::Normal,
+            "the keyword leaves the leading to the font"
+        );
+        for (text, want) in [
+            ("line-height: 1.5", LineHeight::Number(1.5)),
+            ("line-height: 0", LineHeight::Number(0.0)),
+            ("line-height: 20px", LineHeight::Length(Length::Px(20.0))),
+            ("line-height: 2em", LineHeight::Length(Length::Em(2.0))),
+            // A share is a value of this property and used to be refused outright, because the
+            // fold had no reference to measure it against and the refusal was read as the
+            // property's own reading. It has one at last, and it is this box's font size.
+            (
+                "line-height: 150%",
+                LineHeight::Length(Length::Percent(1.5)),
+            ),
+            ("line-height: 1ex", LineHeight::Length(Length::Ex(1.0))),
+        ] {
+            assert_eq!(applied(&[text]).font.line_height, want, "`{text}`");
+        }
+
+        // `rem` and the viewport units keep the references they were given before any box was
+        // styled, so they are folded where they land and never reach a line box as a term.
+        let s = applied(&["font-size: 40px", "line-height: 2rem"]);
+        assert_eq!(
+            s.font.line_height,
+            LineHeight::Length(Length::Px(32.0)),
+            "a `rem` is the root's, not this box's"
+        );
+
+        // A number that is not a number, and a keyword the property does not have.
+        for text in [
+            "line-height: tall",
+            "line-height: auto",
+            "line-height: NaN",
+            "line-height: infinity",
+        ] {
+            assert!(!verdict(text), "`{text}` is not a line-height");
+        }
+    }
+
+    /// The `em` of a line-height and the `em` of a share are both measured by the box the
+    /// declaration was written on, and that box's size is only settled once the block has been
+    /// read — so the order of two declarations in it cannot be allowed to pick the answer.
+    #[test]
+    fn a_line_height_written_before_its_own_size_means_the_same_as_after_it() {
+        for lines in [
+            ["line-height: 2em", "font-size: 30px"],
+            ["font-size: 30px", "line-height: 2em"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(
+                s.font.line_box(),
+                60.0,
+                "{lines:?}: two `em` of the size the block settles on, whichever came first"
+            );
+        }
+        for lines in [
+            ["line-height: 150%", "font-size: 40px"],
+            ["font-size: 40px", "line-height: 150%"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(
+                s.font.line_box(),
+                60.0,
+                "{lines:?}: a share of the same late figure"
+            );
+        }
+        // A ratio does not even need the size, which is why it can travel.
+        let s = applied(&["line-height: 2", "font-size: 30px"]);
+        assert_eq!(s.font.line_height, LineHeight::Number(2.0));
+        assert_eq!(s.font.line_box(), 60.0);
     }
 
     #[test]

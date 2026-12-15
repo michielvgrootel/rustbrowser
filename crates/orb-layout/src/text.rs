@@ -269,6 +269,7 @@ fn cache_key(text: &str, font: &FontSpec) -> CacheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orb_core::style::{Length, LineHeight};
 
     fn font(size: f32) -> FontSpec {
         FontSpec {
@@ -300,7 +301,7 @@ mod tests {
     fn explicit_line_height_wins() {
         let mut m = TextMeasurer::new();
         let mut f = font(16.0);
-        f.line_height = Some(30.0);
+        f.line_height = LineHeight::Length(Length::Px(30.0));
         let lm = m.line_metrics(&f);
         assert_eq!(lm.height, 30.0);
         assert!(lm.ascent > 0.0 && (lm.ascent + lm.descent - 30.0).abs() < 0.01);

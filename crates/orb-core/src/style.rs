@@ -612,6 +612,49 @@ pub struct Outline {
     pub offset: f32,
 }
 
+/// `line-height` as §CSS21 §10.8 writes it: the keyword, a bare ratio, or a length.
+///
+/// Which of the three it is cannot be said by a pixel figure, because the three hand
+/// different things to a box that inherits them. A ratio is a ratio all the way down: each
+/// box it reaches multiplies its *own* font size (§10.8, "the computed value of a `<number>`
+/// is this number"). A length has already computed to an absolute one ("a number, `normal`,
+/// or the absolute length"), so a smaller box under a `line-height: 2em` of a 30px paragraph
+/// takes the 60px it computed to rather than measuring `2em` off its own smaller font.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum LineHeight {
+    /// `normal`: the font's own leading, which this engine reads as 1.2em.
+    #[default]
+    Normal,
+    /// A unitless number, kept whole so a box that inherits it multiplies its own size
+    /// instead of taking the pixels the box that wrote it happened to have.
+    Number(f32),
+    /// A `<length>` or `<percentage>`, whose font-relative terms wait for the font of the
+    /// box the declaration was written on.
+    Length(Length),
+}
+
+impl LineHeight {
+    /// The height of one line box of a font this size. A length is measured off the font it
+    /// was written against, which is `font` for the box that wrote it and, by way of
+    /// [`LineHeight::inherit`], already pixels for any box below.
+    pub fn measure(&self, font: f32) -> f32 {
+        match *self {
+            LineHeight::Normal => font * 1.2,
+            LineHeight::Number(n) => n * font,
+            LineHeight::Length(l) => l.off_font(font),
+        }
+    }
+
+    /// What travels down to a box below. The length has computed against the font it was
+    /// written under and arrives as pixels; the number is still the number it always was.
+    pub fn inherit(&self, from_font: f32) -> LineHeight {
+        match *self {
+            LineHeight::Length(l) => LineHeight::Length(Length::Px(l.off_font(from_font))),
+            other => other,
+        }
+    }
+}
+
 /// Text styling. `families` is the `font-family` list, most specific first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontSpec {
@@ -619,8 +662,8 @@ pub struct FontSpec {
     pub size: f32,
     pub weight: u16,
     pub style: FontStyle,
-    /// Resolved line box height in px (`normal` -> `None`).
-    pub line_height: Option<f32>,
+    /// `line-height`, in the shape §10.8 gives it: see [`LineHeight`].
+    pub line_height: LineHeight,
     pub letter_spacing: f32,
     pub word_spacing: f32,
 }
@@ -632,7 +675,7 @@ impl Default for FontSpec {
             size: 16.0,
             weight: 400,
             style: FontStyle::Normal,
-            line_height: None,
+            line_height: LineHeight::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
         }
@@ -642,7 +685,7 @@ impl Default for FontSpec {
 impl FontSpec {
     /// Pixel height of one line box, honouring `line-height: normal`.
     pub fn line_box(&self) -> f32 {
-        self.line_height.unwrap_or(self.size * 1.2)
+        self.line_height.measure(self.size)
     }
 
     /// CSS font weight -> bold-enough-for-synthetic-bold flag.
@@ -1588,7 +1631,11 @@ impl ComputedStyle {
         self.font.size = parent.font.size;
         self.font.weight = parent.font.weight;
         self.font.style = parent.font.style;
-        self.font.line_height = parent.font.line_height;
+        // A line-height inherits in the shape §10.8 gives each value: the ratio travels as the ratio
+        // it is, so a 10px span under a 40px paragraph of `line-height: 2` gets 20px lines and not the
+        // 80px its parent measured, while a length has already computed to the absolute length the
+        // parent measured and comes down as that many pixels.
+        self.font.line_height = parent.font.line_height.inherit(parent.font.size);
         self.font.letter_spacing = parent.font.letter_spacing;
         self.font.word_spacing = parent.font.word_spacing;
     }
@@ -1910,5 +1957,70 @@ mod tests {
         );
         s.outline_width = Length::Zero;
         assert_eq!(s.outline(), None, "and no width at all is no ring");
+    }
+
+    /// §CSS21 §10.8 gives `line-height` three shapes and they do not agree about what a box
+    /// below inherits. A number is the computed value the spec keeps as a number, so each box
+    /// it reaches multiplies its own size; a length has computed to an absolute one, so the
+    /// pixels the writing box measured travel downwards instead of being re-measured.
+    #[test]
+    fn a_line_height_inherits_in_the_shape_it_was_written_in() {
+        let length = LineHeight::Length(Length::Em(2.0));
+        assert_eq!(
+            length.measure(30.0),
+            60.0,
+            "the box that wrote it: `em` off its own font"
+        );
+        assert_eq!(
+            length.inherit(30.0),
+            LineHeight::Length(Length::Px(60.0)),
+            "what travels down is the 60px the length computed to"
+        );
+        assert_eq!(
+            length.inherit(30.0).measure(10.0),
+            60.0,
+            "a 10px box under it keeps those 60px rather than taking 2em of its own"
+        );
+
+        let ratio = LineHeight::Number(2.0);
+        assert_eq!(
+            ratio.inherit(40.0),
+            ratio,
+            "the ratio is its own computed value, so it travels whole"
+        );
+        assert_eq!(ratio.measure(40.0), 80.0);
+        assert_eq!(
+            ratio.measure(10.0),
+            20.0,
+            "and the smaller box multiplies its own size, which is the whole point of the shape"
+        );
+
+        // A share is a length here (§10.8: percentages refer to the current font size), so it
+        // follows the length's rule and not the ratio's.
+        let share = LineHeight::Length(Length::Percent(1.5));
+        assert_eq!(share.measure(40.0), 60.0, "150% of the box that wrote it");
+        assert_eq!(
+            share.inherit(40.0).measure(10.0),
+            60.0,
+            "still 60px one box down"
+        );
+
+        assert_eq!(LineHeight::Normal.inherit(40.0), LineHeight::Normal);
+        assert_eq!(
+            LineHeight::Normal.measure(10.0),
+            12.0,
+            "`normal` is the font's own leading"
+        );
+
+        let spec = FontSpec {
+            size: 30.0,
+            line_height: LineHeight::Number(2.0),
+            ..FontSpec::default()
+        };
+        assert_eq!(
+            spec.line_box(),
+            60.0,
+            "a line box is measured by the font it belongs to"
+        );
     }
 }
