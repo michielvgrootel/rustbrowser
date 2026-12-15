@@ -1565,26 +1565,42 @@ fn position(parts: &[&str], ctx: &ValueCtx, negative: Negative) -> Option<Object
     })
 }
 
-/// One `<length-percentage>` of a `<position>`. A length folds to pixels like any other —
-/// `em` and the viewport units do have a value at computed-value time — but a percentage
-/// does not, because what it is a share of is the room the picture leaves over rather than
-/// the box, so it travels as a share for the painter to settle (§CSS-IMAGES-3
-/// §o-object-position). Whether a negative one is a value at all is the property's business,
-/// not the unit's, and `background-position` says yes where `object-position` says no.
+/// One `<length-percentage>` of a `<position>`. Pixels, `rem` and the viewport units have their
+/// value where the declaration is applied, since the root's font and the window are both settled
+/// by then — but an `em` does not, the cascade having still to settle the font of the element the
+/// value lands on, and a percentage does not either, because what it is a share of is the room the
+/// picture leaves over rather than the box. Both therefore travel to the painter, which is the one
+/// that has the box's font and that room both (§CSS-IMAGES-3 §o-object-position). Whether a
+/// negative one is a value at all is the property's business, not the unit's, and
+/// `background-position` says yes where `object-position` says no.
 fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffset> {
     let signed = negative == Negative::Yes;
-    if let Some(px) = ctx.px(raw) {
-        return (signed || px >= 0.0).then_some(AxisOffset { px, share: 0.0 });
+    // A property that forbids negatives forbids every term of a sum, not merely their total: the
+    // total of a sum with an `em` in it cannot be known before the font is, and an offset that
+    // went below zero would pull a picture pinned to the far edge past the near one — which the
+    // painter is written never to have to consider.
+    let kept = |px: f32, em: f32, share: f32| {
+        (signed || (px >= 0.0 && em >= 0.0 && share >= 0.0)).then_some(AxisOffset { px, em, share })
+    };
+    let l = ctx.len(raw)?;
+    // `rem` and the viewport units are the two terms that do have their value here: the root's
+    // font and the window are both settled before a declaration is applied, so these fold and
+    // need no slot of their own.
+    if matches!(
+        l,
+        Length::Rem(_) | Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_)
+    ) {
+        return kept(l.resolve(&ctx.resolve_ctx())?, 0.0, 0.0);
     }
-    match ctx.len(raw)? {
-        Length::Percent(p) if signed || p >= 0.0 => Some(AxisOffset { px: 0.0, share: p }),
-        // An `em` term of a sum is folded here rather than carried: an offset holds pixels and a
-        // share, with nowhere for a third term to wait, and the font it takes is the one the cascade
-        // settled for this element — the figure the parser would have folded it under.
-        Length::Calc { px, em, percent } => {
-            let px = px + em * ctx.font_size;
-            (signed || (px >= 0.0 && percent >= 0.0)).then_some(AxisOffset { px, share: percent })
-        }
+    match l {
+        Length::Percent(p) => kept(0.0, 0.0, p),
+        Length::Em(v) => kept(0.0, v, 0.0),
+        // `ex` and `ch` are half an `em` to [`Length::resolve`], so they join the slot that is
+        // measured by the same font rather than being folded by a font still being written.
+        Length::Ex(v) | Length::Ch(v) => kept(0.0, v * 0.5, 0.0),
+        Length::Calc { px, em, percent } => kept(px, em, percent),
+        Length::Zero => kept(0.0, 0.0, 0.0),
+        Length::Px(v) => kept(v, 0.0, 0.0),
         _ => None,
     }
 }
@@ -3139,11 +3155,12 @@ mod tests {
 
     /// One axis of the `object-position` a value ought to settle to: which edge it pins
     /// the picture to, and how far in from it. `None` is the edge itself; a `(px, share)`
-    /// is the length and the share of the room the picture leaves over.
+    /// is the length and the share of the room the picture leaves over — an offset written
+    /// in `em` is not one of these, and says so in full where it is tested.
     fn pinned(pin: Pin, off: Option<(f32, f32)>) -> PositionAxis {
         PositionAxis {
             pin,
-            off: off.map(|(px, share)| AxisOffset { px, share }),
+            off: off.map(|(px, share)| AxisOffset { px, em: 0.0, share }),
         }
     }
 
@@ -3221,13 +3238,18 @@ mod tests {
         );
 
         // The percentage is kept a share rather than folded, because what it is a share
-        // of is the room a fit leaves over and no size on the style knows that yet. A
-        // font-relative length has a size to go by and is folded here like anywhere.
-        let folded = applied(&["font-size: 12px", "object-position: left 2em"]);
+        // of is the room a fit leaves over and no size on the style knows that yet. An `em`
+        // is kept for the same kind of reason: the font it belongs to is the element's own,
+        // and the cascade is one declaration into writing it.
+        let measured = applied(&["object-position: left 2em", "font-size: 12px"]);
         assert_eq!(
-            folded.object_position.x,
-            pinned(Pin::Start, Some((24.0, 0.0))),
-            "two of the element's own em"
+            measured.object_position.x.off,
+            Some(AxisOffset {
+                px: 0.0,
+                em: 2.0,
+                share: 0.0
+            }),
+            "two of the element's own em, measured by a font not yet written"
         );
 
         // The refusals: an axis pinned to two edges, a distance the property does not
@@ -3261,6 +3283,123 @@ mod tests {
             child.object_position,
             ObjectPosition::default(),
             "not an inherited property"
+        );
+    }
+    /// The two terms of a `<position>` the cascade cannot answer for are kept rather than folded:
+    /// an `em` belongs to the font of the box the picture is set in, and a share to the room the
+    /// picture leaves over. What that cascade does know — pixels, the root's font, the window —
+    /// still arrives folded, so the third slot of an offset is only ever an `em`'s.
+    #[test]
+    fn a_position_keeps_the_em_and_the_share_for_the_painter_that_has_both() {
+        let before = |text: &str| {
+            applied(&[&format!("background-position: {text}"), "font-size: 30px"])
+                .background_position
+                .x
+                .off
+        };
+        let after = |text: &str| {
+            applied(&["font-size: 30px", &format!("background-position: {text}")])
+                .background_position
+                .x
+                .off
+        };
+        // A distance written on either side of the font it is measured by arrives the same, the
+        // sum no longer having answered for a font on its way out of the door.
+        for text in ["2em", "calc(2em + 50%)", "calc(1em + 4px)"] {
+            assert_eq!(before(text), after(text), "`{text}` written either side");
+        }
+        assert_eq!(
+            before("2em"),
+            Some(AxisOffset {
+                px: 0.0,
+                em: 2.0,
+                share: 0.0
+            }),
+            "a lone em is one term of its own, not a figure folded by whichever font was in hand"
+        );
+        assert_eq!(
+            before("calc(2em + 50%)"),
+            Some(AxisOffset {
+                px: 0.0,
+                em: 2.0,
+                share: 0.5
+            }),
+            "each term of a sum keeps the reference that measures it"
+        );
+        assert_eq!(
+            before("calc(1em + 4px)"),
+            Some(AxisOffset {
+                px: 4.0,
+                em: 1.0,
+                share: 0.0
+            })
+        );
+        // `ex` and `ch` are half an `em` to [`Length::resolve`], so they are measured by the same
+        // font and wait in the same slot for it.
+        assert_eq!(
+            before("4ex"),
+            Some(AxisOffset {
+                px: 0.0,
+                em: 2.0,
+                share: 0.0
+            }),
+            "two of the same em the ex is half of"
+        );
+        // What the cascade does settle is still folded where it stands: the root's font is known
+        // before a declaration is applied, whatever the element's own ends up as.
+        assert_eq!(
+            before("2rem"),
+            Some(AxisOffset {
+                px: 32.0,
+                em: 0.0,
+                share: 0.0
+            }),
+            "rem is the root's, and the root has been styled already"
+        );
+        assert_eq!(
+            before("10px"),
+            Some(AxisOffset {
+                px: 10.0,
+                em: 0.0,
+                share: 0.0
+            })
+        );
+
+        // A property that forbids negatives forbids a negative `em` term alongside the rest of
+        // them: the total of such a sum cannot be known before the font is, and the painter is
+        // written for an offset that never goes below zero. `background-position` takes the whole
+        // distance, having said yes to a picture hanging over an edge all along.
+        assert!(
+            !verdict("object-position: calc(50px - 1em)"),
+            "an em the painter could find bigger than the pixels beside it"
+        );
+        assert_eq!(
+            before("calc(50px - 1em)"),
+            Some(AxisOffset {
+                px: 50.0,
+                em: -1.0,
+                share: 0.0
+            }),
+            "a wallpaper is as good as its word for hanging over"
+        );
+
+        // The same three slots carry a `background-size`, whose percentage is a share of the
+        // positioning area rather than of the room left over — a question for the same painter.
+        assert_eq!(
+            applied(&["background-size: 2em 1em", "font-size: 30px"]).background_size,
+            BgSize::Sides {
+                w: Some(AxisOffset {
+                    px: 0.0,
+                    em: 2.0,
+                    share: 0.0
+                }),
+                h: Some(AxisOffset {
+                    px: 0.0,
+                    em: 1.0,
+                    share: 0.0
+                })
+            },
+            "both sides of a size wait for the same font"
         );
     }
 
@@ -3377,10 +3516,12 @@ mod tests {
             BgSize::Sides {
                 w: Some(AxisOffset {
                     px: 0.0,
+                    em: 0.0,
                     share: 0.5
                 }),
                 h: Some(AxisOffset {
                     px: 20.0,
+                    em: 0.0,
                     share: 0.0
                 })
             },
@@ -3432,7 +3573,7 @@ mod tests {
     /// the picture in hand.
     #[test]
     fn a_wallpaper_is_as_big_as_the_page_says() {
-        let off = |px: f32, share: f32| AxisOffset { px, share };
+        let off = |px: f32, share: f32| AxisOffset { px, em: 0.0, share };
         let size = |text: &str| applied(&[&format!("background-size: {text}")]).background_size;
 
         assert_eq!(ComputedStyle::default().background_size, BgSize::Auto);

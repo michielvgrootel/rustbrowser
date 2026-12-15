@@ -590,20 +590,29 @@ pub enum Pin {
 /// left once the picture is drawn, which is nobody's business until the picture has
 /// been scaled (§CSS-IMAGES-3 §o-object-position) — so it stays a share rather than
 /// being folded into the length like every other percentage on the style.
+///
+/// The length is held in two slots for the same reason. An `em` written here is measured by the
+/// font of the box the picture is set in, and the cascade is applying one declaration at a time,
+/// so a `font-size` written beside it may not have landed yet — the fold belonged to whoever has
+/// that font, which is [`AxisOffset::at`]. `rem` and the viewport terms still arrive folded, their
+/// references being settled before any declaration is; `ex` and `ch` are folded into the `em` slot
+/// because that is the measure [`Length::resolve`] gives them.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct AxisOffset {
     pub px: f32,
+    /// Terms measured by the font of the box the picture is set in, as [`Length::Em`] keeps them.
+    pub em: f32,
     /// 0..1 of the spare room, as [`Length::Percent`] keeps 0..1 of its reference.
     pub share: f32,
 }
 
 impl AxisOffset {
-    /// The distance, once the painter says how much room the picture leaves over. That
-    /// goes negative when the picture is the bigger of the two, and a pinned-to-the-end
-    /// picture is then pulled further past the start — which is how a percentage crops
-    /// instead of letterboxing, without any special case for it.
-    pub fn at(&self, spare: f32) -> f32 {
-        self.px + self.share * spare
+    /// The distance, once the painter says how much room the picture leaves over and how big a
+    /// font the box it is set in wears. The spare room goes negative when the picture is the bigger
+    /// of the two, and a pinned-to-the-end picture is then pulled further past the start — which is
+    /// how a percentage crops instead of letterboxing, without any special case for it.
+    pub fn at(&self, spare: f32, font: f32) -> f32 {
+        self.px + self.em * font + self.share * spare
     }
 }
 
@@ -620,11 +629,12 @@ impl PositionAxis {
     /// Where a picture `drawn` wide begins inside the box that runs from `at` for
     /// `span`. Nothing here knows whether the picture then overruns the box or leaves
     /// it half empty — that is the fit's doing, and this answers both the same way.
-    pub fn place(&self, at: f32, span: f32, drawn: f32) -> f32 {
+    /// `font` is the size the box wears, which is what measures an `em` of the distance.
+    pub fn place(&self, at: f32, span: f32, drawn: f32, font: f32) -> f32 {
         let spare = span - drawn;
         match self.pin {
-            Pin::Start => at + self.off.map(|o| o.at(spare)).unwrap_or(0.0),
-            Pin::End => at + spare - self.off.map(|o| o.at(spare)).unwrap_or(0.0),
+            Pin::Start => at + self.off.map(|o| o.at(spare, font)).unwrap_or(0.0),
+            Pin::End => at + spare - self.off.map(|o| o.at(spare, font)).unwrap_or(0.0),
             // The middle, which has no edge to be measured in from: an offset written
             // against `center` belongs to the other axis, and the parser puts it there.
             Pin::Center => at + spare / 2.0,

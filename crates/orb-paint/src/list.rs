@@ -345,9 +345,8 @@ fn paint_canvas(
                 angle: *angle,
                 stops: stops.clone(),
             }),
-            Some(BgImage::Url { .. }) => {
-                background_picture(layer, backgrounds).map(|bits| tiling(layer, area, area, &bits))
-            }
+            Some(BgImage::Url { .. }) => background_picture(layer, backgrounds)
+                .map(|bits| tiling(layer, area, area, &bits, style.font.size)),
             None => None,
         };
         let Some(picture) = picture else { continue };
@@ -976,7 +975,13 @@ fn paint_self(
     // shove it past. Both are the same clip, and it is only asked for when there is
     // something to cut — see [`picture_clip`].
     if let Some(bits) = b.image.as_ref() {
-        let (rect, src) = fit_picture(style.object_fit, style.object_position, b.content(), bits);
+        let (rect, src) = fit_picture(
+            style.object_fit,
+            style.object_position,
+            b.content(),
+            bits,
+            style.font.size,
+        );
         match picture_clip(b, style, rect) {
             Some(clip) => {
                 dl.push(PaintItem::PushClip(clip));
@@ -1161,7 +1166,7 @@ fn paint_tiling(
     if matches!(layer.attachment, BgAttachment::Fixed) {
         pad = window;
     }
-    let tile = tiling(layer, area, pad, bits);
+    let tile = tiling(layer, area, pad, bits, style.font.size);
     // Two scopes, and deliberately nested rather than merged: the corner cuts the page's own way,
     // since the box stands where layout put it, and only the picture inside that cut is drawn from
     // the frame's corner. A pinned layer therefore costs the clip every time, rounded box or not:
@@ -1198,16 +1203,21 @@ fn paint_tiling(
 /// `background-position` is a share of is the room that copy leaves over inside `pad` rather than
 /// `pad`'s whole side — which is what [`PositionAxis::place`] already settles for an `<img>`'s
 /// `object-position`.
-fn tiling(layer: &BgLayer, area: Rect, pad: Rect, bits: &Arc<ImageBits>) -> PaintItem {
-    let size = bg_size(layer.size, pad, bits);
+///
+/// `font` is the size the box the background belongs to wears, which is what measures an `em`
+/// written on either the position or the size. The painter is the first place that has it: the
+/// cascade applies a declaration before it has settled the font of the element that declaration
+/// stands on.
+fn tiling(layer: &BgLayer, area: Rect, pad: Rect, bits: &Arc<ImageBits>, font: f32) -> PaintItem {
+    let size = bg_size(layer.size, pad, bits, font);
     let pos = layer.position;
     PaintItem::Tile {
         area,
         pad,
         bits: bits.clone(),
         origin: Pt {
-            x: pos.x.place(pad.x, pad.w, size.w),
-            y: pos.y.place(pad.y, pad.h, size.h),
+            x: pos.x.place(pad.x, pad.w, size.w, font),
+            y: pos.y.place(pad.y, pad.h, size.h, font),
         },
         size,
         repeat: layer.repeat,
@@ -1220,16 +1230,17 @@ fn tiling(layer: &BgLayer, area: Rect, pad: Rect, bits: &Arc<ImageBits>) -> Pain
 ///
 /// A percentage is a share of that area's own side — the plain kind of percentage, measured
 /// against the box rather than against the room left over — so [`AxisOffset::at`] is asked the
-/// same question with a different reference each time. What cannot be answered without the
-/// picture is the `auto` axis: a page that gives one side and `auto` the other wants the
-/// picture's own ratio kept, and that ratio is only in the decoded file.
+/// same question with a different reference each time, `font` answering it for an `em` written
+/// where a size was. What cannot be answered without the picture is the `auto` axis: a page that
+/// gives one side and `auto` the other wants the picture's own ratio kept, and that ratio is only
+/// in the decoded file.
 ///
 /// `cover` and `contain` are that ratio asked the way [`fit_picture`] asks it — the scale a
 /// texel is worth — but for a copy's size rather than for the part of a box a copy covers: a
 /// wallpaper is never cropped to its box, it is tiled out from whatever size it was scaled to.
 /// A picture with no pixels has no ratio and no size, and a copy of it paints nothing either
 /// way, which is what lets the divisions below go unworried.
-fn bg_size(size: BgSize, area: Rect, bits: &ImageBits) -> Sz {
+fn bg_size(size: BgSize, area: Rect, bits: &ImageBits, font: f32) -> Sz {
     let (pw, ph) = (bits.width as f32, bits.height as f32);
     if pw <= 0.0 || ph <= 0.0 {
         return Sz::ZERO;
@@ -1248,14 +1259,16 @@ fn bg_size(size: BgSize, area: Rect, bits: &ImageBits) -> Sz {
             };
             Sz::new(pw * scale, ph * scale)
         }
-        BgSize::Sides { w, h } => match (w.map(|o| o.at(area.w)), h.map(|o| o.at(area.h))) {
-            (Some(w), Some(h)) => Sz::new(w, h),
-            // One side and the picture's own ratio off it, which is the same trade the
-            // `Fit` arm makes with both sides left to the ratio.
-            (Some(w), None) => Sz::new(w, w * ph / pw),
-            (None, Some(h)) => Sz::new(h * pw / ph, h),
-            (None, None) => Sz::new(pw, ph),
-        },
+        BgSize::Sides { w, h } => {
+            match (w.map(|o| o.at(area.w, font)), h.map(|o| o.at(area.h, font))) {
+                (Some(w), Some(h)) => Sz::new(w, h),
+                // One side and the picture's own ratio off it, which is the same trade the
+                // `Fit` arm makes with both sides left to the ratio.
+                (Some(w), None) => Sz::new(w, w * ph / pw),
+                (None, Some(h)) => Sz::new(h * pw / ph, h),
+                (None, None) => Sz::new(pw, ph),
+            }
+        }
     }
 }
 
@@ -1272,7 +1285,13 @@ fn bg_size(size: BgSize, area: Rect, bits: &ImageBits) -> Sz {
 /// axis, and the two are deliberately independent — `object-position: bottom` means the
 /// same thing to a letterboxed `contain` and to a cropped `cover`, and asking the fit
 /// about it would mean answering it five times over.
-fn fit_picture(fit: ObjectFit, pos: ObjectPosition, into: Rect, bits: &ImageBits) -> (Rect, Rect) {
+fn fit_picture(
+    fit: ObjectFit,
+    pos: ObjectPosition,
+    into: Rect,
+    bits: &ImageBits,
+    font: f32,
+) -> (Rect, Rect) {
     let (pw, ph) = (bits.width as f32, bits.height as f32);
     let whole = Rect::new(0.0, 0.0, pw, ph);
     // Nothing to fit, either because there is no picture or because the box has no
@@ -1299,8 +1318,20 @@ fn fit_picture(fit: ObjectFit, pos: ObjectPosition, into: Rect, bits: &ImageBits
     // taller than its box are two different trades — and two different positions too,
     // which is why `left` and `bottom` are not the same decision made twice.
     let (dw, dh) = (pw * scale, ph * scale);
-    let (x, w, sx, sw) = fit_axis(pos.x.place(into.x, into.w, dw), into.x, into.w, dw, pw);
-    let (y, h, sy, sh) = fit_axis(pos.y.place(into.y, into.h, dh), into.y, into.h, dh, ph);
+    let (x, w, sx, sw) = fit_axis(
+        pos.x.place(into.x, into.w, dw, font),
+        into.x,
+        into.w,
+        dw,
+        pw,
+    );
+    let (y, h, sy, sh) = fit_axis(
+        pos.y.place(into.y, into.h, dh, font),
+        into.y,
+        into.h,
+        dh,
+        ph,
+    );
     (Rect::new(x, y, w, h), Rect::new(sx, sy, sw, sh))
 }
 
@@ -2322,6 +2353,115 @@ mod tests {
     /// every fit puts a picture when the page asks for nothing.
     fn fitted(fit: &str, pw: u32, ph: u32, bw: f32, bh: f32) -> (Rect, Rect) {
         placed(fit, "center", pw, ph, bw, bh)
+    }
+    /// An `em` of `object-position` is measured by the font of the box the picture is kept in, and
+    /// the cascade has not settled that font when the declaration lands. The distance therefore
+    /// travels to the painter, which has the font and the room the fit leaves over both — so a
+    /// `font-size` written on either side of the position puts the picture in the same place.
+    #[test]
+    fn a_pinned_picture_measures_its_em_by_the_box_it_is_pinned_in() {
+        let kept = |decl: &str| {
+            let images = pictures("p.png", 20, 10);
+            let put = |font_first: bool| {
+                let css = if font_first {
+                    format!("font-size:10px;{decl}")
+                } else {
+                    format!("{decl};font-size:10px")
+                };
+                let dl = display_list(&tree_with(
+                    "<img src=p.png>",
+                    &format!("img{{display:block;width:40px;height:10px;object-fit:none;{css}}}"),
+                    400.0,
+                    &images,
+                ));
+                match dl.items.iter().find_map(|it| match it {
+                    PaintItem::Image(img) => Some(img.rect),
+                    _ => None,
+                }) {
+                    Some(rect) => rect,
+                    None => panic!("one picture and nothing else, got {:?}", dl.items),
+                }
+            };
+            let before = put(false);
+            assert_eq!(
+                put(true),
+                before,
+                "`{decl}` written on either side of the font it is measured by"
+            );
+            before
+        };
+
+        // `none` draws a 20 × 10 picture in a box twice as wide, so 20 of room is left over;
+        // `right 2em` of a 10px font measures back all of it, which is the same place `left` at
+        // nothing puts the picture.
+        assert_eq!(
+            kept("object-position:right 2em"),
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            "two of the box's own em, whichever side the font was written on"
+        );
+        // A sum keeps every term for the reference that measures it, and the three of them are
+        // settled in three different places.
+        assert_eq!(
+            kept("object-position:left calc(2em + 4px)"),
+            Rect::new(24.0, 0.0, 20.0, 10.0),
+            "twenty of font and four of nothing but themselves"
+        );
+    }
+
+    /// The wallpaper's two distances — where the copies start and how big one is — carry an `em`
+    /// for the painter to measure, exactly as a fitted picture's do. A percentage of a position is
+    /// a share of the room the copies leave over, and a percentage of a size a share of the
+    /// positioning area, so a sum of pixels, `em` and a share asks three questions at once.
+    #[test]
+    fn a_wallpaper_measures_its_em_by_the_box_it_is_tiled_in() {
+        let laid = |decl: &str| {
+            let put = |font_first: bool| {
+                let css = if font_first {
+                    format!("font-size:10px;{decl}")
+                } else {
+                    format!("{decl};font-size:10px")
+                };
+                let dl = listed(
+                    "<div id=a></div>",
+                    &format!(
+                        "#a{{width:36px;height:16px;padding:4px;border:2px solid rgb(3,0,0);\
+                         background:rgb(1,0,0) url(bg.png);{css}}}"
+                    ),
+                    &wallpapers("bg.png", 8, 8),
+                );
+                let (_, origin, size, _, _) = tiled(&dl);
+                (origin, size)
+            };
+            let before = put(false);
+            assert_eq!(
+                put(true),
+                before,
+                "`{decl}` written on either side of the font it is measured by"
+            );
+            before
+        };
+
+        // The copies stand in the padding box, which runs from (2, 2) for 44 × 24; a distance of
+        // two em of the box's own 10px font is twenty in from its left edge, and the axis the
+        // value gives its own figure to stands at the area's own edge.
+        assert_eq!(
+            laid("background-position: 2em 0%"),
+            (Pt { x: 22.0, y: 2.0 }, Sz::new(8.0, 8.0)),
+            "the em of the box the wallpaper is tiled in, not of a font half written"
+        );
+        // A size is the box's own font too, and one side given leaves the other to the picture's
+        // ratio — square here, so twenty the way and twenty the other.
+        assert_eq!(
+            laid("background-size:2em"),
+            (Pt { x: 2.0, y: 2.0 }, Sz::new(20.0, 20.0))
+        );
+        // All three terms at once: four pixels, one of this box's font, and a quarter of the 36
+        // of room an 8-pixel copy leaves inside 44.
+        assert_eq!(
+            laid("background-position: calc(1em + 4px + 25%) 0%"),
+            (Pt { x: 25.0, y: 2.0 }, Sz::new(8.0, 8.0)),
+            "pixels, em and a share of what the copies leave over"
+        );
     }
 
     #[test]
