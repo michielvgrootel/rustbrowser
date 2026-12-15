@@ -439,7 +439,19 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "text-decoration-skip-ink" => {
             style.text_decoration_skip_ink = src.text_decoration_skip_ink;
         }
-        "text-shadow" => style.text_shadow = src.text_shadow.clone(),
+        // The same computed value the three above have, and the same fold at this door — answered
+        // three times over per entry, because this property carries its lengths inside a list of
+        // shadows rather than in a field of its own. A `.1em` cast by a 40px paragraph comes to a 10px
+        // span through `inherit`, `unset`, `all: inherit` or `revert` as the 4px the paragraph
+        // measured, exactly as inheritance brings it down, and not as an `em` for the span's own
+        // smaller letters to weigh.
+        "text-shadow" => {
+            style.text_shadow = src
+                .text_shadow
+                .iter()
+                .map(|s| s.made_absolute(src.font.size))
+                .collect();
+        }
         "text-transform" => style.text_transform = src.text_transform,
         "vertical-align" => style.vertical_align = src.vertical_align,
         "list-style" | "list-style-type" => style.list_marker = src.list_marker,
@@ -2065,16 +2077,21 @@ fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
 /// DECOR-3 §5.4). Two offsets, an optional softening, an optional colour that is `currentColor` when
 /// the page writes none. What the grammar has neither of is a box shadow's `inset` or its fourth
 /// length, and a negative softening is refused with them: a copy of letters has no edge to work on.
+///
+/// The three lengths keep the shape they were written in, and a `rem` or a viewport term is the only
+/// kind folded here — its reference settled before any declaration is. What is kept is weighed by the
+/// box whose words are drawn, and folded against the box that wrote it whenever the entry is inherited
+/// or handed on by a CSS-wide keyword: see [`orb_core::style::TextShadow`].
 fn text_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<TextShadow>> {
     let mut out = Vec::new();
     for part in values::split_top(raw, ',') {
         let mut shadow = TextShadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
+            x: Length::Zero,
+            y: Length::Zero,
+            blur: Length::Zero,
             color: ctx.current_color,
         };
-        let mut nums: Vec<f32> = Vec::new();
+        let mut nums: Vec<Length> = Vec::new();
         for tok in values::split_ws(part) {
             // The one word a box shadow would have taken and this one may not: `inset` makes no more
             // sense on a copy than a spread does, and a page writing it gets the whole declaration
@@ -2087,22 +2104,36 @@ fn text_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<TextShadow>> {
                 shadow.color = c;
                 continue;
             }
-            nums.push(ctx.px(tok)?);
+            nums.push(shadowing(ctx, tok)?);
         }
         if nums.len() < 2 || nums.len() > 3 {
             return None;
         }
         shadow.x = nums[0];
         shadow.y = nums[1];
-        if nums.len() > 2 {
-            shadow.blur = nums[2];
-            if shadow.blur < 0.0 {
+        if let Some(soft) = nums.get(2) {
+            if no_softening(soft) {
                 return None;
             }
+            shadow.blur = *soft;
         }
         out.push(shadow);
     }
     Some(out)
+}
+
+/// Whether a softening can never come out of the font it is weighed at on the positive side — the
+/// reading `-2px` used to be refused by, taken off the length now that the length is what is stored.
+///
+/// A `calc(1em - 4px)` is not one of these: its sign belongs to the font the shadow is finally drawn
+/// at, which is the one question a declaration cannot answer. Such a softening reaches the painter,
+/// and the painter takes no softness from a number below zero.
+fn no_softening(l: &Length) -> bool {
+    match *l {
+        Length::Px(v) | Length::Em(v) | Length::Ex(v) | Length::Ch(v) => v < 0.0,
+        Length::Calc { px, em, .. } => px <= 0.0 && em <= 0.0 && (px < 0.0 || em < 0.0),
+        _ => false,
+    }
 }
 
 /// `transform: translate(4px, 0) rotate(45deg) scale(2)` folded into the
@@ -2797,6 +2828,26 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
+/// What the three properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
+/// nothing that asks for a share of anything.
+///
+/// Each of the three refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// names no reference a `150%` would be taken of, [`indention`] because the reference §CSS21 §16.1
+/// names is the width of a box this value has no road to, and [`shadowing`] because
+/// §CSS-TEXT-DECOR-3 §5.4 gives a shadow's distances no percentage in the grammar at all — but what
+/// they hold on to is the same handful of terms, and a fourth property that wants one would want this
+/// body too.
+///
+/// A bare `1.5` is refused by all three: that spelling belongs to `line-height`, and a distance of one
+/// and a half pixels would be a wrong answer to a question the page never asked.
+fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    match font_relative(ctx, t)? {
+        Length::Percent(_) => None,
+        Length::Calc { percent, .. } if percent != 0.0 => None,
+        l => Some(l),
+    }
+}
+
 /// `letter-spacing`'s `<length>` (§CSS-TEXT-4 §4.5): the terms [`font_relative`] keeps, and nothing
 /// that asks for a share of anything.
 ///
@@ -2811,11 +2862,7 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// [`orb_core::style::FontSpec::tracking`]. `rem` and the viewport terms are already folded by
 /// [`font_relative`], their references settled before any declaration is.
 fn spacing(ctx: &ValueCtx, t: &str) -> Option<Length> {
-    match font_relative(ctx, t)? {
-        Length::Percent(_) => None,
-        Length::Calc { percent, .. } if percent != 0.0 => None,
-        l => Some(l),
-    }
+    length_no_share(ctx, t)
 }
 
 /// `text-indent`'s `<length>` (§CSS21 §16.1): the terms [`font_relative`] keeps, and no percentage.
@@ -2832,11 +2879,23 @@ fn spacing(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// kept travels unmeasured to whoever breaks the lines, which weighs it off the font of the block it
 /// indents: see [`orb_core::style::ComputedStyle::text_indent`].
 fn indention(ctx: &ValueCtx, t: &str) -> Option<Length> {
-    match font_relative(ctx, t)? {
-        Length::Percent(_) => None,
-        Length::Calc { percent, .. } if percent != 0.0 => None,
-        l => Some(l),
-    }
+    length_no_share(ctx, t)
+}
+
+/// `text-shadow`'s three `<length>`s (§CSS-TEXT-DECOR-3 §5.4): the terms [`font_relative`] keeps, and
+/// no percentage either.
+///
+/// This refusal is the plainest of the three, because the section's grammar has no `<percentage>` in
+/// it at all — a shadow's offsets and its softening are lengths, and the computed value is "any length
+/// made absolute". So `10%` is not a value this engine is short of a reference for; it is a value the
+/// property does not take, and the whole shadow goes with it as `inset` and a fourth length do.
+///
+/// What is kept is weighed by the box whose words are drawn — the three distances of one entry always
+/// by the same font, since a copy of letters cannot sit half an `em` from words measured in another.
+/// See [`orb_core::style::TextShadow`], which is also where the fold against the *writing* box happens
+/// for an entry that is inherited or handed on by a CSS-wide keyword.
+fn shadowing(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    length_no_share(ctx, t)
 }
 
 // ---------------------------------------------------------------------------
@@ -5504,6 +5563,100 @@ mod tests {
         );
     }
 
+    /// The three distances reach the computed style as the lengths the page wrote them in: `em`,
+    /// `ex`, `ch` and the `em` term of a `calc()` all keep their shape, and only the terms whose
+    /// reference is settled before any declaration is written — `rem` and the viewport ones — come to
+    /// pixels on the way. What the grammar has no percentage in keeps none of either: §5.4 gives a
+    /// shadow's offsets and its softening lengths and nothing else, so `10%` goes with the shadow it
+    /// belongs to just as `inset` and a fourth length do (§CSS-TEXT-DECOR-3 §5.4).
+    #[test]
+    fn a_shadow_keeps_the_lengths_the_page_wrote_in() {
+        let s = applied(&["text-shadow: .1em .2em"]);
+        assert_eq!(
+            (s.text_shadow[0].x, s.text_shadow[0].y),
+            (Length::Em(0.1), Length::Em(0.2)),
+            "an `em` is not weighed where it is written, whose font is still being written too"
+        );
+        let s = applied(&["text-shadow: 1ex 2ch"]);
+        assert_eq!(
+            (s.text_shadow[0].x, s.text_shadow[0].y),
+            (Length::Ex(1.0), Length::Ch(2.0)),
+            "the two other letters the distance can be measured by"
+        );
+        let s = applied(&["text-shadow: calc(.1em + 2px) 0"]);
+        assert_eq!(
+            s.text_shadow[0].x,
+            Length::Calc {
+                px: 2.0,
+                em: 0.1,
+                percent: 0.0
+            },
+            "a `calc` keeps the term a declaration cannot measure"
+        );
+        let s = applied(&["text-shadow: 1rem 2rem"]);
+        assert_eq!(
+            (s.text_shadow[0].x, s.text_shadow[0].y),
+            (Length::Px(16.0), Length::Px(32.0)),
+            "a `rem` belongs to the root, which is settled before anything is"
+        );
+
+        assert!(
+            !verdict("text-shadow: 10% 0"),
+            "the grammar has no percentage to take a share of"
+        );
+        assert!(
+            !verdict("text-shadow: 0 0 10%"),
+            "not even for the softening of an edge"
+        );
+        assert!(
+            !verdict("text-shadow: 1.5 1.5"),
+            "a bare number is `line-height`'s spelling, and no distance here"
+        );
+        assert!(
+            !verdict("text-shadow: 0 0 -2px"),
+            "a copy of letters has no edge to soften backwards"
+        );
+        assert!(
+            !verdict("text-shadow: 0 0 calc(0px - 1em)"),
+            "nor has one to soften backwards at whatever font it is finally drawn at"
+        );
+        assert!(
+            !verdict("text-shadow: 1px 1px, 0 0 10%"),
+            "one shadow the grammar refuses is the whole list refused"
+        );
+
+        // A softening whose sign only the font can settle is not one of these: it is a real softness
+        // on any box big enough for it, and the painter is where it turns out to be none.
+        assert!(
+            verdict("text-shadow: 0 0 calc(1em - 4px)"),
+            "the sign of a `calc` is the font's business, not the declaration's"
+        );
+    }
+
+    /// `text-shadow` above its own `font-size` and `text-shadow` below it now mean the same distance,
+    /// because neither is measured at the declaration — where the cascade has only a font half written
+    /// to go by — but by the box that wears the shadow. That box is the one whose letters the copy is
+    /// cut from, so weighing there is also the only place the answer could have come from; where the
+    /// copy lands on the page is what `orb-paint`'s shadow tests read off the display list.
+    #[test]
+    fn a_shadow_written_before_its_size_holds_the_same_length_as_after_it() {
+        let before = applied(&["text-shadow: .1em .2em .05em", "font-size: 40px"]);
+        let after = applied(&["font-size: 40px", "text-shadow: .1em .2em .05em"]);
+        assert_eq!(
+            before.text_shadow, after.text_shadow,
+            "the order of two declarations decides the shape of neither"
+        );
+        assert_eq!(
+            (
+                before.text_shadow[0].x.off_font(40.0),
+                before.text_shadow[0].y.off_font(40.0),
+                before.text_shadow[0].blur.off_font(40.0),
+            ),
+            (4.0, 8.0, 2.0),
+            "and weighed at the font the box settled on, all three are the distance asked for"
+        );
+    }
+
     /// `text-shadow` takes a box shadow's shape and none of its edges: two offsets, an optional
     /// softening, an optional colour, and a list of them when the page writes commas — the first
     /// written lying on top of the rest (§CSS-TEXT-DECOR-3 §5.4). `currentColor` is what a page gets
@@ -5523,10 +5676,14 @@ mod tests {
                 s.text_shadow[0].y,
                 s.text_shadow[0].blur
             ),
-            (1.0, 2.0, 3.0)
+            (Length::Px(1.0), Length::Px(2.0), Length::Px(3.0))
         );
         assert_eq!(s.text_shadow[0].color, Color::rgb(255, 0, 0));
-        assert_eq!(s.text_shadow[1].blur, 0.0, "no third length, no softening");
+        assert_eq!(
+            s.text_shadow[1].blur,
+            Length::Zero,
+            "no third length, no softening"
+        );
 
         // No colour written is `currentColor`, which is the colour the words themselves are inked in.
         let parent = ComputedStyle {
@@ -5543,9 +5700,9 @@ mod tests {
         // Inherited, because a paragraph's shadow belongs to the words of the `<em>` inside it.
         let parent = ComputedStyle {
             text_shadow: vec![TextShadow {
-                x: 1.0,
-                y: 2.0,
-                blur: 0.0,
+                x: Length::Px(1.0),
+                y: Length::Px(2.0),
+                blur: Length::Zero,
                 color: Color::rgb(1, 2, 3),
             }],
             ..ComputedStyle::default()

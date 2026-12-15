@@ -1460,12 +1460,13 @@ mod tests {
     #[test]
     fn a_wide_keyword_hands_on_the_figure_the_property_computed_to() {
         for tail in [
-            "span { font-size: 10px; line-height: inherit; letter-spacing: inherit; text-indent: inherit }",
-            "span { font-size: 10px; line-height: unset; letter-spacing: unset; text-indent: unset }",
+            "span { font-size: 10px; line-height: inherit; letter-spacing: inherit; text-indent: inherit; text-shadow: inherit }",
+            "span { font-size: 10px; line-height: unset; letter-spacing: unset; text-indent: unset; text-shadow: unset }",
             "span { all: inherit; font-size: 10px }",
         ] {
             let css = format!(
-                "p {{ font-size: 40px; line-height: 1.5em; letter-spacing: .5em; text-indent: 1.5em }} \
+                "p {{ font-size: 40px; line-height: 1.5em; letter-spacing: .5em; text-indent: 1.5em; \
+                 text-shadow: .1em .2em }} \
                  {tail}"
             );
             let doc = styled("<p>x<span>y</span></p>", &au(&css));
@@ -1485,6 +1486,15 @@ mod tests {
                 60.0,
                 "{tail}: the 60px of blank space the paragraph measured its own `1.5em` to"
             );
+            assert_eq!(
+                (
+                    span.text_shadow[0].x.off_font(span.font.size),
+                    span.text_shadow[0].y.off_font(span.font.size),
+                ),
+                (4.0, 8.0),
+                "{tail}: the 4px and 8px the paragraph cast its own shadow at — three distances \
+                 carried inside one entry of a list rather than in a field of their own"
+            );
         }
 
         // A ratio is its own computed value, so it still travels whole through the same door.
@@ -1501,8 +1511,8 @@ mod tests {
         // `initial` steps back to the property's own start, which is where a fold against a default
         // font has to leave it.
         let doc = styled(
-            "<p style='font-size:40px; letter-spacing:1em; line-height:2em; text-indent:1em'><span>y</span></p>",
-            &au("span { letter-spacing: initial; line-height: initial; text-indent: initial }"),
+            "<p style='font-size:40px; letter-spacing:1em; line-height:2em; text-indent:1em; text-shadow:.1em .1em'><span>y</span></p>",
+            &au("span { letter-spacing: initial; line-height: initial; text-indent: initial; text-shadow: initial }"),
         );
         let span = of(&doc, "span");
         assert_eq!(
@@ -1515,6 +1525,10 @@ mod tests {
             span.text_indent,
             ComputedStyle::default().text_indent,
             "and the same zero it would have arrived at had nothing been written"
+        );
+        assert!(
+            span.text_shadow.is_empty(),
+            "a list steps back to the empty one every box starts with"
         );
     }
 

@@ -393,7 +393,8 @@ impl Length {
 
     /// The distance measured by `font` — the size of the box the value was written on — for the
     /// properties that store a length unresolved and have no box to measure a share against: a
-    /// border's weight, a rule's thickness and its stand-off. A percentage is read as a share of
+    /// border's weight, a rule's thickness and its stand-off, and the distance and softening of a
+    /// shadow of letters. A percentage is read as a share of
     /// this same font, which is the reference §CSS-TEXT-DECOR-4 §3.3 gives a decoration thickness
     /// and the one this engine has always given an underline's stand-off.
     ///
@@ -1130,12 +1131,38 @@ pub struct BoxShadow {
 /// edge is softened. The colour is the one the page wrote, `currentColor` having been settled by the
 /// cascade like any other, and it is *not* the colour of the words: a shadow is drawn where the words
 /// are not, and is drawn whether they were inked at all or not.
+///
+/// The three distances are the lengths the page wrote rather than the pixels they come to, because
+/// the section's computed value is "any length made absolute" and the property is inherited. A
+/// `.1em` cast by a 40px paragraph therefore travels down to the `<em>` inside it as the 4px the
+/// paragraph measured — see [`TextShadow::made_absolute`] — and whoever draws the copy weighs what it
+/// holds with [`Length::off_font`]: the box's own settled size for a shadow written on that box, and
+/// already pixels for one that came down from a box above.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextShadow {
-    pub x: f32,
-    pub y: f32,
-    pub blur: f32,
+    pub x: Length,
+    pub y: Length,
+    /// How far this copy's own edge is softened. Never negative as the page wrote it — the grammar
+    /// refuses one — which leaves a `calc()` that only turns negative once the font settles, and the
+    /// painter takes no softness from that.
+    pub blur: Length,
     pub color: Color,
+}
+
+impl TextShadow {
+    /// The three distances answered as the font that wrote them measured them, which is the shape a
+    /// box below takes on. Each one folds the way [`Length::made_absolute`] folds a single length,
+    /// against the font of the box that wrote the shadow rather than the font of the box inheriting
+    /// it — the `font` asked for here is never the inheritor's.
+    #[inline]
+    pub fn made_absolute(&self, font: f32) -> TextShadow {
+        TextShadow {
+            x: self.x.made_absolute(font),
+            y: self.y.made_absolute(font),
+            blur: self.blur.made_absolute(font),
+            color: self.color,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1433,7 +1460,9 @@ pub struct ComputedStyle {
     /// `text-shadow`, first-written first: the copies laid under a run of words, in the order the
     /// page listed them meaning the first of them lies on top of the rest (§CSS-TEXT-DECOR-3 §5.4).
     /// Empty is `none`, the initial value, and the property is inherited — a paragraph's shadow
-    /// belongs to the words inside it as much as their colour does.
+    /// belongs to the words inside it as much as their colour does. Each entry carries the lengths it
+    /// was written as, so the copies of a subtree all hold the distance the box that wrote them
+    /// measured — see [`TextShadow`].
     pub text_shadow: Vec<TextShadow>,
     pub text_transform: TextTransform,
     pub vertical_align: VerticalAlign,
@@ -1677,7 +1706,16 @@ impl ComputedStyle {
         // A shadow of words belongs to the words as much as their colour does: `<p style="text-shadow:
         // …">` shadows the words of the `<em>` inside it, which is why this is an inherited property
         // and the copies travel down the tree rather than being read of the box that painted them.
-        self.text_shadow = parent.text_shadow.clone();
+        // What travels is each entry's computed value, and the section's is "any length made
+        // absolute": a `.1em` cast by a 40px paragraph is 4px by the time the 10px `<em>` below takes
+        // it on, and not a `.1em` of the smaller letters — the same fold `text_indent` above and
+        // `letter-spacing` below take, answered three times over because one property carries three
+        // lengths inside each entry of its list rather than one field beside the rest.
+        self.text_shadow = parent
+            .text_shadow
+            .iter()
+            .map(|s| s.made_absolute(parent.font.size))
+            .collect();
         self.font.families = parent.font.families.clone();
         self.font.size = parent.font.size;
         self.font.weight = parent.font.weight;
@@ -2162,6 +2200,83 @@ mod tests {
         assert_eq!(
             written.text_indent.off_font(written.font.size),
             child.text_indent.off_font(child.font.size)
+        );
+    }
+
+    /// The same fold taken three distances at once. `text-shadow` is inherited — the shadow of a
+    /// paragraph belongs to the words of the `<em>` inside it — and §CSS-TEXT-DECOR-3 §5.4 makes each
+    /// entry's computed value "any length made absolute", so what comes down is the distance the box
+    /// above cast its shadow at rather than the term it wrote that distance in.
+    #[test]
+    fn a_text_shadow_inherits_the_distance_and_not_the_term() {
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 40.0;
+        parent.text_shadow = vec![TextShadow {
+            x: Length::Em(0.1),
+            y: Length::Em(0.2),
+            blur: Length::Em(0.05),
+            color: Color::rgb(1, 2, 3),
+        }];
+        assert_eq!(
+            parent.text_shadow[0].x.off_font(parent.font.size),
+            4.0,
+            "the box that wrote the term is the one that weighs it"
+        );
+
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        child.font.size = 10.0;
+        assert_eq!(
+            child.text_shadow[0].x.off_font(child.font.size),
+            4.0,
+            "the 4px the paragraph measured, and not a tenth of the smaller letters"
+        );
+        assert_eq!(
+            (
+                child.text_shadow[0].x,
+                child.text_shadow[0].y,
+                child.text_shadow[0].blur
+            ),
+            (Length::Px(4.0), Length::Px(8.0), Length::Px(2.0)),
+            "all three arrive as the distances, and none of them as an `em`"
+        );
+        assert_eq!(
+            child.text_shadow[0].color,
+            Color::rgb(1, 2, 3),
+            "the colour was never a length to begin with and travels as it was written"
+        );
+
+        // A shadow written in pixels and one that arrived as the distance a term came to are the same
+        // entry, so the painter asks one question of both.
+        let mut written = ComputedStyle::default();
+        written.font.size = 10.0;
+        written.text_shadow = vec![TextShadow {
+            x: Length::Px(4.0),
+            y: Length::Px(8.0),
+            blur: Length::Px(2.0),
+            color: Color::rgb(1, 2, 3),
+        }];
+        assert_eq!(written.text_shadow, child.text_shadow);
+
+        // A zero keeps the shape every other path makes it on, and an offset may lean back over the
+        // letters it copies — only a softening has no room to.
+        parent.text_shadow = vec![TextShadow {
+            x: Length::Zero,
+            y: Length::Em(-0.2),
+            blur: Length::Zero,
+            color: Color::rgb(0, 0, 0),
+        }];
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        assert_eq!(
+            (child.text_shadow[0].x, child.text_shadow[0].blur),
+            (Length::Zero, Length::Zero),
+            "a zero distance arrives as the zero every other path makes"
+        );
+        assert_eq!(
+            child.text_shadow[0].y,
+            Length::Px(-8.0),
+            "an offset may lean back the other way, and does so as far as the box above measured"
         );
     }
 }

@@ -763,17 +763,31 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     // — so a shadow cannot drift away from the word it was cast from, and they are not words: a shadow
     // counts no characters. What takes none is the rule under a word: the property reaches text *and*
     // text decorations, and the engine stops at the text.
+    //
+    // The three distances are weighed here, off this box's own font — the size these very letters are
+    // shaped at — rather than where the page wrote them, whose cascade had only a font half settled to
+    // go by. For a shadow that came down from a block above there is nothing left to weigh: the entry
+    // arrived as the distance that block measured its `.1em` to (§CSS-TEXT-DECOR-3 §5.4, "any length
+    // made absolute"), and a copy of the smaller words below sits just as far from them as it sat from
+    // the words that wrote it. A softening that only turns negative once the font is settled — a
+    // `calc()` the grammar could not see the sign of — softens nothing, which the rasteriser already
+    // reads the same way.
     for shadow in style.text_shadow.iter().rev() {
+        let (dx, dy) = (
+            shadow.x.off_font(style.font.size),
+            shadow.y.off_font(style.font.size),
+        );
+        let blur = shadow.blur.off_font(style.font.size).max(0.0);
         let quads = quads
             .iter()
             .map(|q| GlyphQuad {
-                dst: Rect::new(q.dst.x + shadow.x, q.dst.y + shadow.y, q.dst.w, q.dst.h),
+                dst: Rect::new(q.dst.x + dx, q.dst.y + dy, q.dst.w, q.dst.h),
                 src: q.src,
             })
             .collect();
         dl.push(PaintItem::TextShadow {
             color: shadow.color,
-            blur: shadow.blur,
+            blur,
             quads,
         });
     }
@@ -5035,6 +5049,102 @@ mod glyph_tests {
             letters > 0,
             "and the page has words to lend: {:?}",
             dl.items
+        );
+    }
+
+    /// The first shadow on the list as the two numbers this property is about: how far the walk moved
+    /// the run's own letters, and how much softness it gave them.
+    fn shadow_of(dl: &DisplayList) -> (f32, f32, f32) {
+        let letters = &runs(dl)[0].quads;
+        assert!(
+            !letters.is_empty(),
+            "the page has words for a shadow to be cast from"
+        );
+        match &dl.items[0] {
+            PaintItem::TextShadow { blur, quads, .. } => (
+                quads[0].dst.x - letters[0].dst.x,
+                quads[0].dst.y - letters[0].dst.y,
+                *blur,
+            ),
+            other => panic!("a shadow lies under the words, not instead of them: {other:?}"),
+        }
+    }
+
+    /// The three distances of a shadow are weighed by the font of the words that cast it, and that
+    /// font is only settled once the cascade has finished writing the box — so a `.1em .2em .05em`
+    /// written above its own `font-size: 40px` casts its copy 4px away and softens it 2px, which is
+    /// what the same two declarations written in the other order have always cast (§CSS-TEXT-DECOR-3
+    /// §5.4: the computed value is "any length made absolute", and the measuring is the box's own).
+    #[test]
+    fn a_shadow_written_before_its_size_casts_as_far_as_one_written_after() {
+        let before = shadow_of(&listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;text-shadow:.1em .2em .05em;font-size:40px}",
+        ));
+        let after = shadow_of(&listed(
+            "<p id=a>set</p>",
+            "#a{margin:0;font-size:40px;text-shadow:.1em .2em .05em}",
+        ));
+        assert_eq!(
+            before,
+            (4.0, 8.0, 2.0),
+            "a tenth of the 40px these letters are drawn at, and not of the 16px the cascade had by then"
+        );
+        assert_eq!(
+            before, after,
+            "the order the two declarations were written in decides nothing about the copy"
+        );
+    }
+
+    /// The words a shadow was written on and the words it is drawn under are not always the same
+    /// words: `text-shadow` is inherited, and what comes down is each entry's computed value — the
+    /// distance the box above measured its `.1em` to. The 10px `<em>` inside a 40px paragraph of
+    /// `.1em .2em` has its copy laid 4px and 8px off, the very distances the paragraph cast its own
+    /// at, and not a `.1em` of the smaller letters, which would sit a quarter as far away.
+    #[test]
+    fn a_little_word_casts_the_shadow_the_paragraph_above_measured() {
+        let dl = listed(
+            "<p id=a><em id=b>set</em></p>",
+            "#a{margin:0;font-size:40px;text-shadow:.1em .2em}#b{font-size:10px}",
+        );
+        let (dx, dy, blur) = shadow_of(&dl);
+        assert_eq!(
+            (dx, dy),
+            (4.0, 8.0),
+            "the 4px and 8px the paragraph weighed its `.1em .2em` to"
+        );
+        assert_ne!(
+            dx, 1.0,
+            "and not a tenth of the 10px the em's own letters were drawn at"
+        );
+        assert_eq!(blur, 0.0, "no third length was written anywhere");
+    }
+
+    /// A `calc()` whose sign belongs to the font it is finally drawn at is the one softening the
+    /// grammar cannot refuse: `calc(1em - 4px)` is 36px of softness on a 40px word and below nothing
+    /// at all on a 3px one. A shadow asks for none rather than for a negative — which is what `-2px`
+    /// was never allowed to be written as — so the copy still lies where it was asked to, with an edge
+    /// as hard as the letters it was cut from.
+    #[test]
+    fn a_softening_the_font_leaves_below_zero_softens_nothing_at_all() {
+        let soft = |size: &str| -> f32 {
+            let dl = listed(
+                "<p id=a>set</p>",
+                &format!(
+                    "#a{{margin:0;font-size:{size};text-shadow:2px 0 calc(1em - 4px) rgb(0,0,1)}}",
+                ),
+            );
+            shadow_of(&dl).2
+        };
+        assert_eq!(
+            soft("40px"),
+            36.0,
+            "the 40px of em the page asked for, less the 4px it subtracted"
+        );
+        assert_eq!(
+            soft("3px"),
+            0.0,
+            "a pixel short of nothing, so nothing is what the copy's edge gets"
         );
     }
 }
