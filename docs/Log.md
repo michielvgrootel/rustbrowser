@@ -3,21 +3,143 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-eight newest entries kept the letter their address carried when they were written while their links moved
-on to the new one — so it is the link that says which commit an entry is, and why two of them can show
-`8` at once.
+eleven newest entries kept the letter their address carried when they were written while their links
+moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
+show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
+one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
+carries the letter the new address starts with.
 
-One part of that promise needs saying out loud. The eight newest entries — `8`, `a`, `b`, `c`, `2`, `5`,
-`8` and `4`, the `vertical-align` work and the `calc` term it left behind, and nothing older — keep the
-past tense. Fourteen of the commits behind them were reworded into the past tense after they had been
-written, each heading following its own message, and the newest entry's commit was written that way from
-the start. Nothing below `4` changes tense. No commit moved either: each one the rewording touched
-carries the tree it carried before, and the commit that moved this file's links to the new addresses
-records how that was checked.
+One part of that promise needs saying out loud. The eleven newest entries — `5`, `c`, `1`, `8`, `a`,
+`b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, and the
+three readers that were left folding — keep the past tense. Fourteen of the commits behind them were
+reworded into the past tense after they had been written, each heading following its own message, while
+the four newest were written that way from the start. Nothing below `4` changes tense. Nothing the
+rewording moved changed either: every commit it touched carries the tree it carried before, and the
+commit that moved this file's links to the new addresses records how that was checked. The one commit
+moved since — its message reworded before it was pushed, because it credited an entry with a claim the
+entry never made — was checked the same way, tree unchanged and only its message differing.
 
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5df5c7a) — A rule's weight and its stand-off were carried to the shaping that draws it, font and all
+
+`c` left one reader folding where it stood, and it was the last of them. `font_relative` measured a
+rule's weight and its stand-off against `ValueCtx::font_size` — the element's font as far as the
+cascade had written it — because a thickness's percentage is a share of that figure
+(§CSS-TEXT-DECOR-4 §3.3) and [`ValueCtx::px`] has no such reference to fall back on. An `em` shares the
+figure and folded with it, so the order of two declarations reached the picture:
+`text-decoration-thickness: 0.5em` written above `font-size: 24px` drew a rule of eight pixels and below
+it one of twelve, on a page where nothing about the word had changed.
+
+**Both fields are `Option<Length>` now**, and `font_relative` keeps rather than folds: pixels, a share,
+an `em`, `ex` and `ch`, and a whole `Calc` all travel, while `rem` and the four viewport terms fold
+where they stand, their references being settled before a declaration is. Whoever draws the rule
+measures it — `orb_paint` shapes the letters, holds the box's `font.size` to shape them with, and asks
+[`Length::off_font`] the same question of the thickness and of the stand-off. That is also where an
+`auto` thickness falls back to the metric the font carries, untouched by any of this.
+
+**The measurement is the drawing box's own font**, which is worth writing down beside the two fields: a
+rule inherited by a smaller `<span>` now stands off, and weighs, by the span's font rather than by the
+paragraph's that first asked for it. The fold read the paragraph's, because the paragraph was where the
+declaration was applied; the two are one box whenever a page rules its own words, which is nearly every
+page that writes this property. A percentage stays a share of the font for both — §3.3 says so of a
+thickness, and this engine has always said so of a stand-off, though §3.4 spells that one
+`auto | <length>` and takes no share at all. Refusing a share there would be a change to what is
+accepted rather than to where it is measured, and this entry does not make it.
+
+Two tests added and two widened where a folded figure was the thing pinned.
+`a_rule_weighs_and_stands_off_by_the_font_it_is_drawn_under` draws one declaration under two fonts,
+written on either side of the size — a thickness of twelve pixels at 24 and of twenty-four at 48, a
+stand-off of `calc(0.5em + 2px)` moving the rule 14 and then 26;
+`a_rule_keeps_both_of_its_distances_for_the_font_that_draws_it` pins what the style carries, `rem`
+folded and `from-font` and `auto` still no distance written down; and
+`a_decoration_writes_its_line_its_shape_its_colour_and_its_weight` with
+`an_underline_offset_is_a_distance_the_page_writes` read their distances as distances now. One way the
+mending could have been left half done, caught: the term folded again in `font_relative`, which fails
+four tests across two crates. 886 workspace tests, fmt clean.
+
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/ca755a8) — Border and outline widths were carried to the layout as lengths, to be weighed by the box's own font
+
+`1` gave a slot to one of the two readers that still folded a length where they stood. This is the
+other, and it reaches further than the position's three terms did: `<line-width>` is what `border-width`
+and its four longhands, `outline-width` and the two shorthands that carry them speak, and every one of
+them reached the style already folded. `edge_into` went through [`ValueCtx::px`], which is
+[`Length::resolve`] under the font in force at the declaration — so `border-width: 1em` on a box told
+`font-size: 20px` after it drew a border of sixteen, and one of twenty written before it, while the same
+figure written in `padding` measured twenty either way, having travelled as a [`Length`] since `a`.
+
+**`Widths` is `border-width`'s four sides held as [`Length`]s** and [`Length::off_font`] is the
+measurement they wait for. Every reader that had a `ComputedStyle` under it — the layout's box model,
+its collapsed table borders, the painter's frame and [`ComputedStyle::outline`] — turned out to be
+holding the box's own font in the same hand, so the fold moved rather than the plumbing.
+`outline_width` became a `Length` for the same reason and is measured by `outline()`, which already knew
+the style's size.
+
+**`line_width_len` replaces that fold and `numbers`**, which served it: the three keywords arrive as
+figures, `rem` and the viewport terms fold where they stand, and an `em` waits — with `ex` and `ch` at
+half its measure, which is the measure [`Length::resolve`] gives them. `mirror` and `numbers` went with
+the fold they were written for, `Widths::from_1_4` doing the shorthand's mirroring the way [`Sides`] and
+[`Edges`] do theirs.
+
+**A percentage stays refused, and worth finding out why**: `<line-width>` is `<length [0,∞]>`
+(§CSS-BG-3 §4.1) rather than a `<length-percentage>`, so `border-width: calc(1em + 10%)` is no value at
+all. The refusal already sitting there is the property's own reading, then, and not the `vertical-align`
+symptom wearing another property's clothes — it is pinned as one now, alongside `auto` and the intrinsic
+keywords.
+
+Three tests. `a_border_measures_its_em_by_the_box_it_is_drawn_round` lays a box out under a border
+written on either side of its own `font-size` and asks the same content box of both, with `thick` and
+`2rem` pinned as the figures they are; `a_border_weight_keeps_its_em_and_refuses_a_share` holds what the
+style carries, refusals among it; and `a_ring_weighs_its_em_by_the_box_it_rings` grows one written ring
+from 12 to 22 by growing the box it rings. Two ways the mending could have been left half done, each
+caught: the term folded again in `line_width_len`, which fails the storage and the layout test, and the
+term carried and then dropped by `off_font`, which fails the layout one. 884 workspace tests, fmt clean.
+
+
+## [`1`](https://github.com/michielvgrootel/rustbrowser/commit/1ef87cd) — A picture's `em` was carried to the painter, which is where the box's font has been settled
+
+`8` ended with two readers that still folded where they stood, and the first of them has now been given
+a slot. `axis_offset` held pixels and a share for `background-position`, `object-position` and
+`background-size` alike, and folded an `em` into the pixels under `ValueCtx::font_size` — the font in
+force the moment a declaration is applied, not the one the element ends up wearing. The order of two
+declarations was therefore said out loud by a picture: `background-position: 2em` on a box told
+`font-size: 30px` measured 32 written before it and 60 written after, where the same distance written in
+`margin` measured 60 either way, having travelled as a [`Length`] since `a`. `ex` and `ch` went the same
+way, and a `calc` with an `em` in it went along with them.
+
+**`AxisOffset` is `{ px, em, share }`**, the third slot answering for the box's font the way
+[`Length::Calc`]'s does, and `at(spare, font)` measures it. [`PositionAxis::place`] takes the font
+through to it, so a fitted picture and a tiled one are asked the question the same way. `axis_offset`
+keeps `Em`, and `Ex` and `Ch` with it — half an `em` each to [`Length::resolve`], so they wait in the
+slot their own measure belongs to — while `rem` and the four viewport terms still fold where they stand:
+the root has been styled and the window is known before a declaration is applied, which is precisely the
+test an `em` fails.
+
+**The painter was already the only thing** holding the room a share is measured against, and it turned
+out to be holding the font as well: `tiling`, `bg_size` and `fit_picture` take one argument more, every
+caller having had `style.font.size` in its hand all along.
+
+**A property that forbids negatives** — `object-position`, which has a box to keep a picture inside —
+forbids a negative `em` term alongside a negative pixel figure. Their total cannot be known before the
+font is, and the painter is written for an offset that never goes below zero. `background-position`,
+which said yes to hanging over an edge from the start, keeps the sum whole instead.
+
+Three tests added and one rewritten. `a_position_keeps_the_em_and_the_share_for_the_painter_that_has_both`
+holds what the style carries in both orders of two declarations, with `rem` pinned as the term that still
+folds; `a_wallpaper_measures_its_em_by_the_box_it_is_tiled_in` puts a copy at 22 rather than 34 and asks
+one sum all three of its questions at once;
+`a_pinned_picture_measures_its_em_by_the_box_it_is_pinned_in` does the same for an `<img>`; and
+`a_picture_is_pinned_to_the_edge_it_is_given`, which had pinned `left 2em` of a 12px font at 24 pixels,
+now pins the two as two. Two ways the mending could have been left half done, each caught: the term
+folded back in the parser, which fails four tests across two crates, and the term carried and then
+dropped by `at`, which fails the two that paint. 881 workspace tests, fmt clean.
+
+**What this did not touch**: `background-position: left 2em` still puts its distance on the axis the
+keyword already spoke for, which is not how a browser reads that two-token form — a question about which
+axis a value answers, not about which font measures it.
+
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/83462f6) — A `calc`'s `em` was given a slot of its own, to be measured by the font of the box it lands on
 
@@ -49,12 +171,16 @@ had not finished writing. `a_distance_written_in_pieces_takes_each_piece_where_i
 beside `calc(1em + 4px)` and `calc(2em)`, each written on either side of the `font-size` it is measured
 by and asked to land the box where the same distance written as one figure lands it.
 
-**Two readers fold where they stand**, having nowhere to carry a third term: `axis_offset` keeps pixels
-and a share for the painter of `background-position` and `object-position`, and `font_relative` — a
-rule's weight and the stand-off of its underline — takes both relative terms off one font in any case.
-Each multiplies the term by `ValueCtx::font_size`, which is the figure the parser used to, so neither
-moved: those two properties settle their percentage in the same breath as the term, which is precisely
-what the others cannot.
+**Two readers folded where they stood**, having nowhere at the time to carry a third term:
+`axis_offset` kept pixels and a share for the painter of `background-position` and `object-position`,
+and `font_relative` — a rule's weight and the stand-off of its underline — took both relative terms off
+one font in any case. Each multiplied the term by `ValueCtx::font_size`, which is the figure the parser
+used to, so neither moved: those two properties settle their percentage in the same breath as the term,
+which is precisely what the others cannot. That is what the note said, and it stood for three entries.
+A reader with a folded pair turns out to have been a reader that needed a slot of its own: `1` gave the
+first of the two to the painter, `c` carried the same shape out to `<line-width>` — which had no `em`
+inside a `calc` to blame, since it folded a lone `em` under the same half-settled figure — and `5` took
+the last of them to the shaping that draws the rule.
 
 Five ways the mending could have been left half done, each caught: the term dropped from `len_line`; the
 term read off the line box while the share was read off the font; the term dropped from `resolve`; the
