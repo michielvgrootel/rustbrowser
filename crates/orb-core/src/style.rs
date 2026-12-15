@@ -1317,18 +1317,20 @@ pub struct ComputedStyle {
     /// `text-decoration-color`. `None` is `currentColor` — the initial value, which only whoever
     /// knows the element's own colour can settle, exactly as [`ComputedStyle::outline_color`] is.
     pub text_decoration_color: Option<Color>,
-    /// `text-decoration-thickness` folded to px, or `None` for `auto` and `from-font`: the weight
+    /// `text-decoration-thickness` kept a length, or `None` for `auto` and `from-font`: the weight
     /// the font carries for that rule, which is the one `orb_layout::Glyphs` measured alongside
-    /// the letters (§CSS-TEXT-DECOR-4 §2.4).
-    pub text_decoration_thickness: Option<f32>,
-    /// `text-underline-offset` folded to px: how much further from the letters the underline sits
+    /// the letters (§CSS-TEXT-DECOR-4 §2.4). Both this and the stand-off below are measured by the
+    /// font of the box the rule is drawn under, which the cascade has not settled when the
+    /// declaration lands — so they travel as a [`Length`] and are weighed by [`Length::off_font`].
+    pub text_decoration_thickness: Option<Length>,
+    /// `text-underline-offset`: how much further from the letters the underline sits
     /// than the font's own metric put it, positive being downwards, since that is the direction a
     /// rule travels away from the word it belongs to (§CSS-TEXT-DECOR-4 §2.8). `None` is `auto`,
     /// which asks for the position the shaping measured and nothing beyond it.
     ///
     /// An underline is all this moves. An overline and a strikeout keep the position their metrics
     /// give them, which is what browsers do with this property and what the spec leaves it to.
-    pub text_underline_offset: Option<f32>,
+    pub text_underline_offset: Option<Length>,
     /// `text-decoration-skip-ink`: whether a rule steps around the ink of the letters it runs
     /// under, or is drawn straight through them (§CSS-TEXT-DECOR-4 §2.10.5). The initial value is
     /// [`SkipInk::Auto`] — the rule steps around them.

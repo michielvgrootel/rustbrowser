@@ -2618,7 +2618,7 @@ struct DecoRule {
     lines: u8,
     style: DecoStyle,
     color: Option<Color>,
-    thickness: Option<f32>,
+    thickness: Option<Length>,
 }
 
 impl DecoRule {
@@ -2700,7 +2700,7 @@ fn decoration_line(style: &mut ComputedStyle, t: &str) -> bool {
 /// `text-decoration-thickness`: the weight a rule is drawn at, or the one the font carries for it
 /// (§CSS-TEXT-DECOR-4 §2.4). `Some(None)` is `auto` or `from-font` — the value was understood, and
 /// what it asks for is the metric the shaping already measured, so there is nothing to store.
-fn decoration_thickness(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
+fn decoration_thickness(ctx: &ValueCtx, t: &str) -> Option<Option<Length>> {
     if matches!(t, "auto" | "from-font") {
         return Some(None);
     }
@@ -2713,7 +2713,7 @@ fn decoration_thickness(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
 ///
 /// Where the weight above refuses one, a negative is a value here: a rule drawn back up into the
 /// descenders of the word it belongs to is what a page tightening its underlines asks for.
-fn decoration_offset(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
+fn decoration_offset(ctx: &ValueCtx, t: &str) -> Option<Option<Length>> {
     if t == "auto" {
         return Some(None);
     }
@@ -2723,12 +2723,30 @@ fn decoration_offset(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
 /// A `<length-percentage>` whose percentage is a share of the element's own font size rather than
 /// of the box around it — the reference both a rule's weight and its stand-off take, and the one
 /// [`ValueCtx::px`] has no such reference for, which is why it declines one.
-fn font_relative(ctx: &ValueCtx, t: &str) -> Option<f32> {
-    match ctx.len(t)? {
-        Length::Percent(p) => Some(p * ctx.font_size),
-        // Both terms of a sum take this reference, so an `em` joined to a share simply adds to it.
-        Length::Calc { px, em, percent } => Some(px + (em + percent) * ctx.font_size),
-        other => other.resolve(&ctx.resolve_ctx()),
+///
+/// An `em` is measured by that same figure, and it is not settled where this is applied: the font
+/// belongs to the element, and the cascade is one declaration into writing it. The distance
+/// therefore travels to whoever draws the rule, which measures it with [`Length::off_font`] — the
+/// fold that used to happen here is what made a `font-size` written after the declaration a different
+/// rule. `rem` and the viewport terms fold where they stand, their references settled before any
+/// declaration is.
+fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    let l = ctx.len(t)?;
+    if matches!(
+        l,
+        Length::Rem(_) | Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_)
+    ) {
+        return l.resolve(&ctx.resolve_ctx()).map(Length::Px);
+    }
+    match l {
+        Length::Px(_)
+        | Length::Zero
+        | Length::Percent(_)
+        | Length::Em(_)
+        | Length::Ex(_)
+        | Length::Ch(_)
+        | Length::Calc { .. } => Some(l),
+        _ => None,
     }
 }
 
@@ -4589,7 +4607,7 @@ mod tests {
         assert_eq!(s.text_decoration, DECO_UNDERLINE);
         assert_eq!(s.text_decoration_style, DecoStyle::Wavy);
         assert_eq!(s.text_decoration_color, Some(Color::rgb(200, 0, 0)));
-        assert_eq!(s.text_decoration_thickness, Some(2.0));
+        assert_eq!(s.text_decoration_thickness, Some(Length::Px(2.0)));
 
         // Two lines and nothing else: the other three parts go back to where CSS starts a rule,
         // rather than carrying over from the declaration in front of them.
@@ -4635,18 +4653,20 @@ mod tests {
         );
 
         // The weight is a length of a kind of its own: a percentage is a share of the element's
-        // font size, and `from-font` is the metric the font carries, spelled out.
+        // font size, and `from-font` is the metric the font carries, spelled out. Both the share and
+        // the em are kept for that font, which is the element's own and may still be a declaration
+        // away from landing.
         let s = applied(&["font-size: 20px", "text-decoration-thickness: 10%"]);
         assert_eq!(
             s.text_decoration_thickness,
-            Some(2.0),
-            "ten percent of twenty pixels"
+            Some(Length::Percent(0.1)),
+            "ten percent, of a font twenty when the box is drawn"
         );
-        let s = applied(&["font-size: 20px", "text-decoration-thickness: 0.25em"]);
+        let s = applied(&["text-decoration-thickness: 0.25em", "font-size: 20px"]);
         assert_eq!(
             s.text_decoration_thickness,
-            Some(5.0),
-            "an em is this element's own size"
+            Some(Length::Em(0.25)),
+            "an em is this element's own size, and waits for it"
         );
         let s = applied(&[
             "text-decoration-thickness: 6px",
@@ -4670,7 +4690,7 @@ mod tests {
         assert_eq!(s.text_decoration_color, Some(Color::rgb(0, 200, 0)));
         assert_eq!(
             s.text_decoration_thickness,
-            Some(2.0),
+            Some(Length::Px(2.0)),
             "the weight with the rest of it"
         );
 
@@ -4712,30 +4732,34 @@ mod tests {
         // A length of any kind, and a negative among them: a rule pulled back up towards the
         // letters it was standing off from is a value, not a mistake.
         let s = applied(&["text-underline-offset: 6px"]);
-        assert_eq!(s.text_underline_offset, Some(6.0));
+        assert_eq!(s.text_underline_offset, Some(Length::Px(6.0)));
         let s = applied(&["text-underline-offset: -2px"]);
         assert_eq!(
             s.text_underline_offset,
-            Some(-2.0),
+            Some(Length::Px(-2.0)),
             "a rule drawn back into the descenders"
         );
         let s = applied(&["font-size: 20px", "text-underline-offset: 10%"]);
         assert_eq!(
             s.text_underline_offset,
-            Some(2.0),
-            "ten percent of twenty pixels"
+            Some(Length::Percent(0.1)),
+            "ten percent, of a font twenty when the rule is drawn"
         );
         let s = applied(&["font-size: 20px", "text-underline-offset: 0.5em"]);
         assert_eq!(
             s.text_underline_offset,
-            Some(10.0),
-            "an em is this element's own size"
+            Some(Length::Em(0.5)),
+            "an em is this element's own size, and waits for it"
         );
         let s = applied(&["font-size: 20px", "text-underline-offset: calc(1em + 2px)"]);
         assert_eq!(
             s.text_underline_offset,
-            Some(22.0),
-            "and a calc of the two adds up"
+            Some(Length::Calc {
+                px: 2.0,
+                em: 1.0,
+                percent: 0.0
+            }),
+            "and a calc of the two keeps each term for itself"
         );
 
         // `auto` is the initial value: understood, and asking for the position the font already
@@ -4757,10 +4781,10 @@ mod tests {
             "the shorthand wrote what it covers"
         );
         assert_eq!(s.text_decoration_color, Some(Color::rgb(255, 0, 0)));
-        assert_eq!(s.text_decoration_thickness, Some(2.0));
+        assert_eq!(s.text_decoration_thickness, Some(Length::Px(2.0)));
         assert_eq!(
             s.text_underline_offset,
-            Some(4.0),
+            Some(Length::Px(4.0)),
             "and left the stand-off where it was"
         );
 
@@ -4771,7 +4795,7 @@ mod tests {
         assert_eq!(s.text_decoration, DECO_UNDERLINE);
         assert_eq!(
             s.text_underline_offset,
-            Some(8.0),
+            Some(Length::Px(8.0)),
             "the rule runs on over its descendants"
         );
         let s = applied_from(&parent, &["text-underline-offset: auto"]);
@@ -4782,7 +4806,7 @@ mod tests {
         let s = applied_from(&parent, &["text-underline-offset: unset"]);
         assert_eq!(
             s.text_underline_offset,
-            Some(8.0),
+            Some(Length::Px(8.0)),
             "and `unset` agrees with what it inherited"
         );
 
@@ -4804,9 +4828,66 @@ mod tests {
         ));
         assert_eq!(
             s.text_underline_offset,
-            Some(5.0),
+            Some(Length::Px(5.0)),
             "a refused value writes nothing"
         );
+    }
+    /// Both of the distances a rule carries are measured by the element's own font — a thickness's
+    /// percentage because §CSS-TEXT-DECOR-4 §3.3 says so, and an `em` because it is an `em`. Neither
+    /// reference is settled where a declaration is applied, so both are stored as written; `rem`,
+    /// whose reference is settled, still folds.
+    #[test]
+    fn a_rule_keeps_both_of_its_distances_for_the_font_that_draws_it() {
+        let pair = |text: &str, font_first: bool| {
+            let lines = if font_first {
+                ["font-size: 30px", text]
+            } else {
+                [text, "font-size: 30px"]
+            };
+            let s = applied(&lines);
+            (s.text_decoration_thickness, s.text_underline_offset)
+        };
+        for text in [
+            "text-decoration-thickness: 0.5em",
+            "text-underline-offset: calc(1em + 2px)",
+            "text-decoration-thickness: 20%",
+        ] {
+            assert_eq!(
+                pair(text, false),
+                pair(text, true),
+                "`{text}` written on either side of the font"
+            );
+        }
+        assert_eq!(
+            pair("text-decoration-thickness: 0.5em", false).0,
+            Some(Length::Em(0.5)),
+            "half of a font the cascade had not written yet"
+        );
+        assert_eq!(
+            pair("text-underline-offset: 20%", false).1,
+            Some(Length::Percent(0.2)),
+            "a share of the font, kept a share"
+        );
+        assert_eq!(
+            pair("text-underline-offset: calc(1em + 2px)", false).1,
+            Some(Length::Calc {
+                px: 2.0,
+                em: 1.0,
+                percent: 0.0
+            })
+        );
+        assert_eq!(
+            pair("text-decoration-thickness: 1rem", false).0,
+            Some(Length::Px(16.0)),
+            "the root's, settled before this box's own font was"
+        );
+        // `auto` and `from-font` are still no distance written down.
+        assert_eq!(
+            pair("text-decoration-thickness: from-font", false).0,
+            None,
+            "the metric the font carries"
+        );
+        assert_eq!(pair("text-underline-offset: auto", false).1, None);
     }
 
     /// `text-decoration-skip-ink`: three keywords, none of them a length, and — like the stand-off

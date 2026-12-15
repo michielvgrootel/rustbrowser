@@ -738,8 +738,14 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
         words,
         &style.font,
         style.text_decoration,
-        // `auto` is no distance at all: the rule stays where the font's own metric put it.
-        style.text_underline_offset.unwrap_or(0.0),
+        // `auto` is no distance at all: the rule stays where the font's own metric put it. The
+        // figure a written distance is measured by is this box's own font — the size these very
+        // letters were shaped at — which is why the distance travelled this far rather than being
+        // folded at the declaration, whose cascade had only a font half settled to go by.
+        style
+            .text_underline_offset
+            .map(|l| l.off_font(style.font.size))
+            .unwrap_or(0.0),
         style.text_decoration_skip_ink,
         line.rect.x,
         line.rect.y + line.baseline,
@@ -788,7 +794,10 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
         dl.push(PaintItem::Line {
             from: (rule.x, rule.y),
             to: (rule.x + rule.w, rule.y),
-            width: style.text_decoration_thickness.unwrap_or(rule.thickness),
+            width: style
+                .text_decoration_thickness
+                .map(|l| l.off_font(style.font.size))
+                .unwrap_or(rule.thickness),
             color,
             style: style.text_decoration_style,
         });
@@ -4509,6 +4518,75 @@ mod glyph_tests {
                 "both words stand off the paragraph's distance: {off:?} against {still:?}"
             );
         }
+    }
+    /// The two distances a page writes for a rule — its weight and its stand-off — are measured by
+    /// the font of the box the rule is drawn under, and that font is the element's own. The cascade
+    /// has only a font half settled where a declaration is applied, so both travel as lengths to the
+    /// shaping that draws the rule: a `font-size` written after them has nothing to say about it, and
+    /// a bigger one doubles what they asked for.
+    #[test]
+    fn a_rule_weighs_and_stands_off_by_the_font_it_is_drawn_under() {
+        let ruled = |size: f32, decl: &str| {
+            let put = |font_first: bool| {
+                let css = if font_first {
+                    format!("p{{margin:0;font-size:{size}px;{decl}}}")
+                } else {
+                    format!("p{{margin:0;{decl};font-size:{size}px}}")
+                };
+                rules(&listed("<p>Ruled</p>", &css))
+            };
+            let before = put(false);
+            assert_eq!(
+                put(true),
+                before,
+                "`{decl}` written on either side of the font it is measured by"
+            );
+            before
+        };
+        let plain = ruled(24.0, "text-decoration:underline");
+        let bigger_plain = ruled(48.0, "text-decoration:underline");
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        let (x, y, w, _, _, _) = plain[0];
+        let (_, bigger_y, _, _, _, _) = bigger_plain[0];
+
+        // Half of the box's own font, whichever side the size was written on.
+        let weighed = ruled(
+            24.0,
+            "text-decoration:underline;text-decoration-thickness:0.5em",
+        );
+        assert_eq!((weighed[0].0, weighed[0].2), (x, w), "over the same word");
+        assert!(
+            (weighed[0].3 - 12.0).abs() < 0.01,
+            "half of twenty-four: {weighed:?}"
+        );
+        // The same declaration over twice the font draws twice the rule, which is what a fold made
+        // before the font landed could not have done.
+        let weighed_big = ruled(
+            48.0,
+            "text-decoration:underline;text-decoration-thickness:0.5em",
+        );
+        assert!(
+            (weighed_big[0].3 - 24.0).abs() < 0.01,
+            "half of forty-eight: {weighed_big:?}"
+        );
+
+        // A stand-off keeps each term of a sum for its own figure, and the em's is this box's.
+        let stood = ruled(
+            24.0,
+            "text-decoration:underline;text-underline-offset:calc(0.5em + 2px)",
+        );
+        assert!(
+            (stood[0].1 - (y + 14.0)).abs() < 0.01,
+            "half of twenty-four, and two: {stood:?}"
+        );
+        let stood_big = ruled(
+            48.0,
+            "text-decoration:underline;text-underline-offset:calc(0.5em + 2px)",
+        );
+        assert!(
+            (stood_big[0].1 - (bigger_y + 26.0)).abs() < 0.01,
+            "half of forty-eight, and the same two pixels: {stood_big:?}"
+        );
     }
 
     /// `text-decoration-skip-ink`: an underline stops where a descender hangs through it and starts
