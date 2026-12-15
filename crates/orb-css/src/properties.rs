@@ -400,8 +400,18 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "font-size" => style.font.size = src.font.size,
         "font-weight" => style.font.weight = src.font.weight,
         "font-style" | "font-variant" => style.font.style = src.font.style,
-        "line-height" => style.font.line_height = src.font.line_height,
-        "letter-spacing" => style.font.letter_spacing = src.font.letter_spacing,
+        // The two whose computed value is a figure the box that wrote it settled its font over. What
+        // `inherit`, `unset`, `all:` and `revert` hand on is that computed value and not the term it
+        // was written as, so a `line-height: 1.5em` or a `letter-spacing: .5em` of a 40px paragraph
+        // comes to a 10px span as the 60px and the 20px they computed to — the same figures
+        // inheritance already brings down, and not as an `em` for the span to weigh off its own font.
+        // A bare `line-height: 2` is not one of these: a ratio computes to itself.
+        "line-height" => {
+            style.font.line_height = src.font.line_height.inherit(src.font.size);
+        }
+        "letter-spacing" => {
+            style.font.letter_spacing = src.font.letter_spacing.made_absolute(src.font.size);
+        }
         "word-spacing" => style.font.word_spacing = src.font.word_spacing,
         "text-align" => style.text_align = src.text_align,
         "white-space" => style.white_space = src.white_space,
@@ -2352,20 +2362,32 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         // Only `normal` vs `small-caps` is modelled; there is no small-caps draw.
         "font-variant" => t == "normal" || t == "small-caps",
         "line-height" => return Some(line_height(style, t, ctx)),
-        "letter-spacing" | "word-spacing" => {
-            let p = if t == "normal" { Some(0.0) } else { ctx.px(t) };
-            match p {
-                Some(p) => {
-                    if name == "letter-spacing" {
-                        style.font.letter_spacing = p;
-                    } else {
-                        style.font.word_spacing = p;
-                    }
+        "letter-spacing" => match t {
+            // The initial value, and the only keyword §4.5's grammar holds besides a `<length>`: the
+            // glyphs keep the room the font gives them, which is no distance to add.
+            "normal" => {
+                style.font.letter_spacing = Length::Zero;
+                true
+            }
+            _ => match spacing(ctx, t) {
+                Some(l) => {
+                    style.font.letter_spacing = l;
                     true
                 }
                 None => false,
+            },
+        },
+        // Folded where it stands, and not for want of a shape: nothing in this engine reads the
+        // figure. §orb-layout's `attrs` asks a font for letter tracking alone, and the word gaps of a
+        // shaped run are the shaping's own business, so a length kept here would be measured by
+        // nobody and would only look settled.
+        "word-spacing" => match t {
+            "normal" => {
+                style.font.word_spacing = 0.0;
+                true
             }
-        }
+            _ => px_into(ctx, t, |p| style.font.word_spacing = p),
+        },
         "font" => return Some(font_shorthand(style, v, ctx)),
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
@@ -2761,6 +2783,27 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
         | Length::Ch(_)
         | Length::Calc { .. } => Some(l),
         _ => None,
+    }
+}
+
+/// `letter-spacing`'s `<length>` (§CSS-TEXT-4 §4.5): the terms [`font_relative`] keeps, and nothing
+/// that asks for a share of anything.
+///
+/// A share is the whole difference between the two grammars. A decoration thickness is a
+/// `<length-percentage>` whose percentage means a share of the element's own font, so the helper
+/// above holds one for it; §4.5 names no reference for a percentage here, which makes `150%` a
+/// declaration to drop rather than one to lend a reference to. A bare `1.5` is refused by the same
+/// reading — that spelling belongs to `line-height`, and a tracking of one and a half pixels would
+/// be a wrong answer to a question the page never asked.
+///
+/// What is kept stays unmeasured, to be weighed by the font of the box that wears it: see
+/// [`orb_core::style::FontSpec::tracking`]. `rem` and the viewport terms are already folded by
+/// [`font_relative`], their references settled before any declaration is.
+fn spacing(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    match font_relative(ctx, t)? {
+        Length::Percent(_) => None,
+        Length::Calc { percent, .. } if percent != 0.0 => None,
+        l => Some(l),
     }
 }
 
@@ -3241,6 +3284,89 @@ mod tests {
         let s = applied(&["line-height: 2", "font-size: 30px"]);
         assert_eq!(s.font.line_height, LineHeight::Number(2.0));
         assert_eq!(s.font.line_box(), 60.0);
+    }
+
+    /// §CSS-TEXT-4 §4.5 gives `letter-spacing` `normal | <length>` and computes it "as specified, but
+    /// with lengths made absolute" — a length, then, and one that stays unweighed until a font is on
+    /// hand to make it absolute. A share is the one thing its grammar does not offer.
+    #[test]
+    fn a_letter_spacing_is_kept_as_the_length_it_was_written_as() {
+        assert_eq!(
+            applied(&["letter-spacing: normal"]).font.letter_spacing,
+            Length::Zero,
+            "the keyword leaves the glyphs the room the font already gives them"
+        );
+        for (text, want) in [
+            ("letter-spacing: 4px", Length::Px(4.0)),
+            ("letter-spacing: -2px", Length::Px(-2.0)),
+            ("letter-spacing: .5em", Length::Em(0.5)),
+            ("letter-spacing: 1ex", Length::Ex(1.0)),
+            (
+                "letter-spacing: calc(1em + 2px)",
+                Length::Calc {
+                    px: 2.0,
+                    em: 1.0,
+                    percent: 0.0,
+                },
+            ),
+        ] {
+            assert_eq!(
+                applied(&[text]).font.letter_spacing,
+                want,
+                "`{text}` is kept whole for the font to weigh"
+            );
+        }
+
+        // `rem` is the root's measure and the viewport the window's, both settled before this box was
+        // styled, so those fold where they land — as they do for every other property.
+        let s = applied(&["font-size: 40px", "letter-spacing: 2rem"]);
+        assert_eq!(
+            s.font.letter_spacing,
+            Length::Px(32.0),
+            "2rem is the root's 16px, not this box's 40"
+        );
+
+        // A share has no reference to be a share of (§4.5 names none), and a bare number is the
+        // spelling `line-height` keeps for itself.
+        for text in [
+            "letter-spacing: 150%",
+            "letter-spacing: 1.5",
+            "letter-spacing: calc(1em + 10%)",
+            "letter-spacing: auto",
+            "letter-spacing: wide",
+        ] {
+            assert!(!verdict(text), "`{text}` is not a letter-spacing");
+        }
+
+        // The keyword that starts both properties off is understood by both, even though only one of
+        // them keeps a length.
+        assert_eq!(applied(&["word-spacing: normal"]).font.word_spacing, 0.0);
+    }
+
+    /// The `em` of a tracking is weighed by the box that wears it, and that box's size is only settled
+    /// once its block has been read — so two declarations of one block cannot be allowed to disagree
+    /// about the distance by the order they happen to be written in.
+    #[test]
+    fn a_letter_spacing_written_before_its_own_size_means_the_same_as_after_it() {
+        for lines in [
+            ["letter-spacing: 2em", "font-size: 30px"],
+            ["font-size: 30px", "letter-spacing: 2em"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(
+                s.font.tracking(),
+                60.0,
+                "{lines:?}: two `em` of the size the block settles on, whichever came first"
+            );
+        }
+        // A `calc()` whose `em` rides alongside a pixel term waits for the same font.
+        for lines in [
+            ["letter-spacing: calc(1em + 4px)", "font-size: 30px"],
+            ["font-size: 30px", "letter-spacing: calc(1em + 4px)"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(s.font.tracking(), 34.0, "{lines:?}");
+        }
     }
 
     #[test]

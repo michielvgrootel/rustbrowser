@@ -414,6 +414,24 @@ impl Length {
             _ => 0.0,
         }
     }
+
+    /// The same measurement answered as the length it computes to: `letter-spacing`'s computed value
+    /// is "as specified, but with lengths made absolute" (§CSS-TEXT-4 §4.5), so this is the figure a
+    /// box below takes on rather than the term it was written as. The `font` it asks for is never the
+    /// one of the box that inherits it — it is the font of the box that wrote the declaration, or has
+    /// already measured the length off its own font and holds the pixels this returns.
+    #[inline]
+    pub fn made_absolute(&self, font: f32) -> Length {
+        // A zero arrives as the zero every other path makes — `initial` routes through the same fold
+        // as `inherit`, and a property stepped back to its initial value has to land on the same
+        // length the style struct starts with.
+        let px = self.off_font(font);
+        if px == 0.0 {
+            Length::Zero
+        } else {
+            Length::Px(px)
+        }
+    }
 }
 
 /// Per-side lengths (padding, margin) where any side may be `auto`.
@@ -649,7 +667,7 @@ impl LineHeight {
     /// written under and arrives as pixels; the number is still the number it always was.
     pub fn inherit(&self, from_font: f32) -> LineHeight {
         match *self {
-            LineHeight::Length(l) => LineHeight::Length(Length::Px(l.off_font(from_font))),
+            LineHeight::Length(l) => LineHeight::Length(l.made_absolute(from_font)),
             other => other,
         }
     }
@@ -664,7 +682,16 @@ pub struct FontSpec {
     pub style: FontStyle,
     /// `line-height`, in the shape §10.8 gives it: see [`LineHeight`].
     pub line_height: LineHeight,
-    pub letter_spacing: f32,
+    /// `letter-spacing`, kept as the `<length>` it was written as. §CSS-TEXT-4 §4.5 computes it "as
+    /// specified, but with lengths made absolute", and the font that makes it absolute is the one the
+    /// box wearing it ends up with — which the cascade has often not settled yet, a `font-size`
+    /// written after this declaration being one declaration it applies at a time. The length
+    /// therefore waits for [`FontSpec::tracking`], and a box below is handed the pixels it computed
+    /// to rather than the term again.
+    pub letter_spacing: Length,
+    /// `word-spacing`, still folded where it is written: nothing in the engine reads it — the
+    /// shaping this field would travel to has no word-spacing to be handed (§orb-layout's `attrs`) —
+    /// so a length kept here would be measured by nobody.
     pub word_spacing: f32,
 }
 
@@ -676,7 +703,7 @@ impl Default for FontSpec {
             weight: 400,
             style: FontStyle::Normal,
             line_height: LineHeight::Normal,
-            letter_spacing: 0.0,
+            letter_spacing: Length::Zero,
             word_spacing: 0.0,
         }
     }
@@ -686,6 +713,13 @@ impl FontSpec {
     /// Pixel height of one line box, honouring `line-height: normal`.
     pub fn line_box(&self) -> f32 {
         self.line_height.measure(self.size)
+    }
+
+    /// The distance `letter-spacing` asks for between two glyphs of this font — the length above
+    /// weighed by the font that shapes them, which is this box's own size where the declaration was
+    /// written and already pixels for a box that inherited it.
+    pub fn tracking(&self) -> f32 {
+        self.letter_spacing.off_font(self.size)
     }
 
     /// CSS font weight -> bold-enough-for-synthetic-bold flag.
@@ -1636,7 +1670,9 @@ impl ComputedStyle {
         // 80px its parent measured, while a length has already computed to the absolute length the
         // parent measured and comes down as that many pixels.
         self.font.line_height = parent.font.line_height.inherit(parent.font.size);
-        self.font.letter_spacing = parent.font.letter_spacing;
+        // A tracking of `.5em` on a 40px paragraph is 20px by the time it is a computed value, and a
+        // 10px span below inherits that computed value — the 20px, not a fresh `.5em` of its own 10px.
+        self.font.letter_spacing = parent.font.letter_spacing.made_absolute(parent.font.size);
         self.font.word_spacing = parent.font.word_spacing;
     }
 
@@ -2021,6 +2057,52 @@ mod tests {
             spec.line_box(),
             60.0,
             "a line box is measured by the font it belongs to"
+        );
+    }
+
+    /// §CSS-TEXT-4 §4.5 computes `letter-spacing` "as specified, but with lengths made absolute": the
+    /// term is weighed once, by the box that wrote it, and what a box below inherits is the distance
+    /// that weighing came to. It is the rule `line-height`'s length arm follows and not its ratio
+    /// arm — a smaller box does not get to weigh the `em` again off its own smaller font.
+    #[test]
+    fn a_letter_spacing_inherits_the_distance_and_not_the_term() {
+        assert_eq!(
+            Length::Em(0.5).off_font(40.0),
+            20.0,
+            "the box that wrote it weighs the term off its own font"
+        );
+        assert_eq!(
+            Length::Em(0.5).made_absolute(40.0),
+            Length::Px(20.0),
+            "and the value that travels down is that many pixels"
+        );
+
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 40.0;
+        parent.font.letter_spacing = Length::Em(0.5);
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        // Inheritance carries the size down with everything else; this box then settles on its own,
+        // which is the order the cascade works in and the reason the term could not travel.
+        child.font.size = 10.0;
+        assert_eq!(
+            child.font.tracking(),
+            20.0,
+            "the 20px the paragraph measured, and not 5px of this box's own 10px"
+        );
+
+        // The reader has one question to ask and asks it of the font, so a distance that arrived by
+        // inheritance and one that was written down are the same field in the same shape.
+        let mut written = ComputedStyle::default();
+        written.font.size = 10.0;
+        written.font.letter_spacing = Length::Px(20.0);
+        assert_eq!(written.font.tracking(), child.font.tracking());
+
+        assert_eq!(
+            Length::Zero.made_absolute(40.0),
+            Length::Zero,
+            "a zero stays the zero the style struct starts on, which is what stepping a property back \
+             to its initial value has to land on"
         );
     }
 }

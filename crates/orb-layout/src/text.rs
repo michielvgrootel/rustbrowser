@@ -242,9 +242,12 @@ pub(crate) fn attrs(font: &FontSpec) -> Attrs<'_> {
         .weight(Weight(font.weight))
         .style(style)
         .metrics(Metrics::new(font.size.max(0.01), font.line_box().max(0.01)));
-    if font.letter_spacing != 0.0 {
-        // cosmic-text tracks in ems; CSS `letter-spacing` is an absolute length.
-        a = a.letter_spacing(font.letter_spacing / font.size.max(0.01));
+    let tracking = font.tracking();
+    if tracking != 0.0 {
+        // cosmic-text tracks in ems; CSS `letter-spacing` is an absolute length, and the length here
+        // has just been weighed by this very font — either the one the declaration was written
+        // under, or the pixels a box above measured it at and handed down.
+        a = a.letter_spacing(tracking / font.size.max(0.01));
     }
     a
 }
@@ -262,7 +265,10 @@ fn cache_key(text: &str, font: &FontSpec) -> CacheKey {
     font.size.to_bits().hash(&mut h);
     font.weight.hash(&mut h);
     (font.style as u8).hash(&mut h);
-    font.letter_spacing.to_bits().hash(&mut h);
+    // The tracked distance rather than the length it was written as: a 10px span that inherited
+    // `.5em` of a 40px paragraph shapes the same advance as one that wrote the `20px` itself, and
+    // two shapes of the same distance have no business being measured twice.
+    font.tracking().to_bits().hash(&mut h);
     (text_hash, h.finish())
 }
 
@@ -343,12 +349,44 @@ mod tests {
         let mut m = TextMeasurer::new();
         let mut f = font(16.0);
         let tight = m.width("aaaa", &f);
-        f.letter_spacing = 4.0;
+        f.letter_spacing = Length::Px(4.0);
         let loose = m.width("aaaa", &f);
         // Four letters, so cosmic-text's between-glyph tracking lands three
         // times; the engine wants one trail per character, applied by the
         // caller, so a loose run just has to come out clearly wider here.
         assert!(loose > tight + 8.0, "{} vs {}", tight, loose);
+    }
+
+    /// The length is weighed by the font that shapes, which is the whole point of keeping it a length
+    /// this far down: the same `letter-spacing: .5em` written on a 16px box and on a 24px one are two
+    /// different distances, and the two distances stand in the ratio of the two fonts.
+    #[test]
+    fn an_em_of_tracking_is_weighed_by_the_font_that_shapes() {
+        let mut m = TextMeasurer::new();
+        let word = "aaaaa";
+        let mut gaps = |size: f32, spacing: Length| {
+            let mut f = font(size);
+            let before = m.width(word, &f);
+            f.letter_spacing = spacing;
+            m.width(word, &f) - before
+        };
+        let at16 = gaps(16.0, Length::Em(0.5));
+        let at24 = gaps(24.0, Length::Em(0.5));
+        assert!(
+            (at24 / at16 - 1.5).abs() < 0.02,
+            "half of 24px is half again of half of 16px, so the same written length has to grow \
+             with the font: {at16} → {at24}"
+        );
+
+        // …and pixels are the same distance wherever they came from, which is the shape a box that
+        // inherited one arrives with.
+        let small = gaps(10.0, Length::Px(20.0));
+        let large = gaps(40.0, Length::Px(20.0));
+        assert!(
+            (small - large).abs() < 0.01,
+            "20px between two glyphs of a 10px word and of a 40px one is the same 20px: \
+             {small} vs {large}"
+        );
     }
 
     #[test]

@@ -6568,6 +6568,51 @@ mod tests {
         }
     }
 
+    /// A tracking is weighed by the font the box ends up wearing, so the order of the two declarations
+    /// that decide it cannot be allowed to decide it: `letter-spacing` before `font-size` spaces the
+    /// letters by the size the block settles on, exactly as the other order does.
+    #[test]
+    fn a_letter_spacing_written_before_its_own_size_spaces_as_much_as_after_it() {
+        let word = "<div id=d>letters</div>";
+        let tracked = |css| {
+            let (doc, root, _) = layout(word, css, 400.0);
+            let mut rects = Vec::new();
+            texts(by_id(&root, &doc, "d"), &mut rects);
+            rects[0].w
+        };
+        let before = tracked("#d{letter-spacing:1em;font-size:30px}");
+        let after = tracked("#d{font-size:30px;letter-spacing:1em}");
+        assert_eq!(
+            before, after,
+            "one `em` of the 30px the block settles on, whichever declaration came first"
+        );
+        assert_eq!(
+            before,
+            tracked("#d{font-size:30px;letter-spacing:30px}"),
+            "and the `em` was weighed by that 30px rather than by the 16px the box started with"
+        );
+    }
+
+    /// A box below inherits the distance a `letter-spacing` computed to rather than the term it was
+    /// written as — §CSS-TEXT-4 §4.5 makes the absolute length the computed value — so a 10px box
+    /// under a `.5em` of 40px spaces by 20px, the same as one that wrote the `20px` down itself.
+    #[test]
+    fn an_inherited_letter_spacing_arrives_as_the_distance_and_not_the_term() {
+        let word = "<div id=d><div id=i>letters</div></div>";
+        let tracked = |css| {
+            let (doc, root, _) = layout(word, css, 400.0);
+            let mut rects = Vec::new();
+            texts(by_id(&root, &doc, "i"), &mut rects);
+            rects[0].w
+        };
+        let under = tracked("#d{font-size:40px;letter-spacing:.5em}#i{font-size:10px}");
+        assert_eq!(
+            under,
+            tracked("#d{font-size:40px}#i{font-size:10px;letter-spacing:20px}"),
+            "the 20px the paragraph measured, not 5px of the small box's own font"
+        );
+    }
+
     #[test]
     fn text_align_moves_the_line_without_moving_the_box() {
         let (doc, root, _) = layout("<div id=d>ab</div>", "#d{width:200px}", 400.0);

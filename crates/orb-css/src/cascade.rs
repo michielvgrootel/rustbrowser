@@ -942,7 +942,10 @@ fn scope_lookup<'a>(scope: &'a CustomScope, name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use orb_core::color::Color;
-    use orb_core::style::{BorderCollapse, Display, Length, TextAlign, VerticalAlign, WhiteSpace};
+    use orb_core::style::{
+        BorderCollapse, ComputedStyle, Display, Length, LineHeight, TextAlign, VerticalAlign,
+        WhiteSpace,
+    };
 
     /// Parse `html`, style it with `sheets` in the order given, hand back the
     /// document with `Document::computed` filled in.
@@ -1371,6 +1374,87 @@ mod tests {
             32.0,
             "em is the parent's 16px, since div is not an ancestor"
         );
+    }
+
+    /// `letter-spacing` is an inherited property whose computed value is an absolute length (§CSS-TEXT-4
+    /// §4.5), so what comes down a tree is the distance the box above measured and not the `em` it
+    /// wrote — which a smaller box below would weigh off its own smaller font and space its letters by
+    /// a quarter of what was asked.
+    #[test]
+    fn a_letter_spacing_comes_down_as_the_distance_the_box_above_measured() {
+        let doc = styled(
+            "<p>x<span>y</span></p>",
+            &au("p { font-size: 40px; letter-spacing: .5em } span { font-size: 10px }"),
+        );
+        assert_eq!(
+            of(&doc, "p").font.letter_spacing,
+            Length::Em(0.5),
+            "the paragraph keeps the term it wrote until its own size is settled"
+        );
+        let span = of(&doc, "span");
+        assert_eq!(
+            span.font.letter_spacing,
+            Length::Px(20.0),
+            "the span is handed 20px, which is what `.5em` computed to above"
+        );
+        assert_eq!(
+            span.font.tracking(),
+            20.0,
+            "and the shaping asks its own font about a length that has already been weighed"
+        );
+    }
+
+    /// The CSS-wide keywords hand on a *computed* value, and a computed length is an absolute one.
+    /// `inherit`, `unset`, `all:` and `revert` all go through one door, and that door has to make the
+    /// same fold inheritance makes — or the same declaration spaces one box by 20px and another, one
+    /// keyword away, by 5.
+    #[test]
+    fn a_wide_keyword_hands_on_the_figure_the_property_computed_to() {
+        for tail in [
+            "span { font-size: 10px; line-height: inherit; letter-spacing: inherit }",
+            "span { font-size: 10px; line-height: unset; letter-spacing: unset }",
+            "span { all: inherit; font-size: 10px }",
+        ] {
+            let css =
+                format!("p {{ font-size: 40px; line-height: 1.5em; letter-spacing: .5em }} {tail}");
+            let doc = styled("<p>x<span>y</span></p>", &au(&css));
+            let span = of(&doc, "span");
+            assert_eq!(
+                span.font.line_box(),
+                60.0,
+                "{tail}: the 60px the paragraph's `1.5em` computed to, and not 1.5em of 10px"
+            );
+            assert_eq!(
+                span.font.tracking(),
+                20.0,
+                "{tail}: the 20px the same box measured its `.5em` at"
+            );
+        }
+
+        // A ratio is its own computed value, so it still travels whole through the same door.
+        let doc = styled(
+            "<p>x<span>y</span></p>",
+            &au("p { font-size: 40px; line-height: 2 } span { font-size: 10px; line-height: inherit }"),
+        );
+        assert_eq!(
+            of(&doc, "span").font.line_box(),
+            20.0,
+            "two lines' worth of the span's own 10px"
+        );
+
+        // `initial` steps back to the property's own start, which is where a fold against a default
+        // font has to leave it.
+        let doc = styled(
+            "<p style='font-size:40px; letter-spacing:1em; line-height:2em'><span>y</span></p>",
+            &au("span { letter-spacing: initial; line-height: initial }"),
+        );
+        let span = of(&doc, "span");
+        assert_eq!(
+            span.font.letter_spacing,
+            ComputedStyle::default().font.letter_spacing,
+            "`initial` lands on the length a style starts with"
+        );
+        assert_eq!(span.font.line_height, LineHeight::Normal);
     }
 
     #[test]
