@@ -3,25 +3,26 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-sixteen newest entries kept the letter their address carried when they were written while their links
+seventeen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `8`, which three other headings in the file already carry, and nine of the letters these
-twenty-five headings open with are used more than once. The file's three plain `8`s, its two `b`s and
+with `f`, which no other heading in the file carries, and nine of the letters these
+twenty-six headings open with are used more than once. The file's three plain `8`s, its two `b`s and
 its `d` pair are the plainest kind of duplicate, every heading over an address that really does start
 with the letter it was filed under, where the fourth `8` is a letter an address has moved away from —
 which is the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The sixteen newest entries — `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The seventeen newest entries — `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
-measure with, the shadow whose three distances were weighed by the words that copy it, and the box
-shadow whose four lengths were weighed by the box that casts them — keep the past
+measure with, the shadow whose three distances were weighed by the words that copy it, the box
+shadow whose four lengths were weighed by the box that casts them, and the ring whose stand-off was
+weighed by the box it rings — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the nine newest were written that way from the start. Nothing
+each heading following its own message, while the ten newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -31,6 +32,45 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/fd77a1f) — An `outline-offset` was carried to the painter, where the box's own font weighs the ring's stand-off
+
+`8` left six lengths and one percentage standing, and `outline-offset` is the first of them to be
+taken up — and the plainest of the seven, because the family it belongs to had already been carried
+halfway: `c` carried the border and outline widths to the layout as lengths, and `outline_width`
+has been measured by [`outline()`] — which already knew the style's size — ever since. The stand-off
+beside it was the last `f32` left in the family, folded by `px_into` at the moment the declaration
+was applied, against the element's font only as far as the cascade had written it.
+`outline-offset: 1em` written above `font-size: 10px` stood its ring off 16px, and the same two
+declarations in the other order stood it off 10px — a page that wrote its ring before its size got a
+ring measured at the 16px every box starts on.
+
+**One reader, one door, and no fold to write.** [`offsetting`] is the fifth user of
+[`length_no_share`], beside `spacing`, `indention`, `shadowing` and `shading`, because §CSS-UI-4
+§2.5 gives the stand-off a `<length>` grammar with no percentage, no keyword and no share of
+anything in it: `10%` is a declaration to drop like `auto` or a bare number, and so is `thin` — a
+stand-off is not a `<line-width>`. A negative stand-off is a real distance — the ring may be drawn
+back inside the box it rings — and travels whole, and a `calc` whose sign only the font can settle
+waits for the painter the way a shadow's softening does. [`ComputedStyle::outline`] weighs the
+stand-off with [`Length::off_font`] against `style.font.size` — the same settled font the ring's
+width is already weighed by — and answers the ring's four parts in pixels; the painter's walk of it
+needed no change, and the property is not inherited, so the door [`copy`] goes through hands the
+term on as it always has, and `initial` empties it to `Length::Zero`.
+
+Three tests, one adapted. `an_outline_offset_keeps_the_length_the_page_wrote_in` pins the shapes at
+the parse — `1ex`, `calc(.1em + 2px)` and `1rem` among them, with `10%`, a bare `1.5`, `auto` and
+`thin` refused — and the same-named test in each of orb-css and orb-paint reads the ring both ways
+round: off a 30px font both orders stand off 60px, and a ring of `medium` stood off by `1em` of a
+10px box rects the border box outset by 13 in either declaration order.
+`an_outline_takes_width_style_and_colour_in_any_order` reads the field as the lengths it is.
+
+Two ways this could have been left half-mended, each caught: the weighing pinned to the size every
+box starts on, and a share let through the reader. Both were caught by the intended test and both
+undone by copying the file back. 919 workspace tests, fmt clean.
+
+**What this did not touch**: the five lengths `8` left standing beside this one — `word-spacing`,
+`gap`, `border-spacing`, `border-radius` and a `translate` — and `text-indent`'s percentage, which
+still wants a fold one box up from where it is worn.
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8df53b2) — A `box-shadow`'s four lengths were carried to the painter, where the box's own font weighs them
 
