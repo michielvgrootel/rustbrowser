@@ -3,28 +3,90 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twelve newest entries kept the letter their address carried when they were written while their links
+thirteen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The newest entry needs no such story to clash with
-another: it opens with `3`, which two entries below it already carry, and seven of the letters these
-twenty-one headings open with are used more than once, none of them through a rewording.
+carries the letter the new address starts with. The newest entry needs no such story either: it opens with
+`8`, which two entries below it already carry, and seven of the letters these twenty-two headings open with
+are used more than once. Its own `8` is the third in the file, and of the two below it one heads an entry
+whose address starts with `8` while the other carries a letter its address has moved away from — which is
+the pair this paragraph was written to explain.
 
-One part of that promise needs saying out loud. The twelve newest entries — `3`, `5`, `c`, `1`, `8`, `a`,
-`b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, the three
-readers that were left folding, and the three shapes of one property — keep the past tense. Fourteen of
-the commits behind them were reworded into the past tense after they had been written, each heading
-following its own message, while the five newest were written that way from the start. Nothing below `4`
-changes tense. Nothing the rewording moved changed either: every commit it touched carries the tree it
-carried before, and the commit that moved this file's links to the new addresses records how that was
-checked. The one commit moved since — its message reworded before it was pushed, because it credited an
-entry with a claim the entry never made — was checked the same way, tree unchanged and only its message
-differing.
+One part of that promise needs saying out loud. The thirteen newest entries — `8`, `3`, `5`, `c`, `1`, `8`,
+`a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, the three
+readers that were left folding, the three shapes of one property, and the tracking that turned out to be a
+fourth of those readers — keep the past tense. Fourteen of the commits behind them were reworded into the
+past tense after they had been written, each heading following its own message, while the six newest were
+written that way from the start. Nothing below `4` changes tense. Nothing the rewording moved changed
+either: every commit it touched carries the tree it carried before, and the commit that moved this file's
+links to the new addresses records how that was checked. The one commit moved since — its message reworded
+before it was pushed, because it credited an entry with a claim the entry never made — was checked the same
+way, tree unchanged and only its message differing.
 
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8fa962f) — A `letter-spacing` was carried to the shaping as a length, and inherits as the distance it came to
+
+`3` said its own property was not the fourth of the readers `5` left folding. This one is. `letter-spacing`
+was weighed against `ValueCtx::font_size`, the element's font as far as the cascade had written it, so
+`letter-spacing: 2em` written above `font-size: 30px` spaced the letters by 32px and written below it by 60.
+The length now travels to [`FontSpec::tracking`], the property's only reader, which weighs it off the font
+that shapes the glyphs — this box's own size where the declaration was written, and already pixels for a box
+that inherited one.
+
+**A wide keyword handed on the wrong figure, and that one was `3`'s to leave.** `inherit`, `unset`,
+`all: inherit` and `revert` do not arrive at [`ComputedStyle::inherit_from`]; they go through `copy`, which
+reads the property's field off the box it copies from. `3` folded a length at the inheritance and never
+looked at the other door, so the 10px span under a 40px paragraph of `line-height: 1.5em` stood on 60px when
+the paragraph's figure reached it by inheritance and on 15px when the span asked for the same figure by
+name: `Em(1.5)` came through whole and the span weighed it off its own 10px. A CSS-wide keyword hands on a
+*computed* value, and a computed length is an absolute one, so the door now makes the fold inheritance
+makes. [`Length::made_absolute`] names it once and `LineHeight::inherit`, `inherit_from` and `copy` all ask
+it — which is also why `initial` has to come back a `Length::Zero` rather than a `Px(0.0)`, the length a
+style starts on being the one it steps back to.
+
+**`word-spacing` keeps the fold it had, because nothing reads the field.** It is parsed, inherited and
+carried by `all:`, and no code in this engine asks it anything: the shaping it would travel to hands a font
+letter tracking alone, and cosmic-text 0.19 has no word-spacing to be handed — the gaps of a shaped run are
+the shaping's own business. A length kept there would be weighed by nobody, so the two properties have one
+parse arm each now, and the split says which is which and why.
+
+**A share is still refused, and now for the property's own reason.** `ValueCtx::px` has no containing block
+to fold `150%` against, and the old fold took that for a verdict on the value; `spacing` refuses a
+percentage and any `Calc` carrying one because §CSS-TEXT-4 §4.5 writes the value as `normal | <length>` and
+names nothing a share here could be taken of. A bare `1.5` goes the same way — that spelling is
+`line-height`'s. `rem` and the four viewport terms fold where they stand, their references settled before
+the declaration is, and `normal` stays the zero it always was.
+
+Eight tests, and one that only changed shape. `a_letter_spacing_inherits_the_distance_and_not_the_term`
+holds `.5em` against a 40px box and a 10px one and is the one that says which shape comes down as pixels;
+`a_letter_spacing_is_kept_as_the_length_it_was_written_as` pins the shapes at the parser, `normal`, `1ex`
+and `rem` among them, with `150%`, `1.5`, `calc(1em + 10%)` and `auto` refused;
+`a_letter_spacing_written_before_its_own_size_means_the_same_as_after_it` and its layout twin
+`a_letter_spacing_written_before_its_own_size_spaces_as_much_as_after_it` read `2em` and `calc(1em + 4px)`
+on either side of the size that decides them, once in the style and once in the advance a shaping gives;
+`a_letter_spacing_comes_down_as_the_distance_the_box_above_measured` and
+`an_inherited_letter_spacing_arrives_as_the_distance_and_not_the_term` lay a 10px box under a 40px one of
+`.5em` and insist it spaces by 20px, as wide as a box that wrote the `20px` itself;
+`a_wide_keyword_hands_on_the_figure_the_property_computed_to` walks `inherit`, `unset` and `all: inherit`
+through the door that measured 15px — for `line-height` as much as for `letter-spacing` — with a ratio still
+travelling whole and `initial` still landing on the start; and
+`an_em_of_tracking_is_weighed_by_the_font_that_shapes` measures one `.5em` over a 16px word and a 24px one
+and asks that the two distances stand in the ratio of the two fonts. `letter_spacing_adds_up` now writes a
+length where it wrote a figure.
+
+Five ways the mending could have been left half done, each caught: the fold taken back out of the
+inheritance, the wide keywords left copying the raw term, the `em` folded where the declaration lands, a
+share let through, and the length weighed at the shaper by a foreign 16px font. None escaped, and the backup
+that let one slip in `3` was designed out — every mutation was undone by copying the file back, which moves
+an mtime forward rather than into the past. 899 workspace tests, fmt clean.
+
+**What this did not touch**: eight of the nine lengths `3` listed still arrive in pixels — `word-spacing`,
+`text-indent`, `text-shadow`, `outline-offset`, `gap`, `border-spacing`, `border-radius` and a `translate`.
+Three of the eight are inherited and want this entry's shape; the five after them are not, and want `5`'s.
 
 ## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/35b56f5) — A ratio, a length and a share were kept apart in `line-height`, and each inherits as itself
 
