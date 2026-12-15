@@ -3,25 +3,95 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-eleven newest entries kept the letter their address carried when they were written while their links
+twelve newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with.
+carries the letter the new address starts with. The newest entry needs no such story to clash with
+another: it opens with `3`, which two entries below it already carry, and seven of the letters these
+twenty-one headings open with are used more than once, none of them through a rewording.
 
-One part of that promise needs saying out loud. The eleven newest entries — `5`, `c`, `1`, `8`, `a`,
-`b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, and the
-three readers that were left folding — keep the past tense. Fourteen of the commits behind them were
-reworded into the past tense after they had been written, each heading following its own message, while
-the four newest were written that way from the start. Nothing below `4` changes tense. Nothing the
-rewording moved changed either: every commit it touched carries the tree it carried before, and the
-commit that moved this file's links to the new addresses records how that was checked. The one commit
-moved since — its message reworded before it was pushed, because it credited an entry with a claim the
-entry never made — was checked the same way, tree unchanged and only its message differing.
+One part of that promise needs saying out loud. The twelve newest entries — `3`, `5`, `c`, `1`, `8`, `a`,
+`b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, the three
+readers that were left folding, and the three shapes of one property — keep the past tense. Fourteen of
+the commits behind them were reworded into the past tense after they had been written, each heading
+following its own message, while the five newest were written that way from the start. Nothing below `4`
+changes tense. Nothing the rewording moved changed either: every commit it touched carries the tree it
+carried before, and the commit that moved this file's links to the new addresses records how that was
+checked. The one commit moved since — its message reworded before it was pushed, because it credited an
+entry with a claim the entry never made — was checked the same way, tree unchanged and only its message
+differing.
 
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/35b56f5) — A ratio, a length and a share were kept apart in `line-height`, and each inherits as itself
+
+`5` took the last of the readers that measured a length the cascade had already folded. This is not a
+fourth of those but one property whose single pixel figure had three separate mistakes behind it, only one
+of which is the fold the last three entries worked through.
+
+**A `<percentage>` was refused outright.** `line_height` took its figure from [`ValueCtx::px`], which has
+no containing block to fold a share against and answers `None`, and the property read that as a verdict on
+the value rather than on its own context: `line-height: 150%` was dropped whole, though §CSS21 §10.8
+lists `<percentage>` among the values and points it at the current font size — the one reference this
+property has always had lying about, and the one the fold never thought to ask for.
+
+**A `<number>` inherited the pixels it had been folded into.** §10.8 makes the computed value of a
+`<number>` the number, so every box it reaches multiplies its *own* size; this one multiplied the size of
+the box that wrote it and handed the answer down, so a 10px element under a 40px paragraph of
+`line-height: 2` was laid out on 80px lines where the spec gives it 20. A bare number is how the property
+is usually written — `line-height: 1.5` — so it was the ordinary page that took the wrong figure at every
+change of size below its paragraph.
+
+**An `em` answered to the order of two declarations**: `line-height: 2em` written above
+`font-size: 30px` measured 32px and written below it 60px, the same complaint as `1`, `c` and `5`.
+
+**`FontSpec::line_height` is a [`LineHeight`] now** — `Normal`, `Number(f32)` or `Length(Length)` —
+because the three do not agree about what a box below inherits, and a pixel figure cannot say afterwards
+which of them was written. `font_relative` parses the length as the last three commits left it, so pixels,
+a share, an `em`, `ex`, `ch` and a whole [`Length::Calc`] travel unmeasured while `rem` and the four
+viewport terms fold where they stand. [`FontSpec::line_box`] is the property's only reader and was already
+being asked by everything that needed an answer — the shapers' metrics, the line boxes, and the share a
+`vertical-align` percentage is measured against — so the measurement moved and none of them did.
+`font:`'s leading funnels through the same handler, so `font: 12px/1.5 serif` keeps a ratio too, and a
+number that is not finite is refused, a ratio now travelling further than the box that wrote it.
+
+**[`LineHeight::inherit`] is where the shapes part**, and it is the part worth reading twice: the number
+travels whole, and the length is weighed by the font of the box that wrote it and comes down as that many
+pixels, because §10.8 makes an absolute length the computed value of a length. That goes deliberately the
+other way from `5`, where a rule inherited by a smaller `<span>` weighs itself by the span's font: a
+line-height inherited across a change of size does not re-measure itself at all. The difference is that
+the spec says so of this property, and of no other in these entries.
+
+Five tests, and three reading a stored figure that is no longer the point.
+`a_line_height_inherits_in_the_shape_it_was_written_in` holds all three shapes against a font of 30 and a
+font of 10, and is the one that says which shape comes down as pixels;
+`a_line_height_is_kept_in_the_shape_the_spec_wrote_it_in` pins them at the parser, the share among them,
+with `rem` folded and `NaN` refused;
+`a_line_height_written_before_its_own_size_means_the_same_as_after_it` reads `2em` and `150%` on either
+side of the size that decides them; `a_line_height_number_is_still_a_ratio_wherever_it_lands` lays a 10px
+block under a 40px one of `line-height: 2` on 20px lines; and
+`a_line_height_length_arrives_below_as_the_pixels_it_computed_to` lays a 10px block under a 40px one of
+`line-height: 2em` on 80px, in either order of the parent's two declarations.
+`em_and_rem_mean_different_things_per_field` and `font_shorthand_carries_every_part` now read the ratio
+they used to read as pixels, and `explicit_line_height_wins` builds the line-height rather than the figure.
+
+Five ways the mending could have been left half done, each caught: the number folded at the inheritance,
+the length carried down for each box to re-weigh, the number folded where it is written, the share refused
+as it used to be, and the `em` folded at the font in force. The second escaped its first attempt, and the
+reason is worth keeping: the check restores the file from a backup, which moves its mtime backwards, and
+the tests then ran against the build of the *mutated* source. With the mtime moved forward it fails as it
+should — and the test that let it go had been too weak to catch it either way, never changing the child's
+size, which is the only place the two shapes differ. 891 workspace tests, fmt clean.
+
+**What this did not touch**: nine properties whose length is folded the moment the declaration is applied,
+so the field arrives in pixels and no reader ever gets the term back — `letter-spacing`, `word-spacing`,
+`text-indent`, `text-shadow`, `outline-offset`, `gap`, `border-spacing`, `border-radius` and a
+`translate` — each of them measuring 16 on a box that ends up wearing 30 when the size is written after
+the length. Four of the nine are inherited, and so want the shape this entry took rather than the one `5`
+took. `background-position: left 2em` is still on the axis its keyword spoke for, as `1` recorded.
 
 ## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5df5c7a) — A rule's weight and its stand-off were carried to the shaping that draws it, font and all
 
