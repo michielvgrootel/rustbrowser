@@ -3,30 +3,97 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirteen newest entries kept the letter their address carried when they were written while their links
+fourteen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The newest entry needs no such story either: it opens with
-`8`, which two entries below it already carry, and seven of the letters these twenty-two headings open with
-are used more than once. Its own `8` is the third in the file, and of the two below it one heads an entry
-whose address starts with `8` while the other carries a letter its address has moved away from — which is
-the pair this paragraph was written to explain.
+carries the letter the new address starts with. The newest entry needs no such story either: it opens
+with `b`, which one entry below it already carries, and eight of the letters these twenty-three headings
+open with are used more than once. Those two `b`s are the plainest kind of duplicate, both heading an
+address that starts with `b`, where the file's three `8`s are two of that kind and one a letter an address
+has moved away from — which is the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirteen newest entries — `8`, `3`, `5`, `c`, `1`, `8`,
-`a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, the three
-readers that were left folding, the three shapes of one property, and the tracking that turned out to be a
-fourth of those readers — keep the past tense. Fourteen of the commits behind them were reworded into the
-past tense after they had been written, each heading following its own message, while the six newest were
-written that way from the start. Nothing below `4` changes tense. Nothing the rewording moved changed
-either: every commit it touched carries the tree it carried before, and the commit that moved this file's
-links to the new addresses records how that was checked. The one commit moved since — its message reworded
-before it was pushed, because it credited an entry with a claim the entry never made — was checked the same
-way, tree unchanged and only its message differing.
+One part of that promise needs saying out loud. The fourteen newest entries — `b`, `8`, `3`, `5`, `c`, `1`,
+`8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, the
+three readers that were left folding, the three shapes of one property, the tracking that turned out to be a
+fourth of those readers, and the indent that was being measured before the block wearing it had a font to
+measure with — keep the past tense. Fourteen of the commits behind them were reworded into the past tense
+after they had been written, each heading following its own message, while the seven newest were written
+that way from the start. Nothing below `4` changes tense. Nothing the rewording moved changed either: every
+commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
+addresses records how that was checked. The one commit moved since — its message reworded before it was
+pushed, because it credited an entry with a claim the entry never made — was checked the same way, tree
+unchanged and only its message differing.
 
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/bfff1cf) — A `text-indent` was weighed where its line is broken, and inherits the distance the block above measured
+
+`8` left eight lengths arriving in pixels and said three of the eight are inherited and want its shape.
+This is the second of those three: `text-indent`, which unlike `word-spacing` has a reader, and its reader
+is the line breaker. The figure was folded where the declaration landed, against `ValueCtx::font_size`,
+which is the element's font only as far as the cascade has written it — so `text-indent: 2em` written above
+`font-size: 30px` moved a block's first line 32px and written below it 60px. And because the folded figure
+*was* the computed value, the 40px paragraph that wrote the `2em` handed its 32px down to every block under
+it: one rule's order read out across a subtree.
+
+**The length now travels to [`inline_container`], which is where the block's font has been settled.**
+Pixels, `em`, `ex`, `ch` and a `Calc` with no percent term in it keep their shape through the cascade, and
+[`Length::off_font`] weighs them against the font of the block whose line is being broken — the block's own
+size where the declaration was written, and already pixels for a block that inherited one. That is
+§CSS21 §16.1's other half as much as its order half: the indent computes to an absolute length, so the
+10px block under a `2em` of 40px is handed the 80px the block above measured, and not a `2em` of its own
+smaller font, which would start its first line 20px in.
+
+**A shape kept is a shape every door has to fold.** `inherit`, `unset`, `all: inherit` and `revert` do not
+come through [`ComputedStyle::inherit_from`]; they go through `copy`, which reads the field off the box it
+copies from. That arm copied `text_indent` whole, which asked nothing of it while the field held pixels and
+would hand `Em(1.5)` to a 10px block the moment it holds a term — 15px of blank space for the block that
+*names* its paragraph's `1.5em`, where the block that only inherits the same declaration stands at 60px.
+`8` found this door for `line-height` and `letter-spacing`; here the fold is written before the hole is,
+and leaving it out is one of the five mutations below.
+
+**A percentage is refused, and this one is a real declaration.** `8` refused `150%` because §CSS-TEXT-4
+§4.5 names nothing for a share to be taken of. §16.1 is not so tight: it takes a `<percentage>`, measures
+it as "a percentage of the containing block width", and even leaves the share standing in the computed
+value. What this engine lacks is somewhere to put the answer — the width the section names belongs to the
+box *around* the one that wears the indent, the line breaker has only that inner width in hand, and
+[`Length::off_font`] would weigh a share off the font, which is a different question entirely. So
+`indention` declines percentages, `0%` along with `50%` so that one arm answers for the whole grammar; `1.5`
+and `auto` are refused as they were, and `rem` and the four viewport terms still fold where they stand. The
+share is a finding rather than a fix, and it goes into the queue below with the lengths it belongs to.
+
+Six tests, three adapted. `a_text_indent_inherits_the_distance_and_not_the_term` holds `2em` against a 40px
+block and a 10px one and is the one that says which shape comes down as pixels;
+`a_text_indent_is_kept_as_the_length_it_was_written_as` pins the shapes at the parse — `-24px`, `1ex`,
+`3ch`, `calc(1em + 4px)` and `2rem` among them, with `50%`, `0%`, `calc(1em + 10%)`, `1.5`, `auto` and
+`normal` refused; `a_text_indent_written_before_its_own_size_means_the_same_as_after_it` and its layout twin
+`an_indent_written_before_its_own_size_indents_as_much_as_after_it` read the `em` on either side of the size
+that decides it, once in the style and once at the x a first word starts at;
+`a_text_indent_comes_down_as_the_distance_the_box_above_measured` and
+`an_inherited_text_indent_arrives_as_the_distance_and_not_the_term` lay a 10px block under a 40px one of
+`2em` and insist its first line starts 80px in, where a block that wrote `80px` itself starts it; and
+`a_wide_keyword_hands_on_the_figure_the_property_computed_to` takes `text-indent` in beside the two
+properties it already walks through `inherit`, `unset` and `all: inherit`, with `initial` landing on the
+same zero a style starts on. `rem_follows_the_root_while_em_follows_the_parent` keeps its `rem` proof and
+gained the shape the `em` travels in, while `em_and_rem_mean_different_things_per_field` and
+`children_inherit_and_the_wide_keywords_step_back` read the field as the length it is.
+
+Five ways this could have been left half-mended, each caught: the fold taken back out of the inheritance,
+the wide keywords left copying the raw term, the `em` folded where the declaration lands, a share let
+through, and the length weighed at the line breaker by a foreign 16px font. None escaped, and no backup was
+made — every mutation was undone by copying the file back, which moves an mtime forward rather than into
+the past. 905 workspace tests, fmt clean.
+
+**What this did not touch**: seven of the eight lengths `8` listed still arrive in pixels — `word-spacing`,
+`text-shadow`, `outline-offset`, `gap`, `border-spacing`, `border-radius` and a `translate`. Two of the
+seven are inherited and want this entry's shape: `word-spacing`, which `8` said has no reader, and
+`text-shadow`, whose three offsets would have to be lengths inside the list the property carries rather
+than one field beside it. To those seven this entry adds `text-indent`'s percentage, which wants a fold one
+box up from where the value is worn — the containing block's width, which the block that wears an indent
+does not itself carry.
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8fa962f) — A `letter-spacing` was carried to the shaping as a length, and inherits as the distance it came to
 
