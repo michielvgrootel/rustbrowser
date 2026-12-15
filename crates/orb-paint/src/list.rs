@@ -1360,7 +1360,7 @@ fn fit_axis(start: f32, at: f32, span: f32, drawn: f32, full: f32) -> (f32, f32,
 /// `border-style: none | hidden` computes the used width to zero (§CSS-BG-3
 /// §4.1.1), so a box that declares widths without a style draws nothing at all.
 fn painted_widths(style: &ComputedStyle) -> [f32; 4] {
-    let w = style.border_widths;
+    let w = style.border_widths.at(style.font.size);
     let mut widths = [w.top, w.right, w.bottom, w.left];
     for (width, edge) in widths.iter_mut().zip(style.border_styles) {
         if matches!(edge, BorderStyle::None | BorderStyle::Hidden) {

@@ -11,14 +11,13 @@
 //! does not support.
 
 use orb_core::color::Color;
-use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Corners, Cursor, DecoStyle, Display,
     FlexDirection, Float, FontStyle, Length, ObjectFit, ObjectPosition, Overflow, OverflowWrap,
     Pin, Position, PositionAxis, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign,
-    TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace, DECO_OVERLINE, DECO_THROUGH,
-    DECO_UNDERLINE,
+    TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace, Widths, DECO_OVERLINE,
+    DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -641,42 +640,19 @@ fn sides(ctx: &ValueCtx, t: &str, allow_auto: bool) -> Option<Sides> {
     Some(Sides::from_1_4(&vals))
 }
 
-/// `border-width: thin 2px` — the same mirroring, into per-edge numbers.
-fn edge_widths(ctx: &ValueCtx, t: &str) -> Option<Edges> {
-    let widths = numbers(ctx, t)?;
-    let (top, right, bottom, left) = mirror(&widths);
-    Some(Edges {
-        top,
-        right,
-        bottom,
-        left,
-    })
-}
-
-/// One to four numbers (lengths or `thin`/`medium`/`thick`), mirroring aside.
-fn numbers(ctx: &ValueCtx, t: &str) -> Option<Vec<f32>> {
+/// `border-width: thin 2px` — one to four `<line-width>`s (a length or `thin`/`medium`/`thick`),
+/// mirrored out to the four edges the way every other box shorthand does.
+fn edge_widths(ctx: &ValueCtx, t: &str) -> Option<Widths> {
     let parts = values::split_ws(t);
     if parts.is_empty() || parts.len() > 4 {
         return None;
     }
-    let mut out = Vec::with_capacity(parts.len());
+    let mut widths = Vec::with_capacity(parts.len());
     for p in parts {
-        out.push(match line_width(p) {
-            Some(w) => w,
-            None => ctx.px(p)?,
-        });
+        // `split_ws` keeps `calc(1em + 2px)` in one piece.
+        widths.push(line_width_len(ctx, p)?);
     }
-    Some(out)
-}
-
-/// CSS's 1-to-4 shorthand mirroring.
-fn mirror(v: &[f32]) -> (f32, f32, f32, f32) {
-    match v.len() {
-        1 => (v[0], v[0], v[0], v[0]),
-        2 => (v[0], v[1], v[0], v[1]),
-        3 => (v[0], v[1], v[2], v[1]),
-        _ => (v[0], v[1], v[2], v[3]),
-    }
+    Some(Widths::from_1_4(&widths))
 }
 
 /// `thin`/`medium`/`thick`, the three keywords `<line-width>` accepts.
@@ -1001,18 +977,43 @@ fn edge_colors(ctx: &ValueCtx, t: &str) -> Option<[Color; 4]> {
     Some([v[idx[0]], v[idx[1]], v[idx[2]], v[idx[3]]])
 }
 
-/// A `<line-width>` — the three keywords or a length folded to px.
-fn edge_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(f32)) -> bool {
-    match line_width(t) {
+/// A `<line-width>` kept as a [`Length`]: the three keywords, or a `<length>` whose font-relative
+/// terms wait for the font of the box the border is drawn round. `rem` and the viewport terms fold
+/// here, the root's font and the window being settled before a declaration is applied. What is not
+/// a length is refused: a percentage has no `<line-width>` to be a share of (§CSS-BG-3 §4.1), and
+/// neither has `auto` or one of the intrinsic keywords.
+fn line_width_len(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    if let Some(w) = line_width(t) {
+        return Some(Length::Px(w));
+    }
+    let l = ctx.len(t)?;
+    if matches!(
+        l,
+        Length::Rem(_) | Length::Vw(_) | Length::Vh(_) | Length::Vmin(_) | Length::Vmax(_)
+    ) {
+        return Some(Length::Px(l.resolve(&ctx.resolve_ctx())?));
+    }
+    match l {
+        Length::Px(_) | Length::Zero | Length::Em(_) | Length::Ex(_) | Length::Ch(_) => Some(l),
+        Length::Calc { px, em, percent } if percent == 0.0 => {
+            Some(Length::Calc { px, em, percent })
+        }
+        _ => None,
+    }
+}
+
+/// A `<line-width>` — the three keywords or a length the box's own font has yet to be weighed by.
+fn edge_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Length)) -> bool {
+    match line_width_len(ctx, t) {
         Some(w) => {
             set(w);
             true
         }
-        None => px_into(ctx, t, set),
+        None => false,
     }
 }
 
-fn set_width(style: &mut ComputedStyle, side: usize, w: f32) {
+fn set_width(style: &mut ComputedStyle, side: usize, w: Length) {
     match side {
         0 => style.border_widths.top = w,
         1 => style.border_widths.right = w,
@@ -1163,7 +1164,7 @@ fn border_shorthand(style: &mut ComputedStyle, name: &str, t: &str, ctx: &ValueC
             } else {
                 BorderStyle::Hidden
             };
-            set_width(style, i, 0.0);
+            set_width(style, i, Length::Zero);
             style.border_colors[i] = ctx.current_color;
         }
         return true;
@@ -1192,7 +1193,7 @@ fn border_shorthand(style: &mut ComputedStyle, name: &str, t: &str, ctx: &ValueC
             }
             continue;
         }
-        match line_width(tok).or_else(|| ctx.px(tok)) {
+        match line_width_len(ctx, tok) {
             Some(w) => {
                 for i in edges {
                     set_width(style, *i, w);
@@ -1220,11 +1221,11 @@ fn outline_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool
         // No ring whatever the width, and the two longhands the shorthand owns go back to
         // where CSS starts out — `medium` and `currentColor`, neither of which paints.
         style.outline_style = BorderStyle::None;
-        style.outline_width = MEDIUM;
+        style.outline_width = Length::Px(MEDIUM);
         style.outline_color = None;
         return true;
     }
-    let mut width: Option<f32> = None;
+    let mut width: Option<Length> = None;
     let mut line: Option<BorderStyle> = None;
     let mut color: Option<Color> = None;
     for tok in values::split_ws(t) {
@@ -1232,7 +1233,7 @@ fn outline_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool
             line = Some(s);
         } else if let Some(c) = ctx.color(tok) {
             color = Some(c);
-        } else if let Some(w) = line_width(tok).or_else(|| ctx.px(tok)) {
+        } else if let Some(w) = line_width_len(ctx, tok) {
             width = Some(w);
         } else {
             // A token that is none of the three invalidates the whole declaration, so
@@ -1243,7 +1244,7 @@ fn outline_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool
     if line.is_none() && width.is_none() && color.is_none() {
         return false;
     }
-    style.outline_width = width.unwrap_or(MEDIUM);
+    style.outline_width = width.unwrap_or(Length::Px(MEDIUM));
     style.outline_style = line.unwrap_or(BorderStyle::None);
     style.outline_color = color;
     true
@@ -4514,7 +4515,7 @@ mod tests {
     #[test]
     fn an_outline_takes_width_style_and_colour_in_any_order() {
         let s = applied(&["outline: 2px dashed #ff0000"]);
-        assert_eq!(s.outline_width, 2.0);
+        assert_eq!(s.outline_width, Length::Px(2.0));
         assert_eq!(s.outline_style, BorderStyle::Dashed);
         assert_eq!(s.outline_color, Some(Color::rgb(255, 0, 0)));
 
@@ -4522,7 +4523,8 @@ mod tests {
         // where CSS starts out instead of carrying over from the declaration before it.
         let s = applied(&["outline-width: 8px", "outline: solid"]);
         assert_eq!(
-            s.outline_width, 3.0,
+            s.outline_width,
+            Length::Px(3.0),
             "`outline: solid` resets the width to `medium`"
         );
         assert_eq!(s.outline_style, BorderStyle::Solid);
@@ -4543,7 +4545,11 @@ mod tests {
             "outline-color: rgb(0, 2, 0)",
             "outline-width: thick",
         ]);
-        assert_eq!(s.outline_width, 5.0, "`thick` is a width like any other");
+        assert_eq!(
+            s.outline_width,
+            Length::Px(5.0),
+            "`thick` is a width like any other"
+        );
         assert_eq!(s.outline_color, Some(Color::rgb(0, 2, 0)));
 
         // `currentColor` answers to the colour the element has by then, and `none` takes
@@ -4556,7 +4562,7 @@ mod tests {
             "outline: none",
         ]);
         assert_eq!(s.outline_style, BorderStyle::None);
-        assert_eq!(s.outline_width, 3.0);
+        assert_eq!(s.outline_width, Length::Px(3.0));
         assert_eq!(s.outline_color, None);
         assert_eq!(
             s.outline_offset, 6.0,
@@ -4930,7 +4936,7 @@ mod tests {
     #[test]
     fn border_shorthand_accepts_any_token_order() {
         let s = applied(&["border: 2px solid rgb(1, 2, 3)", "border-top: dotted"]);
-        assert_eq!(s.border_widths.top, 2.0);
+        assert_eq!(s.border_widths.top, Length::Px(2.0));
         assert_eq!(s.border_styles[0], BorderStyle::Dotted);
         assert_eq!(
             s.border_styles[1],
@@ -4945,8 +4951,8 @@ mod tests {
         assert!(!verdict("border: 1px solid purple-ish"));
 
         let s = applied(&["border-width: thin 10px", "border-radius: 4px 8px"]);
-        assert_eq!(s.border_widths.top, 1.0);
-        assert_eq!(s.border_widths.left, 10.0);
+        assert_eq!(s.border_widths.top, Length::Px(1.0));
+        assert_eq!(s.border_widths.left, Length::Px(10.0));
         assert_eq!(
             s.radii,
             Corners {
@@ -4955,6 +4961,67 @@ mod tests {
                 br: 4.0,
                 bl: 8.0
             }
+        );
+    }
+    /// `<line-width>` is a length and not a share of anything, so a border's weight keeps an `em`
+    /// for the font of the box the border is drawn round and refuses a percentage outright. Pixels,
+    /// the three keywords and `rem` — whose reference is the root's, settled before a declaration is
+    /// applied — are figures where they stand.
+    #[test]
+    fn a_border_weight_keeps_its_em_and_refuses_a_share() {
+        let width = |text: &str, font_first: bool| {
+            let lines = if font_first {
+                ["font-size: 30px", text]
+            } else {
+                [text, "font-size: 30px"]
+            };
+            applied(&lines).border_widths
+        };
+        for text in ["border-width: 2em", "border-width: calc(2em + 4px)"] {
+            assert_eq!(
+                width(text, false),
+                width(text, true),
+                "`{text}` written on either side of the font"
+            );
+        }
+        assert_eq!(
+            width("border-width: 2em", false),
+            Widths::all(Length::Em(2.0)),
+            "two of a font the cascade had not written yet"
+        );
+        assert_eq!(
+            width("border-top-width: calc(1em + 4px)", false).top,
+            Length::Calc {
+                px: 4.0,
+                em: 1.0,
+                percent: 0.0
+            },
+            "the pixels keeping themselves and the em keeping its font"
+        );
+        assert_eq!(width("border-width: thin", false).top, Length::Px(1.0));
+        assert_eq!(
+            width("border-width: 2rem", false).top,
+            Length::Px(32.0),
+            "two of the root's 16, not of this box's 30"
+        );
+        // A share of nothing: `<line-width>` takes no percentage, so both of these are refused
+        // outright rather than carried along to be measured later.
+        assert!(
+            !verdict("border-width: 10%"),
+            "a weight is no share of a box"
+        );
+        assert!(!verdict("border-width: calc(1em + 10%)"));
+        assert!(!verdict("border-width: auto"), "`auto` is no width");
+
+        // An outline's weight is the same `<line-width>` written once, and it waits the same way.
+        assert_eq!(
+            applied(&["outline-width: 1em", "font-size: 30px"]).outline_width,
+            Length::Em(1.0)
+        );
+        assert_eq!(
+            applied(&["outline: 1em solid", "font-size: 30px"]).outline_width,
+            Length::Em(1.0),
+            "the shorthand carries it as the longhand does"
         );
     }
 

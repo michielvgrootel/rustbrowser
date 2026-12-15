@@ -390,6 +390,30 @@ impl Length {
             _ => None,
         }
     }
+
+    /// The distance measured by `font` — the size of the box the value was written on — for the
+    /// properties that store a length unresolved and have no box to measure a share against: a
+    /// border's weight, a rule's thickness and its stand-off. A percentage is read as a share of
+    /// this same font, which is the reference §CSS-TEXT-DECOR-4 §3.3 gives a decoration thickness
+    /// and the one this engine has always given an underline's stand-off.
+    ///
+    /// `rem` and the viewport terms never reach here: the cascade folds them, their references
+    /// being the root's font and the window, both settled before a declaration is applied. `auto`,
+    /// the intrinsic keywords and `None` answers are no distance at all, and a reader of this has
+    /// already refused them.
+    #[inline]
+    pub fn off_font(&self, font: f32) -> f32 {
+        match *self {
+            Length::Zero => 0.0,
+            Length::Px(v) => v,
+            Length::Em(v) => v * font,
+            // Half an `em` is what `resolve` makes of both, so half an `em` is what the font weighs.
+            Length::Ex(v) | Length::Ch(v) => v * font * 0.5,
+            Length::Percent(p) => p * font,
+            Length::Calc { px, em, percent } => px + (em + percent) * font,
+            _ => 0.0,
+        }
+    }
 }
 
 /// Per-side lengths (padding, margin) where any side may be `auto`.
@@ -458,6 +482,83 @@ impl Sides {
 
     pub fn has_auto(&self) -> bool {
         self.top.is_auto() || self.right.is_auto() || self.bottom.is_auto() || self.left.is_auto()
+    }
+}
+
+/// Four `<line-width>`s that have not been measured: `border-width` and its longhands, held as
+/// [`Length`]s so that an `em` is weighed by the font of the box the border is drawn round. The
+/// cascade applies one declaration at a time, so a `font-size` written beside a width may not have
+/// landed when the width is; the fold belongs to whoever has the box's own font, which is
+/// [`Widths::at`]. There are two slots' worth of terms rather than three because a `<line-width>`
+/// is a length and not a `<length-percentage>` (§CSS-BG-3 §4.1) — a share of nothing is refused by
+/// the parser rather than carried here.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Widths {
+    pub top: Length,
+    pub right: Length,
+    pub bottom: Length,
+    pub left: Length,
+}
+
+impl Widths {
+    /// No border on any side, which is what the four widths start at: a box needs a style before it
+    /// needs a width, and `medium` is only ever what a style arriving without one asks for.
+    pub const ZERO: Widths = Widths {
+        top: Length::Zero,
+        right: Length::Zero,
+        bottom: Length::Zero,
+        left: Length::Zero,
+    };
+
+    pub fn all(v: Length) -> Self {
+        Widths {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+
+    /// CSS `border-width: a [b [c [d]]]`.
+    pub fn from_1_4(vals: &[Length]) -> Self {
+        match vals.len() {
+            1 => Self::all(vals[0]),
+            2 => Widths {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[0],
+                left: vals[1],
+            },
+            3 => Widths {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[2],
+                left: vals[1],
+            },
+            4 => Widths {
+                top: vals[0],
+                right: vals[1],
+                bottom: vals[2],
+                left: vals[3],
+            },
+            _ => Widths::ZERO,
+        }
+    }
+
+    /// The four widths as pixels, `font` being the size of the box they are drawn round.
+    pub fn at(&self, font: f32) -> Edges {
+        Edges {
+            top: self.top.off_font(font),
+            right: self.right.off_font(font),
+            bottom: self.bottom.off_font(font),
+            left: self.left.off_font(font),
+        }
+    }
+
+    /// The same four seen as one array, in the order the layout indexes them.
+    pub fn arr(&self, font: f32) -> [f32; 4] {
+        let w = self.at(font);
+        [w.top, w.right, w.bottom, w.left]
     }
 }
 
@@ -1106,7 +1207,9 @@ pub struct ComputedStyle {
     pub padding: Sides,
 
     // ---- borders ----
-    pub border_widths: Edges,
+    /// Index order: top, right, bottom, left. Kept as `<line-width>`s still to be measured, since
+    /// an `em` of one is weighed by this box's own font.
+    pub border_widths: Widths,
     /// Index order: top, right, bottom, left.
     pub border_styles: [BorderStyle; 4],
     pub border_colors: [Color; 4],
@@ -1141,7 +1244,7 @@ pub struct ComputedStyle {
     // A border that takes no room: it goes round the border box and layout never hears
     // of it, which is why it is one width, one style and one colour rather than four
     // (§CSS-UI-4 §2.1).
-    pub outline_width: f32,
+    pub outline_width: Length,
     pub outline_style: BorderStyle,
     /// `None` is `currentColor` — the initial value, which only whoever knows the
     /// element's own colour can settle, so [`ComputedStyle::outline`] does it.
@@ -1285,7 +1388,7 @@ impl Default for ComputedStyle {
             // width, which is not how CSS starts out.
             margin: Sides::all(Length::ZERO),
             padding: Sides::all(Length::Zero),
-            border_widths: Edges::ZERO,
+            border_widths: Widths::ZERO,
             border_styles: [BorderStyle::None; 4],
             border_colors: [Color::BLACK; 4],
             radii: Corners::ZERO,
@@ -1302,7 +1405,7 @@ impl Default for ComputedStyle {
             table_layout: TableLayout::Auto,
             // `outline-width` starts at `medium` and still paints nothing: without a
             // style there is no ring, whatever width it is written with.
-            outline_width: 3.0,
+            outline_width: Length::Px(3.0),
             outline_style: BorderStyle::None,
             outline_color: None,
             outline_offset: 0.0,
@@ -1374,7 +1477,7 @@ impl ComputedStyle {
         if self.visibility != Visibility::Visible {
             return true;
         }
-        let w = self.border_widths;
+        let w = self.border_widths.at(self.font.size);
         let framed = [
             (w.top, self.border_styles[0]),
             (w.right, self.border_styles[1]),
@@ -1506,11 +1609,12 @@ impl ComputedStyle {
     /// initial value cannot be written down ahead of time, so `currentColor` is settled
     /// here, from the element's own `color`.
     pub fn outline(&self) -> Option<Outline> {
-        if !self.outline_style.paints() || self.outline_width <= 0.0 {
+        let width = self.outline_width.off_font(self.font.size);
+        if !self.outline_style.paints() || width <= 0.0 {
             return None;
         }
         Some(Outline {
-            width: self.outline_width,
+            width,
             style: self.outline_style,
             color: self.outline_color.unwrap_or(self.color),
             offset: self.outline_offset,
@@ -1554,15 +1658,10 @@ impl ComputedStyle {
             .any(|o| !matches!(o, Overflow::Visible))
     }
 
-    /// Border widths as an array indexed top/right/bottom/left.
+    /// Border widths as an array indexed top/right/bottom/left, measured by this box's own font.
     #[inline]
     pub fn border_width_arr(&self) -> [f32; 4] {
-        [
-            self.border_widths.top,
-            self.border_widths.right,
-            self.border_widths.bottom,
-            self.border_widths.left,
-        ]
+        self.border_widths.arr(self.font.size)
     }
 }
 
@@ -1751,7 +1850,7 @@ mod tests {
         let mut s = ComputedStyle::default();
         // The initial `outline-width` is `medium` and the initial `outline-style` is
         // `none`: a width the painter has no ring to use.
-        assert_eq!(s.outline_width, 3.0);
+        assert_eq!(s.outline_width, Length::Px(3.0));
         assert_eq!(s.outline(), None);
         assert!(
             s.paints_nothing(),
@@ -1774,12 +1873,40 @@ mod tests {
             s.outline().expect("still a ring").color,
             Color::rgb(1, 2, 3)
         );
-        s.outline_width = 0.0;
+        s.outline_width = Length::Zero;
         assert_eq!(
             s.outline(),
             None,
             "a ring with no width has nothing to draw with"
         );
         assert!(s.paints_nothing(), "and so is a box that paints nothing");
+    }
+
+    /// The ring's weight is a `<line-width>` that has not been measured, and the figure it is
+    /// measured by is this box's own font. `outline()` therefore reads the length rather than a
+    /// figure the cascade left behind, so the same written ring grows with the box it rings.
+    #[test]
+    fn a_ring_weighs_its_em_by_the_box_it_rings() {
+        let mut s = ComputedStyle::default();
+        s.outline_style = BorderStyle::Solid;
+        s.outline_width = Length::Calc {
+            px: 2.0,
+            em: 0.5,
+            percent: 0.0,
+        };
+        s.font.size = 20.0;
+        assert_eq!(
+            s.outline().expect("a ring").width,
+            12.0,
+            "half of this box's twenty, and two pixels"
+        );
+        s.font.size = 40.0;
+        assert_eq!(
+            s.outline().expect("still a ring").width,
+            22.0,
+            "the same length written down, the bigger of two fonts"
+        );
+        s.outline_width = Length::Zero;
+        assert_eq!(s.outline(), None, "and no width at all is no ring");
     }
 }

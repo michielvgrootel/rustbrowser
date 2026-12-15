@@ -468,7 +468,7 @@ fn painted_borders(st: &ComputedStyle) -> Edges {
         Bs::None | Bs::Hidden => 0.0,
         _ => w,
     };
-    let b = st.border_widths;
+    let b = st.border_widths.at(st.font.size);
     Edges {
         top: keep(b.top, st.border_styles[0]),
         right: keep(b.right, st.border_styles[1]),
@@ -4025,7 +4025,11 @@ impl Flow<'_> {
         for (x, row) in slots.iter().enumerate() {
             for s in row.slots.iter() {
                 let cst = self.tree.node(s.cell).style.clone();
-                let (cw, cs, cc) = (cst.border_widths, cst.border_styles, cst.border_colors);
+                let (cw, cs, cc) = (
+                    cst.border_widths.at(cst.font.size),
+                    cst.border_styles,
+                    cst.border_colors,
+                );
                 let (c0, c1) = (s.col, (s.col + s.w).min(cols));
                 let (r0, r1) = (x, (x + s.h).min(rows));
                 if !hid_row[x] {
@@ -4064,7 +4068,11 @@ impl Flow<'_> {
                 continue;
             }
             let rst = self.tree.node(row.row).style.clone();
-            let (rw, rs, rc) = (rst.border_widths, rst.border_styles, rst.border_colors);
+            let (rw, rs, rc) = (
+                rst.border_widths.at(rst.font.size),
+                rst.border_styles,
+                rst.border_colors,
+            );
             for c in 0..cols {
                 if !hid_col(c) {
                     h[x][c].offer(rs[0], rw.top, rc[0]);
@@ -4090,7 +4098,11 @@ impl Flow<'_> {
                 continue;
             }
             let gst = self.tree.node(*group).style.clone();
-            let (gw, gs, gc) = (gst.border_widths, gst.border_styles, gst.border_colors);
+            let (gw, gs, gc) = (
+                gst.border_widths.at(gst.font.size),
+                gst.border_styles,
+                gst.border_colors,
+            );
             let (top, bottom) = (start.min(rows), end.min(rows));
             for c in 0..cols {
                 if !hid_col(c) {
@@ -4160,7 +4172,11 @@ impl Flow<'_> {
             }
         }
         // --- the table, which bounds every line on the outside of the grid ------------------
-        let (tw, ts, tc) = (tst.border_widths, tst.border_styles, tst.border_colors);
+        let (tw, ts, tc) = (
+            tst.border_widths.at(tst.font.size),
+            tst.border_styles,
+            tst.border_colors,
+        );
         for c in 0..cols {
             h[0][c].offer(ts[0], tw.top, tc[0]);
             h[rows][c].offer(ts[2], tw.bottom, tc[2]);
@@ -5858,6 +5874,53 @@ mod tests {
         for c in &b.children {
             gather(c, out);
         }
+    }
+
+    /// A border's weight is a `<line-width>`, and an `em` of one is weighed by the font of the box
+    /// the border is drawn round. The cascade settles that font one declaration at a time, so the
+    /// width travels to the layout as a `Length` and is measured there — which is what makes the
+    /// order of two declarations nothing to a box's own geometry.
+    #[test]
+    fn a_border_measures_its_em_by_the_box_it_is_drawn_round() {
+        let framed = |decl: &str| {
+            let build = |font_first: bool| {
+                let css = if font_first {
+                    format!("font-size:20px;{decl}")
+                } else {
+                    format!("{decl};font-size:20px")
+                };
+                let (doc, root, _) = layout(
+                    "<div id=a>word</div>",
+                    &format!("#a{{border-style:solid;{css}}}"),
+                    400.0,
+                );
+                by_id(&root, &doc, "a").content()
+            };
+            let before = build(false);
+            assert_eq!(
+                build(true),
+                before,
+                "`{decl}` written on either side of the font it is weighed by"
+            );
+            before
+        };
+
+        // One em of this box's own 20px font stands twenty out on every side, and the page was
+        // reset to no margin, so the content box begins one border-width in from the frame.
+        let weighed = framed("border-width:1em");
+        assert_eq!(weighed.x, 20.0, "twenty of the box's own font");
+        assert_eq!(weighed.w, 360.0, "and the same weight off the further side");
+        // A sum keeps each term for its own reference, and the pixels beside the em are only ever
+        // pixels.
+        let summed = framed("border-width:calc(1em + 4px)");
+        assert_eq!(summed.x, 24.0);
+        assert_eq!(summed.w, 352.0);
+        // The three keywords are figures, and stay figures whatever the font says.
+        let thick = framed("border-width:thick");
+        assert_eq!(thick.x, 5.0, "`thick` is five pixels at any font size");
+        // `rem` is the root's, settled before this box's own font was ever written down.
+        let rooted = framed("border-width:2rem");
+        assert_eq!(rooted.x, 32.0, "two of the root's 16, not of the box's 20");
     }
 
     /// Whether a click at `(x, y)` reaches the box `id="…"` generated.
