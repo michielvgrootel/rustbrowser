@@ -2197,6 +2197,39 @@ mod tests {
         }
     }
 
+    /// A stand-off written before the box's own size and one written after it now stand off the
+    /// same distance, because the ring is weighed by the font the box ends up wearing — the size
+    /// its border and background are drawn at — and not by the font the cascade happened to have
+    /// written when the declaration was applied (§CSS-UI-4 §2.5).
+    #[test]
+    fn an_outline_offset_written_before_its_own_size_stands_off_as_much_as_after_it() {
+        // A 20px box at (40, 40), a ring of `medium` stood off by `1em` of the box's own 10px:
+        // 10px of gap and 3px of ring, so the ring's rect is the border box outset by 13.
+        let before = display_list(&tree(
+            "<div></div>",
+            "div{margin:40px;width:20px;height:20px;color:#000003;outline-style:dashed;outline-offset:1em;font-size:10px}",
+            400.0,
+        ));
+        let after = display_list(&tree(
+            "<div></div>",
+            "div{margin:40px;width:20px;height:20px;color:#000003;font-size:10px;outline-style:dashed;outline-offset:1em}",
+            400.0,
+        ));
+        for (dl, order) in [(&before, "before"), (&after, "after")] {
+            match &dl.items[0] {
+                PaintItem::Border { rect, widths, .. } => {
+                    assert_eq!(
+                        *rect,
+                        Rect::new(27.0, 27.0, 46.0, 46.0),
+                        "the {order} order stands off 10px, the same 1em of the font the box wears"
+                    );
+                    assert_eq!(widths, &[3.0; 4]);
+                }
+                other => panic!("expected a border, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_rounded_boxs_outline_follows_its_corner() {
         // The ring is the box's corner seen from outside it, so the curve grows by as much

@@ -1174,7 +1174,13 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         "outline-width" => edge_into(ctx, t, |w| style.outline_width = w),
         "outline-style" => kw_into(t, BORDER_STYLE, |s| style.outline_style = s),
         "outline-color" => color_into(ctx, t, |c| style.outline_color = Some(c)),
-        "outline-offset" => px_into(ctx, t, |p| style.outline_offset = p),
+        "outline-offset" => match offsetting(ctx, t) {
+            Some(l) => {
+                style.outline_offset = l;
+                true
+            }
+            None => false,
+        },
         _ => return None,
     })
 }
@@ -2833,17 +2839,18 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// What the four properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
+/// What the five properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
 /// nothing that asks for a share of anything.
 ///
-/// Each of the four refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// Each of the five refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
 /// names no reference a `150%` would be taken of, [`indention`] because the reference §CSS21 §16.1
 /// names is the width of a box this value has no road to, [`shadowing`] because §CSS-TEXT-DECOR-3
-/// §5.4 gives a shadow's distances no percentage in the grammar at all, and [`shading`] because
-/// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else — but what they
-/// hold on to is the same handful of terms.
+/// §5.4 gives a shadow's distances no percentage in the grammar at all, [`shading`] because
+/// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else, and
+/// [`offsetting`] because §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar — but what
+/// they hold on to is the same handful of terms.
 ///
-/// A bare `1.5` is refused by all four: that spelling belongs to `line-height`, and a distance of
+/// A bare `1.5` is refused by all five: that spelling belongs to `line-height`, and a distance of
 /// one and a half pixels would be a wrong answer to a question the page never asked.
 fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
     match font_relative(ctx, t)? {
@@ -2918,6 +2925,24 @@ fn shadowing(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// [`orb_core::style::BoxShadow`], which is also where the four distances are answered as pixels
 /// for the display list.
 fn shading(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    length_no_share(ctx, t)
+}
+
+/// `outline-offset`'s `<length>` (§CSS-UI-4 §2.5): the terms [`font_relative`] keeps, and no
+/// percentage, keyword or share of anything.
+///
+/// The grammar is a `<length>` and nothing else, so this refusal is [`shading`]'s again in yet
+/// another property: `10%` is not a value this engine is short of a reference for; it is a value
+/// the property does not take, and a declaration to drop like `auto` or a bare number — and no
+/// keyword either, since a stand-off is not a `<line-width>`. A negative stand-off is a real
+/// distance — the ring may be drawn back inside the box it rings — and stays one, and a `calc`
+/// whose sign only the font can settle is a real stand-off on any box big enough for it.
+///
+/// What is kept is weighed by the box the ring is drawn round — the size its border and
+/// background are drawn at — because the cascade that applied the declaration had only a font
+/// half settled to go by. See [`orb_core::style::ComputedStyle::outline`], which answers the
+/// ring's four parts in pixels for the painter.
+fn offsetting(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
@@ -4987,7 +5012,8 @@ mod tests {
         let s = applied(&["outline: 1px dotted", "outline-offset: -4px"]);
         assert_eq!(s.outline_style, BorderStyle::Dotted);
         assert_eq!(
-            s.outline_offset, -4.0,
+            s.outline_offset,
+            Length::Px(-4.0),
             "a ring may be pulled inside the box"
         );
         let s = applied(&[
@@ -5015,7 +5041,8 @@ mod tests {
         assert_eq!(s.outline_width, Length::Px(3.0));
         assert_eq!(s.outline_color, None);
         assert_eq!(
-            s.outline_offset, 6.0,
+            s.outline_offset,
+            Length::Px(6.0),
             "the shorthand says nothing about the stand-off"
         );
 
@@ -5026,6 +5053,103 @@ mod tests {
         assert!(!verdict("outline: 2px wavy red"));
         assert!(!verdict("outline-width: huge"));
         assert!(!verdict("outline-color: notacolor"));
+    }
+
+    /// The stand-off reaches the computed style as the length the page wrote it in, for the reason
+    /// a shadow's distances do: the cascade applies one declaration as it comes to it, and the
+    /// element's own font — what an `em` is a share of — is exactly what a declaration written
+    /// beside `outline-offset` may still change. §CSS-UI-4 §2.5's grammar is a `<length>` with no
+    /// percentage in it, so a share is a declaration to drop, and a negative stand-off is a real
+    /// distance — the ring may be drawn back inside the box it rings.
+    #[test]
+    fn an_outline_offset_keeps_the_length_the_page_wrote_in() {
+        let s = applied(&["outline-offset: 2em"]);
+        assert_eq!(
+            s.outline_offset,
+            Length::Em(2.0),
+            "an `em` is not weighed where it is written, whose font is still being written too"
+        );
+        let s = applied(&["outline-offset: 1ex"]);
+        assert_eq!(
+            s.outline_offset,
+            Length::Ex(1.0),
+            "the letter an `ex` is measured by"
+        );
+        let s = applied(&["outline-offset: calc(.1em + 2px)"]);
+        assert_eq!(
+            s.outline_offset,
+            Length::Calc {
+                px: 2.0,
+                em: 0.1,
+                percent: 0.0
+            },
+            "a `calc` keeps the term a declaration cannot measure"
+        );
+        let s = applied(&["outline-offset: 1rem"]);
+        assert_eq!(
+            s.outline_offset,
+            Length::Px(16.0),
+            "a `rem` belongs to the root, which is settled before anything is"
+        );
+        let s = applied(&["outline-offset: -4px"]);
+        assert_eq!(
+            s.outline_offset,
+            Length::Px(-4.0),
+            "a ring may be pulled inside the box"
+        );
+        // A stand-off whose sign only the font can settle is not refused here: it is a real
+        // stand-off on any box big enough for it, and the painter is where it turns out to be none.
+        assert!(
+            verdict("outline-offset: calc(1em - 4px)"),
+            "the sign of a `calc` is the font's business, not the declaration's"
+        );
+
+        assert!(
+            !verdict("outline-offset: 10%"),
+            "the grammar has no percentage to take a share of"
+        );
+        assert!(
+            !verdict("outline-offset: 1.5"),
+            "a bare number is `line-height`'s spelling, and no distance here"
+        );
+        assert!(
+            !verdict("outline-offset: auto"),
+            "`auto` is no distance a page wrote"
+        );
+        assert!(
+            !verdict("outline-offset: thin"),
+            "no keyword either — a stand-off is not a `<line-width>`"
+        );
+    }
+
+    /// `outline-offset` above its own `font-size` and `outline-offset` below it now stand off the
+    /// same distance, because neither is measured at the declaration — where the cascade has only
+    /// a font half written to go by — but by the box the ring is drawn round, whose settled size
+    /// is the one its border and background are drawn at. The property is not inherited, so there
+    /// is no fold one box up for a box below to take on, and the two orders land on the same
+    /// stand-off here.
+    #[test]
+    fn an_outline_offset_written_before_its_own_size_stands_off_as_much_as_after_it() {
+        let before = applied(&[
+            "outline-style: solid",
+            "outline-offset: 2em",
+            "font-size: 30px",
+        ]);
+        let after = applied(&[
+            "font-size: 30px",
+            "outline-offset: 2em",
+            "outline-style: solid",
+        ]);
+        assert_eq!(
+            before.outline_offset, after.outline_offset,
+            "the order of two declarations decides the shape of neither"
+        );
+        assert_eq!(
+            before.outline().map(|o| o.offset),
+            Some(60.0),
+            "and weighed at the font the box settled on, both orders stand off the distance asked for"
+        );
+        assert_eq!(after.outline().map(|o| o.offset), Some(60.0));
     }
 
     /// A decoration's four parts in one shorthand, in any order, and the longhands the shorthand

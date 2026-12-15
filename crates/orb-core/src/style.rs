@@ -1400,8 +1400,18 @@ pub struct ComputedStyle {
     /// `None` is `currentColor` — the initial value, which only whoever knows the
     /// element's own colour can settle, so [`ComputedStyle::outline`] does it.
     pub outline_color: Option<Color>,
-    /// How far the ring stands off the border box, in each direction (§CSS-UI-4 §2.5).
-    pub outline_offset: f32,
+    /// How far the ring stands off the border box, in each direction (§CSS-UI-4 §2.5). The
+    /// grammar is a `<length>` and nothing else — no keyword, no share of anything — so the
+    /// term is kept as it was written and weighed by the box's own font when
+    /// [`ComputedStyle::outline`] answers, the way [`outline_width`] is: a stand-off written
+    /// before the box's size had settled stands off as much as one written after it, and a
+    /// negative stand-off is a real distance — the ring may be drawn back inside the box it
+    /// rings.
+    ///
+    /// Not inherited, so there is no computed-value fold for a box below to take: the
+    /// stand-off of a ring belongs to the ring, and the cascade that applied the declaration
+    /// had only a font half settled to go by.
+    pub outline_offset: Length,
 
     // ---- paint ----
     pub color: Color,
@@ -1577,7 +1587,9 @@ impl Default for ComputedStyle {
             outline_width: Length::Px(3.0),
             outline_style: BorderStyle::None,
             outline_color: None,
-            outline_offset: 0.0,
+            // No stand-off to begin with: the ring stands on the border box until a page
+            // asks it to stand clear (§CSS-UI-4 §2.5).
+            outline_offset: Length::Zero,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             background_image: None,
@@ -1794,7 +1806,9 @@ impl ComputedStyle {
     /// means no outline whatever `outline-width` says, and a width of zero leaves a ring
     /// with nothing to draw with (§CSS-UI-4 §2.1). The colour is the one place the
     /// initial value cannot be written down ahead of time, so `currentColor` is settled
-    /// here, from the element's own `color`.
+    /// here, from the element's own `color`. The stand-off is weighed here too, against
+    /// the same settled font the width is — a ring written before its box's size had
+    /// settled stands off as much as one written after it.
     pub fn outline(&self) -> Option<Outline> {
         let width = self.outline_width.off_font(self.font.size);
         if !self.outline_style.paints() || width <= 0.0 {
@@ -1804,7 +1818,7 @@ impl ComputedStyle {
             width,
             style: self.outline_style,
             color: self.outline_color.unwrap_or(self.color),
-            offset: self.outline_offset,
+            offset: self.outline_offset.off_font(self.font.size),
         })
     }
 
