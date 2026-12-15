@@ -420,8 +420,14 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         // An indent folds at this same door for the same reason the two above do — its computed value is
         // the distance the block that wrote it measured (§CSS21 §16.1) — but it sits here among the text
         // properties rather than up with the font's, so the fold has to be repeated rather than shared.
+        // A percentage is §16.1's other computed value — "the percentage as specified" — and travels
+        // as the share it was written as: the width it is a share of belongs to the box that wears it,
+        // which the door has no road to.
         "text-indent" => {
-            style.text_indent = src.text_indent.made_absolute(src.font.size);
+            style.text_indent = match src.text_indent {
+                share @ Length::Percent(_) => share,
+                l => l.made_absolute(src.font.size),
+            };
         }
         "text-decoration" => {
             style.text_decoration = src.text_decoration;
@@ -2853,20 +2859,21 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// What the seven properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
+/// What the six properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
 /// nothing that asks for a share of anything.
 ///
-/// Each of the seven refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
-/// names no reference a `150%` would be taken of, [`indention`] because the reference §CSS21 §16.1
-/// names is the width of a box this value has no road to, [`shadowing`] because §CSS-TEXT-DECOR-3
-/// §5.4 gives a shadow's distances no percentage in the grammar at all, [`shading`] because
-/// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`]
-/// because §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, [`parting`] because
-/// §CSS21 §17.6.1 gives the separated model's gap `<length> {1,2}` and nothing else, and
-/// [`rounding`] because §CSS-BG-3 §4.4's percentage needs the box's own size, which this value has
-/// no road to either — but what they hold on to is the same handful of terms.
+/// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// names no reference a `150%` would be taken of, [`shadowing`] because §CSS-TEXT-DECOR-3 §5.4
+/// gives a shadow's distances no percentage in the grammar at all, [`shading`] because §CSS-BG-3
+/// §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
+/// §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, [`parting`] because §CSS21 §17.6.1
+/// gives the separated model's gap `<length> {1,2}` and nothing else, and [`rounding`] because
+/// §CSS-BG-3 §4.4's percentage needs the box's own size, which this value has no road to either —
+/// but what they hold on to is the same handful of terms. [`indention`] was the seventh, until the
+/// road to §16.1's containing block was built: a `text-indent` percentage is kept now, and folded
+/// one box up where it is worn.
 ///
-/// A bare `1.5` is refused by all seven: that spelling belongs to `line-height`, and a distance of
+/// A bare `1.5` is refused by all six: that spelling belongs to `line-height`, and a distance of
 /// one and a half pixels would be a wrong answer to a question the page never asked.
 fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
     match font_relative(ctx, t)? {
@@ -2893,21 +2900,27 @@ fn spacing(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
-/// `text-indent`'s `<length>` (§CSS21 §16.1): the terms [`font_relative`] keeps, and no percentage.
+/// `text-indent`'s `<length>` or `<percentage>` (§CSS21 §16.1): the terms [`font_relative`] keeps,
+/// and no share inside a `calc`.
 ///
-/// A share is refused here for quite another reason than [`spacing`] refuses one. §16.1 does name a
-/// reference — "the width of the containing block" — and even leaves the percentage standing in the
-/// computed value, so `50%` is a real declaration and not a nonsense one. What this engine lacks is
-/// somewhere to put the answer: the width the section names belongs to the box *around* the one that
-/// wears the indent, the line breaker only ever has that inner width in hand, and [`Length::off_font`]
-/// would weigh a percentage off the block's font. A `0%` goes with the rest of them, so that one arm
-/// answers for the whole of the grammar rather than letting a share through at the easiest size.
+/// §16.1 does name a reference for a share here — "the width of the containing block" — and leaves
+/// the percentage standing in the computed value, so `50%` is a real declaration. What the engine
+/// lacked was a road to that width from the declaration; the road runs one box up, and the line
+/// breaker has it: the share travels as a share and is resolved against the containing block the
+/// indented block was placed in. A `calc` carrying a percentage still goes, though — its share
+/// would need the same road mixed with the font's terms, and a bare share answers the grammar. A
+/// bare `1.5` is refused as [`spacing`] refuses it, and `normal` belongs to the two spacings rather
+/// than here.
 ///
-/// A bare `1.5` is refused as [`spacing`] refuses it — no grammar here takes a number — and what is
-/// kept travels unmeasured to whoever breaks the lines, which weighs it off the font of the block it
-/// indents: see [`orb_core::style::ComputedStyle::text_indent`].
+/// What is kept travels unmeasured to whoever breaks the lines: the length half is weighed off the
+/// font of the block it indents, and the share off the width of the block around it — see
+/// orb-layout's `inline_container`, and [`orb_core::style::ComputedStyle::text_indent`] for the
+/// fold inheritance makes on the way down.
 fn indention(ctx: &ValueCtx, t: &str) -> Option<Length> {
-    length_no_share(ctx, t)
+    match font_relative(ctx, t)? {
+        Length::Calc { percent, .. } if percent != 0.0 => None,
+        l => Some(l),
+    }
 }
 
 /// `text-shadow`'s three `<length>`s (§CSS-TEXT-DECOR-3 §5.4): the terms [`font_relative`] keeps, and
@@ -3557,10 +3570,10 @@ mod tests {
         }
     }
 
-    /// §CSS21 §16.1 gives `text-indent` a `<length>` and computes it to "the percentage as specified or
-    /// the absolute length". The length half of that is what stays here, unweighed until a block with a
-    /// font of its own breaks a line under it; a percentage is the one term the section allows and this
-    /// engine declines, for want of the width it would have to be a share of.
+    /// §CSS21 §16.1 gives `text-indent` a `<length>` or a `<percentage>` and computes it to "the
+    /// percentage as specified or the absolute length". Both halves stay here unweighed until a
+    /// block with a font and a containing block of its own breaks a line under it: the length waits
+    /// for the block's font, and the share for the width of the block around it.
     #[test]
     fn a_text_indent_is_kept_as_the_length_it_was_written_as() {
         assert_eq!(
@@ -3574,6 +3587,8 @@ mod tests {
             ("text-indent: 2em", Length::Em(2.0)),
             ("text-indent: 1ex", Length::Ex(1.0)),
             ("text-indent: 3ch", Length::Ch(3.0)),
+            ("text-indent: 50%", Length::Percent(0.5)),
+            ("text-indent: 0%", Length::Percent(0.0)),
             (
                 "text-indent: calc(1em + 4px)",
                 Length::Calc {
@@ -3598,12 +3613,11 @@ mod tests {
             "2rem is the root's 16px, not this box's 40"
         );
 
-        // §16.1 does take a percentage, but names the containing block as its reference — a width no
-        // declaration has to hand here, and not the font either. A bare number is the spelling
-        // `line-height` keeps for itself, and `normal` belongs to the two spacings rather than here.
+        // §16.1's percentage has its road now — the containing block's width, one box up — but a
+        // `calc` carrying a share mixes that road with the font's terms, and the fold answers a bare
+        // share. A bare number is the spelling `line-height` keeps for itself, and `normal` belongs
+        // to the two spacings rather than here.
         for text in [
-            "text-indent: 50%",
-            "text-indent: 0%",
             "text-indent: calc(1em + 10%)",
             "text-indent: 1.5",
             "text-indent: auto",

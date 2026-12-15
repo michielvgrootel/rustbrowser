@@ -646,12 +646,16 @@ impl Flow<'_> {
     /// `floats` are the floats this context has to respect; the ones its children
     /// add to that list are also the ones this box has to contain. `pending`
     /// collects out-of-flow descendants so the nearest positioned ancestor can
-    /// place them once its own rect is final.
+    /// place them once its own rect is final. `indent_ref` is the width of this
+    /// container's own containing block — one box up from `cb`, which is the
+    /// content box its children are placed in — and the width a `text-indent`
+    /// percentage is a share of (§CSS21 §16.1).
     fn block_children(
         &mut self,
         text: &mut TextMeasurer,
         container: usize,
         cb: CB,
+        indent_ref: f32,
         floats: &mut Floats,
         pending: &mut Vec<Pending>,
     ) -> Run {
@@ -731,6 +735,7 @@ impl Flow<'_> {
                     container,
                     &kids[i..end],
                     cb,
+                    indent_ref,
                     cursor,
                     floats,
                     pending,
@@ -968,7 +973,7 @@ impl Flow<'_> {
         } else {
             let mut nested = Floats::default();
             let inner_floats = if node.bfc_root { &mut nested } else { floats };
-            self.block_children(text, id, child_cb, inner_floats, pending)
+            self.block_children(text, id, child_cb, cb.w, inner_floats, pending)
         };
         if !self.propagates_bottom(node) {
             // Nothing lets the last child's margin escape, so it lands inside us.
@@ -1697,6 +1702,7 @@ impl Flow<'_> {
         container: usize,
         kids: &[usize],
         cb: CB,
+        indent_ref: f32,
         y: f32,
         floats: &mut Floats,
         pending: &mut Vec<Pending>,
@@ -1720,11 +1726,18 @@ impl Flow<'_> {
         let st = &self.tree.node(container).style;
         let strut = text.line_metrics(&st.font);
         let align = st.text_align;
-        // The indent is weighed here rather than where it was written. §CSS21 §16.1 measures it in the
-        // font of the block that wears it, and this is the first place that font is settled: the length
-        // still carries the shape it was written in, and arrives as pixels only when a block above has
-        // already measured it and handed the distance down.
-        let indent = st.text_indent.off_font(st.font.size);
+        // The indent is weighed here rather than where it was written. §CSS21 §16.1 measures a
+        // length in the font of the block that wears it, and this is the first place that font is
+        // settled: the length still carries the shape it was written in, and arrives as pixels only
+        // when a block above has already measured it and handed the distance down. A percentage is
+        // the section's other half, and its reference is one box up — "the width of the containing
+        // block", which is `indent_ref`, the width this block was placed in: not the content width
+        // `cb` below it, which padding and border have eaten into, and not the font, which has no
+        // business with a share at all.
+        let indent = match st.text_indent {
+            Length::Percent(p) => p * indent_ref,
+            l => l.off_font(st.font.size),
+        };
         let wraps = st.white_space.wraps();
         // `overflow-wrap`: whether a word too wide for its line may be cut, and at what point.
         let breaks = st.overflow_wrap;
@@ -7012,6 +7025,28 @@ mod tests {
             first_x("#d{font-size:40px}#i{font-size:10px;text-indent:80px}"),
             80.0,
             "and the same distance written down as pixels"
+        );
+    }
+
+    /// §16.1's percentage is a share of the containing block's width — one box up from the block
+    /// that wears the indent — and not of the block's own content width, which padding and border
+    /// have eaten into, nor of its font, which has no business with a share at all.
+    #[test]
+    fn a_percentage_indent_is_a_share_of_the_containing_block() {
+        // A 400px container, a block with 40px of padding on every side: the indent is 10% of the
+        // container's 400 — 40px — landing inside the padding, so the first word starts at 80.
+        // Resolved against the block's 320px content width it would start at 72, and against its
+        // font's 16px at 41.6.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=d>one two three</div></div>",
+            "#c{width:400px}#d{margin:0;padding:40px;text-indent:10%}",
+            800.0,
+        );
+        let mut run = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut run);
+        assert_eq!(
+            run[0].x, 80.0,
+            "10% of the 400px containing block, inside 40px of padding"
         );
     }
 

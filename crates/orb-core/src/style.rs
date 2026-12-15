@@ -1786,8 +1786,14 @@ impl ComputedStyle {
         self.overflow_wrap = parent.overflow_wrap;
         // An indent of `2em` on a 40px block is 80px of blank space by the time it is a computed value
         // (§CSS21 §16.1), and a 10px block below inherits that computed value: the 80px, and not a fresh
-        // `2em` of its own 10px, which would indent it by 20px — a quarter of what was asked.
-        self.text_indent = parent.text_indent.made_absolute(parent.font.size);
+        // `2em` of its own 10px, which would indent it by 20px — a quarter of what was asked. A
+        // percentage is the section's other computed value — "the percentage as specified" — and so
+        // travels as the share it was written as: the width it is a share of is the containing block's,
+        // which only the box that wears it has a road to, and no fold here has any business touching it.
+        self.text_indent = match parent.text_indent {
+            share @ Length::Percent(_) => share,
+            l => l.made_absolute(parent.font.size),
+        };
         self.text_transform = parent.text_transform;
         self.vertical_align = parent.vertical_align;
         self.list_marker = parent.list_marker;
@@ -2303,6 +2309,40 @@ mod tests {
         assert_eq!(
             written.text_indent.off_font(written.font.size),
             child.text_indent.off_font(child.font.size)
+        );
+    }
+
+    /// §16.1 computes `text-indent` to "the percentage as specified or the absolute length", and the
+    /// percentage half of that comes down a tree as the share it was written as: the width it is a
+    /// share of belongs to the box that wears it — its containing block's — and neither the fold nor
+    /// the font has any business with it. A block below resolves the same share against the width of
+    /// the box it is placed in, which is a question for the line breaker, not for the door.
+    #[test]
+    fn a_text_indent_percentage_inherits_as_the_share_it_was_written_as() {
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 40.0;
+        parent.text_indent = Length::Percent(0.5);
+
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        child.font.size = 10.0;
+        assert_eq!(
+            child.text_indent,
+            Length::Percent(0.5),
+            "the share travels whole, and not as the 20px a font would have weighed it to"
+        );
+
+        // The two halves of the section's computed value, side by side: a length comes down as the
+        // distance the block that wrote it measured, and a share as the share.
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 40.0;
+        parent.text_indent = Length::Em(2.0);
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        assert_eq!(
+            child.text_indent,
+            Length::Px(80.0),
+            "the length half still computes to the distance"
         );
     }
 

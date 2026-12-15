@@ -1532,6 +1532,26 @@ mod tests {
         );
     }
 
+    /// §16.1's other computed value travels the same door as the share it was written as: a
+    /// percentage indent is not made absolute on the way down, because the width it is a share of
+    /// belongs to the box that wears it, and the door has no road to it.
+    #[test]
+    fn a_percentage_indent_hands_on_as_the_share_it_was_written_as() {
+        for tail in [
+            "span { text-indent: inherit }",
+            "span { text-indent: unset }",
+            "span { all: inherit; font-size: 10px }",
+        ] {
+            let css = format!("p {{ text-indent: 10% }} {tail}");
+            let doc = styled("<p>x<span>y</span></p>", &au(&css));
+            assert_eq!(
+                of(&doc, "span").text_indent,
+                Length::Percent(0.1),
+                "{tail}: the share travels whole, for the span's own containing block to answer"
+            );
+        }
+    }
+
     /// `box-shadow` is not inherited, and its computed value keeps the terms as they were written,
     /// so the door the CSS-wide keywords go through hands them on raw — there is no computed-value
     /// fold to make at it the way a shadow of letters has one. The box that receives them measures
