@@ -1180,8 +1180,9 @@ mod tests {
             "kept relative for layout to fold later"
         );
         assert_eq!(
-            span.text_indent, 20.0,
-            "a px field, so it folds at this element's size"
+            span.text_indent,
+            Length::Em(1.0),
+            "and so does an indent, which the block that wears it weighs off its own font"
         );
         assert_eq!(
             span.margin,
@@ -1349,12 +1350,12 @@ mod tests {
         );
         assert_eq!(
             of(&doc, "html").text_indent,
-            16.0,
+            Length::Px(16.0),
             "on the root, rem is still the initial size"
         );
         assert_eq!(
             of(&doc, "p").text_indent,
-            20.0,
+            Length::Px(20.0),
             "below it, rem is the root's own size"
         );
         // `<div>` says nothing about text-indent, so it inherits the root's
@@ -1362,17 +1363,24 @@ mod tests {
         // layout, which is what makes `rem` stable across the subtree.
         assert_eq!(
             of(&doc, "div").text_indent,
-            16.0,
+            Length::Px(16.0),
             "an inherited value carries the size it was folded at"
         );
         let doc = styled(
             "<p>x</p>",
             &au("div { font-size: 10px } p { text-indent: 2em }"),
         );
+        let p = of(&doc, "p");
         assert_eq!(
-            of(&doc, "p").text_indent,
+            p.text_indent,
+            Length::Em(2.0),
+            "an `em` is not folded where it stands: the font that weighs it is the block's own, and the \
+             cascade is one declaration into writing it"
+        );
+        assert_eq!(
+            p.text_indent.off_font(p.font.size),
             32.0,
-            "em is the parent's 16px, since div is not an ancestor"
+            "weighed off that font, it is the parent's 16px twice over, since `div` is not an ancestor"
         );
     }
 
@@ -1404,6 +1412,47 @@ mod tests {
         );
     }
 
+    /// `text-indent` inherits as well, and §CSS21 §16.1 computes it to an absolute length in the same
+    /// breath, so a 10px block under a `2em` of 40px is handed the 80px the block above measured — and
+    /// weighing that by its own smaller font, which is what the line breaker does, leaves it at 80px.
+    /// A block that writes an indent of its own is the one that goes back to its own font.
+    #[test]
+    fn a_text_indent_comes_down_as_the_distance_the_box_above_measured() {
+        let doc = styled(
+            "<div><p>x</p></div>",
+            &au("div { font-size: 40px; text-indent: 2em } p { font-size: 10px }"),
+        );
+        assert_eq!(
+            of(&doc, "div").text_indent,
+            Length::Em(2.0),
+            "the block that wrote the term keeps it until its own font is settled"
+        );
+        let p = of(&doc, "p");
+        assert_eq!(
+            p.text_indent,
+            Length::Px(80.0),
+            "the block below is handed the 80px the one above measured"
+        );
+        assert_eq!(
+            p.text_indent.off_font(p.font.size),
+            80.0,
+            "and weighing it over again by its own 10px changes nothing, which is the point of the fold"
+        );
+
+        let doc = styled(
+            "<div><p>x</p></div>",
+            &au(
+                "div { font-size: 40px; text-indent: 2em } p { font-size: 10px; text-indent: 1em }",
+            ),
+        );
+        let p = of(&doc, "p");
+        assert_eq!(
+            p.text_indent.off_font(p.font.size),
+            10.0,
+            "an indent the paragraph writes for itself is weighed off the paragraph's own font"
+        );
+    }
+
     /// The CSS-wide keywords hand on a *computed* value, and a computed length is an absolute one.
     /// `inherit`, `unset`, `all:` and `revert` all go through one door, and that door has to make the
     /// same fold inheritance makes — or the same declaration spaces one box by 20px and another, one
@@ -1411,12 +1460,14 @@ mod tests {
     #[test]
     fn a_wide_keyword_hands_on_the_figure_the_property_computed_to() {
         for tail in [
-            "span { font-size: 10px; line-height: inherit; letter-spacing: inherit }",
-            "span { font-size: 10px; line-height: unset; letter-spacing: unset }",
+            "span { font-size: 10px; line-height: inherit; letter-spacing: inherit; text-indent: inherit }",
+            "span { font-size: 10px; line-height: unset; letter-spacing: unset; text-indent: unset }",
             "span { all: inherit; font-size: 10px }",
         ] {
-            let css =
-                format!("p {{ font-size: 40px; line-height: 1.5em; letter-spacing: .5em }} {tail}");
+            let css = format!(
+                "p {{ font-size: 40px; line-height: 1.5em; letter-spacing: .5em; text-indent: 1.5em }} \
+                 {tail}"
+            );
             let doc = styled("<p>x<span>y</span></p>", &au(&css));
             let span = of(&doc, "span");
             assert_eq!(
@@ -1428,6 +1479,11 @@ mod tests {
                 span.font.tracking(),
                 20.0,
                 "{tail}: the 20px the same box measured its `.5em` at"
+            );
+            assert_eq!(
+                span.text_indent.off_font(span.font.size),
+                60.0,
+                "{tail}: the 60px of blank space the paragraph measured its own `1.5em` to"
             );
         }
 
@@ -1445,8 +1501,8 @@ mod tests {
         // `initial` steps back to the property's own start, which is where a fold against a default
         // font has to leave it.
         let doc = styled(
-            "<p style='font-size:40px; letter-spacing:1em; line-height:2em'><span>y</span></p>",
-            &au("span { letter-spacing: initial; line-height: initial }"),
+            "<p style='font-size:40px; letter-spacing:1em; line-height:2em; text-indent:1em'><span>y</span></p>",
+            &au("span { letter-spacing: initial; line-height: initial; text-indent: initial }"),
         );
         let span = of(&doc, "span");
         assert_eq!(
@@ -1455,6 +1511,11 @@ mod tests {
             "`initial` lands on the length a style starts with"
         );
         assert_eq!(span.font.line_height, LineHeight::Normal);
+        assert_eq!(
+            span.text_indent,
+            ComputedStyle::default().text_indent,
+            "and the same zero it would have arrived at had nothing been written"
+        );
     }
 
     #[test]

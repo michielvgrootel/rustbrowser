@@ -1720,8 +1720,11 @@ impl Flow<'_> {
         let st = &self.tree.node(container).style;
         let strut = text.line_metrics(&st.font);
         let align = st.text_align;
-        // `text-indent` is already computed to an absolute length.
-        let indent = st.text_indent;
+        // The indent is weighed here rather than where it was written. §CSS21 §16.1 measures it in the
+        // font of the block that wears it, and this is the first place that font is settled: the length
+        // still carries the shape it was written in, and arrives as pixels only when a block above has
+        // already measured it and handed the distance down.
+        let indent = st.text_indent.off_font(st.font.size);
         let wraps = st.white_space.wraps();
         // `overflow-wrap`: whether a word too wide for its line may be cut, and at what point.
         let breaks = st.overflow_wrap;
@@ -6955,6 +6958,54 @@ mod tests {
         let mut plain = Vec::new();
         texts(by_id(&root2, &doc2, "d"), &mut plain);
         assert!(plain[0].x < run[0].x);
+    }
+
+    /// The indent is weighed by the font of the block it indents (§CSS21 §16.1), and that font is only
+    /// settled once every declaration of the block has been read — so two declarations in one rule
+    /// cannot be allowed to disagree about where the first line starts by the order they were written.
+    #[test]
+    fn an_indent_written_before_its_own_size_indents_as_much_as_after_it() {
+        let page = "<div id=d>one two three four five</div>";
+        let first_x = |css| {
+            let (doc, root, _) = layout(page, css, 400.0);
+            let mut run = Vec::new();
+            texts(by_id(&root, &doc, "d"), &mut run);
+            run[0].x
+        };
+        let before = first_x("#d{width:60px;line-height:20px;text-indent:1em;font-size:30px}");
+        let after = first_x("#d{width:60px;line-height:20px;font-size:30px;text-indent:1em}");
+        assert_eq!(
+            before, after,
+            "one `em` of the size the block settles on, whichever declaration came first"
+        );
+        assert_eq!(
+            before, 30.0,
+            "and the `em` was weighed by the 30px the block wears, not the 16px it started with"
+        );
+    }
+
+    /// A block below inherits the distance the block above measured its term at, so a 10px block under a
+    /// `2em` of 40px starts its first line 80px in — the same place as one that wrote the 80px down
+    /// itself, and not 20px, which is what an `em` of its own smaller font would have come to.
+    #[test]
+    fn an_inherited_text_indent_arrives_as_the_distance_and_not_the_term() {
+        let page = "<div id=d><div id=i>one two three four five</div></div>";
+        let first_x = |css| {
+            let (doc, root, _) = layout(page, css, 400.0);
+            let mut run = Vec::new();
+            texts(by_id(&root, &doc, "i"), &mut run);
+            run[0].x
+        };
+        assert_eq!(
+            first_x("#d{font-size:40px;text-indent:2em}#i{font-size:10px}"),
+            80.0,
+            "the 80px the outer block measured its `2em` at"
+        );
+        assert_eq!(
+            first_x("#d{font-size:40px}#i{font-size:10px;text-indent:80px}"),
+            80.0,
+            "and the same distance written down as pixels"
+        );
     }
 
     /// How wide `s` is at the font size a page gets when nothing is said about its font — measured

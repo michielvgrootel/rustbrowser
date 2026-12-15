@@ -1387,7 +1387,21 @@ pub struct ComputedStyle {
     pub white_space: WhiteSpace,
     /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.2).
     pub overflow_wrap: OverflowWrap,
-    pub text_indent: f32,
+    /// `text-indent`: the blank space left before the first line a block container flows (§CSS21 §16.1).
+    ///
+    /// A [`Length`] kept in the shape it was written in, and weighed by [`Length::off_font`] where the
+    /// lines are broken — by the font of the block that wears it, which is the figure §16.1 means. A
+    /// `2em` written above its own `font-size: 30px` therefore indents by the 60px the block settles
+    /// on, and not by the 32px the cascade would have folded it to one declaration early. What comes
+    /// down a tree is the distance the block above measured, not the term: §16.1 makes the computed
+    /// value an absolute length, so [`ComputedStyle::inherit_from`] folds it with
+    /// [`Length::made_absolute`], and `copy_property` in `orb-css` folds it for the CSS-wide keywords.
+    ///
+    /// No percentage reaches this field: §16.1 measures one against the width of the containing block,
+    /// which is a figure the block that wears the indent does not carry — its own content width is one
+    /// box smaller — and [`Length::off_font`] would weigh it off the font, which is a different
+    /// question. The parse declines one for that reason rather than keeping it.
+    pub text_indent: Length,
     pub text_decoration: u8,
     /// `text-decoration-style`: the shape those rules are drawn in (§CSS-TEXT-DECOR-4 §2.2).
     pub text_decoration_style: DecoStyle,
@@ -1519,7 +1533,7 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
             overflow_wrap: OverflowWrap::Normal,
-            text_indent: 0.0,
+            text_indent: Length::Zero,
             text_decoration: 0,
             text_decoration_style: DecoStyle::Solid,
             text_decoration_color: None,
@@ -1640,7 +1654,10 @@ impl ComputedStyle {
         self.text_align = parent.text_align;
         self.white_space = parent.white_space;
         self.overflow_wrap = parent.overflow_wrap;
-        self.text_indent = parent.text_indent;
+        // An indent of `2em` on a 40px block is 80px of blank space by the time it is a computed value
+        // (§CSS21 §16.1), and a 10px block below inherits that computed value: the 80px, and not a fresh
+        // `2em` of its own 10px, which would indent it by 20px — a quarter of what was asked.
+        self.text_indent = parent.text_indent.made_absolute(parent.font.size);
         self.text_transform = parent.text_transform;
         self.vertical_align = parent.vertical_align;
         self.list_marker = parent.list_marker;
@@ -2103,6 +2120,48 @@ mod tests {
             Length::Zero,
             "a zero stays the zero the style struct starts on, which is what stepping a property back \
              to its initial value has to land on"
+        );
+    }
+
+    /// §CSS21 §16.1 computes `text-indent` to "the percentage as specified or the absolute length", and
+    /// the length half of that comes down a tree as the distance the block that wrote it measured — the
+    /// rule `letter-spacing` follows, and for the same reason: a block below has a font of its own for
+    /// an `em` to be weighed off, and it is not the one the declaration was talking about.
+    #[test]
+    fn a_text_indent_inherits_the_distance_and_not_the_term() {
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 40.0;
+        parent.text_indent = Length::Em(2.0);
+        assert_eq!(
+            parent.text_indent.off_font(parent.font.size),
+            80.0,
+            "the block that wrote the term is the one that weighs it"
+        );
+
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        // Inheritance carries the size down with everything else, and this block then settles on its
+        // own — the order the cascade works in, and the reason the term could not travel.
+        child.font.size = 10.0;
+        assert_eq!(
+            child.text_indent,
+            Length::Px(80.0),
+            "what comes down is the 80px, and not an `em` for the smaller block to weigh again"
+        );
+        assert_eq!(
+            child.text_indent.off_font(child.font.size),
+            80.0,
+            "and the line breaker weighing the length it holds leaves it where it landed"
+        );
+
+        // A block that wrote the pixels down itself and one that inherited the distance a term came to
+        // are the same field in the same shape, so the reader asks one question of both.
+        let mut written = ComputedStyle::default();
+        written.font.size = 10.0;
+        written.text_indent = Length::Px(80.0);
+        assert_eq!(
+            written.text_indent.off_font(written.font.size),
+            child.text_indent.off_font(child.font.size)
         );
     }
 }

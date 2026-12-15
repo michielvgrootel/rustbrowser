@@ -417,7 +417,12 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "white-space" => style.white_space = src.white_space,
         // `word-wrap` is the name the draft gave the property, and pages still write it.
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = src.overflow_wrap,
-        "text-indent" => style.text_indent = src.text_indent,
+        // An indent folds at this same door for the same reason the two above do — its computed value is
+        // the distance the block that wrote it measured (§CSS21 §16.1) — but it sits here among the text
+        // properties rather than up with the font's, so the fold has to be repeated rather than shared.
+        "text-indent" => {
+            style.text_indent = src.text_indent.made_absolute(src.font.size);
+        }
         "text-decoration" => {
             style.text_decoration = src.text_decoration;
             style.text_decoration_style = src.text_decoration_style;
@@ -2392,7 +2397,13 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
         "overflow-wrap" | "word-wrap" => kw_into(t, OVERFLOW_WRAP, |w| style.overflow_wrap = w),
-        "text-indent" => px_into(ctx, t, |p| style.text_indent = p),
+        "text-indent" => match indention(ctx, t) {
+            Some(l) => {
+                style.text_indent = l;
+                true
+            }
+            None => false,
+        },
         "text-transform" => kw_into(t, TEXT_TRANSFORM, |x| style.text_transform = x),
         "vertical-align" => {
             if let Some(a) = values::kw(t, VERTICAL_ALIGN) {
@@ -2807,6 +2818,27 @@ fn spacing(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
+/// `text-indent`'s `<length>` (§CSS21 §16.1): the terms [`font_relative`] keeps, and no percentage.
+///
+/// A share is refused here for quite another reason than [`spacing`] refuses one. §16.1 does name a
+/// reference — "the width of the containing block" — and even leaves the percentage standing in the
+/// computed value, so `50%` is a real declaration and not a nonsense one. What this engine lacks is
+/// somewhere to put the answer: the width the section names belongs to the box *around* the one that
+/// wears the indent, the line breaker only ever has that inner width in hand, and [`Length::off_font`]
+/// would weigh a percentage off the block's font. A `0%` goes with the rest of them, so that one arm
+/// answers for the whole of the grammar rather than letting a share through at the easiest size.
+///
+/// A bare `1.5` is refused as [`spacing`] refuses it — no grammar here takes a number — and what is
+/// kept travels unmeasured to whoever breaks the lines, which weighs it off the font of the block it
+/// indents: see [`orb_core::style::ComputedStyle::text_indent`].
+fn indention(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    match font_relative(ctx, t)? {
+        Length::Percent(_) => None,
+        Length::Calc { percent, .. } if percent != 0.0 => None,
+        l => Some(l),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Flex and grid
 // ---------------------------------------------------------------------------
@@ -3161,8 +3193,10 @@ mod tests {
             "a Length field stays relative"
         );
         assert_eq!(
-            s.text_indent, 10.0,
-            "a px field, so it folds at this element's size"
+            s.text_indent,
+            Length::Em(1.0),
+            "an indent keeps its shape for the block that wears it, the `10px` of the rule beside it \
+             being no answer until the block has one"
         );
         assert_eq!(
             s.font.line_height,
@@ -3367,6 +3401,92 @@ mod tests {
             let s = applied(&lines);
             assert_eq!(s.font.tracking(), 34.0, "{lines:?}");
         }
+    }
+
+    /// §CSS21 §16.1 gives `text-indent` a `<length>` and computes it to "the percentage as specified or
+    /// the absolute length". The length half of that is what stays here, unweighed until a block with a
+    /// font of its own breaks a line under it; a percentage is the one term the section allows and this
+    /// engine declines, for want of the width it would have to be a share of.
+    #[test]
+    fn a_text_indent_is_kept_as_the_length_it_was_written_as() {
+        assert_eq!(
+            ComputedStyle::default().text_indent,
+            Length::Zero,
+            "the initial value is a zero indent, not an absent one"
+        );
+        for (text, want) in [
+            ("text-indent: 24px", Length::Px(24.0)),
+            ("text-indent: -24px", Length::Px(-24.0)),
+            ("text-indent: 2em", Length::Em(2.0)),
+            ("text-indent: 1ex", Length::Ex(1.0)),
+            ("text-indent: 3ch", Length::Ch(3.0)),
+            (
+                "text-indent: calc(1em + 4px)",
+                Length::Calc {
+                    px: 4.0,
+                    em: 1.0,
+                    percent: 0.0,
+                },
+            ),
+        ] {
+            assert_eq!(
+                applied(&[text]).text_indent,
+                want,
+                "`{text}` is kept whole for the block to weigh"
+            );
+        }
+
+        // `rem` is the root's measure, settled before this box was styled, so it folds where it lands.
+        let s = applied(&["font-size: 40px", "text-indent: 2rem"]);
+        assert_eq!(
+            s.text_indent,
+            Length::Px(32.0),
+            "2rem is the root's 16px, not this box's 40"
+        );
+
+        // §16.1 does take a percentage, but names the containing block as its reference — a width no
+        // declaration has to hand here, and not the font either. A bare number is the spelling
+        // `line-height` keeps for itself, and `normal` belongs to the two spacings rather than here.
+        for text in [
+            "text-indent: 50%",
+            "text-indent: 0%",
+            "text-indent: calc(1em + 10%)",
+            "text-indent: 1.5",
+            "text-indent: auto",
+            "text-indent: normal",
+        ] {
+            assert!(!verdict(text), "`{text}` is not a text-indent");
+        }
+    }
+
+    /// The font an indent is measured in belongs to the block that wears it, and that font is only
+    /// settled once the whole of the block's declarations have been read — so an `em` written above its
+    /// own `font-size` cannot be allowed to indent by less than the same `em` written below it.
+    #[test]
+    fn a_text_indent_written_before_its_own_size_means_the_same_as_after_it() {
+        for lines in [
+            ["text-indent: 2em", "font-size: 30px"],
+            ["font-size: 30px", "text-indent: 2em"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(
+                s.text_indent.off_font(s.font.size),
+                60.0,
+                "{lines:?}: two `em` of the size the block settles on, whichever came first"
+            );
+        }
+        // A `calc()` whose `em` rides alongside a pixel term waits for the same font.
+        for lines in [
+            ["text-indent: calc(1em + 4px)", "font-size: 30px"],
+            ["font-size: 30px", "text-indent: calc(1em + 4px)"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(s.text_indent.off_font(s.font.size), 34.0, "{lines:?}");
+        }
+        // §16.1 allows the indent to be negative, and it is still the block's own font that says how
+        // far back the first line goes.
+        let s = applied(&["text-indent: -1em", "font-size: 30px"]);
+        assert_eq!(s.text_indent.off_font(s.font.size), -30.0);
     }
 
     #[test]
