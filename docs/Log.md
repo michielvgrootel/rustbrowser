@@ -3,23 +3,25 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fourteen newest entries kept the letter their address carried when they were written while their links
+fifteen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `b`, which one entry below it already carries, and eight of the letters these twenty-three headings
-open with are used more than once. Those two `b`s are the plainest kind of duplicate, both heading an
-address that starts with `b`, where the file's three `8`s are two of that kind and one a letter an address
-has moved away from — which is the difference this paragraph was written to point out.
+with `d`, which one entry a little below it already carries, and nine of the letters these twenty-four
+headings open with are used more than once. That `d` and the file's two `b`s are the plainest kind of
+duplicate, three headings each over an address that really does start with the letter they were filed
+under, where the three `8`s are two of that kind and one a letter an address has moved away from — which
+is the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The fourteen newest entries — `b`, `8`, `3`, `5`, `c`, `1`,
-`8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind, the
-three readers that were left folding, the three shapes of one property, the tracking that turned out to be a
-fourth of those readers, and the indent that was being measured before the block wearing it had a font to
-measure with — keep the past tense. Fourteen of the commits behind them were reworded into the past tense
-after they had been written, each heading following its own message, while the seven newest were written
-that way from the start. Nothing below `4` changes tense. Nothing the rewording moved changed either: every
+One part of that promise needs saying out loud. The fifteen newest entries — `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
+the three readers that were left folding, the three shapes of one property, the tracking that turned out to
+be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
+measure with, and the shadow whose three distances were weighed by the words that copy it — keep the past
+tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
+each heading following its own message, while the eight newest were written that way from the start. Nothing
+below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
 pushed, because it credited an entry with a claim the entry never made — was checked the same way, tree
@@ -28,6 +30,80 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`d`](https://github.com/michielvgrootel/rustbrowser/commit/d533eaa) — A `text-shadow`'s three distances were carried to the painter, and inherit as the distances the box above cast them at
+
+`b` left seven of the eight lengths `8` listed arriving in pixels, and said two of the seven are
+inherited and want its shape: `word-spacing`, which `8` said has no reader, and `text-shadow`, whose
+three offsets would have to be lengths inside the list the property carries rather than one field beside
+it. This is that one, and it came out the more expensive of the two — three fields to change instead of
+one, and a fold to write three times over at each of the two doors. Three pixel figures were folded
+where the declaration landed, against `ValueCtx::font_size`, which is the element's font only as far as
+the cascade has written it: `text-shadow: .1em .2em .05em` written above `font-size: 40px` cast its copy
+1.6px away and softened it 0.8, and the same two declarations in the other order cast it 4px and
+softened it 2.
+
+**The painter is where the font §CSS-TEXT-DECOR-3 §5.4 means already stands.** The section's computed
+value is "any length made absolute" and the property is inherited, a paragraph's shadow belonging to the
+words of the `<em>` inside it, so the three distances are measured by the box whose letters the copy is
+cut from and come down as the figure that box settled on. [`TextShadow`] holds `x`, `y` and `blur` as
+[`Length`]s now, `shadowing` keeps `px`, `em`, `ex`, `ch` and a `Calc` with no percent term in one, and
+[`paint_text`] weighs all three with [`Length::off_font`] against `style.font.size` — the size these
+very letters are shaped at. A shadow that came down from a block above is pixels by then, which is the
+other half of the same section and the half [`ComputedStyle::inherit_from`] answers through
+[`TextShadow::made_absolute`]: the 10px `<em>` under a 40px paragraph of `.1em .2em` has its copy laid
+4px and 8px off, where a fresh `.1em` of its own 10px would have sat a quarter as far away.
+
+**One entry, three lengths to fold at each of the two doors.** `inherit`, `unset`, `all: inherit` and
+`revert` do not come through [`ComputedStyle::inherit_from`]; they go through `copy`, which clones the
+field off the box it copies from. That arm cloned a `Vec<TextShadow>` whole, which asked nothing of it
+while each entry held pixels and would have handed `Em(0.1)` to a 10px span the moment an entry holds a
+term — the span that *names* its paragraph's `.1em` standing a quarter as far from its own words as the
+span that only inherits the same declaration. `8` found this door, `b` wrote its fold before the hole
+opened, and this entry does the same with three lengths per entry rather than one field, which is the
+only way in which it differs from the three lengths that went through those two doors in the entries
+above it.
+
+**A share no grammar offers, and a softening whose sign is the font's.** `shadowing` refuses a
+percentage, and of the three refusals [`length_no_share`] now carries this is the plainest: §5.4 has no
+`<percentage>` in the grammar at all, so `10%` is not a value this engine is short of a reference for
+but a value the property does not take, and it takes the whole list down with it as `inset` and a fourth
+length do. Keeping the shape moved one more rule off the pixels and onto the length — a softening may
+not be negative, and `no_softening` now refuses the terms that can never come out of any font on the
+positive side, `-2px` as before and `calc(0px - 1em)` along with it. `calc(1em - 4px)` is not one of
+those: its sign belongs to the font it is finally drawn at, so it is kept, and the painter takes no
+softness from it once that font has left it below zero.
+
+Six tests, two adapted. `a_text_shadow_inherits_the_distance_and_not_the_term` holds `.1em .2em .05em`
+against a 40px box and a 10px one and says which shape comes down as pixels, with a zero arriving as the
+zero every other path makes and an offset leaning back to `-8px`;
+`a_shadow_keeps_the_lengths_the_page_wrote_in` pins the shapes at the parse — `1ex`, `2ch`, `calc(.1em +
+2px)` and `1rem` among them, with `10%`, a bare `1.5`, `-2px`, `calc(0px - 1em)` and one bad shadow in a
+list of two refused and `calc(1em - 4px)` kept;
+`a_shadow_written_before_its_size_holds_the_same_length_as_after_it` reads the three lengths on either
+side of the size that decides them, and its three paint twins read what the page ends up with:
+`a_shadow_written_before_its_size_casts_as_far_as_one_written_after` at the distance the copy sits,
+`a_little_word_casts_the_shadow_the_paragraph_above_measured` at the distance it sits from smaller words
+than its own, and `a_softening_the_font_leaves_below_zero_softens_nothing_at_all` at what a softening is
+worth once its font has run out. `a_word_casts_the_shadows_the_page_wrote` reads the field as the
+lengths it is, and `a_wide_keyword_hands_on_the_figure_the_property_computed_to` takes `text-shadow` in
+beside the three it already walks through `inherit`, `unset` and `all: inherit`, with `initial` emptying
+the list it starts on.
+
+Seven ways this could have been left half-mended, each caught: the fold taken back out of the
+inheritance, the wide keywords left cloning the raw entries, the three lengths folded where the
+declaration lands, the painter reading only the pixels and letting every other term fall to nothing, a
+share let through, a negative softening kept, and the painter's clamp left out. None escaped, and no
+backup was made — every mutation was undone by copying the file back, which moves an mtime forward
+rather than into the past. 911 workspace tests, fmt clean.
+
+**What this did not touch**: six of the seven lengths `b` left standing — `word-spacing`,
+`outline-offset`, `gap`, `border-spacing`, `border-radius` and a `translate` — and `text-indent`'s
+percentage, which still wants a fold one box up from where it is worn. One more joins the queue as a
+finding rather than a fix: `box-shadow`, whose four lengths are folded where they are written exactly as
+these three were. It is not inherited, so only the order artifact is in it, and its painter has the
+box's own rect in hand and could weigh the rest there — which is also why this entry left it alone
+rather than half-change a second property whose softening it had just read about.
 
 ## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/bfff1cf) — A `text-indent` was weighed where its line is broken, and inherits the distance the block above measured
 
