@@ -3,28 +3,29 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-nineteen newest entries kept the letter their address carried when they were written while their links
+twenty newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `f`, which one other heading in the file already carries, and ten of the letters these
-twenty-eight headings open with are used more than once. The file's three plain `8`s, its four plain
-`3`s, its two plain `f`s, its two `b`s and its `d` pair are the plainest kind of duplicate, every
-heading over an address that really does start with the letter it was filed under, where the fourth
-`8` is a letter an address has moved away from — which is the difference this paragraph was written
-to point out.
+with `c`, which three other headings in the file already carry, and ten of the letters these
+twenty-nine headings open with are used more than once. The file's three plain `8`s, its four plain
+`3`s, its three plain `c`s, its two plain `f`s, its two `b`s and its `d` pair are the plainest kind
+of duplicate, every heading over an address that really does start with the letter it was filed
+under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
+the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The nineteen newest entries — `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty newest entries — `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
 shadow whose four lengths were weighed by the box that casts them, the ring whose stand-off was
 weighed by the box it rings, the gap that parts a table's cells by the font the table ends up
-wearing, and the corner that was rounded by the font the box ends up wearing — keep the past
+wearing, the corner that was rounded by the font the box ends up wearing, and the indent whose
+share was answered by the block around it — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the twelve newest were written that way from the start. Nothing
+each heading following its own message, while the thirteen newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -34,6 +35,52 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c41487b) — A `text-indent`'s percentage was given its road, and is folded one box up where it is worn
+
+`8` left six lengths and one percentage standing, and the percentage was the last of the seven —
+the one the `b` entry had weighed its length half for and left declining, "for want of the width
+it would have to be a share of": §CSS21 §16.1 names "the width of the containing block" as a
+`text-indent` percentage's reference, and a declaration has no road to the width of the box around
+it. This is the entry that builds the road, and the road runs through the layout.
+
+**One share, one road, and two doors that hand it on whole.** [`indention`] keeps the share now —
+a bare [`Length::Percent`], with `calc(1em + 10%)` still going, its share needing the same road
+mixed with the font's terms — and the line breaker, which already weighs the length half off the
+block's own settled font, resolves the share against the width of the containing block:
+`block_children` is handed `indent_ref`, the width the container was placed in, one box up from the
+content box `cb` below it, and `inline_container` answers `p * indent_ref`. Padding and border eat
+into the content width and not into the share, and the font has no business with it at all: a 10%
+indent of a 400px container lands 40px in from the container's edge, inside whatever padding the
+block wears, and not 32px of the block's 320px content, and not 1.6px of a 16px font. The two
+doors that fold an indent on the way down — [`inherit_from`] and the CSS-wide keyword door — pass
+the share through whole, because §16.1's computed value is "the percentage as specified": a `10%`
+of a 40px paragraph comes to a 10px span as the share, and not as the pixels a font would have
+weighed it to. [`Length::made_absolute`] itself is untouched: `line-height` shares it, and a
+line-height percentage is a share of the font, which is the fold it already makes. `indention`
+leaves the [`length_no_share`] club behind — it is [`font_relative`] with the share kept and a
+`calc`'s share refused — and the club has six members.
+
+Three tests, one adapted. `a_text_indent_is_kept_as_the_length_it_was_written_as` takes `50%` and
+`0%` into its kept shapes and keeps refusing `calc(1em + 10%)`, a bare `1.5`, `auto` and `normal`;
+`a_text_indent_percentage_inherits_as_the_share_it_was_written_as` holds the two halves of the
+section's computed value side by side at the inheritance door;
+`a_percentage_indent_is_a_share_of_the_containing_block` lays a 400px container, a block with 40px
+of padding and a 10% indent, and insists the first word starts at 80; and
+`a_percentage_indent_hands_on_as_the_share_it_was_written_as` takes the share through `inherit`,
+`unset` and `all: inherit`.
+
+Three ways this could have been left half-mended, each caught: the share folded against the content
+width instead of the containing block's, the share folded against the font, and either door making
+it absolute on the way down. All were caught by the intended tests and all undone by copying the
+files back. 926 workspace tests, fmt clean.
+
+**What this did not touch**: the three lengths `8` left standing that have no reader —
+`word-spacing`, `gap` and a `translate` — which keep the fold `8` gave `word-spacing` until taffy
+arrives for the containers a `gap` would part, a painter applies a `transform`'s matrix, or the
+shaping takes a word-spacing. With this entry the queue `8` wrote is finished: the six lengths are
+carried where a reader waits — `outline-offset`, `border-spacing`, `border-radius` — kept whole
+where none does yet, and the percentage is answered one box up from where it is worn.
 
 ## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/f7c9a3e) — A `border-radius`'s four corners were carried to the painter, where the box's own font weighs them
 
