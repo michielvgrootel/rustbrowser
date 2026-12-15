@@ -3,27 +3,28 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-eighteen newest entries kept the letter their address carried when they were written while their links
+nineteen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `3`, which three other headings in the file already carry, and nine of the letters these
-twenty-seven headings open with are used more than once. The file's three plain `8`s, its four plain
-`3`s, its two `b`s and its `d` pair are the plainest kind of duplicate, every heading over an address
-that really does start with the letter it was filed under, where the fourth `8` is a letter an address
-has moved away from — which is the difference this paragraph was written to point out.
+with `f`, which one other heading in the file already carries, and ten of the letters these
+twenty-eight headings open with are used more than once. The file's three plain `8`s, its four plain
+`3`s, its two plain `f`s, its two `b`s and its `d` pair are the plainest kind of duplicate, every
+heading over an address that really does start with the letter it was filed under, where the fourth
+`8` is a letter an address has moved away from — which is the difference this paragraph was written
+to point out.
 
-One part of that promise needs saying out loud. The eighteen newest entries — `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The nineteen newest entries — `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
 shadow whose four lengths were weighed by the box that casts them, the ring whose stand-off was
-weighed by the box it rings, and the gap that parts a table's cells by the font the table ends up
-wearing — keep the past
+weighed by the box it rings, the gap that parts a table's cells by the font the table ends up
+wearing, and the corner that was rounded by the font the box ends up wearing — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the eleven newest were written that way from the start. Nothing
+each heading following its own message, while the twelve newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -33,6 +34,49 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/f7c9a3e) — A `border-radius`'s four corners were carried to the painter, where the box's own font weighs them
+
+`8` left six lengths and one percentage standing, and `border-radius` was the last of the six — the
+one whose reader was ready to hand from the start: the painter already read the four corners on
+every box, cutting the background to them, drawing the border round them and standing the ring off
+them, while the fold happened at the declaration, where the cascade has only a font half written to
+go by. `border-radius: 1em` written above `font-size: 30px` rounded a corner with a 16px curve, and
+the same two declarations in the other order rounded it with 30px — a page that wrote its radius
+before its size got a corner drawn at the 16px every box starts on.
+
+**Two halves of one curve.** [`Radii`] is the unmeasured half the style now holds — four
+[`Length`]s the way [`Widths`] holds the four border widths — and [`Radii::at`] is the fold that
+answers the four [`Corners`] the display list has always carried, weighed by the box's own settled
+font; `Corners` itself is unchanged, being the measured half the rasteriser draws with, and the six
+places the painter read `style.radii` now ask for that fold. [`rounding`] is the seventh user of
+[`length_no_share`], beside `spacing`, `indention`, `shadowing`, `shading`, `offsetting` and
+`parting`, because §CSS-BG-3 §4.4's percentage names the box's own size as its reference — a road
+the declaration has not, the reading [`indention`] takes of §16.1's width — so it is refused as it
+always has been, with a bare number, `auto` and a keyword beside it. The four `border-*-radius`
+longhands keep the term into the one corner each names through a new `corner_into`, and the
+shorthand's one-to-four mirroring is unchanged. The property is not inherited, so the door [`copy`]
+goes through hands the four terms on as they always have, and `initial` empties them to
+`Radii::ZERO`.
+
+Two tests, one adapted. `a_border_radius_keeps_the_lengths_the_page_wrote_in` pins the shapes at the
+parse — `1em 2ex 3ch calc(.1em + 2px)` and `1rem` among them, with `10%`, a bare `1.5`, `auto` and a
+fifth corner refused — and
+`a_radius_written_before_its_own_size_rounds_as_much_as_after_it` draws the box both ways round the
+size that decides it, reading the fill's curve off the display list: 30px either way.
+`border_shorthand_accepts_any_token_order` reads the field as the lengths it is.
+
+Two ways this could have been left half-mended, each caught: the weighing pinned to the size every
+box starts on, and a share let through the reader. Both were caught by the intended test and both
+undone by copying the file back. 923 workspace tests, fmt clean.
+
+**What this did not touch**: the three lengths `8` left standing beside these three —
+`word-spacing`, `gap` and a `translate` — none of which has a reader yet, and `text-indent`'s
+percentage, which still wants a fold one box up from where it is worn. The three keep the fold `8`
+gave `word-spacing` until a reader arrives: taffy has not reached the containers a `gap` would
+part, a `transform`'s matrix is only ever asked whether it is there, and the shaping a
+`word-spacing` would travel to asks a font for letter tracking alone. So the queue's last length is
+`text-indent`'s percentage, and the last of the six that had a reader is done.
 
 ## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3f680c0) — A `border-spacing`'s two lengths were carried to the layout, where the table's own font weighs them
 
