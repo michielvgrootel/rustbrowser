@@ -3,24 +3,25 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fifteen newest entries kept the letter their address carried when they were written while their links
+sixteen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `d`, which one entry a little below it already carries, and nine of the letters these twenty-four
-headings open with are used more than once. That `d` and the file's two `b`s are the plainest kind of
-duplicate, three headings each over an address that really does start with the letter they were filed
-under, where the three `8`s are two of that kind and one a letter an address has moved away from — which
-is the difference this paragraph was written to point out.
+with `8`, which three other headings in the file already carry, and nine of the letters these
+twenty-five headings open with are used more than once. The file's three plain `8`s, its two `b`s and
+its `d` pair are the plainest kind of duplicate, every heading over an address that really does start
+with the letter it was filed under, where the fourth `8` is a letter an address has moved away from —
+which is the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The fifteen newest entries — `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The sixteen newest entries — `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
-measure with, and the shadow whose three distances were weighed by the words that copy it — keep the past
+measure with, the shadow whose three distances were weighed by the words that copy it, and the box
+shadow whose four lengths were weighed by the box that casts them — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the eight newest were written that way from the start. Nothing
+each heading following its own message, while the nine newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -30,6 +31,62 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8df53b2) — A `box-shadow`'s four lengths were carried to the painter, where the box's own font weighs them
+
+`d` named one more for the queue as a finding rather than a fix: `box-shadow`, whose four lengths are
+folded where they are written exactly as the three the entry had just carried were. This takes up that
+finding, and it is `d`'s shape again with the inheritance half removed — which is most of it — and one
+length more. The artifact was the same one in the same place: the four distances were folded against
+`ValueCtx::font_size` at the moment the declaration was applied, which is the element's font only as
+far as the cascade has written it. `box-shadow: 2em 0` written above `font-size: 30px` cast its copy
+32px off, and the very same two declarations in the other order cast it 60px — a page that wrote its
+shadow before its size got a shadow measured at the 16px every box starts on.
+
+**The painter is where the font has settled by then.** [`paint_backdrop`] and [`paint_self`] push the
+shadow items and hold the box's rect already — which is what the finding was pointing at — and they
+now weigh the four distances with [`Length::off_font`] against `style.font.size`, the size the box's
+border and background are drawn at, through the new [`BoxShadow::off_font`], which answers a
+[`ShadowPx`] for the display list to carry: the shadow item holds measured pixels now, the rasteriser
+having no font of its own to weigh a term with. [`BoxShadow`] holds `x`, `y`, `blur` and `spread` as
+[`Length`]s, and `shading` keeps `px`, `em`, `ex`, `ch` and a `Calc` with no percent term in one — the
+same handful of terms [`shadowing`] keeps. The rasteriser's reading of a softening below zero is
+unchanged and now more often reached: a `calc(1em - 4px)` kept whole travels to the pixel and clamps
+there, as the style's docs promise.
+
+**A share no grammar offers, and a door that hands the terms on raw.** Of the four refusals
+[`length_no_share`] now carries, this is [`shadowing`]'s again in another property: §CSS-BG-3 §4.12's
+grammar is `inset? && <length>{2,4} && <color>?`, and `<length>` is a length — the section names no
+reference a share would be taken of. So `10%` is not a value this engine is short of a reference for
+but one the property does not take, and it takes the whole shadow down with it as a too-few length
+does. A negative offset or spread is a real distance — a shadow may be drawn back up into the box it
+is cast from — and travels whole. The door is where this entry differs from the one above it: `d` had
+to fold three lengths at [`copy`] because a shadow of letters is inherited and computes to pixels,
+and this property is not inherited and computes to the terms it was written in, so `copy` clones them
+as it always has, and the box that receives a paragraph's `2em` weighs it off its own font when it
+casts it — a fold at the door would have answered 80px for it instead of the 20px a 10px span
+measures.
+
+Five tests, one adapted. `a_box_shadow_keeps_the_lengths_the_page_wrote_in` pins the shapes at the
+parse — `1ex`, `2ch`, `calc(.1em + 2px)` and `1rem` among them, with `10%` refused in the place a
+spread stands as readily as the place an offset does, a bare `1.5`, `auto` and one bad shadow in a
+list of two refused, and a negative offset and spread and a `calc` softening kept;
+`a_box_shadow_written_before_its_own_size_holds_the_same_length_as_after_it` reads the two lengths on
+either side of the size that decides them; `a_shadow_casts_by_the_font_the_box_ends_up_wearing` reads
+what the page ends up with off the display list, both orders casting 60px off a 30px box;
+`a_box_shadow_is_handed_on_as_the_terms_it_was_written_in` holds the door, with `initial` emptying the
+list it starts on; and `a_softening_the_font_leaves_below_zero_softens_nothing` holds the crisp edge a
+negative softening lands on. `background_shadow_and_transform` reads the field as the lengths it is.
+
+Three ways this could have been left half-mended, each caught: the weighing taken back out of the
+display-list walk and the font pinned to the size every box starts on, a share let through the reader,
+and the door folding what it should hand on raw. None escaped, and no backup was made — every mutation
+was undone by copying the file back, which moves an mtime forward rather than into the past. 916
+workspace tests, fmt clean.
+
+**What this did not touch**: the six lengths `d` left standing — `word-spacing`, `outline-offset`,
+`gap`, `border-spacing`, `border-radius` and a `translate` — and `text-indent`'s percentage, which
+still wants a fold one box up from where it is worn.
 
 ## [`d`](https://github.com/michielvgrootel/rustbrowser/commit/d533eaa) — A `text-shadow`'s three distances were carried to the painter, and inherit as the distances the box above cast them at
 
