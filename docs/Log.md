@@ -3,26 +3,27 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-seventeen newest entries kept the letter their address carried when they were written while their links
+eighteen newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `f`, which no other heading in the file carries, and nine of the letters these
-twenty-six headings open with are used more than once. The file's three plain `8`s, its two `b`s and
-its `d` pair are the plainest kind of duplicate, every heading over an address that really does start
-with the letter it was filed under, where the fourth `8` is a letter an address has moved away from —
-which is the difference this paragraph was written to point out.
+with `3`, which three other headings in the file already carry, and nine of the letters these
+twenty-seven headings open with are used more than once. The file's three plain `8`s, its four plain
+`3`s, its two `b`s and its `d` pair are the plainest kind of duplicate, every heading over an address
+that really does start with the letter it was filed under, where the fourth `8` is a letter an address
+has moved away from — which is the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The seventeen newest entries — `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The eighteen newest entries — `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
-shadow whose four lengths were weighed by the box that casts them, and the ring whose stand-off was
-weighed by the box it rings — keep the past
+shadow whose four lengths were weighed by the box that casts them, the ring whose stand-off was
+weighed by the box it rings, and the gap that parts a table's cells by the font the table ends up
+wearing — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the ten newest were written that way from the start. Nothing
+each heading following its own message, while the eleven newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -32,6 +33,50 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3f680c0) — A `border-spacing`'s two lengths were carried to the layout, where the table's own font weighs them
+
+`8` left six lengths and one percentage standing, and `border-spacing` was the second of them to be
+taken up — after `outline-offset`, and plainer than most, because it already had a reader at the far
+end of the road: orb-layout's `border_spacing()` reads the pair every time a table is laid out, with
+the table's settled font in hand, while the fold happened at the declaration, where the cascade has
+only a font half written to go by. `border-spacing: 1em` written above `font-size: 30px` parted a
+table's cells by 16px, and the same two declarations in the other order parted them by 30px — a page
+that wrote its gap before its size got a gap measured at the 16px every box starts on.
+
+**One reader, one door, and one reading that moved.** [`parting`] is the sixth user of
+[`length_no_share`], beside `spacing`, `indention`, `shadowing`, `shading` and [`offsetting`],
+because §CSS21 §17.6.1 gives the separated model's gap `<length> {1,2}` and nothing else: `10%` is
+a declaration to drop like `auto`, a bare number or `medium`. A negative gap is a real distance the
+page wrote and travels whole now, and the reading of it — no gap rather than an overlap — moved from
+the parser to `border_spacing()`, where it happens after the fold; a `calc`'s sign forces the move
+anyway, `calc(1em - 4px)` being a gap on a table big enough for it and no gap on a smaller one. The
+property is not inherited, so the door [`copy`] goes through hands the terms on as they always have,
+and `initial` empties them to `Length::Zero`; the user-agent sheet's `table{border-spacing:2px}` and
+the `cellspacing` hint, which speaks through the same parse arm, both arrive as they always did.
+
+Two tests, six adapted. `a_border_spacing_keeps_the_lengths_the_page_wrote_in` pins the shapes at
+the parse — `1em 2ex`, `calc(.1em + 2px) 3ch` and `1rem 2rem` among them, with `10%`, a bare `1.5`,
+`auto` and `medium` refused — and
+`a_table_written_before_its_own_size_parts_its_cells_as_much_as_after_it` lays a table out both ways
+round the size that decides it, insisting the cells part by the same 30px either way.
+`border_spacing_folds_one_or_two_lengths_into_two_axes` reads the field as the lengths it is, and
+five cascade tests read the same field off the UA sheet and the legacy attributes.
+
+Two ways this could have been left half-mended, each caught: the weighing pinned to the size every
+box starts on, and a share let through the reader. Both were caught by the intended test and both
+undone by copying the file back. 921 workspace tests, fmt clean.
+
+**What this did not touch**: the four lengths `8` left standing beside these two — `word-spacing`,
+`gap`, `border-radius` and a `translate` — and `text-indent`'s percentage, which still wants a fold
+one box up from where it is worn. Two of those lengths are worth a word, because they are not ready
+to be carried the way these two were: `gap` and a `translate` have no reader yet. Flex and grid
+containers have not reached taffy, so nothing asks a `gap` anything, and a `transform`'s matrix is
+only ever asked whether it is there — the plane a transformed box is drawn into is decided by its
+`is_some()`, and its numbers, the `translate`'s among them, are weighed by nobody. They keep the
+fold they have until a reader arrives, the reading `8` gave `word-spacing` — a length kept where
+nothing measures it would be weighed by nobody — and `border-radius`, whose radii the painter draws,
+is the one of the four left that is ready for this entry's shape.
 
 ## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/fd77a1f) — An `outline-offset` was carried to the painter, where the box's own font weighs the ring's stand-off
 
