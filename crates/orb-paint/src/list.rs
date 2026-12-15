@@ -910,7 +910,12 @@ fn paint_backdrop(
         dl.push(PaintItem::Shadow {
             rect: b.rect,
             radii,
-            shadow: *shadow,
+            // The four distances are weighed here, off this box's own settled font — the size its
+            // border and background are drawn at — rather than where the page wrote them, whose
+            // cascade had only a font half settled to go by. A softening that only turns negative
+            // once the font is settled softens nothing, which the rasteriser already reads the
+            // same way.
+            shadow: shadow.off_font(style.font.size),
         });
     }
     if !bg_is_canvas && style.background_color.a != 0 {
@@ -983,7 +988,8 @@ fn paint_self(
         dl.push(PaintItem::Shadow {
             rect: b.rect,
             radii,
-            shadow: *shadow,
+            // Weighed the same way as the outset ones above — same box, same font.
+            shadow: shadow.off_font(style.font.size),
         });
     }
     // A replaced box draws its picture into the content box — over the background it was
@@ -2711,6 +2717,40 @@ mod tests {
             })
             .collect();
         assert_eq!(inset, vec![false, true]);
+    }
+
+    /// The four distances are weighed by the font the box ended up wearing, on either side of the
+    /// `font-size` that decides them: `box-shadow: 2em 0 1em 2em` on a box told `font-size: 30px`
+    /// casts its copy 60px off and softens it 30, whether the shadow was written first or the size
+    /// was. Before the lengths travelled to this walk, the first order answered for the 16px the
+    /// box starts on — the order artifact §CSS-BG-3 §4.12's lengths are kept whole to avoid.
+    #[test]
+    fn a_shadow_casts_by_the_font_the_box_ends_up_wearing() {
+        let offsets = |css: &str| {
+            let dl = display_list(&tree(
+                "<div></div>",
+                &format!("div{{width:20px;height:20px;{css}}}"),
+                400.0,
+            ));
+            dl.items
+                .iter()
+                .find_map(|it| match it {
+                    PaintItem::Shadow { shadow, .. } => {
+                        Some((shadow.x, shadow.y, shadow.blur, shadow.spread))
+                    }
+                    _ => None,
+                })
+                .expect("the page asked for a shadow")
+        };
+        assert_eq!(
+            offsets("box-shadow:2em 0 1em 2em;font-size:30px"),
+            (60.0, 0.0, 30.0, 60.0)
+        );
+        assert_eq!(
+            offsets("font-size:30px;box-shadow:2em 0 1em 2em"),
+            (60.0, 0.0, 30.0, 60.0),
+            "the order of two declarations decides nothing about where the shadow sits"
+        );
     }
 
     #[test]

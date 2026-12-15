@@ -1532,6 +1532,42 @@ mod tests {
         );
     }
 
+    /// `box-shadow` is not inherited, and its computed value keeps the terms as they were written,
+    /// so the door the CSS-wide keywords go through hands them on raw — there is no computed-value
+    /// fold to make at it the way a shadow of letters has one. The box that receives them measures
+    /// them off its own font when it casts them, which is a question the door has no business
+    /// answering: the span below weighs the paragraph's `2em` to 20px of its own 10px, and a fold
+    /// here would have answered 80px for it instead — a change to what the property means rather
+    /// than to where it is measured.
+    #[test]
+    fn a_box_shadow_is_handed_on_as_the_terms_it_was_written_in() {
+        let doc = styled(
+            "<p>x<span>y</span></p>",
+            &au("p { font-size: 40px; box-shadow: 2em 0 } span { font-size: 10px; box-shadow: inherit }"),
+        );
+        let span = of(&doc, "span");
+        assert_eq!(
+            span.box_shadow[0].x,
+            Length::Em(2.0),
+            "the term travels whole: a shadow of a box is not made absolute on the way down"
+        );
+        assert_eq!(
+            span.box_shadow[0].x.off_font(span.font.size),
+            20.0,
+            "and the span weighs it off its own 10px when it casts it"
+        );
+
+        // `initial` steps back to the property's own start, which is the empty list.
+        let doc = styled(
+            "<p style='font-size:40px;box-shadow:2em 0'><span>y</span></p>",
+            &au("span { box-shadow: initial }"),
+        );
+        assert!(
+            of(&doc, "span").box_shadow.is_empty(),
+            "a list steps back to the empty one every box starts with"
+        );
+    }
+
     #[test]
     fn interaction_state_and_quirks_change_what_matches() {
         let mut doc = orb_html::parse("<a href=/x id=l>l</a>").doc;

@@ -7,7 +7,7 @@
 
 use crate::color::Color;
 use crate::geometry::{Pt, Rect, Sz};
-use crate::style::{BgRepeat, BorderStyle, BoxShadow, Corners, DecoStyle};
+use crate::style::{BgRepeat, BorderStyle, Corners, DecoStyle, ShadowPx};
 use std::sync::Arc;
 
 /// Uploaded glyph sheet: raw RGBA8, row-major.
@@ -113,11 +113,12 @@ pub enum PaintItem {
         color: Color,
         radii: Corners,
     },
-    /// Outset or inset box shadow.
+    /// Outset or inset box shadow, its four distances already measured by the font of the box
+    /// that casts it — the rasteriser has no font of its own to weigh a term with.
     Shadow {
         rect: Rect,
         radii: Corners,
-        shadow: BoxShadow,
+        shadow: ShadowPx,
     },
     /// Linear gradient fill; `angle` is CSS degrees (0deg = to top).
     Gradient {

@@ -1113,15 +1113,62 @@ impl BgLayer {
     }
 }
 
-/// One `box-shadow` entry.
+/// One `box-shadow` entry: where a copy of the box is cast and how far its edge is softened, as
+/// the lengths the page wrote rather than the pixels they come to (§CSS-BG-3 §4.12).
+///
+/// The four distances are kept in the shape they were written in because the cascade applies one
+/// declaration as it comes to it, and the element's own font is exactly what a declaration written
+/// beside this one may still change: folding here would make `box-shadow: 2em` answer for a
+/// `font-size` written after it while the same `2em` written before it answered for the size the
+/// box started on. Whoever builds the display list weighs them with [`Length::off_font`] against
+/// the casting box's own settled size — the font its border and background are drawn at — so the
+/// order of two declarations says nothing about where the shadow sits. A negative offset or a
+/// negative spread is a real distance and travels whole; a softening that only turns negative once
+/// the font is settled — a `calc()` the grammar could not see the sign of — softens nothing, which
+/// is the rasteriser's reading already.
+///
+/// Unlike a shadow of letters this property is not inherited, so there is no computed-value fold
+/// for a box below to take on: the terms a CSS-wide keyword hands on are the terms the box that
+/// wrote them wrote, and the box wearing them measures them off its own font.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoxShadow {
+    pub inset: bool,
+    pub x: Length,
+    pub y: Length,
+    pub blur: Length,
+    pub spread: Length,
+    pub color: Color,
+}
+
+/// One `box-shadow` entry with its four lengths measured by the font of the box that casts it —
+/// the shape [`crate::paint::PaintItem::Shadow`] carries to the rasteriser, which has no font of
+/// its own to weigh a term with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowPx {
     pub inset: bool,
     pub x: f32,
     pub y: f32,
     pub blur: f32,
     pub spread: f32,
     pub color: Color,
+}
+
+impl BoxShadow {
+    /// The four distances answered as the font of the box that casts the shadow measured them,
+    /// each folding the way [`Length::off_font`] folds a single length — against the settled size
+    /// of the box the shadow is cast from, and not the half-written one the declaration landed
+    /// beside.
+    #[inline]
+    pub fn off_font(&self, font: f32) -> ShadowPx {
+        ShadowPx {
+            inset: self.inset,
+            x: self.x.off_font(font),
+            y: self.y.off_font(font),
+            blur: self.blur.off_font(font),
+            spread: self.spread.off_font(font),
+            color: self.color,
+        }
+    }
 }
 
 /// One `text-shadow` entry: the same letters again, where the shadow sits (§CSS-TEXT-DECOR-3 §5.4).

@@ -58,7 +58,7 @@ use orb_core::geometry::{Pt, Rect, Sz};
 use orb_core::paint::{
     Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, MaskQuad, PaintItem, TextRun,
 };
-use orb_core::style::{BgRepeat, BorderStyle, BoxShadow, Corners, DecoStyle, RepeatAxis};
+use orb_core::style::{BgRepeat, BorderStyle, Corners, DecoStyle, RepeatAxis, ShadowPx};
 
 /// Samples per axis inside one device pixel.
 const SUB: usize = 4;
@@ -925,12 +925,13 @@ impl<'a> Painter<'a> {
         });
     }
 
-    /// One `box-shadow`. Its shape is the box shifted by the offsets and grown by the
+    /// One `box-shadow`, its four distances already measured by the font of the box that casts
+    /// it. Its shape is the box shifted by the offsets and grown by the
     /// spread: an outset shadow lands where that shape sits outside the box, an inset
     /// one where the box is *not* covered by it. `blur` becomes a linear ramp along the
     /// distance to the shape's outline instead of a Gaussian — cheaper, monotone, and
     /// soft enough to read as the same thing.
-    fn paint_shadow(&mut self, rect: Rect, radii: Corners, shadow: BoxShadow) {
+    fn paint_shadow(&mut self, rect: Rect, radii: Corners, shadow: ShadowPx) {
         if shadow.color.a == 0 {
             return;
         }
@@ -1905,7 +1906,7 @@ mod tests {
             PaintItem::Shadow {
                 rect: Rect::new(10.0, 10.0, 20.0, 20.0),
                 radii: Corners::ZERO,
-                shadow: BoxShadow {
+                shadow: ShadowPx {
                     inset: false,
                     x: 0.0,
                     y: 0.0,
@@ -1940,7 +1941,7 @@ mod tests {
             PaintItem::Shadow {
                 rect: Rect::new(0.0, 0.0, 20.0, 20.0),
                 radii: Corners::ZERO,
-                shadow: BoxShadow {
+                shadow: ShadowPx {
                     inset: true,
                     x: 0.0,
                     y: 0.0,
@@ -1958,6 +1959,50 @@ mod tests {
         );
         assert!(rim < 160, "and it is a visible band, not a hairline: {rim}");
         assert_eq!(middle, 255, "gone a blur's width in");
+    }
+
+    /// A softening the font has left below zero softens nothing: the ramp is a ramp of no width,
+    /// and the shadow's edge stays as crisp as one written `0`. The lengths now travel whole to
+    /// the painter to be weighed, so a `calc(1em - 4px)` on a small box is a real way for a
+    /// shadow to arrive here with a negative softening — the clamp is the reading the style's
+    /// docs promise, and this is where it is kept honest.
+    #[test]
+    fn a_softening_the_font_leaves_below_zero_softens_nothing() {
+        let frame = |blur: f32| {
+            let dl = list(vec![
+                PaintItem::Shadow {
+                    rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+                    radii: Corners::ZERO,
+                    shadow: ShadowPx {
+                        inset: false,
+                        x: 4.0,
+                        y: 0.0,
+                        blur,
+                        spread: 0.0,
+                        color: BLACK,
+                    },
+                },
+                fill(10.0, 10.0, 20.0, 20.0, Color::WHITE),
+            ]);
+            render(&dl, 40, 40)
+        };
+        let crisp = frame(-4.0);
+        assert_eq!(
+            crisp.pixel(33, 20),
+            [0, 0, 0, 255],
+            "the offset still casts what the box does not cover"
+        );
+        assert_eq!(
+            crisp.pixel(36, 20),
+            WHITE,
+            "and a softness the font has left below zero leaves the edge as crisp as a written 0"
+        );
+        let soft = frame(4.0);
+        assert!(
+            soft.pixel(36, 20)[0] < 255,
+            "whereas a written 4px softens the same edge: {}",
+            soft.pixel(36, 20)[0]
+        );
     }
 
     /// A glyph quad is a blit: the atlas cell's coverage, in the run's colour.

@@ -2032,18 +2032,23 @@ fn parse_gradient(raw: &str, ctx: &ValueCtx) -> Option<BgImage> {
 }
 
 /// `box-shadow: inset 0 2px 4px rgb(0 0 0 / .4), 0 0 0 1px red`.
+///
+/// The four lengths keep the shape they were written in, and a `rem` or a viewport term is the only
+/// kind folded here — its reference settled before any declaration is. What is kept is weighed by
+/// the box the shadow is cast from, whose font the cascade had only half settled when this ran: see
+/// [`orb_core::style::BoxShadow`].
 fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
     let mut out = Vec::new();
     for part in values::split_top(raw, ',') {
         let mut shadow = BoxShadow {
             inset: false,
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 0.0,
+            x: Length::Zero,
+            y: Length::Zero,
+            blur: Length::Zero,
+            spread: Length::Zero,
             color: ctx.current_color,
         };
-        let mut nums: Vec<f32> = Vec::new();
+        let mut nums: Vec<Length> = Vec::new();
         for tok in values::split_ws(part) {
             if tok.eq_ignore_ascii_case("inset") {
                 shadow.inset = true;
@@ -2054,7 +2059,7 @@ fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
                 shadow.color = c;
                 continue;
             }
-            nums.push(ctx.px(tok)?);
+            nums.push(shading(ctx, tok)?);
         }
         if nums.len() < 2 || nums.len() > 4 {
             return None;
@@ -2828,18 +2833,18 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// What the three properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
+/// What the four properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
 /// nothing that asks for a share of anything.
 ///
-/// Each of the three refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// Each of the four refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
 /// names no reference a `150%` would be taken of, [`indention`] because the reference §CSS21 §16.1
-/// names is the width of a box this value has no road to, and [`shadowing`] because
-/// §CSS-TEXT-DECOR-3 §5.4 gives a shadow's distances no percentage in the grammar at all — but what
-/// they hold on to is the same handful of terms, and a fourth property that wants one would want this
-/// body too.
+/// names is the width of a box this value has no road to, [`shadowing`] because §CSS-TEXT-DECOR-3
+/// §5.4 gives a shadow's distances no percentage in the grammar at all, and [`shading`] because
+/// §CSS-BG-3 §4.12 gives a box shadow's four lengths `<length>` and nothing else — but what they
+/// hold on to is the same handful of terms.
 ///
-/// A bare `1.5` is refused by all three: that spelling belongs to `line-height`, and a distance of one
-/// and a half pixels would be a wrong answer to a question the page never asked.
+/// A bare `1.5` is refused by all four: that spelling belongs to `line-height`, and a distance of
+/// one and a half pixels would be a wrong answer to a question the page never asked.
 fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
     match font_relative(ctx, t)? {
         Length::Percent(_) => None,
@@ -2895,6 +2900,24 @@ fn indention(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// See [`orb_core::style::TextShadow`], which is also where the fold against the *writing* box happens
 /// for an entry that is inherited or handed on by a CSS-wide keyword.
 fn shadowing(ctx: &ValueCtx, t: &str) -> Option<Length> {
+    length_no_share(ctx, t)
+}
+
+/// `box-shadow`'s four `<length>`s (§CSS-BG-3 §4.12): the terms [`font_relative`] keeps, and no
+/// percentage either.
+///
+/// This refusal is [`shadowing`]'s again in another property: the grammar is `inset? &&
+/// <length>{2,4} && <color>?`, and `<length>` is a length — the section names no reference a share
+/// would be taken of. So `10%` is not a value this engine is short of a reference for; it is a
+/// value the property does not take, and it takes the whole shadow down with it as a too-few
+/// length does. A negative offset or spread is a real distance and stays one.
+///
+/// What is kept is weighed by the box the shadow is cast from — the size its border and background
+/// are drawn at — because the cascade that applied the declaration had only a font half settled to
+/// go by, and a page may write `font-size` after `box-shadow` as readily as before it. See
+/// [`orb_core::style::BoxShadow`], which is also where the four distances are answered as pixels
+/// for the display list.
+fn shading(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
@@ -5547,7 +5570,10 @@ mod tests {
         let s = applied(&["box-shadow: inset 0 2px 4px 1px rgb(0 0 0 / 0.5), 0 1px red"]);
         assert_eq!(s.box_shadow.len(), 2);
         assert!(s.box_shadow[0].inset);
-        assert_eq!((s.box_shadow[0].blur, s.box_shadow[0].spread), (4.0, 1.0));
+        assert_eq!(
+            (s.box_shadow[0].blur, s.box_shadow[0].spread),
+            (Length::Px(4.0), Length::Px(1.0))
+        );
         assert_eq!(s.box_shadow[1].color, Color::rgb(255, 0, 0));
         // Two numbers only, so blur and spread stay zero; a lone length is not a
         // shadow at all.
@@ -5560,6 +5586,112 @@ mod tests {
             m,
             [2.0, 0.0, 0.0, 2.0, 10.0, 5.0],
             "scale does not scale the offset"
+        );
+    }
+
+    /// The four distances reach the computed style as the lengths the page wrote them in, for the
+    /// reason a shadow of letters' three do: the cascade applies one declaration as it comes to
+    /// it, and the element's own font — what an `em` is a share of — is exactly what a declaration
+    /// written beside `box-shadow` may still change. §4.12's grammar is `<length>{2,4}` with no
+    /// percentage in it, so a share goes with the shadow it belongs to just as a too-few length
+    /// does; a negative offset or spread is a real distance and stays one (§CSS-BG-3 §4.12).
+    #[test]
+    fn a_box_shadow_keeps_the_lengths_the_page_wrote_in() {
+        let s = applied(&["box-shadow: .1em .2em 4px 1px"]);
+        assert_eq!(
+            (
+                s.box_shadow[0].x,
+                s.box_shadow[0].y,
+                s.box_shadow[0].blur,
+                s.box_shadow[0].spread
+            ),
+            (
+                Length::Em(0.1),
+                Length::Em(0.2),
+                Length::Px(4.0),
+                Length::Px(1.0)
+            ),
+            "an `em` is not weighed where it is written, whose font is still being written too"
+        );
+        let s = applied(&["box-shadow: 1ex 2ch"]);
+        assert_eq!(
+            (s.box_shadow[0].x, s.box_shadow[0].y),
+            (Length::Ex(1.0), Length::Ch(2.0)),
+            "the two other letters the distance can be measured by"
+        );
+        let s = applied(&["box-shadow: calc(.1em + 2px) 0"]);
+        assert_eq!(
+            s.box_shadow[0].x,
+            Length::Calc {
+                px: 2.0,
+                em: 0.1,
+                percent: 0.0
+            },
+            "a `calc` keeps the term a declaration cannot measure"
+        );
+        let s = applied(&["box-shadow: 1rem 2rem"]);
+        assert_eq!(
+            (s.box_shadow[0].x, s.box_shadow[0].y),
+            (Length::Px(16.0), Length::Px(32.0)),
+            "a `rem` belongs to the root, which is settled before anything is"
+        );
+        // A shadow may be drawn back up into the box it is cast from, and a spread may shrink the
+        // shape it is grown from: both are distances the page asked for and travel whole.
+        let s = applied(&["box-shadow: -2px -3px 0 -4px"]);
+        assert_eq!(
+            (s.box_shadow[0].x, s.box_shadow[0].y, s.box_shadow[0].spread),
+            (Length::Px(-2.0), Length::Px(-3.0), Length::Px(-4.0))
+        );
+        // A softening whose sign only the font can settle is not refused here: it is a real
+        // softness on any box big enough for it, and the painter is where it turns out to be none.
+        assert!(
+            verdict("box-shadow: 0 0 calc(1em - 4px)"),
+            "the sign of a `calc` is the font's business, not the declaration's"
+        );
+
+        assert!(
+            !verdict("box-shadow: 10% 0"),
+            "the grammar has no percentage to take a share of"
+        );
+        assert!(
+            !verdict("box-shadow: 0 0 0 10%"),
+            "not even for the spread of the shape"
+        );
+        assert!(
+            !verdict("box-shadow: 1.5 1.5"),
+            "a bare number is `line-height`'s spelling, and no distance here"
+        );
+        assert!(
+            !verdict("box-shadow: auto 0"),
+            "`auto` is no distance a page wrote"
+        );
+        assert!(
+            !verdict("box-shadow: 1px 1px, 0 0 10%"),
+            "one shadow the grammar refuses is the whole list refused"
+        );
+    }
+
+    /// `box-shadow` above its own `font-size` and `box-shadow` below it now mean the same distance,
+    /// because neither is measured at the declaration — where the cascade has only a font half
+    /// written to go by — but by the box that wears the shadow, whose settled size is the one its
+    /// border and background are drawn at. That weighing is what `orb-paint`'s shadow tests read
+    /// off the display list; the property is not inherited, so there is no fold one box up for a
+    /// box below to take on, and the two orders land on the same shape here.
+    #[test]
+    fn a_box_shadow_written_before_its_own_size_holds_the_same_length_as_after_it() {
+        let before = applied(&["box-shadow: 2em 1em", "font-size: 30px"]);
+        let after = applied(&["font-size: 30px", "box-shadow: 2em 1em"]);
+        assert_eq!(
+            before.box_shadow, after.box_shadow,
+            "the order of two declarations decides the shape of neither"
+        );
+        assert_eq!(
+            (
+                before.box_shadow[0].x.off_font(30.0),
+                before.box_shadow[0].y.off_font(30.0),
+            ),
+            (60.0, 30.0),
+            "and weighed at the font the box settled on, both are the distance asked for"
         );
     }
 
