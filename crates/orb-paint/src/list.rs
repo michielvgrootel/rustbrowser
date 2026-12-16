@@ -5428,4 +5428,68 @@ mod glyph_tests {
             "a pixel short of nothing, so nothing is what the copy's edge gets"
         );
     }
+
+    /// The mirror the two readers have to keep, on one page: a clipping port, and a link inside
+    /// it that wears a plane and overhangs the port in layout's own space — the sheet lands
+    /// carried thirty on and five down, straddling the port's right edge, and the ground past
+    /// that edge is still ground a click can be asked about, because the clipper's painted
+    /// union reaches that far. The sweep is the whole claim: at every pixel of the row the
+    /// click and the ink are asked the same question about the same point, and the link answers
+    /// exactly where its sheet survives the clip, and nowhere else. The pixel past the clip's
+    /// edge is where both halves of the mutation show: the painter, cutting the plane before the
+    /// carry, would have left ink there, and the walk reading the clips after the walk-back
+    /// would have answered to a sheet the page never shows.
+    #[test]
+    fn the_click_and_the_ink_cannot_disagree_about_what_a_clip_covers() {
+        let (dl, tree) = listed_with_tree(
+            "<div id=port><a id=link href=\"/next\"></a></div>",
+            "html{background:rgb(255,255,255)}#port{overflow:hidden;width:50px;height:20px;background:rgb(0,0,255)}#link{display:block;width:60px;height:10px;background:rgb(255,0,0);transform:translate(30px,5px)}",
+        );
+        // The link's own box, found the way a painter finds it: the box wearing a plane.
+        let link = {
+            fn wearing_a_plane(b: &LayoutBox) -> Option<&LayoutBox> {
+                if b.style.as_ref().is_some_and(|s| s.transform.is_some()) {
+                    return Some(b);
+                }
+                b.children.iter().find_map(wearing_a_plane)
+            }
+            wearing_a_plane(&tree.root).expect("the link wore its plane")
+        };
+        let link_id = link.node.expect("the link owns a node");
+        let frame = crate::raster::render(&dl, 100, 30);
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        // The picture the sweep reads, spelled out first: the port's own blue where the sheet
+        // no longer reaches, the sheet's red where the clip leaves it, and past the clip's edge
+        // the canvas — which the sheet alone, cut before the carry, would have covered.
+        assert_eq!(
+            frame.pixel(10, 9),
+            [0, 0, 255, 255],
+            "the port's own background, where the sheet no longer reaches"
+        );
+        assert_eq!(
+            frame.pixel(40, 9),
+            RED,
+            "the sheet where the clip leaves it"
+        );
+        assert_eq!(
+            frame.pixel(60, 9),
+            [255, 255, 255, 255],
+            "and past the clip's edge the canvas, where cutting the plane before the carry would have left ink"
+        );
+        // One row across the landing, every pixel center: the click is read at the pixel's
+        // center too, so the two readers are asked about the same point, and the answer has to
+        // be the same. The range runs past both edges of the sheet, so the agreement is pinned
+        // where the sheet is, where the clip cuts it, and where neither reaches.
+        let row = 9;
+        for x in 25..95 {
+            let inked = frame.pixel(x, row) == RED;
+            let answered = tree
+                .hit(x as f32 + 0.5, row as f32 + 0.5)
+                .contains(&link_id);
+            assert_eq!(
+                inked, answered,
+                "at x = {x}, row {row}: the click and the ink answer the same about what the clip covers"
+            );
+        }
+    }
 }
