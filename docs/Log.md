@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-five newest entries kept the letter their address carried when they were written while their links
+twenty-six newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `5`, the third plain `5` the file now carries, and ten of the letters these
-thirty-four headings open with are used more than once. The file's three plain `8`s, its four plain
-`3`s, its three plain `c`s, its three plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
+with `5`, the fourth plain `5` the file now carries, and ten of the letters these
+thirty-five headings open with are used more than once. The file's three plain `8`s, its four plain
+`3`s, its three plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-five newest entries — `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-six newest entries — `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -26,10 +26,11 @@ wearing, the corner that was rounded by the font the box ends up wearing, the in
 share was answered by the block around it, the matrix that was weighed by nobody until the
 painter took it, the prologue that reprocessed the tags it opened, the frameset that was
 inserted into the body the parser had just left, the origin a page wrote that the fold
-never read, and the click that answered to the rect where layout left the box rather than to
-the plane that carries its ink — keep the past
+never read, the click that answered to the rect where layout left the box rather than to
+the plane that carries its ink, and the clip that cut the transformed group where its
+contents were written rather than where its sheet lands — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the eighteen newest were written that way from the start. Nothing
+each heading following its own message, while the nineteen newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -39,6 +40,51 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5fbe0f5) — The clip cut the transformed group where its contents were written, not where its sheet lands
+
+The entry that gave the click its plane left the clip and the transform to meet on their own, and
+said so: a transformed group inside a clipping ancestor still escaped that clip in the raster —
+the clip cut the group's contents in the group's own space, and the warped sheet then landed
+without being cut again — and the hit walk mirrored the painter, so the click and the ink agreed
+on the gap. This is the entry that lets them meet.
+
+**A clip is a statement about the ground.** The clip above a group speaks of the ground the group
+composites back into, not of the plane the group was drawn in, so the painter no longer cuts the
+sheet before the warp — which cut the plane where the plane was, lost the ink the warp carried
+back inside the clip, and let the landed sheet out past the clip's far side — but holds the clips
+in force aside while the group is drawn into its scratch buffer, and tests each destination pixel
+against them as the sheet warps back: the clip read against the pixel it lands on, the ink's own
+address on the page, and not the plane point the sample is taken from. A page that never opened a
+clip above a plane pays one test that the stack is empty rather than a clip lookup per pixel,
+which is most of them. The clip below a plane — the port of the box that wears it — is pushed
+inside the plane's scope and keeps cutting in the plane's own space, as it always did.
+
+The hit walk reads the same cut in the same order. The accumulated clip is read against the
+incoming page-space point before the plane is walked back, because a plane carries its sheet to
+wherever the matrix puts it, and the clips above cut the warped sheet where it lands — reading
+them after the walk-back would ask them to bound the plane in its own space, where the sheet
+never lands. A box that wears a plane reads the clips itself and does not pass them down: inside
+the plane their numbers would measure the wrong space, and the children below are cut by the port
+of the box that wears the plane, if it wears one. The descent gate is untouched: it still lets a
+transformed child through untested, for a child's `painted` union is in layout's space and says
+nothing about where the plane lands it, and the box below decides, as it decides for every clip.
+The click and the ink cannot disagree about what a clip covers, on either side of a plane.
+
+Four tests, two on each side of the mirror. The painter's: the clip above a plane cuts the landed
+sheet — the piece inside stays, the far side of the clip stays empty where the sheet alone would
+have covered it, and nothing comes back on the far side of the clip, where cutting the plane
+before the carry would have left ink — and a clip above two nested planes holds no ink the warps
+carry back inside it. The hit walk's: the port cuts a transformed child where the sheet lands, the
+clipper's own background answering where the sheet no longer reaches; and a transformed child
+answers only where its sheet survives the port, straddling the port's edge. All four fail on the
+mutation they were written against — the two behavior changes copied back to their pre-fix state,
+and across the whole workspace exactly these four fail and no others — which is the only reason to
+trust them. 960 workspace tests, fmt clean.
+
+**What this did not touch**: the z axis and the 3-D transform functions stay refused; the queue's
+other two lengths keep their waiting — `gap` until taffy reaches the containers a `gap` would
+part, and `word-spacing` until the shaping it would travel to takes one.
 
 ## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/53e6dfd) — The click answered to the rect where layout left the box, not to the plane that carries its ink
 
