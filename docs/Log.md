@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-six newest entries kept the letter their address carried when they were written while their links
+twenty-seven newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `5`, the fourth plain `5` the file now carries, and ten of the letters these
-thirty-five headings open with are used more than once. The file's three plain `8`s, its four plain
+with `8`, the fourth plain `8` the file now carries, and ten of the letters these
+thirty-six headings open with are used more than once. The file's four plain `8`s, its four plain
 `3`s, its three plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
-under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
+under, where the fifth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-six newest entries — `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-seven newest entries — `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -27,10 +27,11 @@ share was answered by the block around it, the matrix that was weighed by nobody
 painter took it, the prologue that reprocessed the tags it opened, the frameset that was
 inserted into the body the parser had just left, the origin a page wrote that the fold
 never read, the click that answered to the rect where layout left the box rather than to
-the plane that carries its ink, and the clip that cut the transformed group where its
-contents were written rather than where its sheet lands — keep the past
+the plane that carries its ink, the clip that cut the transformed group where its
+contents were written rather than where its sheet lands, and the delegate that placed
+a flex or grid container's items where the block flow had stacked them — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the nineteen newest were written that way from the start. Nothing
+each heading following its own message, while the twenty newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -40,6 +41,56 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/81ec410b84d8495a9c8f5bf2f01a42c051be260f) — The delegate placed a flex or grid container's items, where the block flow stacked them
+
+The entry that cut the clip left the `gap` waiting — until taffy reached the containers a `gap`
+would part. The engine could name a flex or grid container but not lay one out: the `delegated`
+flag and the `FlexOrGrid` kind were carried through the tree, and the flow said in as many words
+that such a container keeps its own vocabulary and is handed to `crate::taffy` — but nothing was
+handed, and the children stacked as plain blocks. A flex row came out a column of blocks;
+`justify-content`, `align-items` and `gap` had nothing to act on; and the two flex tests that
+existed pulled their items together with a negative margin, faking a line the layout never made.
+This is the entry that gives the container its layout.
+
+**A container that says `flex` or `grid` hands its children to the delegate.** `flex_children`
+builds a taffy tree out of them — each child's computed style translated by the new `taffy`
+adapter, which carries the container's `display` (flex or grid), its direction, its wrap, its gap,
+its alignment and its `box-sizing`, the items sorted by `order` the way the engine sorts any
+stacking run, taffy 0.16 placing items in the order it is given them — runs it, and puts every
+item where the delegate put it. §Flexbox §4 gives each contiguous run of text the anonymous block
+item the block path would have wrapped it in, so a text run is an item too; §Flexbox §2.1 roots
+every item as a formatting context of its own, so a flex item runs its own block flow inside and
+its margins do not collapse through the container; and an out-of-flow child waits at the content
+box, out of the delegate's sight, as the block path leaves it. The `gap` the parser had been
+settling now reaches one and spaces the items.
+
+A delegate sizes the root it is given from the style it is given, and a flex or grid root is
+content-sized unless the style says otherwise — so the free space `justify-content` distributes,
+the auto margins eat and `align-content` packs had nothing to move, and `align-items` had no line
+height to stretch an item across. The container's resolved box is now handed to the delegate as
+its root's size: the width the engine settled for it, in the box-sizing the container wears, and
+a definite height the same road. The main size gives the line its axis to justify within; the
+cross size gives `align-items` the height a stretched item is measured against.
+
+`min-width` and `min-height` now begin where §10.4 and §10.7 begin them, at `auto`, rather than
+at a zero length. A delegated sizing reads the two apart — `auto` a box not held to a floor of
+its own — which keeps a flex item at its automatic minimum size, its content, where a zero floor
+would have clamped it; and the block path clamps `auto` to the zero it clamps the length to, so
+nothing below the delegate feels the change.
+
+Nine tests went in. A flex row lays its items out in a line; `justify-content` centers a row and
+`align-items` centers an item across it, the two the container's size above was written against;
+a flex column stacks its items down; `gap` spaces the items; a wrapping row breaks onto a second
+line; a text run is a flex item too; a flex item runs its own block flow inside; and an absolute
+child of a flex container waits at its content box. Two older tests were rewritten onto the real
+layout: the flex item with the larger `order` takes the click, and a flex item stacks on its
+`z-index` alone. 970 workspace tests, fmt clean.
+
+**What this did not touch**: the block flow is untouched — a container that does not say `flex` or
+`grid` still stacks its children as it always did, and nothing below the delegate feels the
+`min-width` change. `word-spacing` keeps its waiting, until the shaping it would travel to takes
+one.
 
 ## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5fbe0f5) — The clip cut the transformed group where its contents were written, not where its sheet lands
 
