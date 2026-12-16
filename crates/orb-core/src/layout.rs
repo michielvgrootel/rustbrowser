@@ -5,7 +5,7 @@ use crate::color::Color;
 use crate::dom::NodeId;
 use crate::geometry::{Pt, Rect, Sz};
 use crate::paint::ImageBits;
-use crate::style::{BorderStyle, ComputedStyle, Display, Float, Position};
+use crate::style::{BorderStyle, ComputedStyle, Display, Float, ObjectPosition, Position};
 use std::sync::Arc;
 
 /// What kind of box a node became after layout.
@@ -68,7 +68,10 @@ pub struct LayoutBox {
     /// Everything this subtree paints, clipping ignored: this box, its line
     /// boxes and its descendants unionred. Hit testing descends by this, because
     /// overflow that nothing clips paints outside every rect above it — a link
-    /// hanging out of a collapsed parent still has to answer to a click.
+    /// hanging out of a collapsed parent still has to answer to a click. The
+    /// union is in layout's untransformed space: a child that wears a `transform`
+    /// paints wherever its plane lands it, so the descent lets such a child
+    /// through untested rather than trust this rect about where it is.
     pub painted: Rect,
     /// The border a box of a table laid out by §17.6.2 is painted with, `None` for every box the
     /// borders its own style wrote paint.
@@ -330,6 +333,28 @@ impl LayoutBox {
         self.node.is_some() && !matches!(self.kind, BoxKind::Text | BoxKind::Anonymous)
     }
 
+    /// The matrix this box wears: its `transform` folded against its `transform-origin`
+    /// — move the plane to the origin, apply the matrix there, move back, which is
+    /// §CSS-TRANSFORM-1 §4's own definition — or `None` for a box that wears no
+    /// transform: no style, no transform, or the identity, which is the paint the box
+    /// would have had with no transform at all. Only an element's own box wears one;
+    /// a generated box borrows a style but generates no paint of its own.
+    ///
+    /// Two readers, one number. The painter pushes it as
+    /// [`crate::paint::PaintItem::PushTransform`] before anything the box paints, and
+    /// the hit test walks a click back through it, so the click and the ink read the
+    /// same plane and cannot disagree about where the box sits.
+    pub fn plane(&self) -> Option<[f32; 6]> {
+        if !self.is_element() {
+            return None;
+        }
+        self.style.as_ref().and_then(|s| {
+            s.transform
+                .filter(|m| !is_identity(*m))
+                .map(|m| worn(m, self.rect, &s.transform_origin, s.font.size))
+        })
+    }
+
     /// True when this box paints its whole subtree as one unit that nothing may be
     /// ordered between from outside — a stacking context (§CSS21 Appendix E §E.2).
     ///
@@ -434,7 +459,7 @@ impl LayoutBox {
 
     /// `hit_test` with the clips above this box in hand.
     ///
-    /// Four things a plain ancestor-rect test gets wrong, and this gets right:
+    /// Five things a plain ancestor-rect test gets wrong, and this gets right:
     ///
     /// - Overflow a container hides (`overflow: hidden | auto | scroll | clip`)
     ///   is not painted at those coordinates, so it must not answer to a click
@@ -451,6 +476,11 @@ impl LayoutBox {
     ///   rather than as an ordinary descendant — and so is a negative buried in a
     ///   child that paints and clips nothing, since that child has no background to
     ///   hide it behind either. See [`LayoutBox::negative_layer`].
+    /// - A `transform` moves a box's ink wherever its plane lands it, so the click
+    ///   answers to the plane rather than the rect: the point is walked back through
+    ///   the plane the box wears — the same number the painter pushes — into the
+    ///   box's own space before any rect is read, the origin folded in and the
+    ///   planes of every box above accumulated the way the painter folds them.
     ///
     /// A clipper's own border box is not cut by its own port — clipping binds the
     /// descendants — which is why the port is derived here for the children
@@ -472,7 +502,31 @@ impl LayoutBox {
         out: &mut Vec<NodeId>,
         negatives_taken: bool,
     ) {
-        // Hidden by a clipper above: nothing below is painted here either.
+        // The plane this box wears, and the click walked back through it. The painter
+        // pushes the same number — [`LayoutBox::plane`] is the one reading of the
+        // style's transform that both of them share — before anything the box paints,
+        // so the ink lands wherever the plane puts it, origin and matrix included,
+        // and the click answers to the same place: the point is walked back through
+        // the plane into the box's own space, where the rect below reads it. A box
+        // that wears no plane is measured from exactly where layout left it.
+        let (x, y) = match self.plane() {
+            Some(m) => {
+                // A plane with no area — `scale(0)` and its kin — collapses the box
+                // to nothing: the painter drops the group, and nothing below paints,
+                // so nothing below answers to a click either.
+                if det(m) == 0.0 {
+                    return;
+                }
+                walked_back(m, x, y)
+            }
+            None => (x, y),
+        };
+        // Hidden by a clipper above: nothing below is painted here either. The clip
+        // is read in this box's space with its numbers as they stand: the painter
+        // tests a clip in whatever scope it was pushed into, so a transformed box's
+        // contents are cut in the box's own space and the warped group then lands
+        // without being cut again — and the click reads the same numbers the same
+        // way, so the two cannot disagree about what the clip covers.
         if !clip.is_none_or(|c| c.contains(x, y)) {
             return;
         }
@@ -510,9 +564,17 @@ impl LayoutBox {
         } else {
             self.negative_layer()
         };
-        let reaches = |c: &LayoutBox| match inner {
-            Some(ic) => c.painted.intersect(&ic).is_some_and(|r| r.contains(x, y)),
-            None => c.painted.contains(x, y),
+        let reaches = |c: &LayoutBox| {
+            // A child that wears a plane paints wherever the plane lands its subtree,
+            // and `painted` says nothing about the landing — such a child is let
+            // through, and the box below decides, as it decides for every clip.
+            if c.plane().is_some() {
+                return true;
+            }
+            match inner {
+                Some(ic) => c.painted.intersect(&ic).is_some_and(|r| r.contains(x, y)),
+                None => c.painted.contains(x, y),
+            }
         };
         for k in (0..n).rev() {
             let c = &self.children[at(k)];
@@ -548,6 +610,63 @@ impl LayoutBox {
             }
         }
     }
+}
+
+/// Whether a matrix is the identity — the matrix a box wears with no transform at all, which is
+/// the paint the box would have had without one. Compared exactly rather than within an
+/// epsilon: a matrix a hair from the identity costs a scope and paints the same picture, which
+/// is the cheaper of the two ways to be wrong about it.
+fn is_identity(m: [f32; 6]) -> bool {
+    m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+}
+
+/// The matrix a box whose border box is `rect` wears, measured from the `transform-origin`
+/// `origin` holds — the middle of the box a page that never writes the property is measured
+/// from, and the point one that does names. CSS's own definition does the folding: move the
+/// plane to the origin, apply the matrix there, move back. For a pure translation that is
+/// the translation itself; for a scale or a rotation it is the paint a browser shows, the box
+/// turning or growing about the point the page named rather than about the page's corner.
+/// `font` is the box's own font, which is what an `em` of an origin is measured by — the
+/// same late measurement the pictures take, for the same reason: the cascade applied one
+/// declaration at a time (§CSS-TRANSFORM-1 §4).
+fn worn(m: [f32; 6], rect: Rect, origin: &ObjectPosition, font: f32) -> [f32; 6] {
+    let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
+    let r = rect.norm();
+    // Where the origin sits, measured in the way §CSS-TRANSFORM-1 asks of the property:
+    // an offset from the top-left corner of the reference box, a percentage a share of
+    // the box's own width or height — which is `place` answered with the box's own
+    // dimension as the span and nothing drawn inside it, the share of a transform's
+    // origin being the whole box rather than the room a picture leaves over.
+    let ox = r.x + origin.x.place(0.0, r.w, 0.0, font);
+    let oy = r.y + origin.y.place(0.0, r.h, 0.0, font);
+    [
+        a,
+        b,
+        c,
+        d,
+        ox + tx - (a * ox + c * oy),
+        oy + ty - (b * ox + d * oy),
+    ]
+}
+
+/// The area factor of an affine's linear part — its determinant. Zero is a plane with no
+/// area: `scale(0)` and its kin collapse the box to nothing, which is why the walk drops
+/// such a box rather than walk a point back through a map with no area to walk.
+fn det(m: [f32; 6]) -> f32 {
+    m[0] * m[3] - m[1] * m[2]
+}
+
+/// A point walked back through the plane — the inverse of the map
+/// [`crate::paint::PaintItem::PushTransform`] applies, and the same walk the raster's
+/// warp takes in reverse: the point less the plane's shift, divided back through the
+/// matrix's linear part. Only ever asked of a plane with area, for a plane with none
+/// there is no walking back.
+fn walked_back(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
+    let det = a * d - b * c;
+    let dx = x - tx;
+    let dy = y - ty;
+    ((d * dx - c * dy) / det, (a * dy - b * dx) / det)
 }
 
 /// The result of a layout pass.
@@ -633,6 +752,7 @@ mod tests {
             Rect::new(0.0, 0.0, 10.0, 10.0),
         );
         b.border = b.rect;
+        b.painted = b.rect;
         b
     }
 
@@ -772,6 +892,160 @@ mod tests {
         assert_eq!(
             ids(&root.children[0].negative_layer()),
             vec![Some(NodeId(9))]
+        );
+    }
+    #[test]
+    fn a_transformed_box_answers_to_a_click_where_its_plane_lands_it() {
+        // `translate(30px)`: the plane carries the box thirty on, and the click
+        // follows the ink rather than the rect layout left behind.
+        let moved = painted(1, |s| s.transform = Some([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]));
+        let mut out = Vec::new();
+        moved.hit_test(35.0, 5.0, &mut out);
+        assert_eq!(out, vec![NodeId(1)], "the click lands where the ink is");
+        let mut out = Vec::new();
+        moved.hit_test(5.0, 5.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "and not where layout left the box, which is now empty air"
+        );
+    }
+
+    #[test]
+    fn a_scale_is_walked_back_from_the_origin_the_page_named() {
+        // `scale(2)` from the top-left corner: the box grows to twice its size down
+        // and right of that corner, and the click is walked back through the fold.
+        let corner = painted(1, |s| {
+            s.transform = Some([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+            s.transform_origin = ObjectPosition::CORNER;
+        });
+        let mut out = Vec::new();
+        corner.hit_test(15.0, 15.0, &mut out);
+        assert_eq!(out, vec![NodeId(1)], "seven and a half of a doubled box");
+        let mut out = Vec::new();
+        corner.hit_test(25.0, 25.0, &mut out);
+        assert!(out.is_empty(), "past the doubled edge, nothing answers");
+        // The same matrix from the default origin — the middle of the box — grows the
+        // box in every direction instead, so the far corner is where the two disagree:
+        // ten of the doubled box is its own edge, which the half-open rect lets go.
+        let middle = painted(1, |s| s.transform = Some([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+        let mut out = Vec::new();
+        middle.hit_test(15.0, 15.0, &mut out);
+        assert!(out.is_empty(), "the edge itself is not inside");
+        let mut out = Vec::new();
+        middle.hit_test(14.0, 14.0, &mut out);
+        assert_eq!(out, vec![NodeId(1)], "nine and a half is inside it");
+    }
+
+    #[test]
+    fn a_rotation_answers_to_a_click_on_its_turned_box() {
+        // `rotate(90deg)` about the top-left corner turns the box out to its left,
+        // and the click — through a map with a slant in it — is walked back through
+        // the turn, the same inverse the raster's warp reads.
+        let turned = painted(1, |s| {
+            s.transform = Some([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+            s.transform_origin = ObjectPosition::CORNER;
+        });
+        let mut out = Vec::new();
+        turned.hit_test(-5.0, 5.0, &mut out);
+        assert_eq!(out, vec![NodeId(1)], "the turned box sits to the left");
+        let mut out = Vec::new();
+        turned.hit_test(5.0, 5.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "the square it stood in is empty air now, turn and all"
+        );
+    }
+
+    #[test]
+    fn a_plane_with_no_area_answers_to_no_click() {
+        // `scale(0)` and its kin collapse the box to nothing: the painter drops the
+        // group, and the click drops with it — the box itself and everything below
+        // it, for none of it can land anywhere.
+        let mut root = painted(1, |s| s.transform = Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        let mut kid = painted(2, |_| {});
+        kid.painted = kid.rect;
+        root.children = vec![kid];
+        let mut out = Vec::new();
+        root.hit_test(5.0, 5.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "nothing of a box with no area can be clicked, child included"
+        );
+    }
+    #[test]
+    fn nested_planes_accumulate_the_way_the_painter_folds_them() {
+        // A translated child of a translated box: the painter opens one plane inside
+        // the other, and the click walks back through both, the way the warp
+        // composites back — thirty on and twenty down at once.
+        let mut kid = painted(2, |s| s.transform = Some([1.0, 0.0, 0.0, 1.0, 0.0, 20.0]));
+        kid.painted = kid.rect;
+        let mut root = painted(1, |s| s.transform = Some([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]));
+        root.children = vec![kid];
+        let mut out = Vec::new();
+        root.hit_test(35.0, 25.0, &mut out);
+        assert_eq!(
+            out,
+            vec![NodeId(2)],
+            "the child's ink is the only thing over that point"
+        );
+        let mut out = Vec::new();
+        root.hit_test(5.0, 25.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "where layout left the child answers to nothing any more"
+        );
+    }
+
+    #[test]
+    fn a_child_with_no_plane_of_its_own_rides_its_parents() {
+        // The transform is on the parent; the child's ink goes where the parent's
+        // plane puts it, and the click — which reads the child's rect in the
+        // parent's space — follows it there.
+        let mut kid = painted(2, |_| {});
+        kid.painted = kid.rect;
+        let mut root = painted(1, |s| s.transform = Some([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]));
+        root.children = vec![kid];
+        let mut out = Vec::new();
+        root.hit_test(35.0, 5.0, &mut out);
+        assert_eq!(
+            out,
+            vec![NodeId(2), NodeId(1)],
+            "the child over the parent, both carried thirty on"
+        );
+        let mut out = Vec::new();
+        root.hit_test(5.0, 5.0, &mut out);
+        assert!(out.is_empty(), "the layout rect is empty air now");
+    }
+
+    #[test]
+    fn a_clip_travels_with_the_plane_that_wears_it() {
+        // A clipping parent transformed along with its content: the port is pushed
+        // inside the parent's plane, so it cuts the same ground it always did,
+        // carried thirty on — and the click, walked back through the plane, is cut
+        // the same way. The child overhangs the port and is cut at its edge.
+        let mut kid = LayoutBox::block(
+            NodeId(2),
+            style(|s| s.background_color = Color::rgb(1, 0, 0)),
+            Rect::new(5.0, 5.0, 10.0, 10.0),
+        );
+        kid.painted = kid.rect;
+        let mut root = painted(1, |s| {
+            s.overflow_x = Overflow::Hidden;
+            s.transform = Some([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]);
+        });
+        root.children = vec![kid];
+        let mut out = Vec::new();
+        root.hit_test(38.0, 8.0, &mut out);
+        assert_eq!(
+            out,
+            vec![NodeId(2), NodeId(1)],
+            "inside the port that travelled with the plane"
+        );
+        let mut out = Vec::new();
+        root.hit_test(43.0, 8.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "and the part of the child past the port is cut, as the ink is"
         );
     }
 }

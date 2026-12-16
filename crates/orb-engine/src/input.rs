@@ -211,6 +211,35 @@ mod tests {
     }
 
     #[test]
+    fn a_transformed_link_answers_to_the_click_where_its_plane_lands_it() {
+        let (doc, tree) = laid_out(
+            "<p><a href=\"/next\">the link</a></p>",
+            "a { transform: translate(40px, 10px) }",
+            300.0,
+        );
+        let a = tag(&doc, "a");
+        let rect = box_of(&tree.root, a).expect("the <a> got a box").rect;
+        // The plane carries the link forty on and ten down, and the click follows the
+        // ink rather than the rect layout left behind.
+        let moved = hit_test(&tree, &doc, rect.x + 42.0, rect.y + 12.0)
+            .expect("the plane lands the link somewhere a click can reach");
+        assert_eq!(
+            moved.href(&doc),
+            Some("/next"),
+            "the click goes where the link went"
+        );
+        // Where layout left the link is empty air now: the click there falls to the
+        // paragraph under it, and goes nowhere.
+        let plain = hit_test(&tree, &doc, rect.x + 2.0, rect.y + 2.0).unwrap();
+        assert_ne!(plain.node, a, "the link is no longer where its rect says");
+        assert_eq!(
+            plain.href(&doc),
+            None,
+            "and the click that lands on the paragraph goes nowhere"
+        );
+    }
+
+    #[test]
     fn empty_canvas_hits_nothing() {
         let (doc, tree) = laid_out(PAGE, "", 300.0);
         assert!(hit_test(&tree, &doc, 10_000.0, 10_000.0).is_none());

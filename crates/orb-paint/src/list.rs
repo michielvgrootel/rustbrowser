@@ -403,43 +403,6 @@ struct Rings {
     open: Vec<Clip>,
 }
 
-/// Whether a matrix is the identity — the matrix a box wears with no transform at all, which is
-/// the paint the box would have had without one. Compared exactly rather than within an
-/// epsilon: a matrix a hair from the identity costs a scope and paints the same picture, which
-/// is the cheaper of the two ways to be wrong about it.
-fn is_identity(m: [f32; 6]) -> bool {
-    m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-}
-
-/// The matrix the painter applies for a box whose border box is `rect`, measured from the
-/// `transform-origin` `origin` holds — the middle of the box a page that never writes the
-/// property is measured from, and the point one that does names. CSS's own definition does
-/// the folding: move the plane to the origin, apply the matrix there, move back. For a pure
-/// translation that is the translation itself; for a scale or a rotation it is the paint a
-/// browser shows, the box turning or growing about the point the page named rather than
-/// about the page's corner. `font` is the box's own font, which is what an `em` of an
-/// origin is measured by — the same late measurement the pictures take, for the same
-/// reason: the cascade applied one declaration at a time (§CSS-TRANSFORM-1 §4).
-fn worn(m: [f32; 6], rect: Rect, origin: &ObjectPosition, font: f32) -> [f32; 6] {
-    let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
-    let r = rect.norm();
-    // Where the origin sits, measured in the way §CSS-TRANSFORM-1 asks of the property:
-    // an offset from the top-left corner of the reference box, a percentage a share of
-    // the box's own width or height — which is `place` answered with the box's own
-    // dimension as the span and nothing drawn inside it, the share of a transform's
-    // origin being the whole box rather than the room a picture leaves over.
-    let ox = r.x + origin.x.place(0.0, r.w, 0.0, font);
-    let oy = r.y + origin.y.place(0.0, r.h, 0.0, font);
-    [
-        a,
-        b,
-        c,
-        d,
-        ox + tx - (a * ox + c * oy),
-        oy + ty - (b * ox + d * oy),
-    ]
-}
-
 /// Paint one box and everything inside it: the children that sank behind its own
 /// background, then its own background, shadows and border, then its children in
 /// paint order, bracketed by the clip its `overflow` sets up, then the words it holds,
@@ -496,21 +459,10 @@ fn paint_box(
     // everything the box paints — the layer that sank behind it, its own background and
     // border, its children, its words and its ring — is drawn into the plane the box was
     // measured in, and the scope that opens here is what carries that plane onto the page
-    // (§CSS-TRANSFORM-1). The origin the matrix is measured from is folded in — see
-    // [`worn`] — the middle a box that never writes `transform-origin` has always been
-    // measured from and the point one that does names alike, and an identity matrix is
-    // the paint the box would have had with no transform at all, so it costs no scope.
-    // What the plane cannot yet move is the answer to a click: hit testing reads the
-    // untransformed rect.
-    let plane = if element {
-        b.style.as_ref().and_then(|s| {
-            s.transform
-                .filter(|m| !is_identity(*m))
-                .map(|m| worn(m, b.rect, &s.transform_origin, s.font.size))
-        })
-    } else {
-        None
-    };
+    // (§CSS-TRANSFORM-1). The plane is the box's own number — [`LayoutBox::plane`], its
+    // `transform` folded against its `transform-origin` — and the hit test walks the same
+    // number back, so the click lands where the ink does.
+    let plane = b.plane();
     if let Some(m) = plane {
         dl.push(PaintItem::PushTransform(m));
     }
