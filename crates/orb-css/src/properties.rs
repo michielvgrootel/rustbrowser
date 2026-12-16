@@ -391,6 +391,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "background-clip" => style.background_clip = src.background_clip,
         "box-shadow" => style.box_shadow = src.box_shadow.clone(),
         "transform" => style.transform = src.transform,
+        "transform-origin" => style.transform_origin = src.transform_origin,
         "cursor" => style.cursor = src.cursor,
         "object-fit" => style.object_fit = src.object_fit,
         "object-position" => style.object_position = src.object_position,
@@ -573,6 +574,7 @@ const KNOWN: &[&str] = &[
     "background-clip",
     "box-shadow",
     "transform",
+    "transform-origin",
     "cursor",
     "font-family",
     "font-size",
@@ -1448,6 +1450,10 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
                 }
             }
         }
+        // The point a transform is measured from: the `<position>` next door, settled
+        // by the same arithmetic, with negatives allowed and the share a question for
+        // whoever has the box.
+        "transform-origin" => return Some(transform_origin(style, v, ctx)),
         "cursor" => kw_into(t, CURSOR, |c| style.cursor = c),
         // Which of these keywords `object-fit` takes. Where the kept part of the
         // picture then sits is a whole `<position>` of its own, next door.
@@ -2242,6 +2248,25 @@ fn transform(raw: &str, ctx: &ValueCtx) -> Option<[f32; 6]> {
         m = mul(m, m2);
     }
     Some(m)
+}
+
+/// `transform-origin: right 10px bottom` — the point a box's transform is measured
+/// from (§CSS-TRANSFORM-1 §4). The value is the `<position>` `background-position` is
+/// written in and settled by, and the property's own computed-value note says as much
+/// — "see background-position" — so it travels as the same [`ObjectPosition`] and is
+/// settled by the same arithmetic. Two things differ: an origin may sit outside its box
+/// on either side, so a distance here may be negative; and a percentage is a share of
+/// the box's own border box rather than of the room a picture leaves over, which is a
+/// question for whoever has the box (§CSS-VALUES-3 §position).
+fn transform_origin(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
+    let parts = values::split_ws(raw.trim());
+    match position(&parts, ctx, Negative::Yes) {
+        Some(at) => {
+            style.transform_origin = at;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Split `rotate(1deg) translate(2px, 3px)` into `(name, args)` pairs.
@@ -6185,6 +6210,60 @@ mod tests {
         assert!(!verdict("transform: rotate3d(1, 1, 0, 45deg)"));
         assert!(!verdict("transform: translate(1px, 2px) perspective(3px)"));
         assert!(!verdict("transform: matrix(1, 2, 3)"));
+    }
+
+    /// `transform-origin` is the `<position>` the spec says it is computed as — "see
+    /// background-position" (§CSS-TRANSFORM-1 §4) — with negatives allowed, since an
+    /// origin may sit outside its box on either side. What a percentage is a share *of*
+    /// is the reader's business: the box's own width and height, which the paint tests in
+    /// `orb-paint` answer. These ask the questions the declaration itself can answer:
+    /// which axis a value lands on, and which values are no value at all.
+    #[test]
+    fn a_transform_origin_is_a_position_with_negatives() {
+        // Two distances: first across, second down, from the top-left corner.
+        let s = applied(&["transform-origin: 25% 75%"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 16.0), 25.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 16.0), 150.0);
+
+        // One value: the second is assumed to be `center`.
+        let s = applied(&["transform-origin: 10px"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 16.0), 10.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 16.0), 100.0);
+
+        // The keywords are places, and a distance written beside a side keyword belongs
+        // to that keyword's own axis: `right 10px` is ten in from the right edge,
+        // `bottom` the far edge below it.
+        let s = applied(&["transform-origin: right 10px bottom"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 16.0), 90.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 16.0), 200.0);
+
+        // A negative one is a real distance here, and a percentage may run past the far
+        // edge: an origin is not asked to stay inside its box.
+        let s = applied(&["transform-origin: -10px 125%"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 16.0), -10.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 16.0), 250.0);
+
+        // An `em` is measured by the box's own font — the same late measurement the
+        // pictures take, the cascade having settled the font by the time the reader asks.
+        let s = applied(&["font-size: 20px", "transform-origin: 2em"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 20.0), 40.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 20.0), 100.0);
+
+        // A bare `0` is a distance like any other — the SVG user-agent rule is written
+        // with it — and the initial value, written out, is the middle.
+        let s = applied(&["transform-origin: 0 0"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 16.0), 0.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 16.0), 0.0);
+        let s = applied(&["transform-origin: 50% 50%"]);
+        assert_eq!(s.transform_origin.x.place(0.0, 100.0, 0.0, 16.0), 50.0);
+        assert_eq!(s.transform_origin.y.place(0.0, 200.0, 0.0, 16.0), 100.0);
+
+        // Two of the same axis, or a third one: no `<position>` CSS-VALUES-3 has. The
+        // third value is a z axis this engine has no reader for, and is refused along
+        // with the 3-D transform functions it would belong to.
+        assert!(!verdict("transform-origin: left right"));
+        assert!(!verdict("transform-origin: 10px 20px 30px"));
+        assert!(!verdict("transform-origin: 10px 20px 5px"));
     }
 
     #[test]

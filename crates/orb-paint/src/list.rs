@@ -411,25 +411,32 @@ fn is_identity(m: [f32; 6]) -> bool {
     m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
 }
 
-/// The matrix the painter applies for a box whose border box is `rect`. CSS measures a transform
-/// from its `transform-origin`, which defaults to the middle of the border box, and the matrix
-/// the cascade settled carries no origin with it — so the walk folds the origin in the way CSS's
-/// own definition does: move the plane to the box's centre, apply the matrix there, move back.
-/// For a pure translation that is the translation itself; for a scale or a rotation it is the
-/// paint a browser shows, the box turning or growing about its own middle rather than about the
-/// page's corner.
-fn worn(m: [f32; 6], rect: Rect) -> [f32; 6] {
+/// The matrix the painter applies for a box whose border box is `rect`, measured from the
+/// `transform-origin` `origin` holds — the middle of the box a page that never writes the
+/// property is measured from, and the point one that does names. CSS's own definition does
+/// the folding: move the plane to the origin, apply the matrix there, move back. For a pure
+/// translation that is the translation itself; for a scale or a rotation it is the paint a
+/// browser shows, the box turning or growing about the point the page named rather than
+/// about the page's corner. `font` is the box's own font, which is what an `em` of an
+/// origin is measured by — the same late measurement the pictures take, for the same
+/// reason: the cascade applied one declaration at a time (§CSS-TRANSFORM-1 §4).
+fn worn(m: [f32; 6], rect: Rect, origin: &ObjectPosition, font: f32) -> [f32; 6] {
     let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
     let r = rect.norm();
-    let cx = r.x + r.w / 2.0;
-    let cy = r.y + r.h / 2.0;
+    // Where the origin sits, measured in the way §CSS-TRANSFORM-1 asks of the property:
+    // an offset from the top-left corner of the reference box, a percentage a share of
+    // the box's own width or height — which is `place` answered with the box's own
+    // dimension as the span and nothing drawn inside it, the share of a transform's
+    // origin being the whole box rather than the room a picture leaves over.
+    let ox = r.x + origin.x.place(0.0, r.w, 0.0, font);
+    let oy = r.y + origin.y.place(0.0, r.h, 0.0, font);
     [
         a,
         b,
         c,
         d,
-        cx + tx - (a * cx + c * cy),
-        cy + ty - (b * cx + d * cy),
+        ox + tx - (a * ox + c * oy),
+        oy + ty - (b * ox + d * oy),
     ]
 }
 
@@ -489,17 +496,18 @@ fn paint_box(
     // everything the box paints — the layer that sank behind it, its own background and
     // border, its children, its words and its ring — is drawn into the plane the box was
     // measured in, and the scope that opens here is what carries that plane onto the page
-    // (§CSS-TRANSFORM-1). The origin the matrix is measured from is folded in — see [`worn`] —
-    // and an identity matrix is the paint the box would have had with no transform at all, so
-    // it costs no scope. What the plane cannot yet move is the answer to a click: hit testing
-    // reads the untransformed rect, and the origin a page writes for itself — `transform-
-    // origin` — is a property no sheet here reads.
+    // (§CSS-TRANSFORM-1). The origin the matrix is measured from is folded in — see
+    // [`worn`] — the middle a box that never writes `transform-origin` has always been
+    // measured from and the point one that does names alike, and an identity matrix is
+    // the paint the box would have had with no transform at all, so it costs no scope.
+    // What the plane cannot yet move is the answer to a click: hit testing reads the
+    // untransformed rect.
     let plane = if element {
-        b.style
-            .as_ref()
-            .and_then(|s| s.transform)
-            .filter(|m| !is_identity(*m))
-            .map(|m| worn(m, b.rect))
+        b.style.as_ref().and_then(|s| {
+            s.transform
+                .filter(|m| !is_identity(*m))
+                .map(|m| worn(m, b.rect, &s.transform_origin, s.font.size))
+        })
     } else {
         None
     };
@@ -4249,6 +4257,51 @@ mod tests {
     }
 
     #[test]
+    fn a_page_can_name_the_point_its_transform_is_measured_from() {
+        // `transform-origin: 0 0` puts the origin on the box's top-left corner, so a
+        // scale about it grows the box right and down from where layout put it. The box
+        // wears a 100px left margin, so its border box is (100, 0, 10, 10) and the origin
+        // (100, 0): a scale of 2 about it maps (100, 0) to (100, 0) and (110, 10) to
+        // (120, 20) — the plane `[2, 0, 0, 2, -100, 0]`.
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{margin:0 0 0 100px;width:10px;height:10px;background:#000003;transform-origin:0 0;transform:scale(2)}",
+            400.0,
+        ));
+        assert_eq!(planes(&dl), vec![[2.0, 0.0, 0.0, 2.0, -100.0, 0.0]]);
+    }
+
+    #[test]
+    fn a_percentage_origin_is_a_share_of_the_boxes_own_dimension() {
+        // `100%` across is the box's own right edge — not the containing block's, and
+        // not the room a picture leaves over: a percentage of a transform's origin is a
+        // share of the reference box's width (§CSS-TRANSFORM-1 §4). The box is (100, 0,
+        // 10, 10), so the origin is (110, 0) and a scale about it leaves that edge where
+        // it is: (110, y) maps to (110, 2y) and (100, y) to (90, 2y).
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{margin:0 0 0 100px;width:10px;height:10px;background:#000003;transform-origin:100% 0;transform:scale(2)}",
+            400.0,
+        ));
+        assert_eq!(planes(&dl), vec![[2.0, 0.0, 0.0, 2.0, -110.0, 0.0]]);
+    }
+
+    #[test]
+    fn an_em_of_origin_is_measured_by_the_boxes_own_font() {
+        // The cascade applied one declaration at a time, so an `em` of an origin travels
+        // to the painter the way a picture's does, weighed by the font the box ends up
+        // wearing: 2em of the default 16px is 32px in from the box's left edge — the
+        // origin (132, 0) for a box at (100, 0), and a scale of 2 about it maps that
+        // point to itself.
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{margin:0 0 0 100px;width:10px;height:10px;background:#000003;transform-origin:2em 0;transform:scale(2)}",
+            400.0,
+        ));
+        assert_eq!(planes(&dl), vec![[2.0, 0.0, 0.0, 2.0, -132.0, 0.0]]);
+    }
+
+    #[test]
     fn a_transformed_box_carries_its_whole_subtree_into_the_plane() {
         let dl = display_list(&tree(
             "<div id=a><div id=b></div></div>",
@@ -4281,6 +4334,25 @@ mod tests {
         assert_eq!(frame.pixel(30, 0), [0, 0, 3, 255]);
         assert_eq!(frame.pixel(39, 9), [0, 0, 3, 255]);
         assert_eq!(frame.pixel(0, 0), [0, 0, 0, 0]);
+    }
+
+    /// The origin a page writes, end to end: the same box and the same scale the middle
+    /// test above measures — but `transform-origin: 0 0`, so the ink grows from the box's
+    /// own top-left corner rather than from its middle.
+    #[test]
+    fn an_origin_a_page_writes_moves_the_ink_with_it() {
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{width:10px;height:10px;background:#000003;transform-origin:0 0;transform:scale(2)}",
+            100.0,
+        ));
+        let frame = crate::raster::render(&dl, 100, 40);
+        // The box was laid out at (0, 0) and its origin is its own top-left corner: the
+        // plane grows the box right and down to (20, 20). A scale about the middle would
+        // have stopped at (15, 15), so (17, 17) carries ink only under the origin the
+        // page wrote — and nothing past the corner the plane grew to.
+        assert_eq!(frame.pixel(17, 17), [0, 0, 3, 255]);
+        assert_eq!(frame.pixel(21, 21), [0, 0, 0, 0]);
     }
 }
 

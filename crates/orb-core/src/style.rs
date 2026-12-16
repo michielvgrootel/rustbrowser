@@ -1496,6 +1496,16 @@ pub struct ComputedStyle {
     pub box_shadow: Vec<BoxShadow>,
     /// Column-major 2D affine matrix `[a, b, c, d, tx, ty]`.
     pub transform: Option<[f32; 6]>,
+    /// `transform-origin`: the point the matrix above is measured from. The same
+    /// `<position>` `background-position` is written in and settled by — the spec's own
+    /// computed-value note for the property is "see background-position"
+    /// (§CSS-TRANSFORM-1 §4) — with one difference of meaning: a percentage here is a
+    /// share of the box's own border box rather than of the room a picture leaves over,
+    /// which is a question for whoever has the box, and the painter answers it with the
+    /// box's own width and height. The initial value is the middle of the box on both
+    /// axes, which is `ObjectPosition::default()` and what every box that never writes
+    /// the property is measured from.
+    pub transform_origin: ObjectPosition,
     pub cursor: Cursor,
     // ---- replaced content ----
     /// How the picture of a replaced box fills the box layout gave it. Layout has
@@ -1652,6 +1662,10 @@ impl Default for ComputedStyle {
             background_over: Vec::new(),
             box_shadow: Vec::new(),
             transform: None,
+            // The middle of the box on both axes, which is the origin a transform is
+            // measured from until a page says otherwise — and what every box that never
+            // writes the property is measured from, as it always has been.
+            transform_origin: ObjectPosition::default(),
             cursor: Cursor::Default,
             // The picture takes the box as it comes, which is the only fit that needs
             // no room of its own to talk about.
