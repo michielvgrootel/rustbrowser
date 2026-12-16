@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-three newest entries kept the letter their address carried when they were written while their links
+twenty-four newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `b`, which three other headings in the file already carry, and ten of the letters these
-thirty-two headings open with are used more than once. The file's three plain `8`s, its four plain
+with `e`, which no other heading in the file carries, and ten of the letters these
+thirty-three headings open with are used more than once. The file's three plain `8`s, its four plain
 `3`s, its three plain `c`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-three newest entries — `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-four newest entries — `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -24,10 +24,11 @@ shadow whose four lengths were weighed by the box that casts them, the ring whos
 weighed by the box it rings, the gap that parts a table's cells by the font the table ends up
 wearing, the corner that was rounded by the font the box ends up wearing, the indent whose
 share was answered by the block around it, the matrix that was weighed by nobody until the
-painter took it, the prologue that reprocessed the tags it opened, and the frameset that was
-inserted into the body the parser had just left — keep the past
+painter took it, the prologue that reprocessed the tags it opened, the frameset that was
+inserted into the body the parser had just left, and the origin a page wrote that the fold
+never read — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the sixteen newest were written that way from the start. Nothing
+each heading following its own message, while the seventeen newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -37,6 +38,51 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`e`](https://github.com/michielvgrootel/rustbrowser/commit/ec0efaa) — A page's `transform-origin` was worn as the default, and every box that wrote its own turned about the middle
+
+The entry that gave a `transform`'s matrix its reader left two things for later: the click, which
+still answers to the untransformed rect, and the origin the matrix is measured from. The walk folded
+the default alone in — the middle of the border box — and `transform-origin` was a property no sheet
+here reads: a page that wrote its own origin, `0 0` to grow a box from its corner, `100% 0` to pin
+its right edge, a negative distance to turn about a point outside the box, wore the default instead,
+and the paint disagreed with every browser showing it. This is the entry that gives the origin its
+reader.
+
+**The value is the `<position>` it is computed as.** The spec's own computed-value note for
+`transform-origin` is "see background-position" (§CSS-TRANSFORM-1 §4), and the grammar is the one
+`<position>` already is: keywords, lengths, percentages, `calc()`, a distance beside the side
+keyword it belongs to, and a lone value with the second assumed to be `center`. It travels as the
+same [`ObjectPosition`] the pictures' positions travel in, is carried on the style beside the matrix
+it is measured from, and the fold takes the point the page named — an offset from the top-left
+corner of the box, a percentage a share of the box's own width or height, which is
+[`PositionAxis::place`] answered with the box's own dimension as the span and nothing drawn inside
+it, and an `em` weighed by the box's own font at the fold, the same late measurement the pictures
+take. One thing differs in what is allowed: an origin may sit outside its box on either side, so a
+distance here may be negative where a picture's may not. The initial value is the middle of the box
+on both axes — the same place the fold has always gone — so a box that never writes the property is
+measured from exactly where it was before.
+
+Five tests. The parser's insists the value lands where CSS puts it — two distances across then
+down, one value with its second `center`, `right 10px bottom` the far corner ten in, `-10px 125%`
+allowed past both edges, `2em` measured by a 20px font, `0 0` and `50% 50%` — and refuses two
+values for one axis and a third value beside them. The painter's measures the plane: `0 0` grows
+the box from its top-left corner, `100%` across is the box's own right edge and not the containing
+block's, `2em` is 32px of the default 16px font, and one test walks a whole page to pixels and
+insists the ink lands where the written origin puts it. The middle's own test — the default — is
+untouched and still passes.
+
+Four ways this could have been left half-mended, each caught: the fold keeping the middle, the two
+axes reading each other's origin, the box's font never reaching the fold, and the parser refusing
+negatives. All were caught by the intended tests and all undone by copying the files back. 948
+workspace tests, fmt clean.
+
+**What this did not touch**: the grammar's third value is a z axis this engine has no reader for,
+and is refused along with the 3-D transform functions it would belong to; and the click still
+answers to the untransformed rect — hit testing reads the box where layout put it, not where its
+plane lands it, origin and all. That is the next entry's work, when it comes. The queue's other two
+lengths keep their waiting: `gap` until taffy reaches the containers a `gap` would part, and
+`word-spacing` until the shaping it would travel to takes one.
 
 ## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b11fba1) — A `<frameset>` was inserted into the detached body, and every frameset document lost it
 
