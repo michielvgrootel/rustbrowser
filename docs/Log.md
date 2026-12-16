@@ -3,29 +3,30 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty newest entries kept the letter their address carried when they were written while their links
+twenty-one newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `c`, which three other headings in the file already carry, and ten of the letters these
-twenty-nine headings open with are used more than once. The file's three plain `8`s, its four plain
+with `a`, which two other headings in the file already carry, and ten of the letters these
+thirty headings open with are used more than once. The file's three plain `8`s, its four plain
 `3`s, its three plain `c`s, its two plain `f`s, its two `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty newest entries — `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-one newest entries — `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
 shadow whose four lengths were weighed by the box that casts them, the ring whose stand-off was
 weighed by the box it rings, the gap that parts a table's cells by the font the table ends up
-wearing, the corner that was rounded by the font the box ends up wearing, and the indent whose
-share was answered by the block around it — keep the past
+wearing, the corner that was rounded by the font the box ends up wearing, the indent whose
+share was answered by the block around it, and the matrix that was weighed by nobody until the
+painter took it — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the thirteen newest were written that way from the start. Nothing
+each heading following its own message, while the fourteen newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -35,6 +36,63 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/a945dd3) — A `transform`'s matrix found its reader, and the box is drawn into the plane its numbers name
+
+`8` left six lengths and one percentage standing, the entry above closed the queue by giving the
+percentage its road, and what is left of the queue is the three lengths no reader waited for —
+`word-spacing`, `gap` and a `translate`. Of those three this is the one whose reader was half-built
+all along: a `transform`'s matrix made a stacking context and nothing more — the plane a
+transformed box is drawn into was decided by its `is_some()`, and its numbers, the `translate`'s
+among them, were weighed by nobody. This is the entry that gives the numbers a reader, and it gives
+it where `3` pointed all along: a painter applies the matrix.
+
+**A plane, opened where the box's paint is opened.** The walk now opens a plane around everything a
+transformed box paints — the layer that sank behind it, its own background and border, its children,
+its words and its ring — and the list carries the plane as [`PushTransform`] / [`PopTransform`], the
+scope an opacity group already had, the box painting inside it as though the page were its own
+ground. The matrix the cascade settled is folded where it is worn the way `transform-origin`'s
+default asks: §CSS-TRANSFORM-1 measures a transform from the middle of the box's border box, and
+the matrix carries no origin with it, so [`worn`] moves the plane to the box's centre, applies the
+matrix there and moves back — a scale or a rotation turns about the box's own middle, and a
+translation is itself however the plane is measured. An identity matrix costs no scope, being the
+paint the box would have had with none, and a matrix with no area — `scale(0)` and its kin —
+collapses the plane to nothing, the group drawn in it being dropped where the scope closes.
+
+**One map for every item.** The rasteriser answers the scope the way it answers an opacity group:
+what follows is redirected into a scratch buffer of the frame's own size, and the group is
+composited back carried through the matrix — every destination pixel walked back through the
+plane's map, and the group's own colour there, bilinearly sampled, blended source-over. That is one
+piece of code for every item a list can hold, words and pictures included, and the file's own
+account of what is approximate carries the cost: a slanted edge lands soft over the tap rather than
+over the supersampled shape it was drawn from. A transformed scope keeps itself whole against
+viewport culling as well — the matrix being able to carry an item anywhere the untransformed bounds
+would not reach — and the list's short line carries the plane as `M` and `m`, every item a list can
+hold having its letter.
+
+Thirteen tests. Five in the list walk: the plane opens and closes around the box's paint, an
+identity costs none, the origin is folded from the middle of the border box, the whole subtree
+rides in the plane, and a page wears its transform as pixels from HTML to frame. Seven in the
+rasteriser: a translation moves what follows, a rotation turns it, a scale grows it, planes nest
+the way boxes nest, an opacity group inside a plane fades as one carried sheet, a matrix with no
+area draws nothing, and a clip inside a plane cuts it. One in the core: culling keeps a transformed
+plane whole.
+
+Three ways this could have been left half-mended, each caught: the origin folding taken out of
+[`worn`], the identity filter taken out of the walk with it, and the inverse map's sign turned in
+the warp. All were caught by the intended tests and all undone by copying the files back. 939
+workspace tests, fmt clean.
+
+**What this did not touch**: the numbers are still folded where the declaration lands — a
+`translate(2em)` is measured against the cascade's half-settled font, so a page that writes its
+size after its transform still has the order of its declarations decide the answer, which is the
+artifact every earlier entry built a road away from; the matrix has a reader now, and where it is
+weighed from is unchanged. The click still answers to the untransformed rect — hit testing reads
+the box where layout put it, not where its plane lands it — and `transform-origin` is a property no
+sheet here reads: the walk folds in the default alone, the middle of the border box, and a page
+that writes its own origin wears the default instead. The other two lengths of the queue keep their
+waiting: `gap` until taffy reaches the containers a `gap` would part, and `word-spacing` until the
+shaping it would travel to takes one.
 
 ## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c41487b) — A `text-indent`'s percentage was given its road, and is folded one box up where it is worn
 
