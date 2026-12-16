@@ -243,6 +243,8 @@ fn describe(it: &PaintItem) -> String {
         PaintItem::PopOpacity => "fade out".to_string(),
         PaintItem::PushFixed => "pin in".to_string(),
         PaintItem::PopFixed => "pin out".to_string(),
+        PaintItem::PushTransform(m) => format!("plane in {m:?}"),
+        PaintItem::PopTransform => "plane out".to_string(),
     }
 }
 
@@ -250,7 +252,7 @@ fn describe(it: &PaintItem) -> String {
 /// `g` gradient, `b` border, `s` shadow, `S` the shadow of a word, `l` line, `t` text, `i` image, `p`
 /// a tiled background, `[` and `]` a clip, `<` and `>` the shape a background cut to letters is drawn
 /// through, `(` and `)` an opacity group, `{` and `}` the scope a
-/// background pinned to the frame is drawn in.
+/// background pinned to the frame is drawn in, `M` and `m` the plane a `transform` is drawn in.
 fn sketch(dl: &DisplayList) -> String {
     dl.items
         .iter()
@@ -272,6 +274,8 @@ fn sketch(dl: &DisplayList) -> String {
             PaintItem::PopOpacity => ')',
             PaintItem::PushFixed => '{',
             PaintItem::PopFixed => '}',
+            PaintItem::PushTransform(_) => 'M',
+            PaintItem::PopTransform => 'm',
         })
         .collect()
 }

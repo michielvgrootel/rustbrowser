@@ -31,6 +31,11 @@
 //!   same size and composites that buffer back at the group's alpha, which is the
 //!   only way a group fades as one unit — children inside it must not darken each
 //!   other through the group's transparency.
+//! * [`PaintItem::PushTransform`] redirects what follows into a scratch buffer the same way and
+//!   composites it back carried through the box's matrix: every device pixel of the frame is
+//!   walked back through the plane's map, and the group's own colour lands where the map puts
+//!   it. That is the whole of what a `transform` asks of a painter — one sheet, carried — and
+//!   it is why a transformed subtree turns, scales or slides as one piece.
 //! * [`PaintItem::PushFixed`] moves what follows onto the frame's own ground: the scroll offset
 //!   this frame sits at is not subtracted from it, which is all a background pinned to the window
 //!   has ever asked of a rasteriser.
@@ -50,7 +55,9 @@
 //! thickness high, the shape CSS leaves to the implementation. A background cut to
 //! letters is cut by one byte per device pixel — the glyph sheet's own coverage for that
 //! pixel — rather than by a glyph's outline at the sample's own position, which is the same
-//! reading the word itself is drawn with. None of that moves an
+//! reading the word itself is drawn with. A transformed plane is resampled as one sheet — a
+//! slanted edge lands soft over the bilinear tap rather than over the supersampled shape it
+//! was drawn from. None of that moves an
 //! item in the paint order, and each is noted again where it is drawn.
 
 use orb_core::color::Color;
@@ -171,6 +178,24 @@ impl<'a> Painter<'a> {
                     i = end + 1;
                     continue;
                 }
+                PaintItem::PushTransform(m) => {
+                    let end = scope_end(items, i);
+                    // The ground the scope opened on: the group is drawn measured from it and
+                    // lands measured from the same point carried through the matrix.
+                    let at = self.shift();
+                    let (w, h) = (self.buf.w, self.buf.h);
+                    let under = std::mem::replace(&mut self.buf, Buf::new(w, h));
+                    self.run(&items[i + 1..end]);
+                    let group = std::mem::replace(&mut self.buf, under);
+                    // A matrix with no area — `scale(0)` and its kin — collapses the plane to
+                    // a line of nothing: the group is drawn into its buffer and dropped, for
+                    // no pixel of it can land anywhere.
+                    if det(*m) != 0.0 {
+                        self.warp(&group, *m, at);
+                    }
+                    i = end + 1;
+                    continue;
+                }
                 PaintItem::PushFixed => {
                     let end = scope_end(items, i);
                     let was = std::mem::replace(&mut self.pinned, true);
@@ -197,7 +222,8 @@ impl<'a> Painter<'a> {
                 PaintItem::PopClip
                 | PaintItem::PopOpacity
                 | PaintItem::PopFixed
-                | PaintItem::PopTextClip => {
+                | PaintItem::PopTextClip
+                | PaintItem::PopTransform => {
                     // Unreachable from a well-formed list: `scope_end` only hands
                     // back what sits inside an opener, so a stray close here is a
                     // producer bug rather than a pixel to decide about.
@@ -271,7 +297,9 @@ impl<'a> Painter<'a> {
             | PaintItem::PushFixed
             | PaintItem::PopFixed
             | PaintItem::PushTextClip(_)
-            | PaintItem::PopTextClip => {}
+            | PaintItem::PopTextClip
+            | PaintItem::PushTransform(_)
+            | PaintItem::PopTransform => {}
         }
     }
 
@@ -328,6 +356,56 @@ impl<'a> Painter<'a> {
         Clip {
             rect: self.dev(c.rect),
             radii: self.dev_radii(c.radii),
+        }
+    }
+
+    /// Lay a transformed group over the buffer being drawn into: every device pixel of this
+    /// buffer is walked back through the matrix into the plane the group was drawn in, and the
+    /// group's own colour there — bilinearly sampled, so a slanted edge lands soft rather than
+    /// stepped — is composited source-over. A group is one sheet exactly as an opacity group
+    /// is; the difference is only the map between the two planes. The group was drawn measured
+    /// from `at`, the point the scope opened on, and lands measured from the same point
+    /// carried through the matrix.
+    fn warp(&mut self, group: &Buf, m: [f32; 6], at: Pt) {
+        let scale = self.scale;
+        let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
+        // A group pixel `s` was drawn at `(p - at) * scale` for a plane point `p`, and the
+        // transformed point lands at `(M·p - at) * scale`, which is `s` carried through the
+        // linear part of the matrix plus one shift.
+        let bx = scale * (a * at.x + c * at.y + tx - at.x);
+        let by = scale * (b * at.x + d * at.y + ty - at.y);
+        let det = a * d - b * c;
+        // Where the group can land: its own four corners carried through the map, and the box
+        // around them — a matrix only ever moves a rect's corners, and never beyond the hull
+        // of them.
+        let gw = group.w as f32;
+        let gh = group.h as f32;
+        let map = |x: f32, y: f32| (a * x + c * y + bx, b * x + d * y + by);
+        let mut lo = map(0.0, 0.0);
+        let mut hi = lo;
+        for (x, y) in [(gw, 0.0), (0.0, gh), (gw, gh)] {
+            let p = map(x, y);
+            lo = (lo.0.min(p.0), lo.1.min(p.1));
+            hi = (hi.0.max(p.0), hi.1.max(p.1));
+        }
+        let (w, h) = (self.buf.w, self.buf.h);
+        let x0 = (lo.0.max(0.0).floor() as u32).min(w);
+        let y0 = (lo.1.max(0.0).floor() as u32).min(h);
+        let x1 = (hi.0.ceil().max(0.0) as u32).min(w);
+        let y1 = (hi.1.ceil().max(0.0) as u32).min(h);
+        for fy in y0..y1 {
+            for fx in x0..x1 {
+                // The destination pixel's centre, walked back through the map into the plane.
+                let dx = (fx as f32 + 0.5) - bx;
+                let dy = (fy as f32 + 0.5) - by;
+                let sx = (d * dx - c * dy) / det;
+                let sy = (a * dy - b * dx) / det;
+                let s = sample(group, sx, sy);
+                if s == [0.0; 4] {
+                    continue;
+                }
+                self.buf.blend(fx, fy, s);
+            }
         }
     }
 
@@ -683,11 +761,13 @@ fn scope_end(items: &[PaintItem], at: usize) -> usize {
             PaintItem::PushClip(_)
             | PaintItem::PushOpacity(_)
             | PaintItem::PushFixed
-            | PaintItem::PushTextClip(_) => depth += 1,
+            | PaintItem::PushTextClip(_)
+            | PaintItem::PushTransform(_) => depth += 1,
             PaintItem::PopClip
             | PaintItem::PopOpacity
             | PaintItem::PopFixed
-            | PaintItem::PopTextClip => {
+            | PaintItem::PopTextClip
+            | PaintItem::PopTransform => {
                 depth -= 1;
                 if depth == 0 {
                     return i;
@@ -1597,6 +1677,42 @@ impl Buf {
             rgba,
         }
     }
+}
+
+/// The area factor of an affine's linear part — its determinant. Zero is a plane with no
+/// area: `scale(0)` and `matrix(0, …)` collapse everything drawn in them to nothing, which is
+/// why the walk drops such a group rather than warping it.
+fn det(m: [f32; 6]) -> f32 {
+    m[0] * m[3] - m[1] * m[2]
+}
+
+/// The group's own colour at a plane coordinate, bilinearly blended over the four pixels around
+/// it. Whatever falls outside the group's buffer is the empty sheet: a plane pixel with nothing
+/// drawn in it lends nothing to the frame.
+fn sample(group: &Buf, sx: f32, sy: f32) -> [f32; 4] {
+    let x = sx - 0.5;
+    let y = sy - 0.5;
+    let ix = x.floor();
+    let iy = y.floor();
+    let fx = x - ix;
+    let fy = y - iy;
+    let mut acc = [0.0f32; 4];
+    for (dx, wx) in [(0.0, 1.0 - fx), (1.0, fx)] {
+        for (dy, wy) in [(0.0, 1.0 - fy), (1.0, fy)] {
+            let px = (ix + dx) as i64;
+            let py = (iy + dy) as i64;
+            if px < 0 || py < 0 || px >= group.w as i64 || py >= group.h as i64 {
+                continue;
+            }
+            let p = group.px[(py * group.w as i64 + px) as usize];
+            let wgt = wx * wy;
+            acc[0] += p[0] * wgt;
+            acc[1] += p[1] * wgt;
+            acc[2] += p[2] * wgt;
+            acc[3] += p[3] * wgt;
+        }
+    }
+    acc
 }
 
 /// The device-pixel range belonging to CSS pixel `c` at this `scale`.
@@ -3222,5 +3338,128 @@ mod tests {
                 "no row of a wave is unbroken the whole length: row {y}"
             );
         }
+    }
+
+    /// A transformed scope carries what follows it onto the page: the plane's map decides where
+    /// the group's ink lands, exactly as an opacity group's alpha decides how it lands.
+    #[test]
+    fn a_transform_moves_what_follows_it() {
+        let dl = list(vec![
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]),
+            fill(10.0, 10.0, 20.0, 20.0, RED),
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 80, 40);
+        assert_eq!(
+            frame.pixel(40, 10),
+            [255, 0, 0, 255],
+            "the fill, 30px right of where it was drawn"
+        );
+        assert_eq!(frame.pixel(59, 29), [255, 0, 0, 255]);
+        assert_eq!(
+            frame.pixel(10, 10),
+            WHITE,
+            "and nothing left where the plane drew it"
+        );
+    }
+
+    #[test]
+    fn a_rotation_turns_the_plane() {
+        // `translate(30, 0) rotate(90deg)`: the functions multiply left to right, so the
+        // rotation is about the plane's own origin and the translation carries the result —
+        // a point (x, y) lands at (30 - y, x).
+        let dl = list(vec![
+            PaintItem::PushTransform([0.0, 1.0, -1.0, 0.0, 30.0, 0.0]),
+            fill(0.0, 0.0, 10.0, 10.0, RED),
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 64, 32);
+        assert_eq!(frame.pixel(25, 5), [255, 0, 0, 255], "the turned square");
+        assert_eq!(
+            frame.pixel(5, 5),
+            WHITE,
+            "where the square was drawn is empty"
+        );
+    }
+
+    #[test]
+    fn a_scale_grows_the_plane() {
+        let dl = list(vec![
+            PaintItem::PushTransform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+            fill(5.0, 5.0, 10.0, 10.0, RED),
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 64, 48);
+        assert_eq!(frame.pixel(20, 20), [255, 0, 0, 255], "the doubled square");
+        assert_eq!(frame.pixel(2, 2), WHITE, "outside what it grew to");
+    }
+
+    #[test]
+    fn planes_nest_the_way_boxes_nest() {
+        let dl = list(vec![
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]),
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 20.0]),
+            fill(0.0, 0.0, 10.0, 10.0, RED),
+            PaintItem::PopTransform,
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 64, 48);
+        assert_eq!(frame.pixel(30, 20), [255, 0, 0, 255]);
+        assert_eq!(frame.pixel(0, 0), WHITE);
+    }
+
+    #[test]
+    fn an_opacity_group_inside_a_plane_fades_as_one_carried_sheet() {
+        let dl = list(vec![
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]),
+            PaintItem::PushOpacity(0.5),
+            fill(0.0, 0.0, 10.0, 10.0, RED),
+            PaintItem::PopOpacity,
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 64, 32);
+        assert_eq!(
+            frame.pixel(35, 5),
+            [255, 128, 128, 255],
+            "half red over the white canvas, half a plane right"
+        );
+        assert_eq!(frame.pixel(5, 5), WHITE);
+    }
+
+    #[test]
+    fn a_matrix_with_no_area_draws_nothing() {
+        let dl = list(vec![
+            PaintItem::PushTransform([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            fill(0.0, 0.0, 10.0, 10.0, RED),
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 32, 32);
+        assert_eq!(
+            frame.pixel(5, 5),
+            WHITE,
+            "`scale(0)` collapses the plane to nothing"
+        );
+    }
+
+    #[test]
+    fn a_clip_inside_a_plane_cuts_the_plane() {
+        let dl = list(vec![
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]),
+            PaintItem::PushClip(clip(10.0, 10.0, 10.0, 10.0)),
+            fill(0.0, 0.0, 30.0, 30.0, RED),
+            PaintItem::PopClip,
+            PaintItem::PopTransform,
+        ]);
+        let frame = render(&dl, 80, 48);
+        assert_eq!(
+            frame.pixel(45, 15),
+            [255, 0, 0, 255],
+            "the clip's piece, carried 30px right"
+        );
+        assert_eq!(
+            frame.pixel(55, 15),
+            WHITE,
+            "and the rest of the fill cut off where the port closed"
+        );
     }
 }

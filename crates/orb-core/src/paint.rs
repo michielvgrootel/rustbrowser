@@ -221,6 +221,16 @@ pub enum PaintItem {
     PushTextClip(Vec<MaskQuad>),
     /// Leave [`PaintItem::PushTextClip`].
     PopTextClip,
+    /// Enter the plane a `transform` maps: everything up to the matching
+    /// [`PaintItem::PopTransform`] is drawn in the plane the box was measured in — its own
+    /// background, border, layer, children, words and ring — and the plane is carried onto
+    /// the page where the scope closes, by the matrix the scope carries: the column-major
+    /// affine `[a, b, c, d, tx, ty]` the style settled on, with the `transform-origin` the
+    /// walk folds in. A matrix with no area — `scale(0)` and its kin — collapses the plane
+    /// to nothing, and the group drawn in it is dropped.
+    PushTransform([f32; 6]),
+    /// Leave [`PaintItem::PushTransform`].
+    PopTransform,
 }
 
 impl PaintItem {
@@ -283,7 +293,9 @@ impl PaintItem {
             | PaintItem::PushOpacity(_)
             | PaintItem::PopOpacity
             | PaintItem::PushFixed
-            | PaintItem::PopFixed => None,
+            | PaintItem::PopFixed
+            | PaintItem::PushTransform(_)
+            | PaintItem::PopTransform => None,
         }
     }
 }
@@ -318,15 +330,17 @@ impl DisplayList {
     /// Items intersecting `viewport`. Items inside a clip are always kept so
     /// the clip stack stays balanced when culling, and items pinned to the frame are kept outright:
     /// their rects are measured from the frame rather than the page, and the frame a reader is
-    /// looking through always holds the window it was measured against.
+    /// looking through always holds the window it was measured against. A transformed plane keeps
+    /// its whole scope too: the matrix can carry an item anywhere, so the bounds an item's rect
+    /// would be culled by are not the bounds the plane lands it at.
     pub fn visible(&self, viewport: &Rect) -> Vec<&PaintItem> {
         let mut depth = 0usize;
         let mut pinned = 0usize;
         let mut out = Vec::with_capacity(self.items.len());
         for it in &self.items {
             match it {
-                PaintItem::PushClip(_) => depth += 1,
-                PaintItem::PopClip => depth = depth.saturating_sub(1),
+                PaintItem::PushClip(_) | PaintItem::PushTransform(_) => depth += 1,
+                PaintItem::PopClip | PaintItem::PopTransform => depth = depth.saturating_sub(1),
                 PaintItem::PushFixed => pinned += 1,
                 PaintItem::PopFixed => pinned = pinned.saturating_sub(1),
                 _ => {}
@@ -444,6 +458,23 @@ mod tests {
         // And a cut made of nothing but rolled-away letters has no extent at all: there is nothing on
         // the page that the background is, for a click or anything else.
         assert_eq!(cut(vec![letter(12.0, Some(port))]), None);
+    }
+
+    /// A transformed plane keeps its scope whole: the matrix decides where the group lands, so
+    /// an item whose untransformed bounds fall outside the viewport is still one the plane can
+    /// carry into it, and culling it here would cull ink the frame is owed.
+    #[test]
+    fn culling_keeps_a_transformed_plane_whole() {
+        let mut dl = DisplayList::new();
+        dl.push(PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]));
+        dl.push(PaintItem::Fill {
+            rect: Rect::new(9000.0, 9000.0, 10.0, 10.0),
+            color: Color::BLACK,
+            radii: Corners::ZERO,
+        });
+        dl.push(PaintItem::PopTransform);
+        let vis = dl.visible(&Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert_eq!(vis.len(), 3, "the whole scope, transform and all");
     }
 
     #[test]

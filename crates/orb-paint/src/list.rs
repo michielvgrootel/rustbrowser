@@ -20,8 +20,8 @@
 //! background colours, gradients and pictures, borders (per-edge width, style and colour, on
 //! the box's radii), outlines (one ring outside the border box, taking no room in the page and
 //! drawn at the end of the layer it belongs to), box shadows, the copies a word's `text-shadow`
-//! lays under it, group opacity, and the `PushClip` / `PopClip` pair that bounds a scroll
-//! container's overflow. What a page's propagated background *clears*
+//! lays under it, group opacity, the plane a `transform` maps, and the `PushClip` / `PopClip`
+//! pair that bounds a scroll container's overflow. What a page's propagated background *clears*
 //! comes out separately on [`DisplayList::backdrop`], since the frame is cleared to that colour
 //! rather than painted with it; what the same background *holds* — a picture, a gradient — leads
 //! the list itself, under every box on the page. See `canvas_source`.
@@ -403,6 +403,36 @@ struct Rings {
     open: Vec<Clip>,
 }
 
+/// Whether a matrix is the identity — the matrix a box wears with no transform at all, which is
+/// the paint the box would have had without one. Compared exactly rather than within an
+/// epsilon: a matrix a hair from the identity costs a scope and paints the same picture, which
+/// is the cheaper of the two ways to be wrong about it.
+fn is_identity(m: [f32; 6]) -> bool {
+    m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+}
+
+/// The matrix the painter applies for a box whose border box is `rect`. CSS measures a transform
+/// from its `transform-origin`, which defaults to the middle of the border box, and the matrix
+/// the cascade settled carries no origin with it — so the walk folds the origin in the way CSS's
+/// own definition does: move the plane to the box's centre, apply the matrix there, move back.
+/// For a pure translation that is the translation itself; for a scale or a rotation it is the
+/// paint a browser shows, the box turning or growing about its own middle rather than about the
+/// page's corner.
+fn worn(m: [f32; 6], rect: Rect) -> [f32; 6] {
+    let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
+    let r = rect.norm();
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    [
+        a,
+        b,
+        c,
+        d,
+        cx + tx - (a * cx + c * cy),
+        cy + ty - (b * cx + d * cy),
+    ]
+}
+
 /// Paint one box and everything inside it: the children that sank behind its own
 /// background, then its own background, shadows and border, then its children in
 /// paint order, bracketed by the clip its `overflow` sets up, then the words it holds,
@@ -454,6 +484,27 @@ fn paint_box(
     };
     if alpha == 0.0 {
         return;
+    }
+    // A transform's matrix is the one number on the box the painter can at last act on:
+    // everything the box paints — the layer that sank behind it, its own background and
+    // border, its children, its words and its ring — is drawn into the plane the box was
+    // measured in, and the scope that opens here is what carries that plane onto the page
+    // (§CSS-TRANSFORM-1). The origin the matrix is measured from is folded in — see [`worn`] —
+    // and an identity matrix is the paint the box would have had with no transform at all, so
+    // it costs no scope. What the plane cannot yet move is the answer to a click: hit testing
+    // reads the untransformed rect, and the origin a page writes for itself — `transform-
+    // origin` — is a property no sheet here reads.
+    let plane = if element {
+        b.style
+            .as_ref()
+            .and_then(|s| s.transform)
+            .filter(|m| !is_identity(*m))
+            .map(|m| worn(m, b.rect))
+    } else {
+        None
+    };
+    if let Some(m) = plane {
+        dl.push(PaintItem::PushTransform(m));
     }
     if alpha < 1.0 {
         dl.push(PaintItem::PushOpacity(alpha));
@@ -595,6 +646,9 @@ fn paint_box(
     }
     if alpha < 1.0 {
         dl.push(PaintItem::PopOpacity);
+    }
+    if plane.is_some() {
+        dl.push(PaintItem::PopTransform);
     }
 }
 
@@ -1657,7 +1711,8 @@ mod tests {
     /// it: `f` fill, `g` gradient, `b` border, `s` shadow, `l` a rule, `t` a run of words, `i` a
     /// replaced box's picture, `p` a tiled background, `[` and `]` a clip, `<` and `>` the shape a
     /// background cut to letters is drawn through, `(` and `)` an opacity group, `{` and `}` the
-    /// scope a background pinned to the frame is drawn in. Every item a list can hold has its letter,
+    /// scope a background pinned to the frame is drawn in, `M` and `m` the plane a `transform`
+    /// is drawn in and the page it is carried onto. Every item a list can hold has its letter,
     /// so a test that expects a short line has said everything the page draws. Reachable from
     /// [`glyph_tests`], which asks the same question of a list with words in it.
     pub(super) fn sketch(dl: &DisplayList) -> String {
@@ -1681,6 +1736,8 @@ mod tests {
                 PaintItem::PopOpacity => ')',
                 PaintItem::PushFixed => '{',
                 PaintItem::PopFixed => '}',
+                PaintItem::PushTransform(_) => 'M',
+                PaintItem::PopTransform => 'm',
             })
             .collect()
     }
@@ -4127,6 +4184,103 @@ mod tests {
             "`#a` stacks by `z-index` alone, got {last:?}"
         );
         click_and_paint_agree(&t, 10.0, 10.0);
+    }
+
+    /// The planes a list opens, in paint order — the matrices the rasteriser is handed, one
+    /// per transformed box.
+    fn planes(dl: &DisplayList) -> Vec<[f32; 6]> {
+        dl.items
+            .iter()
+            .filter_map(|it| match it {
+                PaintItem::PushTransform(m) => Some(*m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_transformed_box_is_painted_in_a_plane_of_its_own() {
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{width:10px;height:10px;background:#000003;transform:translate(30px,40px)}",
+            400.0,
+        ));
+        assert_eq!(
+            sketch(&dl),
+            "Mfm",
+            "the plane, the box's fill, and the plane closing: {:?}",
+            dl.items
+        );
+        assert_eq!(
+            planes(&dl),
+            vec![[1.0, 0.0, 0.0, 1.0, 30.0, 40.0]],
+            "a translation is itself however the plane is measured"
+        );
+    }
+
+    #[test]
+    fn an_identity_transform_costs_no_plane() {
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{width:10px;height:10px;background:#000003;transform:matrix(1,0,0,1,0,0)}",
+            400.0,
+        ));
+        assert_eq!(
+            sketch(&dl),
+            "f",
+            "the paint a box with no transform at all would have: {:?}",
+            dl.items
+        );
+        assert!(planes(&dl).is_empty());
+    }
+
+    #[test]
+    fn a_plane_is_measured_from_the_middle_of_the_box() {
+        // `transform-origin` defaults to the middle of the border box, and the matrix the
+        // cascade settled carries no origin: the walk folds the centre in, so a scale is a
+        // scale about the box's own middle. The box wears a 100px left margin, so its
+        // border box is (100, 0, 10, 10) and its centre (105, 5).
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{margin:0 0 0 100px;width:10px;height:10px;background:#000003;transform:scale(2)}",
+            400.0,
+        ));
+        assert_eq!(planes(&dl), vec![[2.0, 0.0, 0.0, 2.0, -105.0, -5.0]]);
+    }
+
+    #[test]
+    fn a_transformed_box_carries_its_whole_subtree_into_the_plane() {
+        let dl = display_list(&tree(
+            "<div id=a><div id=b></div></div>",
+            "#a{width:20px;height:20px;background:#000001;transform:translate(30px,0)}\
+             #b{width:10px;height:10px;background:#000003}",
+            400.0,
+        ));
+        assert_eq!(
+            sketch(&dl),
+            "Mffm",
+            "the plane, the box's own background leading as the context it is, the child \
+             inside it: {:?}",
+            dl.items
+        );
+    }
+
+    /// The whole of the change in one test: a page with a transformed box, walked to a list
+    /// and rasterised to pixels — the box's rect where layout put it, its ink where the
+    /// matrix says.
+    #[test]
+    fn a_page_wears_its_transform_as_pixels() {
+        let dl = display_list(&tree(
+            "<div id=a></div>",
+            "#a{width:10px;height:10px;background:#000003;transform:translate(30px,0)}",
+            100.0,
+        ));
+        let frame = crate::raster::render(&dl, 100, 40);
+        // The box was laid out at (0, 0) and its matrix carries the plane 30px right: the
+        // ink is at (30, 0) and nowhere at (0, 0).
+        assert_eq!(frame.pixel(30, 0), [0, 0, 3, 255]);
+        assert_eq!(frame.pixel(39, 9), [0, 0, 3, 255]);
+        assert_eq!(frame.pixel(0, 0), [0, 0, 0, 0]);
     }
 }
 
