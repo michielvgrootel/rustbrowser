@@ -480,7 +480,13 @@ impl LayoutBox {
     ///   answers to the plane rather than the rect: the point is walked back through
     ///   the plane the box wears — the same number the painter pushes — into the
     ///   box's own space before any rect is read, the origin folded in and the
-    ///   planes of every box above accumulated the way the painter folds them.
+    ///   planes of every box above accumulated the way the painter folds them. The
+    ///   clips above are read before the walk-back, not after: a plane carries its
+    ///   sheet wherever the matrix puts it, so the clips above cut the warped sheet
+    ///   where it lands — in the page's coordinates — and not the plane before the
+    ///   carry. A box that wears a plane reads them itself and does not pass them
+    ///   down; the children below are cut by the clips their own scope opened under,
+    ///   which is the port of the box that wears the plane, if it wears one.
     ///
     /// A clipper's own border box is not cut by its own port — clipping binds the
     /// descendants — which is why the port is derived here for the children
@@ -502,6 +508,16 @@ impl LayoutBox {
         out: &mut Vec<NodeId>,
         negatives_taken: bool,
     ) {
+        // The clips in force where this box's scope opened are the page's clips, not
+        // the box's own: a plane carries its sheet to wherever the matrix puts it, so
+        // the clips above cut the warped sheet where it lands — in the page's
+        // coordinates — and are read against the click before the plane is walked
+        // back. Reading them after the walk-back would ask them to bound the plane in
+        // its own space, where the sheet never lands, and the click and the ink would
+        // disagree about what the clip covers.
+        if !clip.is_none_or(|c| c.contains(x, y)) {
+            return;
+        }
         // The plane this box wears, and the click walked back through it. The painter
         // pushes the same number — [`LayoutBox::plane`] is the one reading of the
         // style's transform that both of them share — before anything the box paints,
@@ -521,23 +537,25 @@ impl LayoutBox {
             }
             None => (x, y),
         };
-        // Hidden by a clipper above: nothing below is painted here either. The clip
-        // is read in this box's space with its numbers as they stand: the painter
-        // tests a clip in whatever scope it was pushed into, so a transformed box's
-        // contents are cut in the box's own space and the warped group then lands
-        // without being cut again — and the click reads the same numbers the same
-        // way, so the two cannot disagree about what the clip covers.
-        if !clip.is_none_or(|c| c.contains(x, y)) {
-            return;
-        }
-        // This box's port is the region its own children paint within.
-        let inner = match self.scroll_port() {
-            Some(port) => match clip {
-                // A port disjoint from the clip above paints no content at all.
-                Some(outer) => outer.intersect(&port),
-                None => Some(port),
-            },
-            None => clip,
+        // This box's port is the region its own children paint within. The port is
+        // pushed inside this box's own scope, so it cuts the plane in the plane's own
+        // space — after the walk-back above — and rides down to the children. The
+        // clips above a plane are the other kind: they cut the sheet where it lands,
+        // a ground away from the port, and the box that wears the plane has already
+        // read them against the click — they do not ride into the plane, where their
+        // numbers would measure the wrong space, so the children below a plane are
+        // cut by the port alone.
+        let inner = if self.plane().is_some() {
+            self.scroll_port()
+        } else {
+            match self.scroll_port() {
+                Some(port) => match clip {
+                    // A port disjoint from the clip above paints no content at all.
+                    Some(outer) => outer.intersect(&port),
+                    None => Some(port),
+                },
+                None => clip,
+            }
         };
         // Frontmost child first, so the deepest and most front-facing box ends up
         // at the head of `out`. Siblings are ordered by `paint_key` (a float sits
@@ -1046,6 +1064,68 @@ mod tests {
         assert!(
             out.is_empty(),
             "and the part of the child past the port is cut, as the ink is"
+        );
+    }
+
+    #[test]
+    fn a_port_cuts_a_transformed_child_where_the_sheet_lands() {
+        // A clipping parent and a child that wears a plane: the child's sheet is drawn
+        // in the child's own space and lands carried thirty on, and the port — a clip
+        // above the plane — cuts the sheet where it lands, not the plane before the
+        // carry. The click reads the same cut: the ground the sheet lands on past the
+        // port is dead air, and the clipper's own background is what answers there.
+        let mut kid = painted(2, |s| s.transform = Some([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]));
+        kid.painted = kid.rect;
+        let mut root = painted(1, |s| s.overflow_x = Overflow::Hidden);
+        root.children = vec![kid];
+        let mut out = Vec::new();
+        root.hit_test(35.0, 5.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "the sheet lands past the port and is cut there, as the ink is"
+        );
+        let mut out = Vec::new();
+        root.hit_test(5.0, 5.0, &mut out);
+        assert_eq!(
+            out,
+            vec![NodeId(1)],
+            "where the child's sheet no longer reaches is the clipper's own background"
+        );
+    }
+
+    #[test]
+    fn a_transformed_child_answers_only_where_its_sheet_survives_the_port() {
+        // The same pair with the plane carrying the child back under the port: the
+        // sheet is thirty wide and sits five back, so it straddles the port's edge,
+        // and the click follows the ink — the half inside answers, the half past it
+        // does not. The clip is read against the click where it comes in, before the
+        // plane is walked back: reading it after the walk-back would cut the sheet in
+        // the plane's space, where the landing never was.
+        let mut kid = painted(2, |s| s.transform = Some([1.0, 0.0, 0.0, 1.0, -5.0, 0.0]));
+        kid.rect = Rect::new(0.0, 0.0, 30.0, 10.0);
+        kid.border = kid.rect;
+        kid.painted = kid.rect;
+        let mut root = painted(1, |s| s.overflow_x = Overflow::Hidden);
+        root.children = vec![kid];
+        let mut out = Vec::new();
+        root.hit_test(2.0, 5.0, &mut out);
+        assert_eq!(
+            out,
+            vec![NodeId(2), NodeId(1)],
+            "the part of the sheet the port leaves answers"
+        );
+        let mut out = Vec::new();
+        root.hit_test(7.0, 5.0, &mut out);
+        assert_eq!(
+            out,
+            vec![NodeId(2), NodeId(1)],
+            "and so does the part the port's edge has not yet reached"
+        );
+        let mut out = Vec::new();
+        root.hit_test(12.0, 5.0, &mut out);
+        assert!(
+            out.is_empty(),
+            "the part of the sheet past the port is cut, as the ink is"
         );
     }
 }

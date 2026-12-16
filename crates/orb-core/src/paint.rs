@@ -226,8 +226,9 @@ pub enum PaintItem {
     /// background, border, layer, children, words and ring — and the plane is carried onto
     /// the page where the scope closes, by the matrix the scope carries: the column-major
     /// affine `[a, b, c, d, tx, ty]` the style settled on, with the `transform-origin` the
-    /// walk folds in. A matrix with no area — `scale(0)` and its kin — collapses the plane
-    /// to nothing, and the group drawn in it is dropped.
+    /// walk folds in. The clips an ancestor opened bound the carried sheet where it lands,
+    /// not the plane before the carry. A matrix with no area — `scale(0)` and its kin —
+    /// collapses the plane to nothing, and the group drawn in it is dropped.
     PushTransform([f32; 6]),
     /// Leave [`PaintItem::PushTransform`].
     PopTransform,

@@ -34,8 +34,11 @@
 //! * [`PaintItem::PushTransform`] redirects what follows into a scratch buffer the same way and
 //!   composites it back carried through the box's matrix: every device pixel of the frame is
 //!   walked back through the plane's map, and the group's own colour lands where the map puts
-//!   it. That is the whole of what a `transform` asks of a painter — one sheet, carried — and
-//!   it is why a transformed subtree turns, scales or slides as one piece.
+//!   it. The clips an ancestor opened are held aside while the group is drawn and cut the
+//!   warped sheet where it lands, so a transformed subtree turns, scales or slides as one
+//!   piece without escaping the ground it lands on. That is the whole of what a `transform`
+//!   asks of a painter — one sheet, carried — and it is why a transformed subtree turns,
+//!   scales or slides as one piece.
 //! * [`PaintItem::PushFixed`] moves what follows onto the frame's own ground: the scroll offset
 //!   this frame sits at is not subtracted from it, which is all a background pinned to the window
 //!   has ever asked of a rasteriser.
@@ -183,13 +186,21 @@ impl<'a> Painter<'a> {
                     // The ground the scope opened on: the group is drawn measured from it and
                     // lands measured from the same point carried through the matrix.
                     let at = self.shift();
+                    // The clips in force where the scope opened are the page's clips, not the
+                    // group's: cutting the group with them before the warp would take away
+                    // ink the warp carries back inside the clip, and cut the sheet in a place
+                    // the landing never reaches. They are held here and cut the warped sheet
+                    // where it lands instead — see [`Painter::warp`].
+                    let held = std::mem::take(&mut self.clips);
                     let (w, h) = (self.buf.w, self.buf.h);
                     let under = std::mem::replace(&mut self.buf, Buf::new(w, h));
                     self.run(&items[i + 1..end]);
                     let group = std::mem::replace(&mut self.buf, under);
-                    // A matrix with no area — `scale(0)` and its kin — collapses the plane to
-                    // a line of nothing: the group is drawn into its buffer and dropped, for
-                    // no pixel of it can land anywhere.
+                    // The clips go back for the warp, which tests the sheet against them as
+                    // it lands it. A matrix with no area — `scale(0)` and its kin — collapses
+                    // the plane to a line of nothing: the group is drawn into its buffer and
+                    // dropped, for no pixel of it can land anywhere.
+                    self.clips = held;
                     if det(*m) != 0.0 {
                         self.warp(&group, *m, at);
                     }
@@ -366,6 +377,14 @@ impl<'a> Painter<'a> {
     /// is; the difference is only the map between the two planes. The group was drawn measured
     /// from `at`, the point the scope opened on, and lands measured from the same point
     /// carried through the matrix.
+    ///
+    /// The clips in force cut the sheet here, at its landing: a clip is a statement about the
+    /// ground the group composites back into, not about the plane the group was drawn in, so
+    /// it is read against the destination pixel — the ink's own address on the page — rather
+    /// than against the plane point the sample is taken from. The scope that called this held
+    /// the clips its ancestors opened aside while the group was drawn, which is what lets a
+    /// transformed group neither escape its ancestors' clips nor lose ink the warp carries
+    /// back inside them.
     fn warp(&mut self, group: &Buf, m: [f32; 6], at: Pt) {
         let scale = self.scale;
         let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
@@ -393,6 +412,9 @@ impl<'a> Painter<'a> {
         let y0 = (lo.1.max(0.0).floor() as u32).min(h);
         let x1 = (hi.0.ceil().max(0.0) as u32).min(w);
         let y1 = (hi.1.ceil().max(0.0) as u32).min(h);
+        // One test that the stack is empty rather than a clip lookup per pixel, for a page
+        // that never opened a clip above a plane — which is most of them.
+        let cut = !self.clips.is_empty();
         for fy in y0..y1 {
             for fx in x0..x1 {
                 // The destination pixel's centre, walked back through the map into the plane.
@@ -402,6 +424,9 @@ impl<'a> Painter<'a> {
                 let sy = (a * dy - b * dx) / det;
                 let s = sample(group, sx, sy);
                 if s == [0.0; 4] {
+                    continue;
+                }
+                if cut && !self.inside(fx as f32 + 0.5, fy as f32 + 0.5) {
                     continue;
                 }
                 self.buf.blend(fx, fy, s);
@@ -3460,6 +3485,74 @@ mod tests {
             frame.pixel(55, 15),
             WHITE,
             "and the rest of the fill cut off where the port closed"
+        );
+    }
+
+    #[test]
+    fn a_transformed_group_is_cut_by_the_clip_above_it() {
+        // The clip a plane carries is the page's clip, not the group's: the sheet is drawn
+        // in the group's own plane and lands carried thirty on, and the clip cuts the sheet
+        // where it lands — not the plane before the carry, which would both lose ink the
+        // carry walks back inside the clip and let ink out past the far side of it.
+        let dl = list(vec![
+            PaintItem::PushClip(clip(25.0, 5.0, 10.0, 10.0)),
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]),
+            fill(0.0, 0.0, 30.0, 30.0, RED),
+            PaintItem::PopTransform,
+            PaintItem::PopClip,
+        ]);
+        let frame = render(&dl, 80, 48);
+        // The sheet lands thirty to sixty across, and the clip leaves thirty to thirty-five
+        // of it, five to fifteen down.
+        assert_eq!(
+            frame.pixel(32, 8),
+            [255, 0, 0, 255],
+            "the sheet where the clip leaves it"
+        );
+        assert_eq!(frame.pixel(32, 16), WHITE, "below the clip's bottom edge");
+        assert_eq!(
+            frame.pixel(38, 8),
+            WHITE,
+            "the sheet past the clip's right edge, which the sheet alone would have covered"
+        );
+        assert_eq!(
+            frame.pixel(57, 8),
+            WHITE,
+            "and nothing comes back on the far side of the clip, where cutting the plane
+             before the carry would have left ink the carry walked away from"
+        );
+    }
+
+    #[test]
+    fn a_clip_above_two_planes_holds_no_ink_the_warps_carry_back_inside_it() {
+        // Two nested planes under one clip: the inner group is drawn in its own space, lands
+        // carried inside the outer group, and the outer plane carries the whole sheet onto
+        // the page — and the clip, which belongs to the page, cuts the sheet where it lands.
+        // Cutting the innermost group with the clip before either carry would take away ink
+        // both carries walk back inside it.
+        let dl = list(vec![
+            PaintItem::PushClip(clip(25.0, 5.0, 10.0, 10.0)),
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 30.0, 0.0]),
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 10.0]),
+            fill(0.0, 0.0, 10.0, 10.0, RED),
+            PaintItem::PopTransform,
+            PaintItem::PopTransform,
+            PaintItem::PopClip,
+        ]);
+        let frame = render(&dl, 80, 48);
+        // The sheet lands thirty to forty across and ten to twenty down, and the clip leaves
+        // thirty to thirty-five of it, ten to fifteen down.
+        assert_eq!(
+            frame.pixel(32, 12),
+            [255, 0, 0, 255],
+            "the sheet where the clip leaves it, which cutting the plane before the
+             carries would have left empty"
+        );
+        assert_eq!(frame.pixel(32, 17), WHITE, "below the clip's bottom edge");
+        assert_eq!(
+            frame.pixel(42, 12),
+            WHITE,
+            "the sheet past the clip's right edge"
         );
     }
 }
