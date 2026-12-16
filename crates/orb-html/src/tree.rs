@@ -2257,7 +2257,10 @@ impl<'a> Parser<'a> {
     fn frameset_start(&mut self, name: &str, attrs: &[Attribute]) {
         let _ = name;
         self.generate_implied_end_tags(Some("p"));
-        self.pop_until(&["html", "table", "template", "body", "frameset"]);
+        // The body leaves the stack as well as the tree: the spec pops back to
+        // the root element before inserting, so the frameset lands under
+        // `<html>` and not inside the body that is on its way out.
+        self.pop_until(&["html", "table", "template", "frameset"]);
         if self.frameset_ok {
             // A body holding nothing but whitespace is replaced outright.
             let html = self.html();
@@ -2718,6 +2721,24 @@ mod tests {
         assert_eq!(
             body("<select><option>a<option>b</select>"),
             "<select><option>a</option><option>b</option></select>"
+        );
+    }
+
+    #[test]
+    fn a_frameset_replaces_the_body() {
+        // `<frameset>` after `</head>` hangs off `<html>` directly: the body the
+        // parser conjured on the way is detached again because it holds nothing
+        // but whitespace. There is no body in the result.
+        assert_eq!(
+            whole(
+                "<!DOCTYPE html><html><head><title>t</title></head><frameset><frame src=a><frame src=b></frameset>"
+            ),
+            "<!DOCTYPE html><html><head><title>t</title></head><frameset><frame src=\"a\"><frame src=\"b\"></frameset></html>"
+        );
+        // The same document written without any of the implied tags.
+        assert_eq!(
+            whole("<title>t</title><frameset><frame src=a></frameset>"),
+            "<html><head><title>t</title></head><frameset><frame src=\"a\"></frameset></html>"
         );
     }
 
