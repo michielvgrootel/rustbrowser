@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-one newest entries kept the letter their address carried when they were written while their links
+twenty-two newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `a`, which two other headings in the file already carry, and ten of the letters these
-thirty headings open with are used more than once. The file's three plain `8`s, its four plain
-`3`s, its three plain `c`s, its two plain `f`s, its two `b`s and its `d` pair are the plainest kind
+with `b`, which two other headings in the file already carry, and ten of the letters these
+thirty-one headings open with are used more than once. The file's three plain `8`s, its four plain
+`3`s, its three plain `c`s, its two plain `f`s, its three `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-one newest entries — `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-two newest entries — `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -23,10 +23,10 @@ measure with, the shadow whose three distances were weighed by the words that co
 shadow whose four lengths were weighed by the box that casts them, the ring whose stand-off was
 weighed by the box it rings, the gap that parts a table's cells by the font the table ends up
 wearing, the corner that was rounded by the font the box ends up wearing, the indent whose
-share was answered by the block around it, and the matrix that was weighed by nobody until the
-painter took it — keep the past
+share was answered by the block around it, the matrix that was weighed by nobody until the
+painter took it, and the prologue that reprocessed the tags it opened — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the fourteen newest were written that way from the start. Nothing
+each heading following its own message, while the fifteen newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -36,6 +36,51 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b18c38a) — The prologue modes reprocessed the very tags they open, and every written-out page paid for it
+
+The two `dead_code` warnings left standing in the tree builder were the thread this was pulled:
+the states the spec does not name — a `before frameset` insertion mode the tree-construction spec
+does not have, and a select scope it does not define — were removed, and the test written to pin
+the frameset road was what found them. The first is this entry. The tree builder's prologue —
+`initial`/`before html`, `before head`, `after head` — conjures the structure a document is missing
+and then reprocesses the token that prompted them; that is right for every tag the prologue does
+not own, and wrong for the three it does: an `<html>` start tag *is* the document element, a
+`<head>` start tag opens the head, and a `<body>` after `</head>` opens the body.
+
+**The prologue consumes its own.** Reprocessed, each of the three went through `in head`'s
+anything-else door — close the head, `after head`, conjure the body, `in body` — where the parser
+refused it as a nested structural tag. A well-formed `<html><head></head><body>hi</body></html>`
+built the right DOM but raised four parse errors on the way; `<html><head><title>t</title></head>`
+put the title in the body, because by the time the title arrived the parser was in `in body` and
+the head was closed; and every real page, which writes its tags out, walked this path. The arms now
+consume their own: `<html>` is created with the attributes it brought and switches to `before
+head`; `<head>` is opened with its attributes and the mode switches to `in head`; `<body>` after
+`</head>` is opened with its attributes, sets the frameset-ok flag to "not ok" — the spec's rule,
+which the old path reached by accident through the nested-body error — and switches to `in body`. A
+repeated `<html>` in `before head` or `after head` is the "in body" rule the spec defers to: a parse
+error, and the attributes the element lacks copied onto the one already there, never overwriting
+one it has. `ensure_html`, `open_head` and `ensure_body` carry the token's attributes now; every
+other caller passes none.
+
+Two tests. `explicit_prologue_tags_are_consumed` writes a document out in full and insists there is
+not one parse error in it, the `<html lang>` lands on the document element, the title stays in the
+head, a `<body onload>` right after `</head>` keeps its attribute, a `<head id>` keeps its own, and
+a `<frameset>` arriving after an explicit body is refused as `unexpected-frameset` — the
+frameset-ok flag's doing. `a_repeated_html_tag_merges_its_attributes` holds the second `<html>` to
+one parse error and to the missing-attribute rule: `dir` is copied onto the element that has
+`lang`, and a second `lang` is not.
+
+Three ways this could have been left half-mended, each caught: the `<html>` tag reprocessed as of
+old, the merge overwriting an attribute the element already had, and the consumed `<body>` leaving
+the frameset-ok flag alone. All were caught by the intended tests and all undone by copying the
+files back. 942 workspace tests, fmt clean.
+
+**What this did not touch**: the frameset road is still broken a second way — the frameset is
+inserted into the body the parser has just detached, and a `<frameset>` document loses it without
+a word of error. That is the next fix and its own entry; the test that found it waits for the fix
+to land. Nothing else in the parser moves: a token the prologue does not own is reprocessed exactly
+as before, and the implied-structure tests, which is to say all of them until now, are untouched.
 
 ## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/a945dd3) — A `transform`'s matrix found its reader, and the box is drawn into the plane its numbers name
 
