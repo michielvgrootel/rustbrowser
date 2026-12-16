@@ -111,7 +111,9 @@ enum Mode {
     InTemplate,
     InSelect,
     InSelectInTable,
-    BeforeFrameset,
+    // The spec has no "before frameset" mode: a `<frameset>` after `</head>`
+    // arrives through the body, and `frameset_start` detaches the body it
+    // conjured because it holds nothing but whitespace.
     InFrameset,
     AfterFrameset,
     AfterBody,
@@ -684,7 +686,6 @@ impl<'a> Parser<'a> {
             Scope::ListItem => LIST_ITEM_SCOPE,
             Scope::Button => BUTTON_SCOPE,
             Scope::Table => TABLE_SCOPE,
-            Scope::Select => SELECT_SCOPE,
         };
         let foreign = self.in_foreign();
         self.doc.tag_of(id).is_some_and(|a| {
@@ -1148,7 +1149,7 @@ impl<'a> Parser<'a> {
                 self.on_text(text);
             }
             Mode::Text => self.insert_text(text),
-            Mode::BeforeFrameset | Mode::AfterFrameset | Mode::AfterBody | Mode::AfterAfterBody => {
+            Mode::AfterFrameset | Mode::AfterBody | Mode::AfterAfterBody => {
                 if !ws {
                     self.error(self.tok.position(), "text-outside-body");
                 }
@@ -1229,9 +1230,6 @@ impl<'a> Parser<'a> {
             Mode::InTemplate => self.in_template_start(name, attrs, self_closing),
             Mode::InSelect | Mode::InSelectInTable => self.in_select_start(name, attrs),
             Mode::InFrameset => self.in_frameset_start(name, attrs),
-            Mode::BeforeFrameset => {
-                self.frameset_start(name, attrs);
-            }
             // Text after `</body>` or `</frameset>` belongs somewhere else; the
             // only thing we still honour is `<html>`-level stray markup.
             Mode::AfterBody | Mode::AfterFrameset | Mode::AfterAfterBody => {
@@ -1582,7 +1580,7 @@ impl<'a> Parser<'a> {
                     self.error(self.tok.position(), "unexpected-end-tag-in-head");
                 }
             }
-            Mode::BeforeHtml | Mode::BeforeHead | Mode::AfterAfterBody | Mode::BeforeFrameset => {}
+            Mode::BeforeHtml | Mode::BeforeHead | Mode::AfterAfterBody => {}
             Mode::AfterHead => {
                 if matches!(name, "body" | "html" | "br") {
                     self.error(self.tok.position(), "end-tag-before-body");
@@ -2268,14 +2266,15 @@ const CELL_TAGS: &[&str] = &[
     "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
 ];
 
-/// How far an end tag may reach when looking for what it closes.
+/// How far an end tag may reach when looking for what it closes. The spec
+/// knows no select scope: "a select element in scope" is asked with the
+/// regular scope, and the `<select>` subtree belongs to the `InSelect` modes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scope {
     Regular,
     ListItem,
     Button,
     Table,
-    Select,
 }
 
 /// The regular scope: elements a search cannot pass through.
@@ -2286,7 +2285,6 @@ const REGULAR_SCOPE: &[&str] = &[
 const LIST_ITEM_SCOPE: &[&str] = &["ol", "ul"];
 const BUTTON_SCOPE: &[&str] = &["button"];
 const TABLE_SCOPE: &[&str] = &["html", "table", "template"];
-const SELECT_SCOPE: &[&str] = &["optgroup", "option", "table", "td", "template", "th"];
 
 /// Public identifiers that mean "this page wants 1998 behaviour".
 const QUIRKS_PUBLIC: &[&str] = &[
@@ -2617,6 +2615,14 @@ mod tests {
         assert_eq!(
             body("<div>\n  <p>x</p>\n</div>"),
             "<div>\n  <p>x</p>\n</div>"
+        );
+    }
+
+    #[test]
+    fn a_select_holds_its_options() {
+        assert_eq!(
+            body("<select><option>a<option>b</select>"),
+            "<select><option>a</option><option>b</option></select>"
         );
     }
 
