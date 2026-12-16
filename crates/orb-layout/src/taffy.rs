@@ -1,0 +1,235 @@
+//! §Flexbox and §Grid — the translation between this crate's computed style and
+//! the `taffy` algorithms that place flex and grid items.
+//!
+//! The layout walk that hands a container's subtree to taffy lives in
+//! [`crate::flow`]; what lives here is the part that needs nothing but the style
+//! itself: turning one `orb_core` computed style into the `taffy::Style` the
+//! delegate reads, for the container and for each of its items. Keeping it apart
+//! keeps the delegate's vocabulary out of the flow walk, and the flow walk's
+//! containing-block arithmetic out of here.
+//!
+//! Two kinds of value need care in the translation:
+//!
+//! * **Shares** (`Percent`) are handed over as written. A percentage the delegate
+//!   resolves against the axis it belongs to — which is what the flow walk does
+//!   too, through [`ResolveCtx`], but only for the axis it is handed.
+//! * **Everything else unresolved** (`em`, `rem`, `vw`, `calc`, …) is resolved
+//!   here, where the font and the viewport are in scope, and handed over as the
+//!   length it settles to.
+
+use orb_core::geometry::Edges;
+use orb_core::style::{
+    Align, BoxSizing, ComputedStyle, Display, FlexDirection, Intrinsic, Length, Overflow,
+    ResolveCtx, Sides,
+};
+use taffy::{
+    AlignContent, AlignItems, BoxSizing as TBoxSizing, Dimension, Display as TDisplay,
+    FlexDirection as TFlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto,
+    Overflow as TOverflow, Position as TPosition, Rect as TRect, Size as TSize, Style as TStyle,
+};
+
+/// The style a flex or grid container hands the delegate.
+///
+/// The decorations arrive already resolved — the flow walk has settled `padding`
+/// and `border` against the box's own containing block before it gets here — so
+/// they are handed over as the lengths they are.
+pub(crate) fn container_style(
+    st: &ComputedStyle,
+    ctx: &ResolveCtx,
+    padding: Edges,
+    border: Edges,
+) -> TStyle {
+    TStyle {
+        display: if st.display == Display::Grid {
+            TDisplay::Grid
+        } else {
+            TDisplay::Flex
+        },
+        flex_direction: match st.flex_direction {
+            FlexDirection::Row => TFlexDirection::Row,
+            FlexDirection::RowReverse => TFlexDirection::RowReverse,
+            FlexDirection::Column => TFlexDirection::Column,
+            FlexDirection::ColumnReverse => TFlexDirection::ColumnReverse,
+        },
+        flex_wrap: if st.flex_wrap {
+            FlexWrap::Wrap
+        } else {
+            FlexWrap::NoWrap
+        },
+        // §Flexbox §8.2: the justification keywords the sheet wrote. The values
+        // with no meaning here — `baseline`, and the engine's default `stretch`,
+        // which the CSS initial value `flex-start` overrides — answer that.
+        justify_content: match st.justify_content {
+            Align::Start => AlignContent::FLEX_START,
+            Align::Center => AlignContent::CENTER,
+            Align::End => AlignContent::FLEX_END,
+            Align::SpaceBetween => AlignContent::SPACE_BETWEEN,
+            Align::SpaceAround => AlignContent::SPACE_AROUND,
+            Align::SpaceEvenly => AlignContent::SPACE_EVENLY,
+            _ => AlignContent::FLEX_START,
+        },
+        align_items: match st.align_items {
+            Align::Stretch => AlignItems::STRETCH,
+            Align::Start => AlignItems::FLEX_START,
+            Align::Center => AlignItems::CENTER,
+            Align::End => AlignItems::FLEX_END,
+            Align::Baseline => AlignItems::BASELINE,
+            _ => AlignItems::NORMAL,
+        },
+        // §Flexbox §7.1 / §Grid §6.5: the gap the parser settled into pixels,
+        // row first and column second, as the computed style stores it.
+        gap: TSize {
+            width: LengthPercentage::length(st.gap.1),
+            height: LengthPercentage::length(st.gap.0),
+        },
+        padding: rect4(padding),
+        border: rect4(border),
+        box_sizing: box_sizing(st),
+        overflow: taffy::Point {
+            x: toverflow(st.overflow_x),
+            y: toverflow(st.overflow_y),
+        },
+        min_size: TSize {
+            width: lpa(st.min_width, ctx),
+            height: lpa(st.min_height, ctx),
+        },
+        max_size: TSize {
+            width: lpa(st.max_width, ctx),
+            height: lpa(st.max_height, ctx),
+        },
+        ..TStyle::default()
+    }
+}
+
+/// The style one item of a flex or grid container hands the delegate.
+///
+/// §Flexbox §2.10 blockifies an item and §Grid §2 places it in its grid area:
+/// the item is a block-level box whatever its `display` said, and statically
+/// positioned whatever its `position` said — an out-of-flow child never became
+/// an item at all. `ratio` is the aspect ratio the flow walk settled (the
+/// declared one, or a replaced box's picture's own), and `replaced` /
+/// `is_table` tell the delegate what the item's content is made of, so the
+/// measure callback is only asked for the flow case.
+pub(crate) fn item_style(
+    st: &ComputedStyle,
+    ctx: &ResolveCtx,
+    padding: Edges,
+    border: Edges,
+    ratio: Option<f32>,
+    replaced: bool,
+    is_table: bool,
+) -> TStyle {
+    TStyle {
+        display: TDisplay::Block,
+        position: TPosition::Static,
+        size: TSize {
+            width: dim(st.width, ctx),
+            height: dim(st.height, ctx),
+        },
+        min_size: TSize {
+            width: lpa(st.min_width, ctx),
+            height: lpa(st.min_height, ctx),
+        },
+        max_size: TSize {
+            width: lpa(st.max_width, ctx),
+            height: lpa(st.max_height, ctx),
+        },
+        margin: margins(&st.margin, ctx),
+        padding: rect4(padding),
+        border: rect4(border),
+        box_sizing: box_sizing(st),
+        aspect_ratio: ratio,
+        overflow: taffy::Point {
+            x: toverflow(st.overflow_x),
+            y: toverflow(st.overflow_y),
+        },
+        item_is_replaced: replaced,
+        item_is_table: is_table,
+        // §Flexbox §8.3 / §Grid §6.6: `auto`, and the engine's default `stretch`,
+        // defer to the container's `align-items` — the delegate's `None` is
+        // exactly that deferral. The values that say something of their own
+        // override it; the spacing keywords have no meaning on this axis and
+        // defer like `auto` does.
+        align_self: match st.align_self {
+            Align::Start => Some(AlignItems::FLEX_START),
+            Align::Center => Some(AlignItems::CENTER),
+            Align::End => Some(AlignItems::FLEX_END),
+            Align::Baseline => Some(AlignItems::BASELINE),
+            Align::Auto | Align::Stretch | Align::SpaceBetween | Align::SpaceAround => None,
+            Align::SpaceEvenly => None,
+        },
+        flex_grow: st.flex_grow,
+        flex_shrink: st.flex_shrink,
+        flex_basis: dim(st.flex_basis, ctx),
+        ..TStyle::default()
+    }
+}
+
+fn box_sizing(st: &ComputedStyle) -> TBoxSizing {
+    if st.box_sizing == BoxSizing::BorderBox {
+        TBoxSizing::BorderBox
+    } else {
+        TBoxSizing::ContentBox
+    }
+}
+
+fn rect4(e: Edges) -> TRect<LengthPercentage> {
+    TRect {
+        top: LengthPercentage::length(e.top),
+        right: LengthPercentage::length(e.right),
+        bottom: LengthPercentage::length(e.bottom),
+        left: LengthPercentage::length(e.left),
+    }
+}
+
+fn margins(m: &Sides, ctx: &ResolveCtx) -> TRect<LengthPercentageAuto> {
+    TRect {
+        top: lpa(m.top, ctx),
+        right: lpa(m.right, ctx),
+        bottom: lpa(m.bottom, ctx),
+        left: lpa(m.left, ctx),
+    }
+}
+
+/// §10.5: `auto` stays `auto` — for a margin that is the share of leftover space
+/// the item takes for itself (§Flexbox §8.1), for a minimum the absence of a
+/// bound. A fixed length or a percentage is handed over as written; every other
+/// unit is resolved here, where the font and the viewport are in scope.
+fn lpa(l: Length, ctx: &ResolveCtx) -> LengthPercentageAuto {
+    match l {
+        Length::Auto => LengthPercentageAuto::auto(),
+        Length::Px(v) => LengthPercentageAuto::length(v),
+        Length::Percent(p) => LengthPercentageAuto::percent(p),
+        // An intrinsic minimum or maximum has no length to hand over; `auto` is
+        // the delegate's own answer for those — its automatic minimum size is
+        // the content, which is what `min-content` asks for here too.
+        Length::Intrinsic(_) => LengthPercentageAuto::auto(),
+        other => LengthPercentageAuto::length(other.resolve(ctx).unwrap_or(0.0)),
+    }
+}
+
+/// A `width`, `height` or `flex-basis`: `auto` stays `auto`, a share is handed
+/// over as written for the delegate to resolve against its own axis, and an
+/// intrinsic sizing keyword reaches the delegate's own vocabulary.
+fn dim(l: Length, ctx: &ResolveCtx) -> Dimension {
+    match l {
+        Length::Auto => Dimension::auto(),
+        Length::Px(v) => Dimension::length(v),
+        Length::Percent(p) => Dimension::percent(p),
+        Length::Intrinsic(Intrinsic::MinContent) => Dimension::min_content(),
+        Length::Intrinsic(Intrinsic::MaxContent) => Dimension::max_content(),
+        Length::Intrinsic(Intrinsic::FitContent) => Dimension::fit_content(),
+        other => Dimension::length(other.resolve(ctx).unwrap_or(0.0)),
+    }
+}
+
+/// §11.1: taffy knows no `auto` overflow — a scroll port that decides for itself
+/// still scrolls when the content overflows it, so `auto` answers `scroll`.
+fn toverflow(o: Overflow) -> TOverflow {
+    match o {
+        Overflow::Visible => TOverflow::Visible,
+        Overflow::Clip => TOverflow::Clip,
+        Overflow::Hidden => TOverflow::Hidden,
+        Overflow::Scroll | Overflow::Auto => TOverflow::Scroll,
+    }
+}

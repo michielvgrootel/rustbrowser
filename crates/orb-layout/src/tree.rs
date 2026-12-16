@@ -399,15 +399,33 @@ impl BoxTree {
         // A plain inline's children join the parent's inline context directly.
         // Everything else — block containers and atomic inlines alike — is its own
         // block container, and so is allowed anonymous boxes.
+        let delegated = style.display == Display::Flex || style.display == Display::Grid;
         self.arena[idx].children = if style.display == Display::Inline {
             kids
         } else if style.display == Display::TableRow {
             // A row's children are all one kind already — cells — and anything that
             // is not one becomes a cell rather than an anonymous block.
             self.wrap_cells(style, kids)
+        } else if delegated {
+            self.wrap_flex_runs(style, kids)
         } else {
             self.wrap_runs(style, kids)
         };
+        if delegated {
+            // §Flexbox §2.1 / §Grid §2: a flex or grid item establishes an
+            // independent formatting context of its own — its floats stay inside
+            // it and its margins do not collapse through it — whatever `display`
+            // it was written in. The container is already a root (§10.6 counts
+            // `flex` and `grid` among the displays that root one); each item is
+            // now one too, so an inline-level item that carries a float contains
+            // it exactly as a block item would.
+            // The children are borrowed out of the arena first: the loop below
+            // writes through the same arena, and one borrow cannot do both.
+            let kids = self.arena[idx].children.clone();
+            for k in kids {
+                self.arena[k].bfc_root = true;
+            }
+        }
         idx
     }
 
@@ -488,6 +506,38 @@ impl BoxTree {
         out
     }
 
+    /// §Flexbox §4: the text runs of a flex or grid container are items too, and
+    /// the delegate places *boxes* — so each contiguous run of text is given the
+    /// anonymous block item the block path would have wrapped it in. A run that
+    /// collapses away is not an item (§Flexbox §4.4), and [`flush_run`] drops it,
+    /// exactly as it does anywhere else. Inline-level elements are items of their
+    /// own — §Flexbox §2.10 blockifies them — and need no wrapper; block-level
+    /// kids are items already.
+    fn wrap_flex_runs(
+        &mut self,
+        parent_style: &Arc<ComputedStyle>,
+        kids: Vec<usize>,
+    ) -> Vec<usize> {
+        // Every anonymous box generated for this container is generated the same
+        // way, so they share the one style built from their parent.
+        let style = Arc::new(ComputedStyle::generated_from(parent_style));
+        let mut out: Vec<usize> = Vec::with_capacity(kids.len());
+        let mut run: Vec<usize> = Vec::new();
+        for k in kids {
+            // Out-of-flow text is not a text run at all — it is a positioned box
+            // in waiting, and the delegate never sees it.
+            let is_text = self.arena[k].is_text() && !self.arena[k].out_of_flow;
+            if !is_text {
+                self.flush_run(&style, &mut out, &mut run);
+                out.push(k);
+            } else {
+                run.push(k);
+            }
+        }
+        self.flush_run(&style, &mut out, &mut run);
+        out
+    }
+
     fn flush_run(
         &mut self,
         style: &Arc<ComputedStyle>,
@@ -532,7 +582,12 @@ impl BoxTree {
 
     /// True when one box is whitespace that `white-space` allows collapsing away,
     /// which is the case for the indentation sitting between two block boxes.
-    fn collapsible_space(&self, id: usize) -> bool {
+    ///
+    /// `pub(crate)` because the flex path asks the same question of a child before
+    /// making it an item: the indentation between two flex items is not an item
+    /// (§Flexbox §4.4 — only *in-flow* children are), and a run of whitespace that
+    /// the block path collapses away is the same run here.
+    pub(crate) fn collapsible_space(&self, id: usize) -> bool {
         let node = &self.arena[id];
         let Some(text) = node.text.as_ref() else {
             return false;

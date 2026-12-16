@@ -1385,6 +1385,11 @@ pub struct ComputedStyle {
     // ---- sizing ----
     pub width: Length,
     pub height: Length,
+    /// §10.4/§10.7: `auto` — "no bound of my own". The block path reads that the
+    /// same as a zero floor (a minimum of either clamps nothing), but a delegated
+    /// flex or grid sizing reads the two differently: `auto` is the absence of a
+    /// constraint, which is what lets a flex item's automatic minimum size be its
+    /// content.
     pub min_width: Length,
     pub min_height: Length,
     pub max_width: Length,
@@ -1609,8 +1614,13 @@ impl Default for ComputedStyle {
             box_sizing: BoxSizing::ContentBox,
             width: Length::Auto,
             height: Length::Auto,
-            min_width: Length::ZERO,
-            min_height: Length::ZERO,
+            // §10.4/§10.7: the initial value of `min-width`/`min-height` is
+            // `auto`, not zero. The block path clamps with either and gets the
+            // same answer, but `auto` is the one a delegated flex or grid
+            // algorithm reads as "no bound of my own" — which is what keeps a
+            // flex item's automatic minimum size its content.
+            min_width: Length::Auto,
+            min_height: Length::Auto,
             max_width: Length::Auto,
             max_height: Length::Auto,
             aspect_ratio: None,
@@ -2082,8 +2092,10 @@ mod tests {
         // centres every block that has a width.
         assert_eq!(s.margin, Sides::all(Length::ZERO));
         assert_eq!(s.padding, Sides::all(Length::Zero));
-        assert_eq!(s.min_width, Length::ZERO);
-        assert_eq!(s.min_height, Length::ZERO);
+        // §10.4/§10.7 are the exception: `min-width`/`min-height` start at `auto`,
+        // which the block path reads like a zero floor and a delegated flex or
+        // grid sizing reads as no bound at all.
+        assert!(s.min_width.is_auto() && s.min_height.is_auto());
         assert!(s.width.is_auto() && s.max_width.is_auto());
         assert!(s.inset.left.is_auto() && s.inset.top.is_auto());
     }

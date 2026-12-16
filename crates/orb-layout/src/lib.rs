@@ -21,6 +21,7 @@
 
 mod flow;
 mod glyphs;
+mod taffy;
 mod text;
 mod tree;
 

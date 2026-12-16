@@ -80,7 +80,14 @@ use orb_core::style::{
 };
 use orb_core::Color;
 use rustc_hash::FxHashMap;
+// The local `crate::taffy` adapter module shadows the crate name in this file's
+// paths, so the delegate's own types are imported through the `::` root.
+use ::taffy::{
+    tree::NodeId as TNodeId, AvailableSpace, Dimension, LayoutInput, LayoutOutput, Size as TSize,
+    TaffyTree,
+};
 
+use crate::taffy;
 use crate::text::{FragMetrics, TextMeasurer};
 use crate::tree::{col_span_of, BoxTree, FlowNode};
 
@@ -957,9 +964,10 @@ impl Flow<'_> {
             },
         };
         // --- children --------------------------------------------------------
-        // A flex or grid container keeps its own vocabulary: handed to
-        // `crate::taffy`. Until then its children stack as plain blocks, which
-        // keeps the rest of the page sane around them.
+        // A flex or grid container keeps its own vocabulary: its children are
+        // handed to the delegated algorithm in `flex_children`, which places
+        // them and then lays out each item's own box where the algorithm put
+        // it.
         // A nested formatting context keeps its floats to itself: they push its
         // own lines aside, but must not reach out and move the lines of an outer
         // context (§9.4.1). A BFC root therefore starts a fresh list, which its
@@ -970,6 +978,8 @@ impl Flow<'_> {
             // formatting contexts of their own (§9.4.1), so this list has nothing to
             // hold — see `table_children`.
             self.table_children(text, id, child_cb, pending)
+        } else if node.delegated {
+            self.flex_children(text, id, child_cb, floats, pending)
         } else {
             let mut nested = Floats::default();
             let inner_floats = if node.bfc_root { &mut nested } else { floats };
@@ -1087,6 +1097,265 @@ impl Flow<'_> {
                 rect.right().max(run.max_right)
             },
             node: b,
+        }
+    }
+}
+
+impl Flow<'_> {
+    /// §Flexbox / §CSS Grid Layout — place the children of a `display: flex |
+    /// grid` box with the delegated algorithm, then lay each item's own box out
+    /// where the delegate put it.
+    ///
+    /// This is the one pass that does not walk the containing block top to
+    /// bottom. Every item is measured by re-running [`Flow::block_box`] on a
+    /// scratch `Floats` and `pending` — a measure never leaks a positioned
+    /// descendant into the real list — the delegate solves the whole container
+    /// in one call, and the items are placed with [`Flow::block_box`] at the
+    /// size the delegate solved, shifted onto the delegate's x. That shift is
+    /// what `justify-content`, auto margins and negative margins amount to
+    /// here: `block_box` put the border box at the content edge plus the used
+    /// left margin, and the delegate says where it really goes.
+    ///
+    /// A flex or grid container roots a formatting context (§10.6), so nothing
+    /// escapes its edges: the run reports no margin collapsing in or out, and
+    /// an item's floats stay in the item's own list, because the tree builder
+    /// made every item a root too. Out-of-flow children never became items —
+    /// they bubble up as the block path leaves them, against the content box.
+    ///
+    /// Any delegate failure drops the whole container back to
+    /// [`Flow::block_children`], which stacks the items as blocks: the same
+    /// fallback the engine ran before the delegate existed, so a failure costs
+    /// layout fidelity, never the box tree.
+    fn flex_children(
+        &mut self,
+        text: &mut TextMeasurer,
+        container: usize,
+        child_cb: CB,
+        floats: &mut Floats,
+        pending: &mut Vec<Pending>,
+    ) -> Run {
+        let st = &self.node(container).style;
+        let ctx = self.ctx(st, child_cb);
+        let padding = self.used_padding(container, st, child_cb);
+        let border = self.used_borders(container, st);
+        // The delegate positions children from the container's border-box
+        // origin; `cb` is the content box, and the two differ by exactly the
+        // used padding and borders.
+        let origin_x = child_cb.x - border.left - padding.left;
+        let origin_y = child_cb.y - border.top - padding.top;
+        let h_extra = border.horizontal() + padding.horizontal();
+        let v_extra = border.vertical() + padding.vertical();
+
+        // §Flexbox §4.4: only in-flow children are items, and whitespace the
+        // block path would collapse away is not an item either. Text runs have
+        // already arrived as anonymous blocks from the tree builder, so every
+        // child left here is a box the delegate can place.
+        let mut items: Vec<usize> = Vec::new();
+        let mut oof: Vec<usize> = Vec::new();
+        for &cid in &self.node(container).children {
+            let kid = self.node(cid);
+            if kid.out_of_flow {
+                oof.push(cid);
+            } else if !self.tree.collapsible_space(cid) {
+                items.push(cid);
+            }
+        }
+        // §Flexbox §8.3: `order` reorders the item collection before the
+        // algorithm runs, and the delegate lays items out in the order they
+        // arrive — so the collection is sorted here. The sort is stable, which
+        // keeps equal `order`s in document order, the way the spec's tree
+        // order does.
+        items.sort_by_key(|&cid| self.node(cid).style.order);
+
+        // One delegate tree per container: the node context is the box id, so
+        // the measure callback can name the item it is being asked about. The
+        // engine's own numbers are raw floats all the way to the display list,
+        // so the delegate's pixel rounding is switched off to keep the two in
+        // the same space.
+        let mut tree = TaffyTree::<usize>::new();
+        tree.disable_rounding();
+        let mut solved = true;
+        let mut nodes: Vec<TNodeId> = Vec::with_capacity(items.len());
+        for &cid in &items {
+            let node = self.node(cid);
+            let cst = &node.style;
+            let cctx = self.ctx(cst, child_cb);
+            let style = taffy::item_style(
+                cst,
+                &cctx,
+                self.used_padding(cid, cst, child_cb),
+                self.used_borders(cid, cst),
+                self.aspect_ratio(cid),
+                node.replaced,
+                self.is_table(cid),
+            );
+            match tree.new_leaf_with_context(style, cid) {
+                Ok(id) => nodes.push(id),
+                Err(_) => {
+                    solved = false;
+                    break;
+                }
+            }
+        }
+        let root = if solved {
+            let mut root_style = taffy::container_style(st, &ctx, padding, border);
+            // The flow walk above has already settled the container's width
+            // (§10.3.3), and the delegate only stretches a `display: block`
+            // root out to the available space — a flex or grid root is sized
+            // to its content. Hand it the width the engine resolved, or
+            // `justify-content`, the auto margins and `align-content` would be
+            // handed no free space to distribute and sit everything at the
+            // edge. The figure is the content box under the engine's own
+            // `box-sizing`, which is how the root is told to read its size, so
+            // the padding and borders the delegate already holds bring it back
+            // to the same border box the engine drew.
+            let border_box = st.box_sizing == orb_core::style::BoxSizing::BorderBox;
+            root_style.size.width = Dimension::length(if border_box {
+                child_cb.w + h_extra
+            } else {
+                child_cb.w
+            });
+            // A settled height travels the same road: `align-items` centres an
+            // item inside the line, and the line is only as tall as the
+            // container's inner cross size, which the delegate reads off the
+            // root's own height. An auto height is left to the delegate, which
+            // measures the line its items need.
+            if let Some(h) = child_cb.h {
+                root_style.size.height =
+                    Dimension::length(if border_box { h + v_extra } else { h });
+            }
+            match tree.new_with_children(root_style, &nodes) {
+                Ok(r) => Some(r),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let Some(root) = root else {
+            // The delegate could not even be fed: stack the items as blocks.
+            return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
+        };
+        // The delegate's available space is the container's border box: it
+        // takes the padding and the borders off itself. An auto height asks
+        // for exactly the room the items need.
+        let available = TSize {
+            width: AvailableSpace::Definite((child_cb.w + h_extra).max(0.0)),
+            height: match child_cb.h {
+                Some(h) => AvailableSpace::Definite((h + v_extra).max(0.0)),
+                None => AvailableSpace::MaxContent,
+            },
+        };
+        let measure = |input: LayoutInput,
+                       _node: TNodeId,
+                       ctx: Option<&mut usize>,
+                       _style: &::taffy::Style|
+         -> LayoutOutput {
+            let item = ctx.map(|c| *c).unwrap_or(container);
+            // A known dimension is the item's own `width`/`height`, already
+            // settled; what is left is the space the delegate offers, and an
+            // intrinsic request asks the item's content for its size.
+            let cw = match input.known_dimensions.width {
+                Some(w) => w,
+                None => match input.available_space.width {
+                    AvailableSpace::Definite(w) => w,
+                    AvailableSpace::MaxContent => self.content_widths(text, item, child_cb.w).1,
+                    AvailableSpace::MinContent => self.content_widths(text, item, child_cb.w).0,
+                },
+            };
+            let placed = self.block_box(
+                text,
+                item,
+                CB {
+                    x: 0.0,
+                    y: 0.0,
+                    w: cw,
+                    h: None,
+                },
+                (Some(cw), None),
+                0.0,
+                &mut Floats::default(),
+                &mut Vec::new(),
+            );
+            // `Size::new` only exists on `Size<Option<f32>>`, so the plain
+            // size is spelled out as a literal to avoid that trap.
+            LayoutOutput::from_outer_size(TSize {
+                width: placed.rect.w,
+                height: placed.rect.h,
+            })
+        };
+        if tree
+            .compute_layout_with_measure(root, available, measure)
+            .is_err()
+        {
+            return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
+        }
+
+        // Read the whole tree out before placing a single item, so a failure
+        // here still costs nothing: the fallback below has seen none of it.
+        let mut placements: Vec<(usize, f32, f32, f32, f32)> = Vec::with_capacity(items.len());
+        for (i, &cid) in items.iter().enumerate() {
+            match tree.layout(nodes[i]) {
+                Ok(l) => {
+                    placements.push((cid, l.location.x, l.location.y, l.size.width, l.size.height))
+                }
+                Err(_) => {
+                    return self
+                        .block_children(text, container, child_cb, child_cb.w, floats, pending);
+                }
+            }
+        }
+
+        // §Flexbox §4: an out-of-flow child of a flex container was never an
+        // item; it waits, as the block path leaves it, against the content box.
+        for &id in &oof {
+            pending.push(Pending {
+                id,
+                static_pt: Pt::new(child_cb.x, child_cb.y),
+            });
+        }
+
+        let content_h = match child_cb.h {
+            Some(h) => h,
+            None => (tree.layout(root).map(|l| l.size.height).unwrap_or(0.0) - v_extra).max(0.0),
+        };
+        let mut boxes: Vec<LayoutBox> = Vec::with_capacity(placements.len());
+        let mut max_bottom = (child_cb.y + content_h).max(child_cb.y);
+        let mut max_right = child_cb.x + child_cb.w;
+        for (cid, x, y, w, h) in placements {
+            let mut placed = self.block_box(
+                text,
+                cid,
+                child_cb,
+                (Some(w), Some(h)),
+                origin_y + y,
+                floats,
+                pending,
+            );
+            // The delegate solved where the item's margin box goes; `block_box`
+            // put the border box at the content edge plus the used left
+            // margin. The difference — justification, auto margins, negative
+            // margins — is this shift.
+            let dx = (origin_x + x) - placed.rect.x;
+            if dx != 0.0 {
+                translate(&mut placed.node, dx, 0.0);
+            }
+            max_bottom = max_bottom.max(placed.max_bottom);
+            max_right = max_right.max(placed.max_right + dx);
+            boxes.push(placed.node);
+        }
+        Run {
+            boxes,
+            lines: Vec::new(),
+            height: content_h,
+            // A flex or grid container roots a formatting context (§10.6): no
+            // margin collapses in or out of it, so the run reports none.
+            first_top: 0.0,
+            last_bottom: 0.0,
+            // The container's own baseline — the first item's, §Flexbox — is
+            // not read out of the delegate yet; nothing aligns on it here.
+            baseline: None,
+            max_bottom,
+            max_right,
         }
     }
 }
@@ -1264,6 +1533,11 @@ fn box_kind(n: &FlowNode) -> BoxKind {
         BoxKind::Anonymous
     } else if n.replaced {
         BoxKind::Replaced
+    } else if n.delegated {
+        // §Flexbox §2 / §Grid §2: the box's children are placed by the delegated
+        // algorithm, not by the block flow — the kind says so, as the tree
+        // builder already said it.
+        BoxKind::FlexOrGrid
     } else if n.out_of_flow {
         BoxKind::OutOfFlow
     } else if n.floats {
@@ -6156,14 +6430,14 @@ mod tests {
 
     #[test]
     fn the_flex_item_with_the_larger_order_takes_the_click() {
-        // Flex items are one sorted run and `order` leads it, so the item the markup
-        // wrote first is the one on top where the two overlap. Flex layout itself is
-        // still delegated elsewhere, so the overlap here comes from a negative
-        // margin — the ordering rule only reads the container's `display`.
+        // Flex items are one sorted run and `order` leads it: the delegate
+        // collects `#b` (order 0) before `#a` (order 2) and lays the row out in
+        // that order, so `#a`'s negative left margin pulls it back over the
+        // item the markup wrote first — and the sorted run puts it on top.
         let (doc, root, _) = layout(
             "<div id=c><div id=a></div><div id=b></div></div>",
             "#c{display:flex;width:60px;height:20px}\
-             #a{width:30px;height:20px;order:2}#b{width:30px;height:20px;margin-top:-20px}",
+             #a{width:30px;height:20px;order:2;margin-left:-30px}#b{width:30px;height:20px}",
             400.0,
         );
         assert_eq!(
@@ -6181,12 +6455,14 @@ mod tests {
 
     #[test]
     fn a_flex_item_stacks_on_its_z_index_alone() {
-        // In block flow a `static` box's `z-index` is ignored; a flex item's is not,
-        // so `#a` beats the item written after it without being positioned.
+        // In block flow a `static` box's `z-index` is ignored; a flex item's is
+        // not, so `#a` beats the item written after it without being positioned.
+        // The overlap comes from `#b`'s negative left margin pulling it back
+        // over `#a` in the row.
         let (doc, root, _) = layout(
             "<div id=c><div id=a></div><div id=b></div></div>",
             "#c{display:flex;width:60px;height:20px}\
-             #a{width:30px;height:20px;z-index:1}#b{width:30px;height:20px;margin-top:-20px}",
+             #a{width:30px;height:20px;z-index:1}#b{width:30px;height:20px;margin-left:-30px}",
             400.0,
         );
         assert_eq!(
@@ -13811,6 +14087,185 @@ mod tests {
             0.0,
             "the same edge with nothing standing at it, the collapsed column having taken the \
              group's border out of the page along with its own room"
+        );
+    }
+
+    #[test]
+    fn a_flex_row_lays_its_items_out_in_a_line() {
+        // §Flexbox §8.1: the row packs its items along the main axis, each one's
+        // margin box after the last, and an auto-height container roots the
+        // result (§10.6) — its height is the tallest item's, nothing collapsing
+        // through it.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex}#a{width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(
+            b.rect,
+            Rect::new(50.0, 0.0, 70.0, 30.0),
+            "after `#a`'s margin box"
+        );
+        assert_eq!(
+            c.rect.h, 30.0,
+            "the taller item sets the container's height"
+        );
+    }
+
+    #[test]
+    fn justify_content_centers_a_flex_row() {
+        // §Flexbox §8.2: the leftover space is distributed before the items are
+        // placed, so the whole run shifts — the items' own margins are not what
+        // moves them.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:flex;justify-content:center}#a{width:50px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect.x, 175.0, "half of what is left over");
+        assert_eq!(a.rect.w, 50.0, "the item keeps its own width");
+    }
+
+    #[test]
+    fn align_items_centers_an_item_across_the_row() {
+        // §Flexbox §8.3: `align-items` places the item on the cross axis inside
+        // the line, which here is as tall as the container.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:flex;align-items:center;height:60px}#a{width:50px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect.y, 20.0, "centred in the 60px line");
+        assert_eq!(a.rect.x, 0.0);
+    }
+
+    #[test]
+    fn a_flex_column_stacks_its_items_down() {
+        // §Flexbox §8.1 with the main axis turned: items stack on the y axis and
+        // the auto height is the sum of their main sizes.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;flex-direction:column}#a{width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(b.rect, Rect::new(0.0, 20.0, 70.0, 30.0));
+        assert_eq!(
+            c.rect.h, 50.0,
+            "20 + 30, with no margin between to collapse"
+        );
+    }
+
+    #[test]
+    fn gap_spaces_the_flex_items() {
+        // §Flexbox §7.1: the gap is spacing between items only — nothing before
+        // the first or after the last.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;gap:10px}#a{width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect.x, 0.0, "no gap before the first item");
+        assert_eq!(b.rect.x, 60.0, "50 of item, 10 of gap");
+    }
+
+    #[test]
+    fn a_wrapping_flex_row_breaks_onto_a_second_line() {
+        // §Flexbox §9.1: an item that no longer fits the line goes to the next
+        // one, and an auto-height container grows over the lines it holds.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;flex-wrap:wrap;width:100px}#a{width:60px;height:20px}#b{width:60px;height:20px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 20.0));
+        assert_eq!(
+            b.rect,
+            Rect::new(0.0, 20.0, 60.0, 20.0),
+            "60 + 60 will not fit 100"
+        );
+        assert_eq!(c.rect.h, 40.0, "two lines of 20");
+    }
+
+    #[test]
+    fn a_text_run_is_a_flex_item_too() {
+        // §Flexbox §4: every in-flow child is an item, and the tree builder gave
+        // the text run its anonymous block — so the run takes a slice of the row
+        // and the element after it starts past that slice.
+        let (doc, root, _) = layout(
+            "<div id=c>hi<div id=a></div></div>",
+            "#c{display:flex}#a{width:50px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert!(
+            a.rect.x > 0.0,
+            "the text run was placed before `#a`, at {}",
+            a.rect.x
+        );
+        assert_eq!(shown(&root, &doc, "c"), "hi", "the words are still there");
+    }
+
+    #[test]
+    fn a_flex_item_runs_its_own_block_flow_inside() {
+        // §Flexbox §4: an item is a formatting context of its own, but inside it
+        // the ordinary rules hold — its children stack, and its auto height is
+        // what they add up to.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=g></div></div></div>",
+            "#c{display:flex}#a{width:100px}#g{width:40px;height:15px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let g = by_id(&root, &doc, "g");
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 100.0, 15.0),
+            "sized by its content"
+        );
+        assert_eq!(
+            g.rect,
+            Rect::new(0.0, 0.0, 40.0, 15.0),
+            "inside `#a`'s content box"
+        );
+    }
+
+    #[test]
+    fn an_absolute_child_of_a_flex_container_waits_at_its_content_box() {
+        // §Flexbox §4: an out-of-flow child was never an item — the delegate
+        // never saw it. It stays positioned against the container, as the block
+        // path would have left it.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=p></div><div id=abs></div></div>",
+            "#c{display:flex;position:relative}#p{width:50px;height:20px}\
+             #abs{position:absolute;left:10px;top:5px;width:20px;height:20px}",
+            400.0,
+        );
+        let p = by_id(&root, &doc, "p");
+        let abs = by_id(&root, &doc, "abs");
+        assert_eq!(
+            p.rect,
+            Rect::new(0.0, 0.0, 50.0, 20.0),
+            "the in-flow item is placed"
+        );
+        assert_eq!(
+            abs.rect,
+            Rect::new(10.0, 5.0, 20.0, 20.0),
+            "the absolute child kept its place"
         );
     }
 }
