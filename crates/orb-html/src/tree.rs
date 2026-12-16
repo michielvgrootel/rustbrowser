@@ -1042,18 +1042,19 @@ impl<'a> Parser<'a> {
             self.mode,
             Mode::Initial | Mode::BeforeHtml | Mode::BeforeHead | Mode::InHead | Mode::AfterHead
         ) {
-            self.ensure_html();
-            self.open_head();
+            self.ensure_html(&[]);
+            self.open_head(&[]);
             self.close_head();
-            self.ensure_body();
+            self.ensure_body(&[]);
         }
         self.mode = Mode::AfterAfterBody;
     }
 
-    /// Create `<html>` unless it already exists.
-    fn ensure_html(&mut self) {
+    /// Create `<html>` unless it already exists. The attributes a prologue
+    /// `<html>` token brought belong to the element itself.
+    fn ensure_html(&mut self, attrs: &[Attribute]) {
         if self.open.is_empty() {
-            let html = self.create_element("html", &[]);
+            let html = self.create_element("html", attrs);
             self.doc.append(NodeId::ROOT, html);
             self.push(html, "html");
         }
@@ -1061,15 +1062,15 @@ impl<'a> Parser<'a> {
 
     /// Open `<head>` and stay in it: while the insertion mode is `in head` the
     /// head is the current node, which is where `<title>` and `<meta>` belong.
-    fn open_head(&mut self) {
-        self.ensure_html();
+    fn open_head(&mut self, attrs: &[Attribute]) {
+        self.ensure_html(&[]);
         if self.is_open("head") {
             return;
         }
         let html = self.html();
         let head = match self.find_child(html, "head") {
             Some(h) => h,
-            None => self.insert_into(html, "head", &[]),
+            None => self.insert_into(html, "head", attrs),
         };
         self.push(head, "head");
     }
@@ -1087,9 +1088,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Open `<body>`, closing the head first.
-    fn ensure_body(&mut self) {
-        self.ensure_html();
+    /// Open `<body>`, closing the head first. The attributes a prologue
+    /// `<body>` token brought belong to the element itself.
+    fn ensure_body(&mut self, attrs: &[Attribute]) {
+        self.ensure_html(&[]);
         if self.is_open("body") {
             return;
         }
@@ -1097,7 +1099,7 @@ impl<'a> Parser<'a> {
         let html = self.html();
         let body = match self.find_child(html, "body") {
             Some(b) => b,
-            None => self.insert_into(html, "body", &[]),
+            None => self.insert_into(html, "body", attrs),
         };
         self.push(body, "body");
     }
@@ -1105,8 +1107,22 @@ impl<'a> Parser<'a> {
     /// The "anything else" step shared by the prologue modes: build the missing
     /// structure, then the caller handles the token in the body.
     fn enter_body(&mut self) {
-        self.ensure_body();
+        self.ensure_body(&[]);
         self.mode = Mode::InBody;
+    }
+
+    /// A second `<html>` start tag: the prologue modes defer to the "in body"
+    /// rule, which is a parse error and copies the attributes the element lacks
+    /// onto the one already there.
+    fn repeated_html(&mut self, attrs: &[Attribute]) {
+        self.error(self.tok.position(), "nested-structural-tag");
+        let html = self.html();
+        for a in attrs {
+            let aname = self.doc.intern(&a.name);
+            if !self.doc.has_attr(html, aname) {
+                self.doc.set_attr(html, aname, a.value.clone());
+            }
+        }
     }
 
     fn on_text(&mut self, text: &str) {
@@ -1144,7 +1160,7 @@ impl<'a> Parser<'a> {
                     self.insert_text(text);
                     return;
                 }
-                self.ensure_body();
+                self.ensure_body(&[]);
                 self.mode = Mode::InBody;
                 self.on_text(text);
             }
@@ -1202,21 +1218,45 @@ impl<'a> Parser<'a> {
     fn on_start(&mut self, name: &str, attrs: &[Attribute], self_closing: bool) {
         match self.mode {
             Mode::Initial | Mode::BeforeHtml => {
-                self.ensure_html();
+                // An `<html>` start tag *is* the document element: it is created
+                // with its attributes and consumed. Anything else conjures the html
+                // element first and is handled again in `before head`.
+                self.ensure_html(if name == "html" { attrs } else { &[] });
                 self.mode = Mode::BeforeHead;
-                self.on_start(name, attrs, self_closing);
+                if name != "html" {
+                    self.on_start(name, attrs, self_closing);
+                }
                 return;
             }
             Mode::BeforeHead => {
-                self.open_head();
-                self.mode = Mode::InHead;
-                self.on_start(name, attrs, self_closing);
+                // `<head>` is opened here and consumed; a repeated `<html>` is
+                // the "in body" rule's business.
+                if name == "head" {
+                    self.open_head(attrs);
+                    self.mode = Mode::InHead;
+                } else if name == "html" {
+                    self.repeated_html(attrs);
+                } else {
+                    self.open_head(&[]);
+                    self.mode = Mode::InHead;
+                    self.on_start(name, attrs, self_closing);
+                }
                 return;
             }
             Mode::AfterHead => {
-                self.ensure_body();
-                self.mode = Mode::InBody;
-                self.on_start(name, attrs, self_closing);
+                // `<body>` after `</head>` is consumed whole, attributes included,
+                // and sets the frameset-ok flag to "not ok", as the spec has it.
+                if name == "body" {
+                    self.ensure_body(attrs);
+                    self.frameset_ok = false;
+                    self.mode = Mode::InBody;
+                } else if name == "html" {
+                    self.repeated_html(attrs);
+                } else {
+                    self.ensure_body(&[]);
+                    self.mode = Mode::InBody;
+                    self.on_start(name, attrs, self_closing);
+                }
                 return;
             }
             _ => {}
@@ -2227,7 +2267,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.ensure_html();
+        self.ensure_html(&[]);
         self.insert_element("frameset", attrs);
         self.mode = Mode::InFrameset;
     }
@@ -2615,6 +2655,61 @@ mod tests {
         assert_eq!(
             body("<div>\n  <p>x</p>\n</div>"),
             "<div>\n  <p>x</p>\n</div>"
+        );
+    }
+
+    #[test]
+    fn explicit_prologue_tags_are_consumed() {
+        // Every tag written out, as real pages write them: no parse errors, the
+        // head stays in the head, and the `<html>` attributes land on the
+        // document element.
+        let src =
+            "<!DOCTYPE html><html lang=en><head><title>t</title></head><body>hi</body></html>";
+        let r = parse(src);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            whole(src),
+            "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body>hi</body></html>"
+        );
+        // `<body>` right after `</head>` is consumed too, attributes and all.
+        assert_eq!(
+            whole("<head></head><body onload=x>hi"),
+            "<html><head></head><body onload=\"x\">hi</body></html>"
+        );
+        // `<head>` with attributes of its own keeps them.
+        assert_eq!(
+            whole("<html><head id=h><p>hi"),
+            "<html><head id=\"h\"></head><body><p>hi</p></body></html>"
+        );
+        // Consuming `<body>` sets the frameset-ok flag to "not ok", so a
+        // `<frameset>` arriving after an explicit body is refused.
+        let r = parse("<head></head><body><frameset><frame src=a></frameset>");
+        assert!(
+            r.errors.iter().any(|e| e.msg == "unexpected-frameset"),
+            "{:?}",
+            r.errors
+        );
+        assert_eq!(
+            whole("<head></head><body><frameset>"),
+            "<html><head></head><body></body></html>"
+        );
+    }
+
+    #[test]
+    fn a_repeated_html_tag_merges_its_attributes() {
+        // The second `<html>` is a parse error, and the attributes the element
+        // lacks are copied onto the one already there.
+        let r = parse("<html lang=en><html dir=rtl><p>hi");
+        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        assert_eq!(r.errors[0].msg, "nested-structural-tag");
+        assert_eq!(
+            whole("<html lang=en><html dir=rtl><p>hi"),
+            "<html lang=\"en\" dir=\"rtl\"><head></head><body><p>hi</p></body></html>"
+        );
+        // An attribute the element already has is not overwritten.
+        assert_eq!(
+            whole("<html lang=en><html lang=fr>"),
+            "<html lang=\"en\"><head></head><body></body></html>"
         );
     }
 
