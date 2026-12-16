@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-two newest entries kept the letter their address carried when they were written while their links
+twenty-three newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `b`, which two other headings in the file already carry, and ten of the letters these
-thirty-one headings open with are used more than once. The file's three plain `8`s, its four plain
-`3`s, its three plain `c`s, its two plain `f`s, its three `b`s and its `d` pair are the plainest kind
+with `b`, which three other headings in the file already carry, and ten of the letters these
+thirty-two headings open with are used more than once. The file's three plain `8`s, its four plain
+`3`s, its three plain `c`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fourth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-two newest entries — `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-three newest entries — `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -24,9 +24,10 @@ shadow whose four lengths were weighed by the box that casts them, the ring whos
 weighed by the box it rings, the gap that parts a table's cells by the font the table ends up
 wearing, the corner that was rounded by the font the box ends up wearing, the indent whose
 share was answered by the block around it, the matrix that was weighed by nobody until the
-painter took it, and the prologue that reprocessed the tags it opened — keep the past
+painter took it, the prologue that reprocessed the tags it opened, and the frameset that was
+inserted into the body the parser had just left — keep the past
 tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the fifteen newest were written that way from the start. Nothing
+each heading following its own message, while the sixteen newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -36,6 +37,43 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b11fba1) — A `<frameset>` was inserted into the detached body, and every frameset document lost it
+
+The entry below told the prologue's half of the frameset story; this is the road's own. A
+`<frameset>` after `</head>` arrives through the body — the prologue's `after head` arm conjures
+one — and `frameset_start` finds it holding nothing but whitespace and detaches it from the tree,
+which is what the spec asks: remove the body from its parent, pop back to the root element, insert
+the frameset. The detaching was where the parser lost its way. The body left the tree but stayed
+on the stack of open elements, still the current node, and `insert_element` put the frameset into
+it as though it were still somewhere: a frameset document built its frameset, its frames and all
+inside a body no longer connected to anything, and the serialization, walking the tree from the
+root, never saw it. No parse error was raised — the frameset was inserted, the mode switched, the
+document ended — and the page rendered without its frames and without a word of error.
+
+**The body leaves the stack as well as the tree.** `body` is no longer a stop on the way down the
+stack: `pop_until` pops it, the detach removes it from the tree, and the frameset is inserted
+under `<html>`, which is where the spec's rule for a frameset in the body puts it — "while the
+current node is not the root html element, pop the current node off the stack of open elements.
+Insert an HTML element for the token." The whitespace check stays, though the frameset-ok flag has
+already done the guarding: any body holding real content would have cleared the flag before this
+point. The mode switch to `in frameset` is untouched, and the frames and nested framesets that
+follow land inside the frameset as before.
+
+One test, two documents: the same frameset page written out in full — doctype, `<html>`, `<head>`,
+title and all — and written without any of the implied tags, both insisting the result is `<html>`
+with its head and its frameset and no body at all.
+
+Two ways this could have been left half-mended, each caught: the body put back as a stop on the
+way down the stack — the old behaviour, the frameset vanishing without a word — and the detaching
+taken out, which would have left an empty body beside the frameset. Both were caught by the
+intended test and undone by copying the files back. 943 workspace tests, fmt clean.
+
+**What this did not touch**: the frameset modes remain the minimal ones the file's header promises
+— `in frameset` knows its frames and nested framesets and refuses the rest with an error, and the
+mode the parser ends in after `</frameset>` is settled by the codebase's own check rather than the
+spec's. The queue's other two lengths keep their waiting: `gap` until taffy reaches the containers
+a `gap` would part, and `word-spacing` until the shaping it would travel to takes one.
 
 ## [`b`](https://github.com/michielvgrootel/rustbrowser/commit/b18c38a) — The prologue modes reprocessed the very tags they open, and every written-out page paid for it
 
