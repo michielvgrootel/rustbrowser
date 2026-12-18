@@ -481,30 +481,37 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "row-gap" => style.gap.0 = src.gap.0,
         "column-gap" => style.gap.1 = src.gap.1,
         // Not inherited (§Grid §7.2), but copied like every other known property so
-        // that `all: revert` and `revert` can put a template back.
-        "grid-template-columns" => style.grid_template_columns = src.grid_template_columns.clone(),
-        "grid-template-rows" => style.grid_template_rows = src.grid_template_rows.clone(),
+        // that `all: revert` and `revert` can put a template back. The line
+        // names ride with the template they name.
+        "grid-template-columns" => {
+            style.grid_template_columns = src.grid_template_columns.clone();
+            style.grid_template_column_names = src.grid_template_column_names.clone();
+        }
+        "grid-template-rows" => {
+            style.grid_template_rows = src.grid_template_rows.clone();
+            style.grid_template_row_names = src.grid_template_row_names.clone();
+        }
         // The placement longhands (§Grid §8.3) and the flow (§Grid §7.7), and the
         // shorthands that set them (§Grid §8.4) — copying a shorthand copies what
         // it set, and `all:` reaches them through the four longhands alone.
-        "grid-row-start" => style.grid_row_start = src.grid_row_start,
-        "grid-row-end" => style.grid_row_end = src.grid_row_end,
-        "grid-column-start" => style.grid_column_start = src.grid_column_start,
-        "grid-column-end" => style.grid_column_end = src.grid_column_end,
+        "grid-row-start" => style.grid_row_start = src.grid_row_start.clone(),
+        "grid-row-end" => style.grid_row_end = src.grid_row_end.clone(),
+        "grid-column-start" => style.grid_column_start = src.grid_column_start.clone(),
+        "grid-column-end" => style.grid_column_end = src.grid_column_end.clone(),
         "grid-auto-flow" => style.grid_auto_flow = src.grid_auto_flow,
         "grid-row" => {
-            style.grid_row_start = src.grid_row_start;
-            style.grid_row_end = src.grid_row_end;
+            style.grid_row_start = src.grid_row_start.clone();
+            style.grid_row_end = src.grid_row_end.clone();
         }
         "grid-column" => {
-            style.grid_column_start = src.grid_column_start;
-            style.grid_column_end = src.grid_column_end;
+            style.grid_column_start = src.grid_column_start.clone();
+            style.grid_column_end = src.grid_column_end.clone();
         }
         "grid-area" => {
-            style.grid_row_start = src.grid_row_start;
-            style.grid_column_start = src.grid_column_start;
-            style.grid_row_end = src.grid_row_end;
-            style.grid_column_end = src.grid_column_end;
+            style.grid_row_start = src.grid_row_start.clone();
+            style.grid_column_start = src.grid_column_start.clone();
+            style.grid_row_end = src.grid_row_end.clone();
+            style.grid_column_end = src.grid_column_end.clone();
         }
         _ => return false,
     }
@@ -3152,15 +3159,17 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             None => false,
         },
         "grid-template-columns" => match grid_tracks(ctx, t) {
-            Some(list) => {
+            Some((list, names)) => {
                 style.grid_template_columns = list;
+                style.grid_template_column_names = names;
                 true
             }
             None => false,
         },
         "grid-template-rows" => match grid_tracks(ctx, t) {
-            Some(list) => {
+            Some((list, names)) => {
                 style.grid_template_rows = list;
+                style.grid_template_row_names = names;
                 true
             }
             None => false,
@@ -3230,33 +3239,143 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
     })
 }
 
-/// A `grid-template-columns` / `grid-template-rows` list (§Grid §7.2).
+/// A `grid-template-columns` / `grid-template-rows` list (§Grid §7.2), with
+/// the line names the template wrote.
 ///
 /// `none` is the empty list, which is the initial value and leaves a grid to its
 /// implicit tracks. The terms are split on whitespace, which is safe because
-/// [`values::split_ws`] keeps a parenthesised run — `minmax(100px, 1fr)` — in one
-/// piece.
+/// [`split_track_parts`] keeps a `[...]` name set and a parenthesised run —
+/// `minmax(100px, 1fr)` — each in one piece, because a name set is one term of
+/// the list the way a function is.
 ///
-/// What is *not* here is deliberate: named lines and `auto-fill`/`auto-fit` are
-/// refused rather than approximated, so a grid written with them gets no template
-/// at all rather than a template that lies about the tracks. `auto-fill` and
-/// `auto-fit` in particular ask the grid to invent tracks to fill the container,
-/// which is a different question from the one a template answers.
-fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<Vec<GridTrack>> {
+/// What is *not* here is deliberate: `auto-fill`/`auto-fit` are refused rather
+/// than approximated, so a grid written with them gets no template at all
+/// rather than a template that lies about the tracks. `auto-fill` and `auto-fit`
+/// in particular ask the grid to invent tracks to fill the container, which is a
+/// different question from the one a template answers.
+fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<String>>)> {
     if t == "none" {
-        return Some(Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
-    let mut out = Vec::new();
-    for part in values::split_ws(t) {
+    let mut tracks = Vec::new();
+    // One set of names per grid line, in line order: the set before a track
+    // names the line its track starts at, the trailing set the line after the
+    // last. Left empty while the template names no line at all.
+    let mut names: Vec<Vec<String>> = Vec::new();
+    let mut pending: Option<Vec<String>> = None;
+    let mut named = false;
+    for part in split_track_parts(t) {
         if part.is_empty() {
             continue;
         }
-        match values::strip_func(part, "repeat") {
-            Some(inner) => out.extend(grid_repeat(ctx, inner)?),
-            None => out.push(grid_track(ctx, part)?),
+        if part.starts_with('[') {
+            // §7.2's `<line-names>`: one set before a track, or one after the
+            // last — two sets in a row are two sets where the grammar has one.
+            if pending.is_some() || !part.ends_with(']') {
+                return None;
+            }
+            pending = Some(parse_line_names(&part[1..part.len() - 1])?);
+            named = true;
+            continue;
+        }
+        // A track — or a repetition, counted out into the tracks it names. The
+        // line before it takes the set written for it, if any; the lines inside
+        // a counted-out repetition wear no names, §7.2.3's inner list having
+        // none to hang here and the expansion carrying no repetition's own
+        // name sets.
+        let (list, count) = match values::strip_func(part, "repeat") {
+            Some(inner) => {
+                let list = grid_repeat(ctx, inner)?;
+                let count = list.len();
+                (list, count)
+            }
+            None => (vec![grid_track(ctx, part)?], 1),
+        };
+        names.push(pending.take().unwrap_or_default());
+        for _ in 1..count {
+            names.push(Vec::new());
+        }
+        tracks.extend(list);
+    }
+    if tracks.is_empty() {
+        // Names without a track are no track list — §7.2's grammar asks for at
+        // least one track size, and `none` is the word for no tracks at all.
+        return None;
+    }
+    if !named {
+        return Some((tracks, Vec::new()));
+    }
+    // A named template carries one set per line — one more than it has tracks —
+    // the trailing one the set written after the last track, or none.
+    names.push(pending.take().unwrap_or_default());
+    Some((tracks, names))
+}
+
+/// Split a track list into its terms: whitespace separates them, and a `[...]`
+/// name set stays one piece — as a `fn(...)` run does in [`values::split_ws`] —
+/// because a name set is one term of the list the way a function is. An
+/// unclosed bracket or paren leaves its term unterminated, which the callers
+/// refuse as a term that does not parse.
+fn split_track_parts(t: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, None::<usize>);
+    for (i, c) in t.char_indices() {
+        match c {
+            '[' | '(' => {
+                depth += 1;
+                start = Some(start.unwrap_or(i));
+            }
+            ']' | ')' => {
+                depth = depth.saturating_sub(1);
+                start = Some(start.unwrap_or(i));
+            }
+            _ if depth == 0 && c.is_ascii_whitespace() => {
+                if let Some(st) = start.take() {
+                    out.push(&t[st..i]);
+                }
+            }
+            _ => start = Some(start.unwrap_or(i)),
         }
     }
+    if let Some(st) = start {
+        out.push(&t[st..]);
+    }
+    out
+}
+
+/// The names inside one `[...]` set — §Grid §7.2's `<line-names>`,
+/// `'[' <custom-ident>* ']'`: each term a name, the empty set a set that names
+/// nothing. A set arrives with its brackets stripped, one term of the list.
+fn parse_line_names(inner: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in values::split_ws(inner) {
+        if part.is_empty() {
+            continue;
+        }
+        out.push(grid_ident(part)?);
+    }
     Some(out)
+}
+
+/// A `<custom-ident>` — a line's name, in §Grid §7.2's `<line-names>` and
+/// §8.3's `<grid-line>` alike. Not a number, and not one of the keywords the
+/// properties themselves wear: §8.3 excludes `span` and `auto` from every
+/// `<grid-line>` it gives, `none` is the word a template uses to say it has no
+/// tracks, and the CSS-wide keywords are no `<custom-ident>` anywhere. What is
+/// left is the sheet's own word for the line, kept as the value carries it.
+fn grid_ident(t: &str) -> Option<String> {
+    if t.is_empty() || t.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    if t.contains(|c: char| matches!(c, '[' | ']' | '(' | ')')) {
+        return None;
+    }
+    match t {
+        "auto" | "span" | "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" => {
+            None
+        }
+        _ => Some(t.to_string()),
+    }
 }
 
 /// One term of a track list: a single sizing, or `minmax(a, b)`.
@@ -3291,9 +3410,12 @@ const GRID_REPEAT_MAX_TRACKS: usize = 10_000;
 ///
 /// Two refusals the notation itself gives: the count is `<integer [1,∞]>`, so a
 /// count below one is no count, and the notation "can't be nested", so a
-/// `repeat()` in the inner list is refused. One refusal the engine adds: the
-/// repetition is counted out into tracks here, so a count past
-/// [`GRID_REPEAT_MAX_TRACKS`] is refused rather than asked for.
+/// `repeat()` in the inner list is refused. Two refusals the engine's own shape
+/// adds: the repetition is counted out into tracks here, so a count past
+/// [`GRID_REPEAT_MAX_TRACKS`] is refused rather than asked for — and a name set
+/// in the inner list is refused with it, the repetition's name sets being
+/// positional across its repetitions, the last set of one collapsing with the
+/// first of the next, a shape the engine's expanded form does not carry.
 fn grid_repeat(ctx: &ValueCtx, inner: &str) -> Option<Vec<GridTrack>> {
     let args = split_top_level_commas(inner);
     if args.len() != 2 {
@@ -3305,11 +3427,11 @@ fn grid_repeat(ctx: &ValueCtx, inner: &str) -> Option<Vec<GridTrack>> {
     }
     let count = usize::try_from(n).ok()?;
     let mut list = Vec::new();
-    for part in values::split_ws(args[1]) {
+    for part in split_track_parts(args[1]) {
         if part.is_empty() {
             continue;
         }
-        if values::strip_func(part, "repeat").is_some() {
+        if part.starts_with('[') || values::strip_func(part, "repeat").is_some() {
             return None;
         }
         list.push(grid_track(ctx, part)?);
@@ -3350,15 +3472,15 @@ fn grid_sizing(ctx: &ValueCtx, t: &str) -> Option<GridSizing> {
 /// One side of a placement shorthand (§Grid §8.4): a `<grid-line>`, and the
 /// `auto` the grammar gives an omitted side.
 ///
-/// The two sides are split on the slash. The one shape of the grammar this
-/// cannot answer is the named line — a second value that is a `<custom-ident>`
-/// repeats the name across the far side — and a name is refused here whole,
-/// as `repeat()` is in a template.
+/// The two sides are split on the slash. When the second is omitted and the
+/// first is a lone `<custom-ident>`, §8.4 sets the end longhand to that name
+/// too — a name alone says both edges stand on the line it names; any other
+/// first value leaves the end `auto`.
 fn grid_line_pair(t: &str) -> Option<(GridLine, GridLine)> {
     let mut sides = t.split('/');
     let start = grid_line(sides.next()?)?;
     let end = match sides.next() {
-        None => GridLine::Auto,
+        None => named_again(&start),
         Some(end) => grid_line(end)?,
     };
     if sides.next().is_some() {
@@ -3367,18 +3489,46 @@ fn grid_line_pair(t: &str) -> Option<(GridLine, GridLine)> {
     Some((start, end))
 }
 
+/// §8.4's omitted-end rule: an omitted end longhand repeats a lone
+/// `<custom-ident>` start, and is `auto` for every other start.
+fn named_again(start: &GridLine) -> GridLine {
+    match start {
+        GridLine::Named(name, 0) => GridLine::Named(name.clone(), 0),
+        _ => GridLine::Auto,
+    }
+}
+
 /// The four longhands `grid-area` sets, in the order the shorthand resolves
 /// them — row-start, column-start, row-end, column-end, counter-clockwise and
 /// not the way `margin` runs (§Grid §8.4). A side the value does not reach is
-/// `auto`: the one value that fills all four is a `<custom-ident>`, and a name
-/// is refused here, so a lone number reaches row-start and nothing else.
+/// `auto` — unless the start it follows is a lone `<custom-ident>`, which §8.4
+/// repeats across the end beside it — and one value that is a name alone fills
+/// all four with.
 fn grid_area(t: &str) -> Option<(GridLine, GridLine, GridLine, GridLine)> {
     let mut sides = t.split('/');
     let row_start = grid_line(sides.next()?)?;
     let (col_start, row_end, col_end) = match (sides.next(), sides.next(), sides.next()) {
-        (None, _, _) => (GridLine::Auto, GridLine::Auto, GridLine::Auto),
-        (Some(cs), None, _) => (grid_line(cs)?, GridLine::Auto, GridLine::Auto),
-        (Some(cs), Some(re), None) => (grid_line(cs)?, grid_line(re)?, GridLine::Auto),
+        // One value: a lone name fills all four (§8.4), and a lone number
+        // reaches row-start alone.
+        (None, _, _) => match &row_start {
+            GridLine::Named(name, 0) => {
+                let named = GridLine::Named(name.clone(), 0);
+                (named.clone(), named.clone(), named)
+            }
+            _ => (GridLine::Auto, GridLine::Auto, GridLine::Auto),
+        },
+        (Some(cs), None, _) => {
+            let cs = grid_line(cs)?;
+            let re = named_again(&row_start);
+            let ce = named_again(&cs);
+            (cs, re, ce)
+        }
+        (Some(cs), Some(re), None) => {
+            let cs = grid_line(cs)?;
+            let re = grid_line(re)?;
+            let ce = named_again(&cs);
+            (cs, re, ce)
+        }
         (Some(cs), Some(re), Some(ce)) => (grid_line(cs)?, grid_line(re)?, grid_line(ce)?),
     };
     if sides.next().is_some() {
@@ -3387,38 +3537,90 @@ fn grid_area(t: &str) -> Option<(GridLine, GridLine, GridLine, GridLine)> {
     Some((row_start, col_start, row_end, col_end))
 }
 
-/// One `<grid-line>` (§Grid §8.3): `auto`, a line number, or `span <integer>`.
+/// One `<grid-line>` (§Grid §8.3): `auto`, a line number, a line's name, or a
+/// span — of whole tracks, or to the nth line wearing a name.
 ///
 /// A line number counts the grid's lines from either end — §Grid §3.1 numbers
 /// them from one, so `0` is no line and makes the declaration invalid, and a
 /// negative one counts back from the end of the explicit grid, which only the
-/// grid can answer for. A `span` covers whole tracks, so it takes an integer
-/// of one or more. A named line is refused whole: this engine has no lines to
-/// name, exactly as it has no tracks to name with `repeat()`.
+/// grid can answer for. A name names a line the template wrote one for, and
+/// §8.3 counts the lines wearing it: a name alone is the first, a name beside
+/// an integer the nth of them, a negative integer counting back as a plain
+/// number does. A `span` covers whole tracks — by number, or to the nth line
+/// wearing a name, the integer defaulting to one.
+///
+/// §8.3 excludes `span` and `auto` from the `<custom-ident>` every one of its
+/// productions wears, and [`grid_ident`] keeps the rest of the keywords the
+/// properties use out of the names too.
 fn grid_line(t: &str) -> Option<GridLine> {
     let parts = values::split_ws(t);
     match parts.as_slice() {
         [one] => grid_line_one(one),
-        [kw, n] if *kw == "span" => {
-            let n = values::parse_int(n)?;
-            if n < 1 {
-                return None;
+        ["span", n] => {
+            if let Some(k) = values::parse_int(n) {
+                if k < 1 {
+                    return None;
+                }
+                return u16::try_from(k).ok().map(GridLine::Span);
             }
-            u16::try_from(n).ok().map(GridLine::Span)
+            grid_ident(n).map(|name| GridLine::NamedSpan(name, 1))
         }
+        [a, b] => grid_line_two(a, b),
+        [kw, a, b] if *kw == "span" => grid_span_two(a, b),
         _ => None,
     }
+}
+
+/// `[ <integer> && <custom-ident>? ]` — §8.3's nth line wearing a name, the two
+/// in either order. Zero is no line, as it is nowhere in §8.3's grammar.
+fn grid_line_two(a: &str, b: &str) -> Option<GridLine> {
+    let (n, name) = if let Some(n) = values::parse_int(a) {
+        (n, b)
+    } else if let Some(n) = values::parse_int(b) {
+        (n, a)
+    } else {
+        return None;
+    };
+    if n == 0 {
+        return None;
+    }
+    let name = grid_ident(name)?;
+    i16::try_from(n).ok().map(|n| GridLine::Named(name, n))
+}
+
+/// `span && [ <integer> || <custom-ident> ]` — §8.3's span counted to the nth
+/// line wearing a name, the two in either order; a span of a name alone is the
+/// first line wearing it, the integer defaulting to one.
+fn grid_span_two(a: &str, b: &str) -> Option<GridLine> {
+    let (n, name) = if let Some(n) = values::parse_int(a) {
+        (n, b)
+    } else if let Some(n) = values::parse_int(b) {
+        (n, a)
+    } else {
+        return None;
+    };
+    if n < 1 {
+        return None;
+    }
+    let name = grid_ident(name)?;
+    u16::try_from(n).ok().map(|k| GridLine::NamedSpan(name, k))
 }
 
 fn grid_line_one(t: &str) -> Option<GridLine> {
     if t == "auto" {
         return Some(GridLine::Auto);
     }
-    let n = values::parse_int(t)?;
-    if n == 0 {
-        return None;
+    if let Some(n) = values::parse_int(t) {
+        if n == 0 {
+            return None;
+        }
+        return i16::try_from(n).ok().map(GridLine::Line);
     }
-    i16::try_from(n).ok().map(GridLine::Line)
+    // A lone `<custom-ident>`: the first line wearing the name, which §8.3
+    // reads as the integer one written beside it. The zero says a name with no
+    // number beside it — the shape the delegate resolves an area's edge with
+    // once a template can write areas.
+    grid_ident(t).map(|name| GridLine::Named(name, 0))
 }
 
 /// `grid-auto-flow` (§Grid §7.7): `[ row | column ] || dense`. A bare `dense`
@@ -6766,12 +6968,62 @@ mod tests {
             "a list inside the count repeats whole"
         );
 
+        // §Grid §7.2's `<line-names>`: the names travel beside the tracks, one
+        // set per grid line — the set before a track names the line its track
+        // starts at, the trailing set the line after the last. A template that
+        // names no line carries no names at all.
+        let names = |text: &str| {
+            applied(&[&format!("grid-template-columns: {text}")]).grid_template_column_names
+        };
+        assert!(
+            names("60px 90px").is_empty(),
+            "an unnamed template names nothing"
+        );
+        assert!(names("none").is_empty(), "and `none` names nothing either");
+        assert_eq!(
+            names("[first] 60px [middle] 90px [last]"),
+            vec![
+                vec!["first".to_string()],
+                vec!["middle".to_string()],
+                vec!["last".to_string()],
+            ],
+            "one set per line, the three lines a two-track template has"
+        );
+        assert_eq!(
+            names("60px [a] 1fr"),
+            vec![vec![], vec!["a".to_string()], vec![]],
+            "a line the sheet names mid-list keeps its place among the unnamed"
+        );
+        assert_eq!(
+            names("[a b] 60px"),
+            vec![vec!["a".to_string(), "b".to_string()], vec![]],
+            "a set may wear more than one name, and the far line none"
+        );
+        assert_eq!(
+            names("[] 60px []"),
+            vec![Vec::<String>::new(), Vec::<String>::new()],
+            "an empty set names nothing, and is still a set"
+        );
+        assert_eq!(
+            names("[a] repeat(2, 60px) [b]"),
+            vec![vec!["a".to_string()], vec![], vec!["b".to_string()],],
+            "the repetition's own lines wear no names"
+        );
+        // The row template takes names on the other axis, the same way.
+        assert_eq!(
+            applied(&["grid-template-rows: [top] 20px [bottom]"]).grid_template_row_names,
+            vec![vec!["top".to_string()], vec!["bottom".to_string()]]
+        );
+
         // What is refused: the two fill keywords, which ask the grid to invent
         // tracks rather than name them; a count the notation does not admit —
         // zero, a negative, one past the engine's own bound; a `repeat()` nested
-        // inside another, which §7.2.3 says the notation cannot be; a negative
-        // share; a `minmax` with one argument; and a term of none of the shapes
-        // above.
+        // inside another, which §7.2.3 says the notation cannot be; a name set
+        // inside a repetition, whose sets are positional across its repetitions
+        // and which the engine's expanded form does not carry; two name sets
+        // where the grammar has one; an unclosed set; a set wearing a keyword;
+        // a negative share; a `minmax` with one argument; and a term of none of
+        // the shapes above.
         for bad in [
             "grid-template-columns: repeat(auto-fill, 1fr)",
             "grid-template-columns: repeat(auto-fit, 100px)",
@@ -6780,8 +7032,16 @@ mod tests {
             "grid-template-columns: repeat(10001, 1fr)",
             "grid-template-columns: repeat(2)",
             "grid-template-columns: repeat(2, repeat(2, 1fr))",
+            "grid-template-columns: repeat(2, [a] 60px)",
             "grid-template-columns: auto-fill 1fr",
             "grid-template-columns: auto-fit 100px",
+            "grid-template-columns: [a] [b] 60px",
+            "grid-template-columns: [a] 60px [b] [c] 1fr",
+            "grid-template-columns: [a 60px",
+            "grid-template-columns: [a]",
+            "grid-template-columns: [auto] 60px",
+            "grid-template-columns: [inherit] 60px",
+            "grid-template-columns: [span] 60px",
             "grid-template-columns: -1fr",
             "grid-template-columns: minmax(1fr)",
             "grid-template-columns: sideways",
@@ -6793,11 +7053,13 @@ mod tests {
     }
 
     /// §Grid §8.3/§8.4: a placement edge is kept as the sheet wrote it — a line
-    /// number from either end, a span of whole tracks, or `auto` — and the
-    /// shorthands expand the way §8.4 says: `grid-row`/`grid-column` take one or
-    /// two sides across the slash, and `grid-area` resolves row-start,
-    /// column-start, row-end, column-end, a side the value does not reach
-    /// being `auto`.
+    /// number from either end, a span of whole tracks, a line's name and which
+    /// of the lines wearing it, or `auto` — and the shorthands expand the way
+    /// §8.4 says: `grid-row`/`grid-column` take one or two sides across the
+    /// slash, an omitted end repeating a lone name, and `grid-area` resolves
+    /// row-start, column-start, row-end, column-end, a side the value does not
+    /// reach being `auto` unless the start it follows is a lone name — and one
+    /// value that is a name alone fills all four with.
     #[test]
     fn grid_placement_keeps_the_lines_the_sheet_wrote() {
         let d = ComputedStyle::default();
@@ -6858,12 +7120,62 @@ mod tests {
         assert_eq!(s.grid_row_end, GridLine::Auto);
         assert_eq!(s.grid_column_end, GridLine::Auto);
         // One value reaches row-start alone; the one value that fills all four
-        // is a name, and a name is refused.
+        // is a name, and §8.4 fills them with it.
         let s = applied(&["grid-area: 2"]);
         assert_eq!(s.grid_row_start, GridLine::Line(2));
         assert_eq!(s.grid_column_start, GridLine::Auto);
         assert_eq!(s.grid_row_end, GridLine::Auto);
         assert_eq!(s.grid_column_end, GridLine::Auto);
+
+        // §Grid §8.3's names: a lone name is the first line wearing it — the
+        // zero says a name with no number beside it — a name beside an integer
+        // the nth of them, in either order, and a `span` may be counted to the
+        // nth named line with the integer defaulting to one.
+        let s = applied(&["grid-column: main"]);
+        assert_eq!(s.grid_column_start, GridLine::Named("main".into(), 0));
+        assert_eq!(
+            s.grid_column_end,
+            GridLine::Named("main".into(), 0),
+            "the omitted end repeats the lone name (§8.4)"
+        );
+        let s = applied(&["grid-column-start: main 2"]);
+        assert_eq!(s.grid_column_start, GridLine::Named("main".into(), 2));
+        assert_eq!(
+            s.grid_column_end,
+            GridLine::Auto,
+            "a longhand sets its one edge"
+        );
+        let s = applied(&["grid-row-end: -1 main"]);
+        assert_eq!(
+            s.grid_row_end,
+            GridLine::Named("main".into(), -1),
+            "counted back"
+        );
+        let s = applied(&["grid-row: span main"]);
+        assert_eq!(s.grid_row_start, GridLine::NamedSpan("main".into(), 1));
+        assert_eq!(s.grid_row_end, GridLine::Auto);
+        let s = applied(&["grid-column-start: span 2 main"]);
+        assert_eq!(s.grid_column_start, GridLine::NamedSpan("main".into(), 2));
+        // A lone name fills all four of `grid-area` with (§8.4), and an omitted
+        // end repeats the lone name beside it.
+        let s = applied(&["grid-area: main"]);
+        assert_eq!(s.grid_row_start, GridLine::Named("main".into(), 0));
+        assert_eq!(s.grid_column_start, GridLine::Named("main".into(), 0));
+        assert_eq!(s.grid_row_end, GridLine::Named("main".into(), 0));
+        assert_eq!(s.grid_column_end, GridLine::Named("main".into(), 0));
+        let s = applied(&["grid-area: main / 2"]);
+        assert_eq!(s.grid_row_start, GridLine::Named("main".into(), 0));
+        assert_eq!(s.grid_column_start, GridLine::Line(2));
+        assert_eq!(
+            s.grid_row_end,
+            GridLine::Named("main".into(), 0),
+            "row-end repeats row-start's name"
+        );
+        assert_eq!(
+            s.grid_column_end,
+            GridLine::Auto,
+            "column-start is no name, so its end is `auto`"
+        );
 
         // `grid-auto-flow`: the axis, and whether holes may be filled back.
         assert_eq!(
@@ -6885,18 +7197,23 @@ mod tests {
         );
 
         // What is refused: line zero, which is no line; a span of less than one
-        // track; a named line, which is a name on a line this engine has none
-        // of; a third slash; and a flow of no keyword the grammar has.
+        // track; a name wearing a keyword the property uses itself — `auto`,
+        // `span` — or a bracketed set, which is the template's shape and no
+        // placement's; two names where the grammar has one value; a third
+        // slash; and a flow of no keyword the grammar has.
         for bad in [
             "grid-row: 0",
             "grid-row: 1 / 0",
             "grid-column: span 0",
             "grid-column: span -2",
-            "grid-row: main",
+            "grid-row: span",
+            "grid-column: auto main",
+            "grid-row: 0 main",
+            "grid-column: main main",
+            "grid-column: span auto",
             "grid-column: [main] 2",
-            "grid-area: a",
+            "grid-area: main / main / main / main / main",
             "grid-row: 1 / 2 / 3",
-            "grid-area: 1 / 2 / 3 / 4 / 5",
             "grid-auto-flow: sideways",
             "grid-auto-flow: row column",
         ] {

@@ -106,6 +106,20 @@ pub(crate) fn container_style(
         } else {
             TGridAutoFlow::Row
         },
+        // §Grid §7.2: the template's line names travel beside the tracks, one
+        // set per grid line, for the delegate to resolve placements against —
+        // and a flex container that carries them gets none handed over, exactly
+        // as it gets no tracks.
+        grid_template_column_names: if st.display == Display::Grid {
+            st.grid_template_column_names.clone()
+        } else {
+            Vec::new()
+        },
+        grid_template_row_names: if st.display == Display::Grid {
+            st.grid_template_row_names.clone()
+        } else {
+            Vec::new()
+        },
         padding: rect4(padding),
         border: rect4(border),
         box_sizing: box_sizing(st),
@@ -190,12 +204,12 @@ pub(crate) fn item_style(
         // without the container in scope, and a flex item that carries one is
         // ignored by the flex layout exactly as the delegate ignores it.
         grid_row: TLine {
-            start: tplacement(st.grid_row_start),
-            end: tplacement(st.grid_row_end),
+            start: tplacement(&st.grid_row_start),
+            end: tplacement(&st.grid_row_end),
         },
         grid_column: TLine {
-            start: tplacement(st.grid_column_start),
-            end: tplacement(st.grid_column_end),
+            start: tplacement(&st.grid_column_start),
+            end: tplacement(&st.grid_column_end),
         },
         ..TStyle::default()
     }
@@ -205,12 +219,18 @@ pub(crate) fn item_style(
 /// number is handed over as the index it is — the delegate counts a negative
 /// one from the end of the explicit grid itself, and reads a `0` as the `auto`
 /// the parser has already refused — and a span clamps to the tracks it can
-/// cover. A named line has no shape here, the parser having refused one.
-fn tplacement(l: GridLine) -> GridPlacement<String> {
+/// cover. A name travels as the name it is: the delegate counts the lines
+/// wearing it at placement time, and a lone name travels as `0`, its reading
+/// of a name with no number beside it — the first line wearing it, which is
+/// also the shape it resolves a named area's edge with once a template can
+/// write areas.
+fn tplacement(l: &GridLine) -> GridPlacement<String> {
     match l {
         GridLine::Auto => GridPlacement::Auto,
-        GridLine::Line(n) => tline(n),
-        GridLine::Span(n) => tspan(n),
+        GridLine::Line(n) => tline(*n),
+        GridLine::Span(n) => tspan(*n),
+        GridLine::Named(name, n) => GridPlacement::NamedLine(name.clone(), *n),
+        GridLine::NamedSpan(name, n) => GridPlacement::NamedSpan(name.clone(), *n),
     }
 }
 

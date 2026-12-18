@@ -303,10 +303,13 @@ pub enum Intrinsic {
 ///
 /// A fixed-count `repeat()` is not a variant of its own: the parser counts the
 /// repetition out into the tracks it names, which is exact because the count is
-/// the sheet's own number and nothing waits on the grid to answer for it. Named
-/// lines and `auto-fill`/`auto-fit` are still not represented — the parser
-/// refuses a declaration that needs them, so a grid written with them falls back
-/// to no template rather than to a wrong one.
+/// the sheet's own number and nothing waits on the grid to answer for it. The
+/// template's line names are not a variant either — a name names the seam
+/// between tracks rather than a track, and travels beside the list as
+/// [`grid_template_column_names`](ComputedStyle::grid_template_column_names).
+/// `auto-fill`/`auto-fit` are still not represented — the parser refuses a
+/// declaration that needs them, so a grid written with them falls back to no
+/// template rather than to a wrong one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GridTrack {
     /// A track sized by a single value.
@@ -334,11 +337,11 @@ pub enum GridSizing {
 /// seams between tracks — positive from the start edge of the explicit grid and
 /// negative from its end, and only the grid, at placement time, knows how many
 /// lines there are, so neither a negative number nor a span can be settled
-/// here. `crate::taffy` turns one of these into the delegate's placement.
-///
-/// A named line is not represented — the parser refuses a declaration that
-/// needs one, exactly as it refuses `auto-fill` in a template.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// here. A name names a line the template wrote one for, and which of the lines
+/// wearing it — the first, the nth, the last — is the grid's to answer at
+/// placement time too. `crate::taffy` turns one of these into the delegate's
+/// placement.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub enum GridLine {
     /// `auto`: the auto-placement algorithm decides (§Grid §8.5).
     #[default]
@@ -349,6 +352,16 @@ pub enum GridLine {
     Line(i16),
     /// `span N`: cover `N` tracks from the start line.
     Span(u16),
+    /// A `<custom-ident>`: a line's name, and which of the lines wearing it.
+    /// `0` is a name with no number beside it — §Grid §8.3 reads a lone name as
+    /// the integer one written beside it, the first line wearing it — and a
+    /// negative one counts back from the end of the explicit grid, as a plain
+    /// number does.
+    Named(String, i16),
+    /// `span <custom-ident>`, or `span N <custom-ident>`: cover tracks until
+    /// the nth line wearing the name — §Grid §8.3's span counted by name
+    /// rather than by number, the integer defaulting to one.
+    NamedSpan(String, u16),
 }
 
 /// `grid-auto-flow` (§Grid §7.7): the axis auto-placed items flow along, and
@@ -1677,6 +1690,17 @@ pub struct ComputedStyle {
     pub grid_template_columns: Vec<GridTrack>,
     /// `grid-template-rows`, and the same reading as [`grid_template_columns`](Self::grid_template_columns).
     pub grid_template_rows: Vec<GridTrack>,
+    /// The line names `grid-template-columns` wrote (§Grid §7.2), one set per
+    /// grid line: the set before a track names the line its track starts at,
+    /// the trailing set the line after the last. Empty when the template names
+    /// no line, exactly as an unnamed template leaves it; a named template
+    /// carries one set per line, so the list is one longer than the tracks.
+    /// The names are the sheet's own, kept for the delegate to resolve
+    /// placements against.
+    pub grid_template_column_names: Vec<Vec<String>>,
+    /// `grid-template-rows`' line names, and the same reading as
+    /// [`grid_template_column_names`](Self::grid_template_column_names).
+    pub grid_template_row_names: Vec<Vec<String>>,
     /// `grid-row-start`, as the sheet wrote it (§Grid §8.3). The four placement
     /// longhands are what the `grid-row`, `grid-column` and `grid-area`
     /// shorthands set; the delegate reads them for a grid item and the flex
@@ -1810,6 +1834,10 @@ impl Default for ComputedStyle {
             // implicit ones.
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            // §Grid §7.2: no names until a template writes them, and a template
+            // that names no line carries none.
+            grid_template_column_names: Vec::new(),
+            grid_template_row_names: Vec::new(),
             grid_row_start: GridLine::Auto,
             grid_row_end: GridLine::Auto,
             grid_column_start: GridLine::Auto,

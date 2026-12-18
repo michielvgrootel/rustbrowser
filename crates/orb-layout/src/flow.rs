@@ -14539,6 +14539,45 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_item_named_a_line_stands_on_it() {
+        // §Grid §7.2/§8.3: `[middle]` names the line between the two tracks,
+        // and `grid-column-start: middle` places the item's start edge on it —
+        // the second column, where the document order would have left it in
+        // the first. The name reaches the delegate as a name, and the delegate
+        // counts the lines wearing it at placement time.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:[first] 60px [middle] 90px [last]}#a{grid-column-start:middle;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(60.0, 0.0, 90.0, 20.0),
+            "the line `middle` names, one track wide"
+        );
+    }
+
+    #[test]
+    fn a_grid_item_spanning_between_named_lines_covers_the_tracks_between() {
+        // §Grid §8.3/§8.4: `grid-column: first / last` stands the item's area
+        // on the two named edges — both tracks between them, the seam the
+        // middle line wears no more a wall than it is in a grid that names
+        // nothing.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:[first] 60px [middle] 90px [last]}#a{grid-column:first / last;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 150.0, 20.0),
+            "60 + 90 of tracks, between the two names"
+        );
+    }
+
+    #[test]
     fn grid_auto_flow_column_fills_columns_in_turn() {
         // §Grid §7.7: `grid-auto-flow: column` turns the auto-placement axis —
         // items fill each column in turn rather than each row. Two named rows
