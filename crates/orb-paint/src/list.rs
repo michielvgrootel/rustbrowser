@@ -474,11 +474,11 @@ fn paint_box(
     // already cleared the frame and must not be painted a second time.
     let bg_is_canvas = element && canvas.is_some_and(|c| std::ptr::eq(c, b));
     let order = paint_order(b);
-    // The negative `z-index` layer is step 2 of §CSS21 Appendix E and this box's own
-    // background is step 3, so the layer goes down first — except inside a stacking
-    // context, whose own background is step 1 and leads. The box whose background
-    // became the canvas counts as a context here: the backdrop already cleared the
-    // frame under everything on it.
+    // The negative `z-index` layer is step 3 of §CSS21 Appendix E.2 and this box's own
+    // background is step 4, so the layer goes down first — except inside a stacking
+    // context, whose own background is step 2 (step 1 for the root element) and leads.
+    // The box whose background became the canvas counts as a context here: the backdrop
+    // already cleared the frame under everything on it.
     let context = b.is_stacking_context() || bg_is_canvas;
     let below: Vec<&LayoutBox> = if negatives_taken {
         Vec::new()
@@ -4026,7 +4026,7 @@ mod tests {
 
     #[test]
     fn a_negative_child_paints_behind_the_background_it_sits_in() {
-        // Step 2 of §CSS21 Appendix E beats step 3: a box with a negative `z-index`
+        // Step 3 of §CSS21 Appendix E.2 beats step 4: a box with a negative `z-index`
         // goes under the background of a parent that does not form a stacking
         // context, which is why the parent's colour is the last one laid down.
         let t = tree(

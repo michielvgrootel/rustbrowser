@@ -356,7 +356,7 @@ impl LayoutBox {
     }
 
     /// True when this box paints its whole subtree as one unit that nothing may be
-    /// ordered between from outside — a stacking context (§CSS21 Appendix E §E.2).
+    /// ordered between from outside — a stacking context (§CSS21 Appendix E.2).
     ///
     /// - A `position` other than `static` with a resolved `z-index`, and
     ///   `position: fixed` even at `z-index: auto` (§CSS-POSITION-3 §2.2).
@@ -410,7 +410,7 @@ impl LayoutBox {
     /// `hides_nothing` — the negatives buried inside those.
     ///
     /// CSS sends a negative `z-index` below the in-flow content of the stacking
-    /// context that encloses it (§CSS21 Appendix E step 2), so it goes under the
+    /// context that encloses it (§CSS21 Appendix E.2, step 3), so it goes under the
     /// background of every ancestor up to that context. This stops at the nearest
     /// box that paints or clips, because that box's port and background are settled
     /// one level down and the display list carries one clip stack: a negative under
