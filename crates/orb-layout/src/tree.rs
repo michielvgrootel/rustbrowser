@@ -412,7 +412,7 @@ impl BoxTree {
             self.wrap_runs(style, kids)
         };
         if delegated {
-            // §Flexbox §2.1 / §Grid §2: a flex or grid item establishes an
+            // §Flexbox §2.1 / §Grid §6.1: a flex or grid item establishes an
             // independent formatting context of its own — its floats stay inside
             // it and its margins do not collapse through it — whatever `display`
             // it was written in. The container is already a root (§10.6 counts

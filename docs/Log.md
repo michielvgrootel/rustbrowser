@@ -50,11 +50,11 @@ it: the adapter carried the container's `display`, direction, wrap, gap and alig
 delegate, and the grid's template was not among them — because `grid-template-columns` and
 `grid-template-rows` were properties no sheet here read at all. A grid could be declared and could
 be laid out, and between the two there were no tracks to place into, so every item stacked down one
-implicit column: a stack of blocks wearing a grid's name. §Grid §6's template was the one thing a
+implicit column: a stack of blocks wearing a grid's name. §Grid §7.2's template was the one thing a
 `display: grid` was for and the engine had no word for. This is the entry that gives it one.
 
 **The two properties are parsed into a track list.** `grid-template-columns` and
-`grid-template-rows` now read §Grid §6's `<track-list>` into `Vec<GridTrack>`, each entry a single
+`grid-template-rows` now read §Grid §7.2's `<track-list>` into `Vec<GridTrack>`, each entry a single
 term or a `minmax(a, b)` pair, and the terms are the ones the grammar gives: `<length>`,
 `<percentage>`, `auto`, `min-content`, `max-content`, `Nfr` and `minmax()`. The value is kept in
 the shape the sheet wrote it in — the bargain every other length in this file strikes — because a
@@ -62,14 +62,15 @@ percentage has no reference until the grid is laid out and a share has nothing t
 until the leftover space is known; the adapter is where both are answered, with the font and the
 viewport in scope, exactly as [`lpa`] and [`dim`] answer them for a minimum and a width.
 
-**A share answers for a ceiling and for nothing else.** §Grid §11.1 weighs a flexible track's
-factor and gives it a content-based minimum, so `GridSizing::Fr` is a maximum in the type and a
-`minmax`'s floor is answered `auto` where a share stands — the track keeps the minimum the
-content gives it and the share is spent on what it can spend on. Every other term is its own floor
-and its own ceiling, which is what a `<track-size>` on its own means, and the adapter turns one
-list entry into the min/max pair the delegate sizes each track from. A negative share is refused:
-§11.1 weighs a factor, and a negative one has no reading here, where `0fr` is kept — a share of
-nothing is a different answer from a term the grammar does not have.
+**A share answers for a ceiling and for nothing else.** §Grid §7.2.1 admits `<flex [0,∞]>` as a
+track's share and implies `minmax(auto, <flex>)` wherever one stands outside a `minmax()`, so
+`GridSizing::Fr` is a maximum in the type and a `minmax`'s floor is answered `auto` where a share
+stands — the track keeps the minimum the content gives it and the share is spent on what it can
+spend on. Every other term is its own floor and its own ceiling, which is what a `<track-size>` on
+its own means, and the adapter turns one list entry into the min/max pair the delegate sizes each
+track from. A negative share is refused: §7.2.1 admits `<flex [0,∞]>` and no more, so a negative
+one has no reading here, where `0fr` is kept — a share of nothing is a different answer from a term
+the grammar does not have.
 
 **Only a grid container hands a template over.** The adapter reads the two lists into the
 delegate's style only for a container whose `display` says `grid`, so a flex container that

@@ -77,13 +77,13 @@ pub(crate) fn container_style(
             Align::Baseline => AlignItems::BASELINE,
             _ => AlignItems::NORMAL,
         },
-        // §Flexbox §7.1 / §Grid §6.5: the gap the parser settled into pixels,
+        // §Flexbox §7.1 / §Grid §10.1: the gap the parser settled into pixels,
         // row first and column second, as the computed style stores it.
         gap: TSize {
             width: LengthPercentage::length(st.gap.1),
             height: LengthPercentage::length(st.gap.0),
         },
-        // §Grid §6: the template is only the grid's business. A flex container
+        // §Grid §7.2: the template is only the grid's business. A flex container
         // that happens to carry one gets none handed over, exactly as the
         // delegate would ignore it.
         grid_template_columns: if st.display == Display::Grid {
@@ -117,7 +117,7 @@ pub(crate) fn container_style(
 
 /// The style one item of a flex or grid container hands the delegate.
 ///
-/// §Flexbox §2.10 blockifies an item and §Grid §2 places it in its grid area:
+/// §Flexbox §2.10 blockifies an item and §Grid §6.1 places it in its grid area:
 /// the item is a block-level box whatever its `display` said, and statically
 /// positioned whatever its `position` said — an out-of-flow child never became
 /// an item at all. `ratio` is the aspect ratio the flow walk settled (the
@@ -159,7 +159,7 @@ pub(crate) fn item_style(
         },
         item_is_replaced: replaced,
         item_is_table: is_table,
-        // §Flexbox §8.3 / §Grid §6.6: `auto`, and the engine's default `stretch`,
+        // §Flexbox §8.3 / §Grid §10.4: `auto`, and the engine's default `stretch`,
         // defer to the container's `align-items` — the delegate's `None` is
         // exactly that deferral. The values that say something of their own
         // override it; the spacing keywords have no meaning on this axis and
@@ -248,13 +248,13 @@ fn toverflow(o: Overflow) -> TOverflow {
     }
 }
 
-/// §Grid §6: one track list, translated into the min/max pair the delegate sizes
+/// §Grid §7.2: one track list, translated into the min/max pair the delegate sizes
 /// each track from.
 ///
 /// A single sizing term is its own floor and its own ceiling, which is what a
 /// `<track-size>` on its own means; `minmax(a, b)` splits the two. A share can
 /// only be a ceiling — see [`GridSizing::Fr`] — so it answers `auto` on the
-/// floor, leaving the track the content-based minimum §11.1 gives it.
+/// floor, leaving the track the content-based minimum §Grid §7.2.1 gives it.
 fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
     list.iter()
         .map(|t| {
@@ -274,8 +274,9 @@ fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<Str
 /// viewport are in scope, exactly as [`lpa`] does for a minimum.
 fn min_sizing(s: GridSizing, ctx: &ResolveCtx) -> MinTrackSizingFunction {
     match s {
-        // §Grid §11.1: a flexible track keeps a content-based minimum, and the
-        // delegate's `auto` is that minimum. A share is never a floor.
+        // §Grid §7.2.1: a share outside a `minmax()` implies an automatic minimum
+        // — `minmax(auto, <flex>)` — and the delegate's `auto` is that minimum.
+        // A share is never a floor.
         GridSizing::Fr(_) => MinTrackSizingFunction::auto(),
         GridSizing::Length(l) => match l {
             Length::Auto => MinTrackSizingFunction::auto(),

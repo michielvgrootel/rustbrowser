@@ -292,7 +292,7 @@ pub enum Intrinsic {
     FitContent,
 }
 
-/// One term of a `grid-template-columns` / `grid-template-rows` list (§Grid §6).
+/// One term of a `grid-template-columns` / `grid-template-rows` list (§Grid §7.2).
 ///
 /// The value is kept as the sheet wrote it. A percentage and an `em` have no
 /// reference until the grid is laid out, and a share has nothing to be a share
@@ -318,8 +318,9 @@ pub enum GridSizing {
     /// A `<length>`, a `<percentage>`, `auto`, `min-content` or `max-content`.
     Length(Length),
     /// `Nfr` — a share of what is left once the definite tracks are sized.
-    /// Only a maximum: §Grid §11.1 gives a flexible track a content-based
-    /// minimum, so an `fr` never answers for a floor.
+    /// Only a maximum: §Grid §7.2.1 admits `<flex [0,∞]>` as a track's share and
+    /// implies `minmax(auto, <flex>)` outside a `minmax()`, so an `fr` never
+    /// answers for a floor.
     Fr(f32),
 }
 
@@ -1626,7 +1627,7 @@ pub struct ComputedStyle {
     /// (row gap, column gap)
     pub gap: (f32, f32),
     /// `grid-template-columns`, as the sheet wrote it; empty is `none`, the
-    /// initial value (§Grid §6). Read by the delegate for a grid container, and
+    /// initial value (§Grid §7.2). Read by the delegate for a grid container, and
     /// by nobody else — a flex container has no tracks.
     pub grid_template_columns: Vec<GridTrack>,
     /// `grid-template-rows`, and the same reading as [`grid_template_columns`](Self::grid_template_columns).
@@ -1744,7 +1745,7 @@ impl Default for ComputedStyle {
             align_items: Align::Stretch,
             align_self: Align::Auto,
             gap: (0.0, 0.0),
-            // §Grid §6: the initial value of both templates is `none` — no
+            // §Grid §7.2: the initial value of both templates is `none` — no
             // explicit tracks at all, which is what leaves a grid to its
             // implicit ones.
             grid_template_columns: Vec::new(),

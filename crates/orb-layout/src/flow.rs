@@ -1534,7 +1534,7 @@ fn box_kind(n: &FlowNode) -> BoxKind {
     } else if n.replaced {
         BoxKind::Replaced
     } else if n.delegated {
-        // §Flexbox §2 / §Grid §2: the box's children are placed by the delegated
+        // §Flexbox §2 / §Grid §2.2: the box's children are placed by the delegated
         // algorithm, not by the block flow — the kind says so, as the tree
         // builder already said it.
         BoxKind::FlexOrGrid
@@ -14117,7 +14117,7 @@ mod tests {
     }
     #[test]
     fn a_grid_places_its_items_in_the_tracks_the_template_declares() {
-        // §Grid §6/§8.1: a template names the columns, and the items are placed
+        // §Grid §7.2 / §8.1: a template names the columns, and the items are placed
         // into them in order — the first track across, then the next. Before the
         // template reached the delegate a grid had no tracks to place into and
         // stacked its items in one implicit column.
@@ -14143,7 +14143,7 @@ mod tests {
 
     #[test]
     fn fr_shares_split_a_grid_containers_leftover_space() {
-        // §Grid §11.1: an `fr` track takes a share of the free space. `1fr` and
+        // §Grid §11.7: an `fr` track takes a share of the free space. `1fr` and
         // `3fr` in a 400px container are a quarter and three quarters of it —
         // the shares are weighed against each other and not against the content,
         // which is what makes this a grid rather than a stack of blocks.
@@ -14161,7 +14161,7 @@ mod tests {
 
     #[test]
     fn minmax_floors_and_caps_one_track_of_a_grid() {
-        // §Grid §6.3: `minmax(50px, 1fr)` is a floor and a ceiling on the one
+        // §Grid §7.2.1: `minmax(50px, 1fr)` is a floor and a ceiling on the one
         // track. The share takes what is left over the definite track.
         let (doc, root, _) = layout(
             "<div id=c><div id=a></div><div id=b></div></div>",
@@ -14332,7 +14332,7 @@ mod tests {
     }
     #[test]
     fn grid_template_rows_sets_the_height_of_a_track() {
-        // §Grid §6: the row template is the column template turned. One column
+        // §Grid §7.2: the row template is the column template turned. One column
         // with two named row heights stacks its items down two tracks of exactly
         // those heights, rather than at the height their content asks for.
         let (doc, root, _) = layout(
@@ -14354,7 +14354,7 @@ mod tests {
 
     #[test]
     fn a_grid_wraps_its_items_into_implicit_rows() {
-        // §Grid §8.1 / §12.3: a template of two columns is full after two items,
+        // §Grid §8.5 / §7.5: a template of two columns is full after two items,
         // and the third goes to a row the template never named — an implicit
         // track, auto-sized, under the ones that were.
         let (doc, root, _) = layout(
@@ -14380,7 +14380,7 @@ mod tests {
 
     #[test]
     fn a_grid_parting_its_tracks_leaves_the_gap_between_them() {
-        // §Grid §6.4: `gap` parts the tracks rather than the items, so the space
+        // §Grid §10.1: `gap` parts the tracks rather than the items, so the space
         // belongs to the grid and each item keeps the width of its own track.
         let (doc, root, _) = layout(
             "<div id=c><div id=a></div><div id=b></div></div>",
@@ -14399,7 +14399,7 @@ mod tests {
 
     #[test]
     fn a_flex_container_ignores_a_grid_template() {
-        // §Grid §6: the template is a grid container's. A flex container that
+        // §Grid §7.2: the template is a grid container's. A flex container that
         // carries one is laid out by §Flexbox, and the tracks must not reach into
         // it — a template on a flex row would otherwise be a second authority on
         // the same axis as the flex algorithm.

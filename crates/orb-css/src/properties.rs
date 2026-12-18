@@ -479,7 +479,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "gap" => style.gap = src.gap,
         "row-gap" => style.gap.0 = src.gap.0,
         "column-gap" => style.gap.1 = src.gap.1,
-        // Not inherited (§Grid §6), but copied like every other known property so
+        // Not inherited (§Grid §7.2), but copied like every other known property so
         // that `all: revert` and `revert` can put a template back.
         "grid-template-columns" => style.grid_template_columns = src.grid_template_columns.clone(),
         "grid-template-rows" => style.grid_template_rows = src.grid_template_rows.clone(),
@@ -3141,7 +3141,7 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
     })
 }
 
-/// A `grid-template-columns` / `grid-template-rows` list (§Grid §6).
+/// A `grid-template-columns` / `grid-template-rows` list (§Grid §7.2).
 ///
 /// `none` is the empty list, which is the initial value and leaves a grid to its
 /// implicit tracks. The terms are split on whitespace, which is safe because
@@ -3184,9 +3184,10 @@ fn grid_track(ctx: &ValueCtx, part: &str) -> Option<GridTrack> {
 
 /// One side of a track's sizing: `Nfr`, or a length, percentage or keyword.
 ///
-/// A negative share is refused — §Grid §11.1 weighs a flexible track's factor,
-/// and a negative one has no reading here. `0fr` is kept: it is a share of
-/// nothing, which is a different answer from a term the grammar does not have.
+/// A negative share is refused — §Grid §7.2.1 weighs a flexible track's factor
+/// and admits only `<flex [0,∞]>`, so a negative one has no reading here.
+/// `0fr` is kept: it is a share of nothing, which is a different answer from a
+/// term the grammar does not have.
 fn grid_sizing(ctx: &ValueCtx, t: &str) -> Option<GridSizing> {
     let lower = t.to_ascii_lowercase();
     if let Some(share) = lower.strip_suffix("fr") {
@@ -6442,7 +6443,7 @@ mod tests {
         assert_eq!(applied(&["align-self: end"]).align_self, Align::End);
     }
 
-    /// §Grid §6: a template is a list of tracks, and each is kept in the shape the
+    /// §Grid §7.2: a template is a list of tracks, and each is kept in the shape the
     /// sheet wrote it in. A percentage and an `em` have no reference until the grid
     /// is laid out, and a share has nothing to be a share of until the leftover
     /// space is known — so neither is folded here, any more than the rest of the
