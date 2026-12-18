@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-seven newest entries kept the letter their address carried when they were written while their links
+twenty-eight newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `8`, the fourth plain `8` the file now carries, and ten of the letters these
-thirty-six headings open with are used more than once. The file's four plain `8`s, its four plain
+with `9`, the first plain `9` the file now carries, and ten of the letters these
+thirty-seven headings open with are used more than once. The file's four plain `8`s, its four plain
 `3`s, its three plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fourth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-seven newest entries — `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-eight newest entries — `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -28,10 +28,11 @@ painter took it, the prologue that reprocessed the tags it opened, the frameset 
 inserted into the body the parser had just left, the origin a page wrote that the fold
 never read, the click that answered to the rect where layout left the box rather than to
 the plane that carries its ink, the clip that cut the transformed group where its
-contents were written rather than where its sheet lands, and the delegate that placed
-a flex or grid container's items where the block flow had stacked them — keep the past
-tense. Fourteen of the commits behind them were reworded into the past tense after they had been written,
-each heading following its own message, while the twenty newest were written that way from the start. Nothing
+contents were written rather than where its sheet lands, the delegate that placed
+a flex or grid container's items where the block flow had stacked them, and the grid
+that named tracks the delegate had never been told of — keep the past tense. Fourteen of the commits
+behind them were reworded into the past tense after they had been written, each heading following its
+own message, while the twenty-one newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -41,6 +42,61 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`9`](https://github.com/michielvgrootel/rustbrowser/commit/9bd08e6892e75d868cedab64d3f2e949f29a1304) — A grid named its tracks, and the delegate had never been told of one
+
+The entry above gave a flex or grid container its layout and left the grid's own vocabulary out of
+it: the adapter carried the container's `display`, direction, wrap, gap and alignment to the
+delegate, and the grid's template was not among them — because `grid-template-columns` and
+`grid-template-rows` were properties no sheet here read at all. A grid could be declared and could
+be laid out, and between the two there were no tracks to place into, so every item stacked down one
+implicit column: a stack of blocks wearing a grid's name. §Grid §6's template was the one thing a
+`display: grid` was for and the engine had no word for. This is the entry that gives it one.
+
+**The two properties are parsed into a track list.** `grid-template-columns` and
+`grid-template-rows` now read §Grid §6's `<track-list>` into `Vec<GridTrack>`, each entry a single
+term or a `minmax(a, b)` pair, and the terms are the ones the grammar gives: `<length>`,
+`<percentage>`, `auto`, `min-content`, `max-content`, `Nfr` and `minmax()`. The value is kept in
+the shape the sheet wrote it in — the bargain every other length in this file strikes — because a
+percentage has no reference until the grid is laid out and a share has nothing to be a share of
+until the leftover space is known; the adapter is where both are answered, with the font and the
+viewport in scope, exactly as [`lpa`] and [`dim`] answer them for a minimum and a width.
+
+**A share answers for a ceiling and for nothing else.** §Grid §11.1 weighs a flexible track's
+factor and gives it a content-based minimum, so `GridSizing::Fr` is a maximum in the type and a
+`minmax`'s floor is answered `auto` where a share stands — the track keeps the minimum the
+content gives it and the share is spent on what it can spend on. Every other term is its own floor
+and its own ceiling, which is what a `<track-size>` on its own means, and the adapter turns one
+list entry into the min/max pair the delegate sizes each track from. A negative share is refused:
+§11.1 weighs a factor, and a negative one has no reading here, where `0fr` is kept — a share of
+nothing is a different answer from a term the grammar does not have.
+
+**Only a grid container hands a template over.** The adapter reads the two lists into the
+delegate's style only for a container whose `display` says `grid`, so a flex container that
+happens to carry one gets none handed over, as the delegate would ignore it. What is refused rather
+than approximated is `repeat()`, the named-line syntax and `auto-fill`/`auto-fit`: each asks the
+grid to invent tracks rather than name them, and a grid written with one falls back to no template
+rather than to a template that lies about the tracks it has. The `gap` the entry above settled now
+parts a grid's tracks as readily as it parts a flex line's items.
+
+Eight tests. Seven lay out: two columns are placed into, `fr` shares split a container's leftover
+space in the proportion written, `minmax` floors and caps one track, the row template sets the
+height of a track, a grid with more items than rows wraps them into implicit ones, a grid's `gap`
+leaves space between the tracks, and a flex container carrying a template ignores it. The eighth
+insists the parser keeps the tracks the sheet wrote — `60px 90px`, `1fr 3fr`, `auto min-content
+max-content`, `50%`, `minmax(50px, 1fr) 100px`, `0fr` among them — and refuses `repeat(2, 1fr)`,
+`auto-fill`, `auto-fit`, `-1fr`, a `minmax` with one argument and a term of no shape the grammar
+has. 978 workspace tests, fmt clean.
+
+**What this did not touch**: the placement side of §Grid is untouched — `grid-column`, `grid-row`,
+`grid-area` and `grid-auto-flow` are still properties no sheet reads, so items flow into the tracks
+in document order rather than where a line name would put them, and a grid is placed by its
+template and nothing else. `repeat()` is refused whole rather than implemented by halves: the two
+fill keywords among them want the container's own size to count tracks from, which a declaration
+has no road to, so a fixed count would be the one form of a grammar the parser stops halfway
+through. Two more the type cannot say yet: `subgrid`, a template that would inherit the tracks of
+its parent, and a named line, which is a name on a track rather than a size of one. The block flow
+is untouched, and `word-spacing` keeps its waiting, until the shaping it would travel to takes one.
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/81ec410b84d8495a9c8f5bf2f01a42c051be260f) — The delegate placed a flex or grid container's items, where the block flow stacked them
 
