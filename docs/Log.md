@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-nine newest entries kept the letter their address carried when they were written while their links
+thirty newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `c`, the fourth plain `c` the file now carries, and ten of the letters these
-thirty-eight headings open with are used more than once. The file's four plain `8`s, its four plain
+with `4`, the first plain `4` the file now carries, and eleven of the letters these
+thirty-nine headings open with are used more than once. The file's four plain `8`s, its four plain
 `3`s, its four plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-nine newest entries — `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty newest entries — `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -30,10 +30,11 @@ never read, the click that answered to the rect where layout left the box rather
 the plane that carries its ink, the clip that cut the transformed group where its
 contents were written rather than where its sheet lands, the delegate that placed
 a flex or grid container's items where the block flow had stacked them, the grid
-that named tracks the delegate had never been told of, and the grid item that named
-its lines, the delegate never having been told where it stood — keep the past tense. Fourteen of the commits
+that named tracks the delegate had never been told of, the grid item that named
+its lines, the delegate never having been told where it stood, and the grid
+template that repeated its tracks, the repetition having no road — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-two newest were written that way from the start. Nothing
+own message, while the twenty-three newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -43,6 +44,60 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/49136b5f4f09203f927520176a182f106aee4e4a) — A grid template repeated its tracks, and the repetition had no road
+
+The entry that named the grid's tracks refused `repeat()` whole rather than
+implemented by halves — the two fill keywords among them want the container's
+own size to count tracks from, which a declaration has no road to — and the
+entry above left that refusal standing: a named line refused "as `repeat()` is
+in a template". So a sheet that wrote `repeat(2, 1fr)` got no tracks at all:
+the declaration was refused whole, and the template left the grid with nothing
+to place into. This is the entry that takes the fixed count — the one face of
+§7.2.3 a declaration can answer for — and counts it out into the tracks it
+names.
+
+**The fixed count is counted out at parse time.** §Grid §7.2.3's `repeat()`
+with a written count — the `<track-repeat>` the grammar calls it,
+`repeat( [ <integer [1,∞]> ] , <track-list> )` — is now read by
+`grid-template-columns` and `grid-template-rows`: the count the sheet wrote,
+over the same `<track-size>`s the parser already reads for every other term, so
+the repetition arrives at the delegate as the tracks it names —
+`repeat(2, 60px 90px)` hands over the four tracks `60px 90px 60px 90px` writes.
+The expansion is exact — the count is the sheet's own number, and nothing in
+the repetition waits on the grid: a percentage and a share stay the terms they
+are, and the adapter answers them where it always has.
+
+**The fill keywords keep their waiting, and the refusals come with the
+notation.** `auto-fill` and `auto-fit` count tracks from the container's own
+size — the largest repetitions that do not overflow the content box, `gap`
+taken into account — which a declaration has no road to, and they stay refused
+whole, as the tracks entry said they would. §7.2.3's own refusals join them:
+the count is `<integer [1,∞]>`, so zero and a negative count are no count; the
+notation "can't be nested", so a `repeat()` inside another is refused; and a
+repetition is counted out into tracks here, so a count past the engine's own
+bound — ten thousand tracks, where the grammar admits any `<integer [1,∞]>` —
+is refused rather than asked for. A share inside a repetition stays a share:
+the expansion counts tracks out, it does not fold the fractions.
+
+Two tests lay out: a repeated template counts its tracks out — `repeat(2,
+60px 90px)` stands its three items in four tracks, the second copy after the
+first — and a repeated share answers for the leftover space, two `1fr` tracks
+splitting a 400px container in half as `1fr 1fr` would. The parser's test grows
+with them: `repeat(2, 1fr)` and `repeat(2, 60px 90px)` join the kept tracks,
+and the refusals gain `repeat(auto-fill, 1fr)`, `repeat(auto-fit, 100px)`,
+`repeat(0, 1fr)`, `repeat(-1, 60px)`, a count past the engine's bound,
+`repeat(2)` with one argument and a nested `repeat()`. 987 workspace tests, fmt
+clean.
+
+**What this did not touch**: `auto-fill` and `auto-fit` keep their waiting,
+until something gives a declaration a road to the container's own size — and
+then §7.2.3 bars them from intrinsic and flexible sizes even there. Named lines
+and `grid-template-areas` keep the refusal the entry above left standing: a
+`[name]` in a template is still refused at the declaration, so a counted-out
+track has no name to be placed by. `subgrid` keeps its waiting, the block flow
+is untouched, and `word-spacing` keeps its waiting, until the shaping it would
+travel to takes one.
 
 ## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/cf7164fad6bb6687369462915a6bb999af0d0d00) — A grid item named its lines, and the delegate had never been told where it stood
 
