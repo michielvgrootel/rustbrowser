@@ -292,6 +292,37 @@ pub enum Intrinsic {
     FitContent,
 }
 
+/// One term of a `grid-template-columns` / `grid-template-rows` list (§Grid §6).
+///
+/// The value is kept as the sheet wrote it. A percentage and an `em` have no
+/// reference until the grid is laid out, and a share has nothing to be a share
+/// of until the leftover space is known, so neither can be settled here: the
+/// delegate resolves each against the container's inner size when it sizes the
+/// tracks. `crate::taffy` turns one of these into the min/max pair the delegate
+/// reads.
+///
+/// `repeat()`, named lines and `auto-fill`/`auto-fit` are not represented yet —
+/// the parser refuses a declaration that needs them, so a grid written with them
+/// falls back to no template rather than to a wrong one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GridTrack {
+    /// A track sized by a single value.
+    One(GridSizing),
+    /// `minmax(a, b)`: a floor and a ceiling, each a length or a share.
+    MinMax(GridSizing, GridSizing),
+}
+
+/// One side of a track's sizing: a length, or a share of the leftover space.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GridSizing {
+    /// A `<length>`, a `<percentage>`, `auto`, `min-content` or `max-content`.
+    Length(Length),
+    /// `Nfr` — a share of what is left once the definite tracks are sized.
+    /// Only a maximum: §Grid §11.1 gives a flexible track a content-based
+    /// minimum, so an `fr` never answers for a floor.
+    Fr(f32),
+}
+
 impl Default for Length {
     fn default() -> Self {
         Length::Auto
@@ -1594,6 +1625,12 @@ pub struct ComputedStyle {
     pub align_self: Align,
     /// (row gap, column gap)
     pub gap: (f32, f32),
+    /// `grid-template-columns`, as the sheet wrote it; empty is `none`, the
+    /// initial value (§Grid §6). Read by the delegate for a grid container, and
+    /// by nobody else — a flex container has no tracks.
+    pub grid_template_columns: Vec<GridTrack>,
+    /// `grid-template-rows`, and the same reading as [`grid_template_columns`](Self::grid_template_columns).
+    pub grid_template_rows: Vec<GridTrack>,
 }
 
 impl Default for ComputedStyle {
@@ -1707,6 +1744,11 @@ impl Default for ComputedStyle {
             align_items: Align::Stretch,
             align_self: Align::Auto,
             gap: (0.0, 0.0),
+            // §Grid §6: the initial value of both templates is `none` — no
+            // explicit tracks at all, which is what leaves a grid to its
+            // implicit ones.
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
         }
     }
 }

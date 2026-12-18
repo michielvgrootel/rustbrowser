@@ -14,10 +14,10 @@ use orb_core::color::Color;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
-    FlexDirection, Float, FontStyle, Length, LineHeight, ObjectFit, ObjectPosition, Overflow,
-    OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis, ResolveCtx, Sides, SkipInk,
-    TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    FlexDirection, Float, FontStyle, GridSizing, GridTrack, Length, LineHeight, ObjectFit,
+    ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis,
+    ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign,
+    Visibility, WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -479,6 +479,10 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "gap" => style.gap = src.gap,
         "row-gap" => style.gap.0 = src.gap.0,
         "column-gap" => style.gap.1 = src.gap.1,
+        // Not inherited (§Grid §6), but copied like every other known property so
+        // that `all: revert` and `revert` can put a template back.
+        "grid-template-columns" => style.grid_template_columns = src.grid_template_columns.clone(),
+        "grid-template-rows" => style.grid_template_rows = src.grid_template_rows.clone(),
         _ => return false,
     }
     true
@@ -609,6 +613,8 @@ const KNOWN: &[&str] = &[
     "align-self",
     "row-gap",
     "column-gap",
+    "grid-template-columns",
+    "grid-template-rows",
 ];
 
 // ---------------------------------------------------------------------------
@@ -3117,8 +3123,103 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        "grid-template-columns" => match grid_tracks(ctx, t) {
+            Some(list) => {
+                style.grid_template_columns = list;
+                true
+            }
+            None => false,
+        },
+        "grid-template-rows" => match grid_tracks(ctx, t) {
+            Some(list) => {
+                style.grid_template_rows = list;
+                true
+            }
+            None => false,
+        },
         _ => return None,
     })
+}
+
+/// A `grid-template-columns` / `grid-template-rows` list (§Grid §6).
+///
+/// `none` is the empty list, which is the initial value and leaves a grid to its
+/// implicit tracks. The terms are split on whitespace, which is safe because
+/// [`values::split_ws`] keeps a parenthesised run — `minmax(100px, 1fr)` — in one
+/// piece.
+///
+/// What is *not* here is deliberate: `repeat()`, named lines and
+/// `auto-fill`/`auto-fit` are refused rather than approximated, so a grid written
+/// with them gets no template at all rather than a template that lies about the
+/// tracks. `auto-fill` and `auto-fit` in particular ask the grid to invent tracks
+/// to fill the container, which is a different question from the one a template
+/// answers.
+fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<Vec<GridTrack>> {
+    if t == "none" {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in values::split_ws(t) {
+        if part.is_empty() {
+            continue;
+        }
+        out.push(grid_track(ctx, part)?);
+    }
+    Some(out)
+}
+
+/// One term of a track list: a single sizing, or `minmax(a, b)`.
+fn grid_track(ctx: &ValueCtx, part: &str) -> Option<GridTrack> {
+    if let Some(inner) = values::strip_func(part, "minmax") {
+        let args = split_top_level_commas(inner);
+        if args.len() != 2 {
+            return None;
+        }
+        let min = grid_sizing(ctx, args[0])?;
+        let max = grid_sizing(ctx, args[1])?;
+        return Some(GridTrack::MinMax(min, max));
+    }
+    Some(GridTrack::One(grid_sizing(ctx, part)?))
+}
+
+/// One side of a track's sizing: `Nfr`, or a length, percentage or keyword.
+///
+/// A negative share is refused — §Grid §11.1 weighs a flexible track's factor,
+/// and a negative one has no reading here. `0fr` is kept: it is a share of
+/// nothing, which is a different answer from a term the grammar does not have.
+fn grid_sizing(ctx: &ValueCtx, t: &str) -> Option<GridSizing> {
+    let lower = t.to_ascii_lowercase();
+    if let Some(share) = lower.strip_suffix("fr") {
+        let n = values::parse_float(share.trim())?;
+        return if n.is_finite() && n >= 0.0 {
+            Some(GridSizing::Fr(n))
+        } else {
+            None
+        };
+    }
+    ctx.len(&lower).map(GridSizing::Length)
+}
+
+/// Split on the commas that separate a function's arguments, leaving any comma
+/// inside a nested function alone. `minmax(100px, 1fr)` has one at the top level;
+/// a `calc()` inside an argument would not.
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
 }
 
 /// `gap: normal` is the zero gap the initial value means here.
@@ -6339,6 +6440,91 @@ mod tests {
             Align::SpaceBetween
         );
         assert_eq!(applied(&["align-self: end"]).align_self, Align::End);
+    }
+
+    /// §Grid §6: a template is a list of tracks, and each is kept in the shape the
+    /// sheet wrote it in. A percentage and an `em` have no reference until the grid
+    /// is laid out, and a share has nothing to be a share of until the leftover
+    /// space is known — so neither is folded here, any more than the rest of the
+    /// lengths in this file are.
+    #[test]
+    fn grid_templates_keep_the_tracks_the_sheet_wrote() {
+        let cols = |text: &str| {
+            applied(&[&format!("grid-template-columns: {text}")]).grid_template_columns
+        };
+        assert!(
+            ComputedStyle::default().grid_template_columns.is_empty(),
+            "the initial value is `none`"
+        );
+        assert!(cols("none").is_empty(), "written out, it says the same");
+        assert_eq!(
+            cols("60px 90px"),
+            vec![
+                GridTrack::One(GridSizing::Length(Length::Px(60.0))),
+                GridTrack::One(GridSizing::Length(Length::Px(90.0))),
+            ],
+            "one term per track"
+        );
+        assert_eq!(
+            cols("1fr 3fr"),
+            vec![
+                GridTrack::One(GridSizing::Fr(1.0)),
+                GridTrack::One(GridSizing::Fr(3.0)),
+            ],
+            "a share is kept as the share it is"
+        );
+        assert_eq!(
+            cols("auto min-content max-content"),
+            vec![
+                GridTrack::One(GridSizing::Length(Length::Auto)),
+                GridTrack::One(GridSizing::Length(Length::Intrinsic(
+                    orb_core::style::Intrinsic::MinContent
+                ))),
+                GridTrack::One(GridSizing::Length(Length::Intrinsic(
+                    orb_core::style::Intrinsic::MaxContent
+                ))),
+            ]
+        );
+        // A share of the container stays a share: what it is a share of is the
+        // grid's inner size, which no declaration has a road to.
+        assert_eq!(
+            cols("50%"),
+            vec![GridTrack::One(GridSizing::Length(Length::Percent(0.5)))]
+        );
+        // `minmax` is a floor and a ceiling on the one track, and the space inside
+        // it does not split the list — which is what makes the whole of it two
+        // tracks and not three.
+        assert_eq!(
+            cols("minmax(50px, 1fr) 100px"),
+            vec![
+                GridTrack::MinMax(GridSizing::Length(Length::Px(50.0)), GridSizing::Fr(1.0)),
+                GridTrack::One(GridSizing::Length(Length::Px(100.0))),
+            ]
+        );
+        // The row template is the same grammar on the other axis.
+        assert_eq!(
+            applied(&["grid-template-rows: 20px 1fr"]).grid_template_rows,
+            vec![
+                GridTrack::One(GridSizing::Length(Length::Px(20.0))),
+                GridTrack::One(GridSizing::Fr(1.0)),
+            ]
+        );
+
+        // What is refused: `repeat()` and the two fill keywords, which ask the grid
+        // to invent tracks rather than name them; a negative share; a `minmax` with
+        // one argument; and a term of none of the shapes above.
+        for bad in [
+            "grid-template-columns: repeat(2, 1fr)",
+            "grid-template-columns: auto-fill 1fr",
+            "grid-template-columns: auto-fit 100px",
+            "grid-template-columns: -1fr",
+            "grid-template-columns: minmax(1fr)",
+            "grid-template-columns: sideways",
+            "grid-template-columns: 10px sideways",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+        assert!(verdict("grid-template-columns: 0fr"), "a share of nothing");
     }
 
     #[test]

@@ -19,13 +19,14 @@
 
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, BoxSizing, ComputedStyle, Display, FlexDirection, Intrinsic, Length, Overflow,
-    ResolveCtx, Sides,
+    Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridSizing, GridTrack, Intrinsic,
+    Length, Overflow, ResolveCtx, Sides,
 };
 use taffy::{
     AlignContent, AlignItems, BoxSizing as TBoxSizing, Dimension, Display as TDisplay,
-    FlexDirection as TFlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto,
-    Overflow as TOverflow, Position as TPosition, Rect as TRect, Size as TSize, Style as TStyle,
+    FlexDirection as TFlexDirection, FlexWrap, GridTemplateComponent, LengthPercentage,
+    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow as TOverflow,
+    Position as TPosition, Rect as TRect, Size as TSize, Style as TStyle, TrackSizingFunction,
 };
 
 /// The style a flex or grid container hands the delegate.
@@ -81,6 +82,19 @@ pub(crate) fn container_style(
         gap: TSize {
             width: LengthPercentage::length(st.gap.1),
             height: LengthPercentage::length(st.gap.0),
+        },
+        // §Grid §6: the template is only the grid's business. A flex container
+        // that happens to carry one gets none handed over, exactly as the
+        // delegate would ignore it.
+        grid_template_columns: if st.display == Display::Grid {
+            tracks(&st.grid_template_columns, ctx)
+        } else {
+            Vec::new()
+        },
+        grid_template_rows: if st.display == Display::Grid {
+            tracks(&st.grid_template_rows, ctx)
+        } else {
+            Vec::new()
         },
         padding: rect4(padding),
         border: rect4(border),
@@ -231,5 +245,68 @@ fn toverflow(o: Overflow) -> TOverflow {
         Overflow::Clip => TOverflow::Clip,
         Overflow::Hidden => TOverflow::Hidden,
         Overflow::Scroll | Overflow::Auto => TOverflow::Scroll,
+    }
+}
+
+/// §Grid §6: one track list, translated into the min/max pair the delegate sizes
+/// each track from.
+///
+/// A single sizing term is its own floor and its own ceiling, which is what a
+/// `<track-size>` on its own means; `minmax(a, b)` splits the two. A share can
+/// only be a ceiling — see [`GridSizing::Fr`] — so it answers `auto` on the
+/// floor, leaving the track the content-based minimum §11.1 gives it.
+fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
+    list.iter()
+        .map(|t| {
+            let (min, max) = match *t {
+                GridTrack::One(s) => (s, s),
+                GridTrack::MinMax(a, b) => (a, b),
+            };
+            GridTemplateComponent::Single(TrackSizingFunction {
+                min: min_sizing(min, ctx),
+                max: max_sizing(max, ctx),
+            })
+        })
+        .collect()
+}
+
+/// The floor of a track. Every unit is resolved here, where the font and the
+/// viewport are in scope, exactly as [`lpa`] does for a minimum.
+fn min_sizing(s: GridSizing, ctx: &ResolveCtx) -> MinTrackSizingFunction {
+    match s {
+        // §Grid §11.1: a flexible track keeps a content-based minimum, and the
+        // delegate's `auto` is that minimum. A share is never a floor.
+        GridSizing::Fr(_) => MinTrackSizingFunction::auto(),
+        GridSizing::Length(l) => match l {
+            Length::Auto => MinTrackSizingFunction::auto(),
+            Length::Zero | Length::Px(_) => {
+                MinTrackSizingFunction::length(l.resolve(ctx).unwrap_or(0.0))
+            }
+            Length::Percent(p) => MinTrackSizingFunction::percent(p),
+            Length::Intrinsic(Intrinsic::MinContent) => MinTrackSizingFunction::min_content(),
+            Length::Intrinsic(Intrinsic::MaxContent) => MinTrackSizingFunction::max_content(),
+            // `fit-content()` needs a limit argument to mean anything; with none
+            // here it falls back to the content, as `auto` does.
+            Length::Intrinsic(Intrinsic::FitContent) => MinTrackSizingFunction::auto(),
+            other => MinTrackSizingFunction::length(other.resolve(ctx).unwrap_or(0.0)),
+        },
+    }
+}
+
+/// The ceiling of a track — the one side a share can answer for.
+fn max_sizing(s: GridSizing, ctx: &ResolveCtx) -> MaxTrackSizingFunction {
+    match s {
+        GridSizing::Fr(n) => MaxTrackSizingFunction::fr(n),
+        GridSizing::Length(l) => match l {
+            Length::Auto => MaxTrackSizingFunction::auto(),
+            Length::Zero | Length::Px(_) => {
+                MaxTrackSizingFunction::length(l.resolve(ctx).unwrap_or(0.0))
+            }
+            Length::Percent(p) => MaxTrackSizingFunction::percent(p),
+            Length::Intrinsic(Intrinsic::MinContent) => MaxTrackSizingFunction::min_content(),
+            Length::Intrinsic(Intrinsic::MaxContent) => MaxTrackSizingFunction::max_content(),
+            Length::Intrinsic(Intrinsic::FitContent) => MaxTrackSizingFunction::auto(),
+            other => MaxTrackSizingFunction::length(other.resolve(ctx).unwrap_or(0.0)),
+        },
     }
 }

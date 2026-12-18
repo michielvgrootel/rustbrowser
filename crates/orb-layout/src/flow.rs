@@ -14115,6 +14115,68 @@ mod tests {
             "the taller item sets the container's height"
         );
     }
+    #[test]
+    fn a_grid_places_its_items_in_the_tracks_the_template_declares() {
+        // §Grid §6/§8.1: a template names the columns, and the items are placed
+        // into them in order — the first track across, then the next. Before the
+        // template reached the delegate a grid had no tracks to place into and
+        // stacked its items in one implicit column.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px}#a{height:20px}#b{height:30px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 20.0), "the first column");
+        assert_eq!(
+            b.rect,
+            Rect::new(60.0, 0.0, 90.0, 30.0),
+            "the second column, after the first track"
+        );
+        assert_eq!(
+            c.rect.h, 30.0,
+            "the taller item sets the row's height, and the container's"
+        );
+    }
+
+    #[test]
+    fn fr_shares_split_a_grid_containers_leftover_space() {
+        // §Grid §11.1: an `fr` track takes a share of the free space. `1fr` and
+        // `3fr` in a 400px container are a quarter and three quarters of it —
+        // the shares are weighed against each other and not against the content,
+        // which is what makes this a grid rather than a stack of blocks.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;width:400px;grid-template-columns:1fr 3fr}#a{height:20px}#b{height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect.w, 100.0, "one share in four");
+        assert_eq!(b.rect.w, 300.0, "three shares in four");
+        assert_eq!(b.rect.x, 100.0, "after the first track");
+    }
+
+    #[test]
+    fn minmax_floors_and_caps_one_track_of_a_grid() {
+        // §Grid §6.3: `minmax(50px, 1fr)` is a floor and a ceiling on the one
+        // track. The share takes what is left over the definite track.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;width:400px;grid-template-columns:minmax(50px,1fr) 100px}#a{height:20px}#b{height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(
+            a.rect.w, 300.0,
+            "the share takes what the definite 100px track leaves"
+        );
+        assert_eq!(b.rect.w, 100.0);
+        assert_eq!(b.rect.x, 300.0);
+    }
 
     #[test]
     fn justify_content_centers_a_flex_row() {
@@ -14266,6 +14328,92 @@ mod tests {
             abs.rect,
             Rect::new(10.0, 5.0, 20.0, 20.0),
             "the absolute child kept its place"
+        );
+    }
+    #[test]
+    fn grid_template_rows_sets_the_height_of_a_track() {
+        // §Grid §6: the row template is the column template turned. One column
+        // with two named row heights stacks its items down two tracks of exactly
+        // those heights, rather than at the height their content asks for.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:60px;grid-template-rows:20px 40px}#a{width:10px}#b{width:10px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 10.0, 20.0), "the first row");
+        assert_eq!(
+            b.rect,
+            Rect::new(0.0, 20.0, 10.0, 40.0),
+            "the second row, after the first track"
+        );
+        assert_eq!(c.rect.h, 60.0, "the two named rows and nothing else");
+    }
+
+    #[test]
+    fn a_grid_wraps_its_items_into_implicit_rows() {
+        // §Grid §8.1 / §12.3: a template of two columns is full after two items,
+        // and the third goes to a row the template never named — an implicit
+        // track, auto-sized, under the ones that were.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div><div id=d></div></div>",
+            "#c{display:grid;grid-template-columns:60px 60px}#a{height:10px}#b{height:10px}#d{height:10px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 10.0));
+        assert_eq!(
+            b.rect,
+            Rect::new(60.0, 0.0, 60.0, 10.0),
+            "the second column"
+        );
+        assert_eq!(
+            d.rect,
+            Rect::new(0.0, 10.0, 60.0, 10.0),
+            "the first column of the row the template did not name"
+        );
+    }
+
+    #[test]
+    fn a_grid_parting_its_tracks_leaves_the_gap_between_them() {
+        // §Grid §6.4: `gap` parts the tracks rather than the items, so the space
+        // belongs to the grid and each item keeps the width of its own track.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:60px 60px;column-gap:20px}#a{height:20px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 20.0));
+        assert_eq!(
+            b.rect.x, 80.0,
+            "the first track, then the gap, then the second"
+        );
+        assert_eq!(b.rect.w, 60.0, "the item keeps its own track's width");
+    }
+
+    #[test]
+    fn a_flex_container_ignores_a_grid_template() {
+        // §Grid §6: the template is a grid container's. A flex container that
+        // carries one is laid out by §Flexbox, and the tracks must not reach into
+        // it — a template on a flex row would otherwise be a second authority on
+        // the same axis as the flex algorithm.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;grid-template-columns:200px 200px}#a{width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(
+            b.rect.x, 50.0,
+            "packed after `#a` as a flex row packs, not at a 200px track"
         );
     }
 }
