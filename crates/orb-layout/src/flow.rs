@@ -83,10 +83,11 @@ use rustc_hash::FxHashMap;
 // The local `crate::taffy` adapter module shadows the crate name in this file's
 // paths, so the delegate's own types are imported through the `::` root.
 use ::taffy::{
-    tree::NodeId as TNodeId, AvailableSpace, Dimension, LayoutInput, LayoutOutput, Size as TSize,
-    TaffyTree,
+    tree::NodeId as TNodeId, AvailableSpace, Dimension, LayoutInput, LayoutOutput,
+    LengthPercentage, Size as TSize, TaffyTree,
 };
 
+use crate::subgrid;
 use crate::taffy;
 use crate::text::{FragMetrics, TextMeasurer};
 use crate::tree::{col_span_of, BoxTree, FlowNode};
@@ -318,6 +319,14 @@ struct Flow<'a> {
     /// both the slow way round and a different answer in the two passes that measure a table, so
     /// the whole table is settled once, here, and every box of it reads the same figure.
     collapse: FxHashMap<usize, Lines>,
+    /// The subgrid answers of the boxes laid out so far, keyed by box-tree id:
+    /// [`subgrid::resolve`] worked them out where the parent's grid placed
+    /// each item, and a subgrid wears the tracks, names and gutters its answer
+    /// gives it — a subgrid of a subgrid reads its parent's answer from here
+    /// the same way a sheet's template would have been read. The map fills as
+    /// the walk places items and leaves with the pass, nothing caching across
+    /// passes.
+    subgrids: FxHashMap<usize, subgrid::Resolved>,
 }
 
 /// Lay out the styled document, in layer coordinates.
@@ -369,6 +378,7 @@ pub fn layout_flow_with_images(
         images,
         attr_src: doc.lookup("src"),
         collapse: FxHashMap::default(),
+        subgrids: FxHashMap::default(),
     };
     // Every collapsing table of the page has its lines fought over before any box of it is
     // measured, since the width a cell's own border leaves it is a question about the table
@@ -1134,7 +1144,12 @@ impl Flow<'_> {
         floats: &mut Floats,
         pending: &mut Vec<Pending>,
     ) -> Run {
-        let st = &self.node(container).style;
+        // The arena is read through the reference itself rather than through
+        // `self`: the subgrid answers written into `self.subgrids` below are a
+        // mutable borrow of the walk, and these borrows must not hold one.
+        // (`box_tree`, not `tree` — the delegate's own tree takes that name.)
+        let box_tree = self.tree;
+        let st = &box_tree.arena[container].style;
         let ctx = self.ctx(st, child_cb);
         let padding = self.used_padding(container, st, child_cb);
         let border = self.used_borders(container, st);
@@ -1167,6 +1182,14 @@ impl Flow<'_> {
         // order does.
         items.sort_by_key(|&cid| self.node(cid).style.order);
 
+        // §Grid §9: the container's own subgrid answer, where it wears one —
+        // the grid this walk places items in may itself be a subgrid answered
+        // for above, and a subgrid of it spans the tracks that answer adopted,
+        // not the sheet's. A grid container places its items from the sheet's
+        // template the way it always has.
+        let parent_resolved = self.subgrids.get(&container).cloned();
+        let parent_is_grid = st.display == Display::Grid;
+
         // One delegate tree per container: the node context is the box id, so
         // the measure callback can name the item it is being asked about. The
         // engine's own numbers are raw floats all the way to the display list,
@@ -1177,7 +1200,7 @@ impl Flow<'_> {
         let mut solved = true;
         let mut nodes: Vec<TNodeId> = Vec::with_capacity(items.len());
         for &cid in &items {
-            let node = self.node(cid);
+            let node = &box_tree.arena[cid];
             let cst = &node.style;
             let cctx = self.ctx(cst, child_cb);
             let style = taffy::item_style(
@@ -1189,6 +1212,18 @@ impl Flow<'_> {
                 node.replaced,
                 self.is_table(cid),
             );
+            // §Grid §9: an item that is itself a grid container and wears the
+            // subgrid keyword on an axis adopts the spanned portion of this
+            // grid's tracks — answered here, where the parent's template and
+            // the item's placement are both in hand, and kept beside the box
+            // for the subgrid's own walk to read when it lays the box out. An
+            // item that is not a grid container, or a container whose axes wear
+            // no keyword, answers for none of this.
+            if parent_is_grid && cst.display == Display::Grid {
+                if let Some(resolved) = subgrid::resolve(st, parent_resolved.as_ref(), cst) {
+                    self.subgrids.insert(cid, resolved);
+                }
+            }
             match tree.new_leaf_with_context(style, cid) {
                 Ok(id) => nodes.push(id),
                 Err(_) => {
@@ -1223,6 +1258,27 @@ impl Flow<'_> {
             if let Some(h) = child_cb.h {
                 root_style.size.height =
                     Dimension::length(if border_box { h + v_extra } else { h });
+            }
+            // §Grid §9: a subgrid answered for above wears the tracks and names
+            // it adopted, and the gutters the parent's `normal` answered to —
+            // handed to the delegate as though the sheet had written them,
+            // which is all a standalone grid's style says. An axis the answer
+            // left unanswered keeps the style's own, `none` and all.
+            if let Some(r) = self.subgrids.get(&container) {
+                if let Some(axis) = &r.columns {
+                    root_style.grid_template_columns = taffy::tracks(&axis.tracks, &ctx);
+                    root_style.grid_template_column_names = axis.names.clone();
+                }
+                if let Some(axis) = &r.rows {
+                    root_style.grid_template_rows = taffy::tracks(&axis.tracks, &ctx);
+                    root_style.grid_template_row_names = axis.names.clone();
+                }
+                if let Some(g) = r.gap.0 {
+                    root_style.gap.height = LengthPercentage::length(g);
+                }
+                if let Some(g) = r.gap.1 {
+                    root_style.gap.width = LengthPercentage::length(g);
+                }
             }
             match tree.new_with_children(root_style, &nodes) {
                 Ok(r) => Some(r),
@@ -14684,6 +14740,210 @@ mod tests {
         assert_eq!(
             b.rect.h, 50.0,
             "the third repetition, counted from the height"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_adopts_the_tracks_it_spans() {
+        // §Grid §9: the subgrid's tracks are the parent's tracks over the span
+        // it covers — "its track sizes are governed by the parent grid" — so
+        // the two 100px tracks the item spans in the parent are the two the
+        // subgrid's own items stand in, at 100px each, and the subgrid itself
+        // is as wide as the two tracks it covers.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a></div><div id=b></div></div></div>",
+            "#c{display:grid;grid-template-columns:100px 100px 100px}#s{display:grid;grid-column:1 / span 2;grid-template-columns:subgrid}#a{grid-column:1;height:20px}#b{grid-column:2;height:30px}",
+            400.0,
+        );
+        let s = by_id(&root, &doc, "s");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(
+            s.rect,
+            Rect::new(0.0, 0.0, 200.0, 30.0),
+            "the two tracks it spans, and the taller of its items"
+        );
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 100.0, 20.0),
+            "the first adopted track"
+        );
+        assert_eq!(
+            b.rect,
+            Rect::new(100.0, 0.0, 100.0, 30.0),
+            "the second, after the first"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_wears_the_names_its_parent_wears() {
+        // §Grid §9: the subgrid's lines automatically receive the line names
+        // the parent's lines wear, and §7.2's `<line-name-list>` names its own
+        // lines into the bargain — so a placement written with a name the
+        // parent's template wore stands the subgrid's item on the line the
+        // name stands on inside the subgrid, counting the subgrid's own lines
+        // from its first (§9: numeric indices count starting from the first
+        // line of the subgrid).
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a></div></div></div>",
+            "#c{display:grid;grid-template-columns:[a] 100px [b] 100px [c]}#s{display:grid;grid-column:a / c;grid-template-columns:subgrid [x]}#a{grid-column:b;height:20px}",
+            400.0,
+        );
+        let s = by_id(&root, &doc, "s");
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            s.rect,
+            Rect::new(0.0, 0.0, 200.0, 20.0),
+            "the span the two named edges cover"
+        );
+        assert_eq!(
+            a.rect,
+            Rect::new(100.0, 0.0, 100.0, 20.0),
+            "the line `b` names — the parent's second line, the subgrid's own second"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_wears_the_gutters_its_parent_parts_its_tracks_by() {
+        // §Grid §9: `normal` is the initial value of a gutter, and on a subgrid
+        // the word is the parent grid's own gutters — the subgrid that writes
+        // none parts its tracks by the parent's 20px, and its items sit where
+        // the parent's tracks put them.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a></div><div id=b></div></div></div>",
+            "#c{display:grid;grid-template-columns:100px 100px;column-gap:20px}#s{display:grid;grid-column:1 / span 2;grid-template-columns:subgrid}#a{grid-column:1;height:20px}#b{grid-column:2;height:20px}",
+            400.0,
+        );
+        let s = by_id(&root, &doc, "s");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(s.rect.w, 220.0, "the parent's two tracks and its gutter");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 100.0, 20.0));
+        assert_eq!(
+            b.rect,
+            Rect::new(120.0, 0.0, 100.0, 20.0),
+            "after the first track and the gutter the subgrid wears"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_that_writes_its_own_gutters_wears_them_as_written() {
+        // §Grid §9 wears the gutters a subgrid writes as its own — the
+        // centering the section asks of a subgrid whose gutters differ from
+        // the parent's is the difference-as-margin arithmetic that keeps its
+        // waiting, so the subgrid below parts its adopted tracks by its own
+        // zero gutter and its second item stands at 100px inside the subgrid,
+        // not at the 120px the parent's gutter would have put it — the drift
+        // the margin arithmetic would have absorbed, written down here as the
+        // boundary it is.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a></div><div id=b></div></div></div>",
+            "#c{display:grid;grid-template-columns:100px 100px;column-gap:20px}#s{display:grid;grid-column:1 / span 2;grid-template-columns:subgrid;column-gap:0}#a{grid-column:1;height:20px}#b{grid-column:2;height:20px}",
+            400.0,
+        );
+        let s = by_id(&root, &doc, "s");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(
+            s.rect.w, 220.0,
+            "the subgrid still covers the parent's span"
+        );
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 100.0, 20.0));
+        assert_eq!(
+            b.rect,
+            Rect::new(100.0, 0.0, 100.0, 20.0),
+            "after the first track and the subgrid's own zero gutter"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_without_a_parent_grid_keeps_the_initial_value() {
+        // §Grid §7.2: where there is no parent grid, the used value is the
+        // initial value — `none` — and the grid container is not a subgrid:
+        // the box below wears the keyword under a block parent, answers for no
+        // tracks, and lays out as the standalone grid it is left to be, its
+        // items stacked in the implicit tracks auto-placement finds for them.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a></div><div id=b></div></div></div>",
+            "#c{width:400px}#s{display:grid;grid-template-columns:subgrid;width:300px}#a{width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let s = by_id(&root, &doc, "s");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(s.rect.w, 300.0, "the box's own width, a standalone grid's");
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 50.0, 20.0),
+            "the first of the implicit tracks"
+        );
+        assert_eq!(
+            b.rect,
+            Rect::new(0.0, 20.0, 70.0, 30.0),
+            "below it, in the column auto-placement leaves"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_turns_its_rows_too() {
+        // §3.4: a subgrid can be subgridded in either axis or in both — the
+        // rows below adopt the parent's two named rows, 30px and 50px, while
+        // the columns answer for none of it and the items stand in the one
+        // column the parent's template gives.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a></div><div id=b></div></div></div>",
+            "#c{display:grid;grid-template-columns:100px;grid-template-rows:30px 50px}#s{display:grid;grid-row:1 / span 2;grid-template-rows:subgrid}#a{grid-row:1;width:40px}#b{grid-row:2;width:60px}",
+            400.0,
+        );
+        let s = by_id(&root, &doc, "s");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(
+            s.rect,
+            Rect::new(0.0, 0.0, 100.0, 80.0),
+            "the two adopted rows"
+        );
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 40.0, 30.0),
+            "the first adopted row"
+        );
+        assert_eq!(
+            b.rect,
+            Rect::new(0.0, 30.0, 60.0, 50.0),
+            "the second, after the first"
+        );
+    }
+
+    #[test]
+    fn a_subgrid_of_a_subgrid_adopts_the_tracks_its_parent_adopted() {
+        // §9's chain runs as far as the placements reach: the middle box
+        // adopts the parent's first two tracks, and the inner box — placed in
+        // the middle box's second track — adopts the track the middle box
+        // adopted, not the sheet's, which is a keyword and no list at all by
+        // the time the inner box is answered for.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=m><div id=n><div id=k></div></div></div></div>",
+            "#c{display:grid;grid-template-columns:100px 100px 100px}#m{display:grid;grid-column:1 / span 2;grid-template-columns:subgrid}#n{display:grid;grid-column:2;grid-template-columns:subgrid;height:20px}#k{height:10px}",
+            400.0,
+        );
+        let m = by_id(&root, &doc, "m");
+        let n = by_id(&root, &doc, "n");
+        let k = by_id(&root, &doc, "k");
+        assert_eq!(
+            m.rect,
+            Rect::new(0.0, 0.0, 200.0, 20.0),
+            "the two tracks it spans"
+        );
+        assert_eq!(
+            n.rect,
+            Rect::new(100.0, 0.0, 100.0, 20.0),
+            "the middle box's second adopted track"
+        );
+        assert_eq!(
+            k.rect,
+            Rect::new(100.0, 0.0, 100.0, 10.0),
+            "the one track the inner box adopted, stretched"
         );
     }
 

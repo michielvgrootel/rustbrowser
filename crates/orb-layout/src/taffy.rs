@@ -20,8 +20,8 @@
 use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridAutoFlow, GridLine,
-    GridRepeatFill, GridSizing, GridTemplateAreas, GridTrack, Intrinsic, Length, Overflow,
-    ResolveCtx, Sides,
+    GridRepeatFill, GridSizing, GridTemplate, GridTemplateAreas, GridTrack, Intrinsic, Length,
+    Overflow, ResolveCtx, Sides,
 };
 use taffy::style_helpers::{line as tline, span as tspan};
 use taffy::{
@@ -83,20 +83,24 @@ pub(crate) fn container_style(
         },
         // §Flexbox §7.1 / §Grid §10.1: the gap the parser settled into pixels,
         // row first and column second, as the computed style stores it.
+        // `normal` is the zero gap here — §Grid §9's reading of the word on a
+        // subgrid, the parent grid's own gutters, is settled in the flow walk,
+        // which hands the adopted gutters over before the delegate reads this
+        // style.
         gap: TSize {
-            width: LengthPercentage::length(st.gap.1),
-            height: LengthPercentage::length(st.gap.0),
+            width: LengthPercentage::length(st.gap.1.unwrap_or(0.0)),
+            height: LengthPercentage::length(st.gap.0.unwrap_or(0.0)),
         },
         // §Grid §7.2: the template is only the grid's business. A flex container
         // that happens to carry one gets none handed over, exactly as the
         // delegate would ignore it.
         grid_template_columns: if st.display == Display::Grid {
-            tracks(&st.grid_template_columns, ctx)
+            standalone(&st.grid_template_columns, ctx)
         } else {
             Vec::new()
         },
         grid_template_rows: if st.display == Display::Grid {
-            tracks(&st.grid_template_rows, ctx)
+            standalone(&st.grid_template_rows, ctx)
         } else {
             Vec::new()
         },
@@ -347,6 +351,20 @@ fn toverflow(o: Overflow) -> TOverflow {
     }
 }
 
+/// §Grid §7.2/§9: one axis's template, into the delegate's vocabulary. A
+/// standalone list translates term by term, [`tracks`] having the translating;
+/// a subgrid keyword that still wears it here has no parent grid to adopt
+/// tracks from — the flow walk answers the subgrid where the parent is in
+/// scope, and a keyword that reaches the delegate untouched is §7.2's own
+/// answer for a grid with no parent to answer to: the initial value, `none`,
+/// and the grid lays out as a standalone one.
+fn standalone(t: &GridTemplate, ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
+    match t {
+        GridTemplate::Standalone(list) => tracks(list, ctx),
+        GridTemplate::Subgrid(_) => Vec::new(),
+    }
+}
+
 /// §Grid §7.2: one track list, translated into the min/max pair the delegate sizes
 /// each track from.
 ///
@@ -354,7 +372,11 @@ fn toverflow(o: Overflow) -> TOverflow {
 /// `<track-size>` on its own means; `minmax(a, b)` splits the two. A share can
 /// only be a ceiling — see [`GridSizing::Fr`] — so it answers `auto` on the
 /// floor, leaving the track the content-based minimum §Grid §7.2.1 gives it.
-fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
+///
+/// The flow walk reads this for a subgrid's adopted tracks too — the tracks it
+/// hands the delegate are the parent's own, term for term, and they translate
+/// by the same road as any other list's.
+pub(crate) fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
     list.iter().map(|t| track_component(t, ctx)).collect()
 }
 

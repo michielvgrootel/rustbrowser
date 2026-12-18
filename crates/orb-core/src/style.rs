@@ -344,6 +344,43 @@ pub enum GridRepeatFill {
     Fit,
 }
 
+/// The value of `grid-template-columns` / `grid-template-rows` (§Grid §7.2):
+/// either a track list, or the `subgrid` keyword with the line names it writes.
+///
+/// §7.2's grammar gives the value four forms — `none`, a `<track-list>`, an
+/// `<auto-track-list>`, and `subgrid <line-name-list>?` — and the first three
+/// are one thing here: a list of [`GridTrack`] terms, `none` being the empty
+/// one. The fourth is another: the keyword says the grid adopts the spanned
+/// portion of its parent grid in that axis (§9), rather than sizing tracks of
+/// its own, so it wears no tracks — only the `<line-name-list>` that names the
+/// subgrid's lines locally, kept as the sheet wrote it, one set per line of the
+/// subgrid's explicit grid from line one, the excess of it to be truncated to
+/// the span when the span is known (§9). The names a *track list* wrote travel
+/// beside the list in
+/// [`grid_template_column_names`](ComputedStyle::grid_template_column_names);
+/// the subgrid's are part of the keyword's own value, because §7.2's grammar
+/// makes them so.
+#[derive(Clone, PartialEq, Debug)]
+pub enum GridTemplate {
+    /// `<track-list>` / `<auto-track-list>` — the sheet's tracks, term by term.
+    /// The empty list is `none`, the initial value, which leaves a grid to its
+    /// implicit tracks.
+    Standalone(Vec<GridTrack>),
+    /// `subgrid <line-name-list>?` (§Grid §9): the axis adopts its parent
+    /// grid's tracks, and the inner list is the local line names, one set per
+    /// line from the subgrid's first. An axis that is not subgridded is a
+    /// standalone axis, and each axis of a grid answers for itself — §3.4
+    /// admits a subgrid in either axis or in both.
+    Subgrid(Vec<Vec<String>>),
+}
+
+impl Default for GridTemplate {
+    /// `none` — no explicit tracks and no adopted ones.
+    fn default() -> Self {
+        GridTemplate::Standalone(Vec::new())
+    }
+}
+
 /// One side of a track's sizing: a length, or a share of the leftover space.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GridSizing {
@@ -1748,14 +1785,22 @@ pub struct ComputedStyle {
     pub justify_content: Align,
     pub align_items: Align,
     pub align_self: Align,
-    /// (row gap, column gap)
-    pub gap: (f32, f32),
-    /// `grid-template-columns`, as the sheet wrote it; empty is `none`, the
-    /// initial value (§Grid §7.2). Read by the delegate for a grid container, and
-    /// by nobody else — a flex container has no tracks.
-    pub grid_template_columns: Vec<GridTrack>,
+    /// (row gap, column gap). `None` is `normal` — the initial value, which on
+    /// an ordinary grid is the zero gap it was before it had a name, and on a
+    /// subgrid the parent grid's own gutters (§Grid §9), which only the grid
+    /// can answer for: the word travels unanswered until the parent is in
+    /// scope, and a gutters the subgrid writes itself are its own whatever the
+    /// parent's are.
+    pub gap: (Option<f32>, Option<f32>),
+    /// `grid-template-columns` (§Grid §7.2): the sheet's track list, or the
+    /// `subgrid` keyword with its line names. The empty list is `none`, the
+    /// initial value. Read by the flow walk for a grid container — which is
+    /// also where a subgrid is answered for, the tracks it adopting needing the
+    /// parent's template and the item's placement in it — and by the delegate
+    /// for a standalone list alone.
+    pub grid_template_columns: GridTemplate,
     /// `grid-template-rows`, and the same reading as [`grid_template_columns`](Self::grid_template_columns).
-    pub grid_template_rows: Vec<GridTrack>,
+    pub grid_template_rows: GridTemplate,
     /// The line names `grid-template-columns` wrote (§Grid §7.2), one set per
     /// grid line: the set before a track names the line its track starts at,
     /// the trailing set the line after the last. Empty when the template names
@@ -1904,12 +1949,15 @@ impl Default for ComputedStyle {
             justify_content: Align::Start,
             align_items: Align::Stretch,
             align_self: Align::Auto,
-            gap: (0.0, 0.0),
+            // §Grid §9: `normal` is the initial value, and on a subgrid it is
+            // the parent grid's gutters — a figure no declaration has a road
+            // to, so it travels as `None` until the grid can answer for it.
+            gap: (None, None),
             // §Grid §7.2: the initial value of both templates is `none` — no
             // explicit tracks at all, which is what leaves a grid to its
             // implicit ones.
-            grid_template_columns: Vec::new(),
-            grid_template_rows: Vec::new(),
+            grid_template_columns: GridTemplate::Standalone(Vec::new()),
+            grid_template_rows: GridTemplate::Standalone(Vec::new()),
             // §Grid §7.2: no names until a template writes them, and a template
             // that names no line carries none.
             grid_template_column_names: Vec::new(),

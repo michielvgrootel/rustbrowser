@@ -13,6 +13,8 @@
 //! * `flow` — the CSS formatting model: block stacking, inline line breaking,
 //!   floats and positioning.
 //! * `taffy` — flex and grid containers, delegated to the taffy engine.
+//! * `subgrid` — §Grid §9's adoption of the parent grid's tracks, answered in
+//!   the flow walk where the parent is in scope.
 //!
 //! The engine above (`orb-engine`'s `LayoutEngine`) owns the whole pipeline.
 //! Layout is pure: a styled document goes in, an
@@ -21,6 +23,7 @@
 
 mod flow;
 mod glyphs;
+mod subgrid;
 mod taffy;
 mod text;
 mod tree;

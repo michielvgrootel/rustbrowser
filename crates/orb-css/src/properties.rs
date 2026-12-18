@@ -15,10 +15,10 @@ use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
     FlexDirection, Float, FontStyle, GridArea, GridAutoFlow, GridLine, GridRepeatFill, GridSizing,
-    GridTemplateAreas, GridTrack, Intrinsic, Length, LineHeight, ObjectFit, ObjectPosition,
-    Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis, ResolveCtx, Sides,
-    SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility,
-    WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    GridTemplate, GridTemplateAreas, GridTrack, Intrinsic, Length, LineHeight, ObjectFit,
+    ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis,
+    ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign,
+    Visibility, WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -3139,24 +3139,24 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "align-self" => kw_into(t, ALIGN, |a| style.align_self = a),
         "gap" => {
             let parts = values::split_ws(t);
-            let row = gap_px(ctx, parts[0])?;
+            let row = gap_value(ctx, parts[0])?;
             let col = match parts.get(1) {
-                Some(second) => gap_px(ctx, second)?,
+                Some(second) => gap_value(ctx, second)?,
                 None => row,
             };
             style.gap = (row, col);
             true
         }
-        "row-gap" => match gap_px(ctx, t) {
-            Some(p) => {
-                style.gap.0 = p;
+        "row-gap" => match gap_value(ctx, t) {
+            Some(g) => {
+                style.gap.0 = g;
                 true
             }
             None => false,
         },
-        "column-gap" => match gap_px(ctx, t) {
-            Some(p) => {
-                style.gap.1 = p;
+        "column-gap" => match gap_value(ctx, t) {
+            Some(g) => {
+                style.gap.1 = g;
                 true
             }
             None => false,
@@ -3278,9 +3278,27 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
 /// `<auto-track-list>` asking nothing else of one. A template that breaks
 /// either rule is no track list the grammar has, and is refused with the
 /// declaration rather than handed on to be quietly ignored.
-fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<String>>)> {
+///
+/// The value's fourth form is §7.2's `subgrid <line-name-list>?`, which
+/// [`grid_subgrid`] answers for: the keyword wears no tracks at all, so the
+/// list comes back as [`GridTemplate::Subgrid`] and the names beside it stay
+/// empty — the subgrid's own line names are part of the keyword's value, as
+/// §7.2's grammar makes them.
+fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(GridTemplate, Vec<Vec<String>>)> {
     if t == "none" {
-        return Some((Vec::new(), Vec::new()));
+        return Some((GridTemplate::Standalone(Vec::new()), Vec::new()));
+    }
+    let parts: Vec<&str> = split_track_parts(t)
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    // §7.2: the keyword stands alone or before the `<line-name-list>` it names
+    // the subgrid's lines with, and a value that wears it anywhere else —
+    // beside a track, twice over — is no form of the grammar's, so any term
+    // wearing it sends the whole value to the form that reads it.
+    if parts.iter().any(|part| *part == "subgrid") {
+        let names = grid_subgrid(&parts)?;
+        return Some((GridTemplate::Subgrid(names), Vec::new()));
     }
     let mut tracks = Vec::new();
     // One set of names per grid line, in line order: the set before a track
@@ -3292,10 +3310,7 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<Strin
     // §7.2.3.1: at most one auto-repetition in a list, and one that brings the
     // whole list under `<auto-track-list>` — every track a fixed size.
     let mut auto_repeated = false;
-    for part in split_track_parts(t) {
-        if part.is_empty() {
-            continue;
-        }
+    for part in parts {
         if part.starts_with('[') {
             // §7.2's `<line-names>`: one set before a track, or one after the
             // last — two sets in a row are two sets where the grammar has one.
@@ -3361,12 +3376,94 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<Strin
         return None;
     }
     if !named {
-        return Some((tracks, Vec::new()));
+        return Some((GridTemplate::Standalone(tracks), Vec::new()));
     }
     // A named template carries one set per line — one more than it has tracks —
     // the trailing one the set written after the last track, or none.
     names.push(pending.take().unwrap_or_default());
-    Some((tracks, names))
+    Some((GridTemplate::Standalone(tracks), names))
+}
+
+/// `subgrid <line-name-list>?` (§Grid §7.2/§9) — the value's fourth form,
+/// answered for as far as the declaration can answer for it.
+///
+/// The keyword stands alone, or before the `<line-name-list>` that names the
+/// subgrid's lines locally — [`grid_tracks`] has established it is the only
+/// term the value wears. The list is `[ <line-names> | <name-repeat> ]+`:
+/// name sets as a template writes them, and repetitions of them — §7.2's
+/// `<name-repeat>` is `repeat( [ <integer [1,∞]> | auto-fill ] , <line-names>+
+/// )`, "for adding line names to subgrids". A repetition's count is a number
+/// the sheet wrote, so the sets inside it are counted out here exactly, the
+/// way a fixed `repeat()` is counted out into tracks; its `auto-fill` form is
+/// refused rather than kept, §7.2.6.2 counting those repetitions out to the
+/// subgrid's own span — the parent grid's answer, which no declaration has a
+/// road to, the same reason §7.2.3.2's fill keywords waited for the grid to
+/// count them. A repetition with no name set inside is no `<name-repeat>`, and
+/// a term that is neither a name set nor a repetition is a track size the
+/// grammar gives the keyword no company with.
+///
+/// The excess of the list is kept rather than cut: §7.2's "excess `<line-names>`
+/// are ignored" is a used-value rule, and the span that decides the excess is
+/// the parent's to answer — the value travels as the sheet wrote it, and the
+/// truncation waits for the grid (§9).
+fn grid_subgrid(parts: &[&str]) -> Option<Vec<Vec<String>>> {
+    let mut names: Vec<Vec<String>> = Vec::new();
+    for &part in &parts[1..] {
+        if let Some(inner) = values::strip_func(part, "repeat") {
+            let args = split_top_level_commas(inner);
+            if args.len() != 2 {
+                return None;
+            }
+            let count = match args[0].trim().to_ascii_lowercase().as_str() {
+                // §7.2.6.2's count is the subgrid's own span, which the parent
+                // grid settles — a declaration has no road to it.
+                "auto-fill" | "auto-fit" => return None,
+                _ => {
+                    let n = values::parse_int(args[0])?;
+                    if n < 1 {
+                        return None;
+                    }
+                    let c = usize::try_from(n).ok()?;
+                    if c > GRID_REPEAT_MAX_TRACKS {
+                        return None;
+                    }
+                    c
+                }
+            };
+            // `<line-names>+`: at least one set inside the repetition.
+            let mut inner_sets: Vec<Vec<String>> = Vec::new();
+            for set in split_track_parts(args[1]) {
+                if set.is_empty() {
+                    continue;
+                }
+                inner_sets.push(parse_name_set(set)?);
+            }
+            if inner_sets.is_empty() {
+                return None;
+            }
+            for _ in 0..count {
+                for set in &inner_sets {
+                    names.push(set.clone());
+                }
+            }
+        } else if part.starts_with('[') {
+            names.push(parse_name_set(part)?);
+        } else {
+            // A track size or any other term beside the keyword.
+            return None;
+        }
+    }
+    Some(names)
+}
+
+/// One `[...]` term of a `<line-name-list>`, brackets and all — the same shape
+/// a template's name sets arrive in, and the same refusals: an unterminated
+/// bracket is a term that does not parse.
+fn parse_name_set(part: &str) -> Option<Vec<String>> {
+    if part.len() < 2 || !part.ends_with(']') {
+        return None;
+    }
+    parse_line_names(&part[1..part.len() - 1])
 }
 
 /// `grid-template-areas` (§Grid §7.3): `none | <string>+`, the named areas a
@@ -3934,12 +4031,18 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-/// `gap: normal` is the zero gap the initial value means here.
-fn gap_px(ctx: &ValueCtx, t: &str) -> Option<f32> {
+/// One value of `gap` / `row-gap` / `column-gap`: a length in pixels, or
+/// `normal` — the `None` the computed style keeps the word as. §Grid §9 gives
+/// `normal` a second reading on a subgrid — the parent grid's own gutters —
+/// which is why the word cannot fold here to the zero it means on an ordinary
+/// grid: the fold would spend the word before the parent is in scope to read
+/// it against, and a subgrid that wrote nothing would part its tracks by the
+/// parent's gutters no more than by a zero it never asked for.
+fn gap_value(ctx: &ValueCtx, t: &str) -> Option<Option<f32>> {
     if t == "normal" {
-        return Some(0.0);
+        return Some(None);
     }
-    ctx.px(t)
+    ctx.px(t).map(Some)
 }
 
 /// `flex: 1` means `1 1 0`, `flex: auto` means `1 1 auto`, `flex: none` means
@@ -7133,7 +7236,12 @@ mod tests {
         assert_eq!(s.flex_grow, 2.0);
         assert_eq!(s.flex_shrink, 1.0);
         assert_eq!(s.flex_basis, Length::Percent(0.4));
-        assert_eq!(s.gap, (8.0, 8.0));
+        assert_eq!(s.gap, (Some(8.0), Some(8.0)));
+        // §Grid §9: `normal` travels as the word it is — on a subgrid the word
+        // is the parent grid's own gutters, and folding it to a zero here would
+        // spend it before the parent is in scope to read it against.
+        assert_eq!(applied(&["gap: normal"]).gap, (None, None));
+        assert_eq!(applied(&["gap: normal 8px"]).gap, (None, Some(8.0)));
 
         let s = applied(&["flex: 1"]);
         assert_eq!(
@@ -7161,11 +7269,15 @@ mod tests {
     /// lengths in this file are.
     #[test]
     fn grid_templates_keep_the_tracks_the_sheet_wrote() {
-        let cols = |text: &str| {
-            applied(&[&format!("grid-template-columns: {text}")]).grid_template_columns
+        let cols = |text: &str| match applied(&[&format!("grid-template-columns: {text}")])
+            .grid_template_columns
+        {
+            GridTemplate::Standalone(list) => list,
+            other => panic!("`{text}` wore no track list: {other:?}"),
         };
-        assert!(
-            ComputedStyle::default().grid_template_columns.is_empty(),
+        assert_eq!(
+            ComputedStyle::default().grid_template_columns,
+            GridTemplate::Standalone(Vec::new()),
             "the initial value is `none`"
         );
         assert!(cols("none").is_empty(), "written out, it says the same");
@@ -7216,10 +7328,10 @@ mod tests {
         // The row template is the same grammar on the other axis.
         assert_eq!(
             applied(&["grid-template-rows: 20px 1fr"]).grid_template_rows,
-            vec![
+            GridTemplate::Standalone(vec![
                 GridTrack::One(GridSizing::Length(Length::Px(20.0))),
                 GridTrack::One(GridSizing::Fr(1.0)),
-            ]
+            ])
         );
 
         // §Grid §7.2.3: a fixed `repeat()` is counted out at parse time — the count
@@ -7338,8 +7450,11 @@ mod tests {
     /// other term of the list fixed too — §7.2's `<auto-track-list>`.
     #[test]
     fn grid_fill_repetitions_travel_unexpanded() {
-        let cols = |text: &str| {
-            applied(&[&format!("grid-template-columns: {text}")]).grid_template_columns
+        let cols = |text: &str| match applied(&[&format!("grid-template-columns: {text}")])
+            .grid_template_columns
+        {
+            GridTemplate::Standalone(list) => list,
+            other => panic!("`{text}` wore no track list: {other:?}"),
         };
         assert_eq!(
             cols("repeat(auto-fill, 100px)"),
@@ -7418,6 +7533,101 @@ mod tests {
         assert!(verdict(
             "grid-template-columns: 100px repeat(auto-fill, 50px)"
         ));
+    }
+
+    /// §Grid §7.2/§9: `subgrid <line-name-list>?` is the value's fourth form —
+    /// the keyword wears no tracks of its own, and the line names travel as
+    /// part of the keyword's value, §7.2's grammar making them so. A
+    /// `<name-repeat>` whose count is the sheet's own number is counted out
+    /// here, as a fixed `repeat()` is counted out into tracks; the `auto-fill`
+    /// form waits for the grid, §7.2.6.2 counting it out to the subgrid's own
+    /// span, which no declaration has a road to.
+    #[test]
+    fn the_subgrid_keyword_travels_as_the_keyword_it_is() {
+        let tpl = |text: &str| {
+            applied(&[&format!("grid-template-columns: {text}")]).grid_template_columns
+        };
+        assert_eq!(
+            tpl("subgrid"),
+            GridTemplate::Subgrid(Vec::new()),
+            "the keyword alone, with no line names"
+        );
+        assert_eq!(
+            tpl("SUBGRID [a] [b]"),
+            GridTemplate::Subgrid(vec![vec!["a".to_string()], vec!["b".to_string()]]),
+            "the keyword is the keyword whatever its case, and the names travel with it"
+        );
+        assert_eq!(
+            tpl("subgrid []"),
+            GridTemplate::Subgrid(vec![Vec::new()]),
+            "an empty set is still a set — §7.2.6.2's own example writes one"
+        );
+        assert_eq!(
+            tpl("subgrid repeat(2, [a])"),
+            GridTemplate::Subgrid(vec![vec!["a".to_string()], vec!["a".to_string()]]),
+            "the sheet's own count is counted out, as a fixed repeat is"
+        );
+        assert_eq!(
+            tpl("subgrid repeat(2, [a] [b])"),
+            GridTemplate::Subgrid(vec![
+                vec!["a".to_string()],
+                vec!["b".to_string()],
+                vec!["a".to_string()],
+                vec!["b".to_string()],
+            ]),
+            "a list inside the repetition repeats whole"
+        );
+        assert_eq!(
+            tpl("subgrid [x] repeat(2, [a])"),
+            GridTemplate::Subgrid(vec![
+                vec!["x".to_string()],
+                vec!["a".to_string()],
+                vec!["a".to_string()],
+            ]),
+            "a list and a repetition in one `<line-name-list>`"
+        );
+        // The names beside the list stay empty: the subgrid's are part of the
+        // keyword's value, not a template's.
+        assert!(
+            applied(&["grid-template-columns: subgrid [a]"])
+                .grid_template_column_names
+                .is_empty(),
+            "the subgrid's names are the keyword's own"
+        );
+        // The same grammar on the rows axis — §3.4 admits a subgrid in either
+        // axis or in both, and each axis answers for itself.
+        assert_eq!(
+            applied(&["grid-template-rows: subgrid"]).grid_template_rows,
+            GridTemplate::Subgrid(Vec::new())
+        );
+
+        // What is refused: the keyword beside a track — §7.2's grammar gives it
+        // no company; the keyword twice; an `auto-fill` name repetition, whose
+        // count is the subgrid's own span and no declaration's; a repetition's
+        // count below one or past the engine's own bound; a repetition with no
+        // name set inside, or with a track or another repetition inside; a term
+        // that is neither a name set nor a repetition; an unclosed set.
+        for bad in [
+            "grid-template-columns: subgrid 100px",
+            "grid-template-columns: 100px subgrid",
+            "grid-template-columns: subgrid 1fr",
+            "grid-template-columns: subgrid subgrid",
+            "grid-template-columns: subgrid repeat(auto-fill, [a])",
+            "grid-template-columns: subgrid repeat(auto-fit, [a])",
+            "grid-template-columns: subgrid repeat(0, [a])",
+            "grid-template-columns: subgrid repeat(-1, [a])",
+            "grid-template-columns: subgrid repeat(10001, [a])",
+            "grid-template-columns: subgrid repeat(2)",
+            "grid-template-columns: subgrid repeat(2, )",
+            "grid-template-columns: subgrid repeat(2, 100px)",
+            "grid-template-columns: subgrid repeat(2, repeat(2, [a]))",
+            "grid-template-columns: subgrid sideways",
+            "grid-template-columns: subgrid [a",
+            "grid-template-rows: subgrid 100px",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+        assert!(verdict("grid-template-columns: subgrid [a] [b]"));
     }
 
     /// §Grid §7.3: `grid-template-areas` is counted out at parse time into the
