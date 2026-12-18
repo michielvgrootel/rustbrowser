@@ -175,14 +175,17 @@ pub enum OverflowWrap {
 ///
 /// Where `overflow-wrap` asks what becomes of a word that has nowhere to go, this property asks
 /// the question one step earlier: is a word a thing a line may not cross at all, or a run of
-/// characters a line may break between any two of? The breaker knows a word only as a run between
-/// two spaces, so of the four keywords only `BreakAll` has work to do here: `KeepAll` forbids
-/// breaking within words the breaker already keeps whole, and the deprecated `BreakWord` acts as
-/// `overflow-wrap: anywhere` whatever the sheet says of that property.
+/// characters a line may break between any two of? A word is a run between two spaces, but it is
+/// not necessarily unbreakable inside: `Normal` lets UAX #14 break it wherever the Unicode line
+/// breaking algorithm allows — between the ideographs of a CJK run, say — `BreakAll` breaks it at
+/// every character, and `KeepAll` forbids the letter-to-letter breaks `Normal` would allow. The
+/// deprecated `BreakWord` acts as `overflow-wrap: anywhere` whatever the sheet says of that
+/// property.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WordBreak {
-    /// Words break according to their customary rules — which in this engine means between
-    /// words, and nowhere within one.
+    /// Words break according to their customary rules: between words, and within one wherever the
+    /// Unicode line breaking algorithm (UAX #14) allows it — between the ideographs of a CJK run,
+    /// say, though never between the letters of a Latin word.
     #[default]
     Normal,
     /// Breaking is allowed within words: a break opportunity sits between every two characters,
@@ -190,10 +193,11 @@ pub enum WordBreak {
     /// its tail goes down to the next. Like `overflow-wrap: anywhere` it reaches intrinsic
     /// sizing: a box that shrink-wraps this text may be as narrow as its widest character.
     BreakAll,
-    /// Breaking is forbidden within words. The engine breaks a word nowhere but at its ends — a
-    /// run between two spaces is the smallest thing a line may break inside of — so there is
-    /// nothing here to forbid and the value is worn as [`WordBreak::Normal`] until the
-    /// line-breaking rules that would give it something to suppress take a road.
+    /// Breaking is forbidden within words. Where [`WordBreak::Normal`] lets UAX #14 break a run
+    /// of CJK between its ideographs, this forbids exactly those letter-to-letter breaks, so a
+    /// sentence written without spaces stays whole and rides over the edge of its line. A Latin
+    /// word, which UAX #14 already keeps whole, is unaffected. The rules themselves live in
+    /// `orb-layout`'s `linebreak` module.
     KeepAll,
     /// The deprecated keyword, kept for compatibility with legacy content: the same effect as
     /// `word-break: normal` and `overflow-wrap: anywhere` together, whatever the sheet says of

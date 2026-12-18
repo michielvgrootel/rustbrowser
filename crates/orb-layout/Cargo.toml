@@ -9,6 +9,7 @@ orb-core.workspace = true
 orb-css.workspace = true
 taffy.workspace = true
 cosmic-text.workspace = true
+unicode-linebreak.workspace = true
 image.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true

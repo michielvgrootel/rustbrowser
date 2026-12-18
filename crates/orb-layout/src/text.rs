@@ -15,7 +15,7 @@
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as CtStyle, Weight, Wrap,
 };
-use orb_core::style::{FontSpec, FontStyle as CssFontStyle, Hyphens};
+use orb_core::style::{FontSpec, FontStyle as CssFontStyle, Hyphens, WordBreak};
 use rustc_hash::FxHashMap;
 
 use crate::glyphs::{Glyphs, Sheet};
@@ -157,12 +157,19 @@ impl TextMeasurer {
     /// fragment, and every fragment but the last wears the hyphen the break leaves
     /// behind it. The soft hyphen is never ink, so it is lifted out of each piece
     /// here as it is before the piece is ever drawn.
+    ///
+    /// So does `word-break: normal`'s reach into UAX #14 (§CSS-TEXT-3 §5.1): where the algorithm
+    /// offers a break between a piece's own characters — between two ideographs, say — the piece
+    /// may be set across more than one line, so its min-content width is its widest fragment, not
+    /// the whole run. A CJK sentence written without spaces is therefore only as narrow as its
+    /// widest character. `keep-all` forbids those breaks and so keeps the run whole.
     pub fn min_content_width(
         &mut self,
         text: &str,
         font: &FontSpec,
         break_anywhere: bool,
         hyphens: Hyphens,
+        word_break: WordBreak,
     ) -> f32 {
         let mut max = 0.0f32;
         let mut buf = [0u8; 4];
@@ -174,6 +181,11 @@ impl TextMeasurer {
             if piece.is_empty() {
                 continue;
             }
+            // §CSS-TEXT-3 §5.1: under `word-break: normal` UAX #14 may also offer a break
+            // between the piece's own characters — the one that lets a CJK run, written without
+            // spaces, be set across more than one line. `keep-all` forbids those, and
+            // `break-all`/`break-word` are already cut at every character in the branch below.
+            let lb = crate::linebreak::opportunities(&piece, word_break);
             let w = if break_anywhere {
                 let mut widest = 0.0f32;
                 for c in piece.chars() {
@@ -183,6 +195,18 @@ impl TextMeasurer {
                     }
                 }
                 widest
+            } else if !lb.is_empty() {
+                // The widest fragment between two UAX #14 opportunities decides, and UAX #14
+                // leaves no mark behind the break, so the fragments are weighed bare. The piece
+                // after the last opportunity is weighed with it.
+                let mut widest = 0.0f32;
+                let mut start = 0usize;
+                for &cut in lb.iter() {
+                    let fw = self.width(&piece[start..cut], font);
+                    widest = widest.max(fw);
+                    start = cut;
+                }
+                widest.max(self.width(&piece[start..], font))
             } else if cuts.is_empty() {
                 self.width(&piece, font)
             } else {

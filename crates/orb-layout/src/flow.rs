@@ -93,6 +93,7 @@ use ::taffy::{
 };
 
 use crate::hyphen::{self, HYPHEN};
+use crate::linebreak;
 use crate::subgrid;
 use crate::taffy;
 use crate::text::{FragMetrics, TextMeasurer};
@@ -1637,7 +1638,11 @@ fn translate(b: &mut LayoutBox, dx: f32, dy: f32) {
 enum Atom {
     /// Text — usually one word — measured as one piece. `cuts` says where a line may break
     /// inside it: the places the word's conditional hyphens and the dictionary left it, per
-    /// §CSS-TEXT-4 §6.3. Empty for every word this engine will not hyphenate.
+    /// §CSS-TEXT-4 §6.3. Empty for every word this engine will not hyphenate. `lb` says where
+    /// the Unicode line breaking algorithm (UAX #14) lets a line break between the word's
+    /// characters, per §CSS-TEXT-3 §5.1 — what makes a CJK run, written without spaces, wrap at
+    /// all. Empty under `word-break: keep-all`, which forbids those letter-to-letter breaks, and
+    /// empty for the words `break-all` cuts at every character of its own accord.
     Word {
         owner: usize,
         chain: Vec<usize>,
@@ -1646,6 +1651,7 @@ enum Atom {
         asc: f32,
         desc: f32,
         cuts: Vec<usize>,
+        lb: Vec<usize>,
     },
     /// A space between words. `hard` ones (`white-space: pre`) never collapse and
     /// never hang off the end of a line.
@@ -1803,6 +1809,10 @@ impl Flow<'_> {
         if word.is_empty() {
             return;
         }
+        // §CSS-TEXT-3 §5.1: where the line may break between the word's own characters — the
+        // UAX #14 opportunities `word-break: normal` leaves and `keep-all` forbids — travels with
+        // the atom, as the hyphenation opportunities do, not as breaks of their own.
+        let lb = linebreak::opportunities(&word, st.word_break);
         let s: Arc<String> = Arc::new(word);
         let m = text.measure(&s, &st.font);
         out.push(Atom::Word {
@@ -1813,6 +1823,7 @@ impl Flow<'_> {
             asc: m.ascent,
             desc: m.descent,
             cuts,
+            lb,
         });
     }
 }
@@ -1998,14 +2009,15 @@ fn break_word(
     avail: f32,
 ) -> Option<(f32, f32, f32)> {
     // The word, taken out of the list so the list can be written back to.
-    let (owner, chain, s, hyphen_cuts) = match &atoms[at] {
+    let (owner, chain, s, hyphen_cuts, lb) = match &atoms[at] {
         Atom::Word {
             owner,
             chain,
             s,
             cuts,
+            lb,
             ..
-        } => (*owner, chain.clone(), s.clone(), cuts.clone()),
+        } => (*owner, chain.clone(), s.clone(), cuts.clone(), lb.clone()),
         _ => return None,
     };
     // Every place the word could be cut, in order: the offset of each character but the first.
@@ -2022,19 +2034,28 @@ fn break_word(
     let tail_s: Arc<String> = Arc::new(s[cut..].to_string());
     let head_m = text.measure(&head_s, font);
     let tail_m = text.measure(&tail_s, font);
-    let piece = |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, chain: Vec<usize>| Atom::Word {
-        owner,
-        chain,
-        s,
-        w: m.w,
-        asc: m.ascent,
-        desc: m.descent,
-        cuts,
-    };
-    // The hyphenation opportunities after the cut travel with the tail, rebased to the
-    // string the tail now wears; the head is placed on this line, and its places to break
-    // are spent.
+    let piece =
+        |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, lb: Vec<usize>, chain: Vec<usize>| {
+            Atom::Word {
+                owner,
+                chain,
+                s,
+                w: m.w,
+                asc: m.ascent,
+                desc: m.descent,
+                cuts,
+                lb,
+            }
+        };
+    // The opportunities after the cut travel with the tail, rebased to the string the tail now
+    // wears; the head is placed on this line, and its places to break are spent.
     let tail_cuts: Vec<usize> = hyphen_cuts
+        .iter()
+        .copied()
+        .filter(|c| *c > cut)
+        .map(|c| c - cut)
+        .collect();
+    let tail_lb: Vec<usize> = lb
         .iter()
         .copied()
         .filter(|c| *c > cut)
@@ -2043,8 +2064,8 @@ fn break_word(
     atoms.splice(
         at..at + 1,
         [
-            piece(head_s, head_m, Vec::new(), chain.clone()),
-            piece(tail_s, tail_m, tail_cuts, chain),
+            piece(head_s, head_m, Vec::new(), Vec::new(), chain.clone()),
+            piece(tail_s, tail_m, tail_cuts, tail_lb, chain),
         ],
     );
     Some((head_m.w, head_m.ascent, head_m.descent))
@@ -2070,14 +2091,15 @@ fn break_hyphenated(
     avail: f32,
 ) -> Option<(f32, f32, f32)> {
     // The word and its opportunities, taken out of the list so the list can be written back to.
-    let (owner, chain, s, cuts) = match &atoms[at] {
+    let (owner, chain, s, cuts, lb) = match &atoms[at] {
         Atom::Word {
             owner,
             chain,
             s,
             cuts,
+            lb,
             ..
-        } => (*owner, chain.clone(), s.clone(), cuts.clone()),
+        } => (*owner, chain.clone(), s.clone(), cuts.clone(), lb.clone()),
         _ => return None,
     };
     if cuts.is_empty() {
@@ -2103,20 +2125,112 @@ fn break_hyphenated(
         .filter(|c| *c > cut)
         .map(|c| c - cut)
         .collect();
-    let piece = |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, chain: Vec<usize>| Atom::Word {
-        owner,
-        chain,
-        s,
-        w: m.w,
-        asc: m.ascent,
-        desc: m.descent,
-        cuts,
-    };
+    let tail_lb: Vec<usize> = lb
+        .iter()
+        .copied()
+        .filter(|c| *c > cut)
+        .map(|c| c - cut)
+        .collect();
+    let piece =
+        |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, lb: Vec<usize>, chain: Vec<usize>| {
+            Atom::Word {
+                owner,
+                chain,
+                s,
+                w: m.w,
+                asc: m.ascent,
+                desc: m.descent,
+                cuts,
+                lb,
+            }
+        };
     atoms.splice(
         at..at + 1,
         [
-            piece(head_s, head_m, Vec::new(), chain.clone()),
-            piece(tail_s, tail_m, tail_cuts, chain),
+            piece(head_s, head_m, Vec::new(), Vec::new(), chain.clone()),
+            piece(tail_s, tail_m, tail_cuts, tail_lb, chain),
+        ],
+    );
+    Some((head_m.w, head_m.ascent, head_m.descent))
+}
+
+/// Cut the word standing at `at` in `atoms` at a UAX #14 opportunity (§CSS-TEXT-3 §5.1), and
+/// leave the head that ends this line and the tail that opens the next where the one word stood.
+///
+/// This is the break `word-break: normal` allows between a word's own characters — the one that
+/// makes a CJK run, written without spaces, wrap at all. The head takes as much of the word as
+/// fits, ending at the last opportunity UAX #14 left; unlike [`break_hyphenated`] the break is
+/// marked with nothing, for UAX #14 leaves no mark behind it. `None` means no opportunity fits
+/// and nothing was touched: the word moves whole to the next line, where `overflow-wrap` may yet
+/// have its say. A word only grows wider as it goes, so the last opportunity that fits is found
+/// in as many measurements as the word has opportunities — the width cache has seen each of those
+/// heads by the time a later line asks about one again.
+fn break_uax14(
+    text: &mut TextMeasurer,
+    atoms: &mut Vec<Atom>,
+    at: usize,
+    font: &FontSpec,
+    avail: f32,
+) -> Option<(f32, f32, f32)> {
+    // The word and its opportunities, taken out of the list so the list can be written back to.
+    let (owner, chain, s, cuts, lb) = match &atoms[at] {
+        Atom::Word {
+            owner,
+            chain,
+            s,
+            cuts,
+            lb,
+            ..
+        } => (*owner, chain.clone(), s.clone(), cuts.clone(), lb.clone()),
+        _ => return None,
+    };
+    if lb.is_empty() {
+        return None;
+    }
+    // A word only grows wider as it goes, so `fits` is true up to some point and false past it,
+    // and `partition_point` finds that point in as many measurements as the word has bits — the
+    // width cache has seen each of those heads by the time a later line asks about one again.
+    let fits = lb.partition_point(|&cut| text.width(&s[..cut], font) <= avail);
+    if fits == 0 {
+        return None;
+    }
+    let cut = lb[fits - 1];
+    let head_s: Arc<String> = Arc::new(s[..cut].to_string());
+    let tail_s: Arc<String> = Arc::new(s[cut..].to_string());
+    let head_m = text.measure(&head_s, font);
+    let tail_m = text.measure(&tail_s, font);
+    // The opportunities after the cut travel with the tail, rebased to the string the tail now
+    // wears; the head is placed on this line, and its places to break are spent.
+    let tail_cuts: Vec<usize> = cuts
+        .iter()
+        .copied()
+        .filter(|c| *c > cut)
+        .map(|c| c - cut)
+        .collect();
+    let tail_lb: Vec<usize> = lb
+        .iter()
+        .copied()
+        .filter(|c| *c > cut)
+        .map(|c| c - cut)
+        .collect();
+    let piece =
+        |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, lb: Vec<usize>, chain: Vec<usize>| {
+            Atom::Word {
+                owner,
+                chain,
+                s,
+                w: m.w,
+                asc: m.ascent,
+                desc: m.descent,
+                cuts,
+                lb,
+            }
+        };
+    atoms.splice(
+        at..at + 1,
+        [
+            piece(head_s, head_m, Vec::new(), Vec::new(), chain.clone()),
+            piece(tail_s, tail_m, tail_cuts, tail_lb, chain),
         ],
     );
     Some((head_m.w, head_m.ascent, head_m.descent))
@@ -2332,6 +2446,47 @@ impl Flow<'_> {
                                 frags.push(head);
                                 i += 1;
                                 break;
+                            }
+                        }
+                        // §CSS-TEXT-3 §5.1 / UAX #14: `word-break: normal` lets the line break
+                        // between two characters wherever the Unicode line breaking algorithm
+                        // allows one. This is what makes CJK wrap: between two ideographs UAX #14
+                        // allows a break, so a run written without spaces is not one unbreakable
+                        // atom. `keep-all` carries no such opportunities — the tokenizer gave it
+                        // none — so its CJK stays whole. Tried after hyphenation and before
+                        // `overflow-wrap`, the last resort of §5.2; UAX #14 leaves no mark behind
+                        // the break, so the head wears none.
+                        if too_wide && wraps {
+                            let has_lb =
+                                matches!(&atoms[i], Atom::Word { lb, .. } if !lb.is_empty());
+                            if has_lb {
+                                let room = (line_x + line_w - x).max(0.0);
+                                if let Some((hw, ha, hd)) = break_uax14(
+                                    text,
+                                    &mut atoms,
+                                    i,
+                                    &self.tree.node(owner).style.font,
+                                    room,
+                                ) {
+                                    // Where one atom stood there are now two: the head this line
+                                    // ends with, and the tail the next line starts from.
+                                    let head = Frag {
+                                        atom: i,
+                                        x,
+                                        w: hw,
+                                        asc: ha,
+                                        desc: hd,
+                                        atomic: None,
+                                        rise,
+                                        pin,
+                                    };
+                                    let (up, down) = line_room(&head);
+                                    asc = asc.max(up);
+                                    desc = desc.max(down);
+                                    frags.push(head);
+                                    i += 1;
+                                    break;
+                                }
                             }
                         }
                         // Which word may be cut here. `word-break` answers first: `break-all`
@@ -3204,7 +3359,7 @@ impl Flow<'_> {
             let anywhere = st.white_space.wraps()
                 && (st.overflow_wrap == OverflowWrap::Anywhere
                     || matches!(st.word_break, WordBreak::BreakAll | WordBreak::BreakWord));
-            let min = text.min_content_width(raw, &st.font, anywhere, st.hyphens);
+            let min = text.min_content_width(raw, &st.font, anywhere, st.hyphens, st.word_break);
             return (min.min(full), full);
         }
         let cb = CB {
@@ -8023,10 +8178,84 @@ mod tests {
         );
     }
 
-    /// `keep-all` forbids breaking within words — which in this engine is already what the breaker
-    /// does, knowing no break opportunity inside a whitespace-delimited word but the cuts
-    /// `overflow-wrap` and `word-break` make. The keyword is parsed and worn as `normal` until the
-    /// line-breaking rules give it something to forbid (§CSS-TEXT-3 §5.1).
+    /// §CSS-TEXT-3 §5.1 / UAX #14: a run of CJK written without spaces is one atom to the
+    /// tokenizer, but between two ideographs UAX #14 allows a break, so under `word-break: normal`
+    /// the line is set from it across several lines rather than riding over the edge of the box.
+    /// `keep-all` forbids exactly those letter-to-letter breaks, so the same run stays whole — the
+    /// one thing the keyword was written to suppress (§5.1).
+    #[test]
+    fn a_cjk_run_wraps_under_normal_and_stays_whole_under_keep_all() {
+        let run = "中文测试方法"; // six ideographs, no spaces between them
+        let one = width_of("中");
+        assert!(one > 0.0, "the default font must measure a CJK character");
+        // A box two characters wide: the run cannot live on one line, and two are narrower than
+        // all six, so `normal` must break the run and `keep-all` must not.
+        let wide = (one * 2.0 + 1.0).ceil();
+        assert!(
+            wide < width_of(run),
+            "two characters are narrower than the run"
+        );
+
+        // `word-break: normal`, the default: UAX #14 breaks between the ideographs, so the run is
+        // set down the page and no line is wider than the box.
+        let (doc, root, _) = layout(
+            "<div id=d>中文测试方法</div>",
+            &format!("#d{{width:{}px;line-height:20px}}", wide),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let lines = line_owner(d).expect("line boxes");
+        assert!(
+            lines.lines.len() >= 2,
+            "the CJK run wrapped: {:?}",
+            lines.lines
+        );
+        for line in &lines.lines {
+            assert!(
+                line.rect.w <= wide + 0.5,
+                "no line escapes the box: {:?}",
+                line.rect
+            );
+        }
+        // The box is as tall as the line boxes it holds tile to. A CJK line can be a shade
+        // taller than the `line-height` the font's own metrics ask for, so the lines are summed
+        // rather than counted at a nominal height.
+        let tiled: f32 = lines.lines.iter().map(|l| l.rect.h).sum();
+        assert!(
+            (d.rect.h - tiled).abs() < 0.5,
+            "the box is as tall as its lines: {} vs {tiled}",
+            d.rect.h
+        );
+
+        // `keep-all` forbids the letter-to-letter breaks, so the same run stays whole and rides
+        // over the edge of the box, as an unbreakable Latin word does.
+        let (doc, root, _) = layout(
+            "<div id=d>中文测试方法</div>",
+            &format!(
+                "#d{{width:{}px;line-height:20px;word-break:keep-all}}",
+                wide
+            ),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let mut whole = Vec::new();
+        texts(d, &mut whole);
+        assert_eq!(whole.len(), 1, "keep-all kept the run whole: {whole:?}");
+        assert!(
+            whole[0].right() > wide,
+            "and it overflows the box it could not break: {whole:?}"
+        );
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            1,
+            "one line, however wide"
+        );
+    }
+
+    /// `keep-all` forbids breaking within words. For a Latin word this engine's breaker already
+    /// kept whole — UAX #14 offers no break between its letters — so the keyword forbids nothing
+    /// extra here; what it does forbid, the letter-to-letter breaks inside a CJK run, is tested by
+    /// `a_cjk_run_wraps_under_normal_and_stays_whole_under_keep_all` above (§CSS-TEXT-3 §5.1).
     #[test]
     fn keep_all_forbids_nothing_the_breaker_already_kept_whole() {
         let (doc, root, _) = layout(
@@ -8203,6 +8432,46 @@ mod tests {
         assert!(
             hyphenated + 0.01 < word_w,
             "the box shrank: {hyphenated} vs {word_w}"
+        );
+    }
+
+    /// §CSS-TEXT-3 §5.1's note that `word-break`'s effects reach into intrinsic sizes: under
+    /// `normal` UAX #14 puts a break between the ideographs of a CJK run, so a box that
+    /// shrink-wraps the run may be as narrow as one of its characters. `keep-all` forbids those
+    /// breaks, so the run is its own measure and the box stays as wide as the whole run.
+    #[test]
+    fn uax14_reaches_the_min_content_width_of_a_cjk_run() {
+        let run = "中文测试方法"; // six ideographs, no spaces between them
+        let wrapped = |wb: &str, w: f32| {
+            let (doc, root, _) = layout(
+                &format!("<div id=d><span id=i>{run}</span></div>"),
+                &format!(
+                    "#d{{width:{w}px;line-height:20px;word-break:{wb}}}#i{{display:inline-block}}"
+                ),
+                400.0,
+            );
+            by_id(&root, &doc, "i").rect.w
+        };
+        let one = width_of("中");
+        let run_w = width_of(run);
+        assert!(one > 0.0, "the default font must measure a CJK character");
+        assert!(one < run_w, "one character must be narrower than the run");
+        // A box narrower than a single character, so shrink-to-fit settles on the minimum.
+        let box_w = (one - 1.0).max(0.5);
+
+        let normal = wrapped("normal", box_w);
+        let keep_all = wrapped("keep-all", box_w);
+        assert!(
+            (normal - one).abs() < 0.5,
+            "`normal` sizes a CJK run to one character: {normal} vs {one}"
+        );
+        assert!(
+            (keep_all - run_w).abs() < 0.5,
+            "`keep-all` sizes to the whole run: {keep_all} vs {run_w}"
+        );
+        assert!(
+            normal + 0.01 < keep_all,
+            "the box shrank under `normal`: {normal} vs {keep_all}"
         );
     }
 
