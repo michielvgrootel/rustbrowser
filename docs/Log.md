@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-seven newest entries kept the letter their address carried when they were written while their links
+thirty-eight newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `a`, the fifth plain `a` the file now carries, and twelve of the letters these
-forty-six headings open with are used more than once. The file's four plain `8`s, its four plain
+with `8`, the fifth plain `8` the file now carries, and twelve of the letters these
+forty-seven headings open with are used more than once. The file's five plain `8`s, its four plain
 `3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `e` pair and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
-under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
+under, where the sixth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-seven newest entries — `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-eight newest entries — `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -38,10 +38,11 @@ template that drew its named areas, the item standing on one by name, and the fi
 keywords that travelled as the repetitions they are, and the subgrid that
 adopted the spanned tracks, the names and the gutters, and the grid-template
 shorthand that set the rows, the columns and the areas in one declaration, the
-word-break that cut the word where the line ran out, and the word-spacing that
-widened the gap between words — keep the past tense. Fourteen of the commits
+word-break that cut the word where the line ran out, the word-spacing that
+widened the gap between words, and the hyphenation that broke the word, and the hyphen marked
+where the line ended — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty newest were written that way from the start. Nothing
+own message, while the thirty-one newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -51,6 +52,81 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/817139ad0c1b2408543a8b0bf10dc35fd943bd9f) — The hyphenation broke the word, and the hyphen marked where the line ended
+
+The entry above left `hyphens` waiting still — "hyphenation keeps its waiting, and with it the
+line-breaking rules that would give `word-break: keep-all` something to suppress" — and it was
+waiting further up the road than that entry knew: the property was not even parsed. This is the
+entry that gives it a road anyway: §CSS-TEXT-4 §6.3.1's `none | manual | auto`, computed style and
+inherited, initial `manual` — the soft hyphen honoured, the dictionary not, neither taken by
+`none`.
+
+**§6.3.1's grammar is `none | manual | auto`, and the soft hyphen is never ink.** `manual` is the
+initial value, and `none` takes the conditional hyphen back: words are not hyphenated "even if
+characters inside the word explicitly define hyphenation opportunities". The conditional hyphen —
+U+00AD SOFT HYPHEN, `&shy;` in a page — is lifted out of the word whatever the value says, a
+control character for line breaking rather than a letter; it becomes an opportunity only under
+`manual` and `auto`, and the mark a break leaves is U+2010 HYPHEN, the typographic hyphen §6.3.2's
+`auto` leaves to the language's conventions. The opportunity §6.3 introduces is a place within the
+word, not a space between words: the word stays one atom until the line runs out, and the break
+then splices the head — wearing the hyphen — and the tail where the one word stood.
+
+**`auto` adds the dictionary's places, and a conditional hyphen beats them.** §6.3.1: words "may
+be broken at hyphenation opportunities determined automatically by a language-appropriate
+hyphenation resource in addition to those indicated explicitly by a conditional hyphen" — but
+"automatic hyphenation opportunities elsewhere within a word must be ignored if the word contains
+a conditional hyphen". A word carrying one of its own is hyphenated at those alone; a word without
+takes the dictionary's. The section's permissive fallback — a portion still too long after the
+conditional hyphens are spent, where "an automatic hyphenation opportunity may be used" — is left
+to `overflow-wrap`, which is this engine's answer for a word that will not fit whatever breaks it
+offers.
+
+**The dictionary is nine patterns, not a language's resource.** §6.3.1 conditions automatic
+hyphenation on knowing the content language and having "an appropriate hyphenation resource" for
+it, and this engine has no language tagging to condition on — so the resource it knows is one set
+of patterns, worn for every language. Liang's algorithm over nine suffix patterns — `1ness`,
+`1ment`, `1less`, `1ful`, `1tion`, `1sion`, `1ship`, `1hood`, `1dom` — hyphenates the common
+English suffixes at the places English itself hyphenates them (`happi-ness`, `move-ment`,
+`ac-tion`, `ten-sion`, `friend-ship`, `child-hood`, `king-dom`) and leaves every other word whole:
+the short words a too-general suffix would cut ride whole too, a break at either end of a word
+being no break at all. The patterns are the TeX files' own form — letters and digits, the digit
+sitting where the break may fall — and the algorithm is Liang's: the strongest pattern wins a
+place, and a place with an odd priority is an opportunity.
+
+**The break is taken before `overflow-wrap`'s last resort, and the sizes hear it.** A hyphenation
+opportunity is a soft wrap opportunity within the word, so the breaker tries it when the word does
+not fit what is left of *this* line: the head takes as much as fits, ending at the last
+opportunity where head and hyphen together fit, and the tail opens the next line with the
+opportunities after the cut rebased to it. `overflow-wrap` still answers for the word no
+opportunity fits, and `keep-all` still has nothing to suppress — a hyphenation opportunity is not
+an implicit break between letters, it is a place the word itself offers. Intrinsic sizing hears
+the opportunities the way §6.3's note says — "hyphenation opportunities are considered when
+calculating min-content intrinsic sizes" — so a box that shrink-wraps the text may be as narrow as
+its widest fragment, hyphen included; and neither width hears the soft hyphen, which is never ink.
+The width cache needs no new key: the heads are strings the cache has seen by the time a later
+line asks about one again.
+
+Nine tests: the parser's three readings and the initial value — `manual` worn until a sheet says
+otherwise — with the inheritance and the values of its neighbours refused rather than taken for
+them; the dictionary at the unit level in two, the nine patterns at the places English hyphenates
+them and the soft hyphen lifted and turned into an opportunity only where asked; the breaker at
+the layout tree in five — `manual` breaking at the conditional hyphen with the hyphen the break
+was marked with, `auto` breaking where the dictionary says, `none` keeping the word whole and
+hiding the soft hyphen, the conditional hyphen beating the dictionary under `auto`, and
+hyphenation reaching the min-content width of a box that wraps its text. Then one page through the
+binary, where the same word is written twice over: told `manual`, it breaks at its soft hyphen
+with the hyphen the break was marked with and the tail on the line below; told `none`, it rides
+past the right edge of the box on one line — the ink of the letters counted in both, so the break
+moved the word about rather than losing part of it. 1030 workspace tests, fmt clean.
+
+**What this did not touch**: `hyphenate-character` and the four `hyphenate-limit-*` properties
+keep their waiting — the engine's one dictionary writes U+2010 and offers every opportunity it
+finds, where `hyphenate-limit-chars: auto` would hold back the first and last letters of a word.
+The line-breaking rules that would give `word-break: keep-all` something to suppress are still
+untaken: a run of characters no space falls in, a CJK sentence say, still rides over the edge of
+the line it cannot fit. The block flow is untouched, and the shaper was asked nothing: the hyphen
+is the breaker's own to add, on top of the letters the shaper shapes.
 
 ## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/a128d7c51b828742f598df3a7b6ad35db22ac375) — The word-spacing widened the gap between words, and the ink moved right with it
 
