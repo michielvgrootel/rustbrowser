@@ -3,20 +3,20 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-nine newest entries kept the letter their address carried when they were written while their
+forty newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `0`, the second plain `0` the file now carries, and thirteen of the letters these forty-eight
-headings open with are used more than once. The file's five plain `8`s, its four plain `3`s, its four
+with `8`, the sixth plain `8` the file now carries, and thirteen of the letters these forty-nine
+headings open with are used more than once. The file's six plain `8`s, its four plain `3`s, its four
 plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `0`
 pair, its `e` pair and its `d` pair are the plainest kind of duplicate, every heading over an address
-that really does start with the letter it was filed under, where the sixth `8` and the fifth `c` are
+that really does start with the letter it was filed under, where the seventh `8` and the fifth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The thirty-nine newest entries — `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The forty newest entries — `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -42,9 +42,10 @@ shorthand that set the rows, the columns and the areas in one declaration, the
 word-break that cut the word where the line ran out, the word-spacing that
 widened the gap between words, the hyphenation that broke the word, and the hyphen marked
 where the line ended, and the line that broke between the CJK ideographs, `keep-all` keeping the
-run whole — keep the past tense. Fourteen of the commits
+run whole, and the empty container that was handed to the delegate as its own item — keep the past
+tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty-two newest were written that way from the start. Nothing
+own message, while the thirty-three newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -54,6 +55,46 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/85d3bfdd732e4b34a97179da958eed0cb9001f86) — An empty flex or grid container was handed to the delegate as its own item
+
+The delegate was handed a container with nothing in it as though it were one of its own items, and the
+hand-off was a trap rather than a shortcut. A root fed no children is a *leaf* to the delegate, and a
+leaf is measured — so the measure function was asked a question with no context behind it, the
+container having been given none for being the root, and the only box left to name was the container
+itself. Naming it laid the container out as one of its own items, which came round to the same
+hand-off, which named the container again: the recursion had no base case, and a page with an empty
+`display:flex` div in it ended the process with a stack overflow rather than with a layout.
+
+**§Flexbox §4 makes the items the container's content, so with no items there is no content height.**
+The empty answer is right in the spec's own terms and not merely the safe one: a flex container's
+content is its items, and a container with no items has no content to be tall by. A grid says the same
+through its rows — §Grid §7.2's tracks are where items go, and with no items going anywhere there is
+nothing to measure, however many tracks the template declares. Two guards follow, and neither is a
+special case bolted onto the delegate. The hand-off is refused outright when there are no items, and
+the container reports the height of its content box and nothing else; and the measure function answers
+a contextless question with a zero outer size rather than with a box that cannot be measured here,
+which is the question it would otherwise have answered by re-entering itself for ever.
+
+**An absolute child was never an item, so refusing the hand-off costs it nothing.** An
+absolutely-positioned child of a flex container is out of flow and is not made a flex item, so there
+was never an item there to be missing. The out-of-flow children are still pushed for the block path to
+place against the content box they were always going to wait at, and the container's height stays the
+content box's: a flex or grid container roots a formatting context, so no margin collapses out of it
+and nothing escapes through either edge.
+
+Three tests: an empty flex container is nothing rather than its own item, and the box below it is not
+held down by a height that was never there; an empty grid container under a two-column template is
+measured as nothing rather than as itself; and an absolute child of an empty flex container still waits
+at its content box, the place the block path would have given it. Both guards were lifted together to
+check the tests catch the bug rather than describe the fix — the suite came back as a stack overflow,
+which is the pre-fix behaviour and not a failure. 1040 workspace tests, fmt clean.
+
+**What this did not touch**: the delegate itself, and the flow that feeds it. The container still roots
+a formatting context and still gets its width settled by the walk above before taffy is asked; what
+changed is only what happens when there is nothing to hand over. Block containers, which never reached
+the delegate, are untouched, and so is the item path — a container with children is laid out exactly
+as it was before.
 
 ## [`0`](https://github.com/michielvgrootel/rustbrowser/commit/0cd71ef6c35b87dc8c70460177a26af7550725d1) — The line broke between the CJK ideographs, and `keep-all` kept the run whole
 
