@@ -14,11 +14,11 @@ use orb_core::color::Color;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
-    FlexDirection, Float, FontStyle, GridArea, GridAutoFlow, GridLine, GridSizing,
-    GridTemplateAreas, GridTrack, Length, LineHeight, ObjectFit, ObjectPosition, Overflow,
-    OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis, ResolveCtx, Sides, SkipInk,
-    TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    FlexDirection, Float, FontStyle, GridArea, GridAutoFlow, GridLine, GridRepeatFill, GridSizing,
+    GridTemplateAreas, GridTrack, Intrinsic, Length, LineHeight, ObjectFit, ObjectPosition,
+    Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis, ResolveCtx, Sides,
+    SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility,
+    WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -3270,11 +3270,14 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
 /// `minmax(100px, 1fr)` — each in one piece, because a name set is one term of
 /// the list the way a function is.
 ///
-/// What is *not* here is deliberate: `auto-fill`/`auto-fit` are refused rather
-/// than approximated, so a grid written with them gets no template at all
-/// rather than a template that lies about the tracks. `auto-fill` and `auto-fit`
-/// in particular ask the grid to invent tracks to fill the container, which is a
-/// different question from the one a template answers.
+/// The fill keywords of §7.2.3.2 travel as the repetition they are: their
+/// count is the container's own — the grid counts it when it sizes the tracks —
+/// so the term is not counted out into tracks here but kept as
+/// [`GridTrack::AutoRepeat`], and §7.2.3.1's rules travel with it: at most one
+/// per list, and every track in the list a `<fixed-size>`, §7.2's
+/// `<auto-track-list>` asking nothing else of one. A template that breaks
+/// either rule is no track list the grammar has, and is refused with the
+/// declaration rather than handed on to be quietly ignored.
 fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<String>>)> {
     if t == "none" {
         return Some((Vec::new(), Vec::new()));
@@ -3286,6 +3289,9 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<Strin
     let mut names: Vec<Vec<String>> = Vec::new();
     let mut pending: Option<Vec<String>> = None;
     let mut named = false;
+    // §7.2.3.1: at most one auto-repetition in a list, and one that brings the
+    // whole list under `<auto-track-list>` — every track a fixed size.
+    let mut auto_repeated = false;
     for part in split_track_parts(t) {
         if part.is_empty() {
             continue;
@@ -3300,28 +3306,58 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<Strin
             named = true;
             continue;
         }
-        // A track — or a repetition, counted out into the tracks it names. The
-        // line before it takes the set written for it, if any; the lines inside
-        // a counted-out repetition wear no names, §7.2.3's inner list having
-        // none to hang here and the expansion carrying no repetition's own
-        // name sets.
-        let (list, count) = match values::strip_func(part, "repeat") {
+        match values::strip_func(part, "repeat") {
             Some(inner) => {
-                let list = grid_repeat(ctx, inner)?;
-                let count = list.len();
-                (list, count)
+                let args = split_top_level_commas(inner);
+                if args.len() != 2 {
+                    return None;
+                }
+                match repeat_fill(args[0]) {
+                    // §7.2.3.2's repetition, kept unexpanded: the lines inside
+                    // it wear no names, the count not being known here, so the
+                    // term takes one name set — the one written for the line it
+                    // starts at — and no more.
+                    Some(fill) => {
+                        if auto_repeated {
+                            return None;
+                        }
+                        auto_repeated = true;
+                        let list = grid_auto_repeat_tracks(ctx, args[1])?;
+                        tracks.push(GridTrack::AutoRepeat { fill, tracks: list });
+                        names.push(pending.take().unwrap_or_default());
+                    }
+                    // A track — or a repetition, counted out into the tracks it
+                    // names. The line before it takes the set written for it, if
+                    // any; the lines inside a counted-out repetition wear no
+                    // names, §7.2.3's inner list having none to hang here and
+                    // the expansion carrying no repetition's own name sets.
+                    None => {
+                        let list = grid_repeat(ctx, inner)?;
+                        let count = list.len();
+                        names.push(pending.take().unwrap_or_default());
+                        for _ in 1..count {
+                            names.push(Vec::new());
+                        }
+                        tracks.extend(list);
+                    }
+                }
             }
-            None => (vec![grid_track(ctx, part)?], 1),
-        };
-        names.push(pending.take().unwrap_or_default());
-        for _ in 1..count {
-            names.push(Vec::new());
+            None => {
+                tracks.push(grid_track(ctx, part)?);
+                names.push(pending.take().unwrap_or_default());
+            }
         }
-        tracks.extend(list);
     }
     if tracks.is_empty() {
         // Names without a track are no track list — §7.2's grammar asks for at
         // least one track size, and `none` is the word for no tracks at all.
+        return None;
+    }
+    if auto_repeated && !tracks.iter().all(is_fixed_track) {
+        // §7.2's `<auto-track-list>`: a list carrying an auto-repetition holds
+        // nothing but fixed sizes — a share, an `auto` or an intrinsic keyword
+        // beside one, the repetition's own and every other term's alike, makes
+        // no list the grammar has.
         return None;
     }
     if !named {
@@ -3557,12 +3593,13 @@ const GRID_REPEAT_MAX_TRACKS: usize = 10_000;
 /// `repeat(N, <track-list>)` — §Grid §7.2.3's fixed form, counted out into the
 /// tracks it names.
 ///
-/// This is the one form of the notation a declaration can answer for: the count
-/// is a number the sheet wrote and the inner list is tracks the parser already
-/// reads, so the expansion is exact and nothing is settled here that the grid
-/// would settle differently. The two fill keywords are the other form and stay
-/// refused — `auto-fill` and `auto-fit` count tracks from the container's own
-/// size, which a declaration has no road to.
+/// The count is a number the sheet wrote and the inner list is tracks the
+/// parser already reads, so the expansion is exact and nothing is settled here
+/// that the grid would settle differently. The fill keywords are the notation's
+/// other form — [`grid_tracks`] routes them to [`GridTrack::AutoRepeat`] before
+/// they reach here, their count being the container's own rather than the
+/// sheet's; a first argument that is neither a number nor one of them fails
+/// [`values::parse_int`] here as any other word would.
 ///
 /// Two refusals the notation itself gives: the count is `<integer [1,∞]>`, so a
 /// count below one is no count, and the notation "can't be nested", so a
@@ -3604,6 +3641,90 @@ fn grid_repeat(ctx: &ValueCtx, inner: &str) -> Option<Vec<GridTrack>> {
         out.extend_from_slice(&list);
     }
     Some(out)
+}
+
+/// §Grid §7.2.3.1's two fill keywords — the first argument of a `repeat()`
+/// that is not a number. The value arrives lowered, and the comparison is
+/// lowered with it, so `AUTO-FILL` is the keyword it looks like.
+fn repeat_fill(arg: &str) -> Option<GridRepeatFill> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "auto-fill" => Some(GridRepeatFill::Fill),
+        "auto-fit" => Some(GridRepeatFill::Fit),
+        _ => None,
+    }
+}
+
+/// `repeat(auto-fill, ...)` / `repeat(auto-fit, ...)`'s inner list — §Grid
+/// §7.2.3.1's `<auto-repeat>`: `[ <line-names>? <fixed-size> ]+ <line-names>?`.
+///
+/// The inner tracks are the `<fixed-size>`s the form asks for — a definite
+/// breadth, or a `minmax()` a definite breadth stands at one end of — and a
+/// term that is not one is refused here: a share, an `auto` or an intrinsic
+/// keyword gives the grid nothing to count repetitions with. A `repeat()` in
+/// the inner list is refused as the notation's nesting always is, and a name
+/// set as inside a counted-out repetition: the unexpanded term carries no
+/// repetition's own name sets, the lines inside it not being numbered until
+/// the grid counts them.
+fn grid_auto_repeat_tracks(ctx: &ValueCtx, inner: &str) -> Option<Vec<GridTrack>> {
+    let mut list = Vec::new();
+    for part in split_track_parts(inner) {
+        if part.is_empty() {
+            continue;
+        }
+        if part.starts_with('[') || values::strip_func(part, "repeat").is_some() {
+            return None;
+        }
+        let track = grid_track(ctx, part)?;
+        if !is_fixed_track(&track) {
+            return None;
+        }
+        list.push(track);
+    }
+    if list.is_empty() {
+        return None;
+    }
+    Some(list)
+}
+
+/// §7.2's `<fixed-breadth>`: a `<length-percentage>` — every unit this engine
+/// folds to a length or to a share of a reference, and neither `auto`, nor an
+/// intrinsic keyword, nor a flex.
+fn is_fixed_breadth(s: &GridSizing) -> bool {
+    !matches!(
+        s,
+        GridSizing::Fr(_)
+            | GridSizing::Length(Length::Auto)
+            | GridSizing::Length(Length::Intrinsic(_))
+    )
+}
+
+/// §7.2's `<inflexible-breadth>`: a `<fixed-breadth>`, or `auto`, `min-content`
+/// or `max-content` — every track breadth but a share.
+fn is_inflexible_breadth(s: &GridSizing) -> bool {
+    is_fixed_breadth(s)
+        || matches!(
+            s,
+            GridSizing::Length(Length::Auto)
+                | GridSizing::Length(Length::Intrinsic(
+                    Intrinsic::MinContent | Intrinsic::MaxContent
+                ))
+        )
+}
+
+/// §7.2.3.1's `<fixed-size>`: a `<fixed-breadth>`, or a `minmax()` with a
+/// `<fixed-breadth>` floor and any `<track-breadth>` ceiling, or an
+/// `<inflexible-breadth>` floor and a `<fixed-breadth>` ceiling. §7.2.3.2's
+/// repetitions are counted from sizes the grid can settle, and §7.2's
+/// `<auto-track-list>` holds nothing else — every track of a list carrying an
+/// auto-repetition, the repetition's own and every other term's alike, is one.
+fn is_fixed_track(t: &GridTrack) -> bool {
+    match t {
+        GridTrack::One(s) => is_fixed_breadth(s),
+        GridTrack::MinMax(a, b) => {
+            is_fixed_breadth(a) || (is_inflexible_breadth(a) && is_fixed_breadth(b))
+        }
+        GridTrack::AutoRepeat { tracks, .. } => tracks.iter().all(is_fixed_track),
+    }
 }
 
 /// One side of a track's sizing: `Nfr`, or a length, percentage or keyword.
@@ -7171,18 +7292,19 @@ mod tests {
             vec![vec!["top".to_string()], vec!["bottom".to_string()]]
         );
 
-        // What is refused: the two fill keywords, which ask the grid to invent
-        // tracks rather than name them; a count the notation does not admit —
-        // zero, a negative, one past the engine's own bound; a `repeat()` nested
-        // inside another, which §7.2.3 says the notation cannot be; a name set
-        // inside a repetition, whose sets are positional across its repetitions
-        // and which the engine's expanded form does not carry; two name sets
-        // where the grammar has one; an unclosed set; a set wearing a keyword;
-        // a negative share; a `minmax` with one argument; and a term of none of
+        // What is refused: a fill repetition in a shape §7.2.3.1 does not have
+        // — a track that is not a fixed size, the shapes the grammar does have
+        // traveling unexpanded and kept in `grid_fill_repetitions_travel_unexpanded`
+        // below; a count the notation does not admit — zero, a negative, one
+        // past the engine's own bound; a `repeat()` nested inside another,
+        // which §7.2.3 says the notation cannot be; a name set inside a
+        // repetition, whose sets are positional across its repetitions and
+        // which the engine's expanded form does not carry; two name sets where
+        // the grammar has one; an unclosed set; a set wearing a keyword; a
+        // negative share; a `minmax` with one argument; and a term of none of
         // the shapes above.
         for bad in [
             "grid-template-columns: repeat(auto-fill, 1fr)",
-            "grid-template-columns: repeat(auto-fit, 100px)",
             "grid-template-columns: repeat(0, 1fr)",
             "grid-template-columns: repeat(-1, 60px)",
             "grid-template-columns: repeat(10001, 1fr)",
@@ -7206,6 +7328,96 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: 0fr"), "a share of nothing");
+    }
+
+    /// §Grid §7.2.3.2: the fill keywords travel as the repetition they are —
+    /// the count is the container's own, settled when the grid sizes its
+    /// tracks, so nothing is counted out here and the term keeps the shape the
+    /// sheet wrote it in. §7.2.3.1's rules travel with them: the inner list is
+    /// `<fixed-size>` tracks only, one repetition per list at most, and every
+    /// other term of the list fixed too — §7.2's `<auto-track-list>`.
+    #[test]
+    fn grid_fill_repetitions_travel_unexpanded() {
+        let cols = |text: &str| {
+            applied(&[&format!("grid-template-columns: {text}")]).grid_template_columns
+        };
+        assert_eq!(
+            cols("repeat(auto-fill, 100px)"),
+            vec![GridTrack::AutoRepeat {
+                fill: GridRepeatFill::Fill,
+                tracks: vec![GridTrack::One(GridSizing::Length(Length::Px(100.0)))],
+            }],
+            "the repetition is kept as the repeat it is"
+        );
+        assert_eq!(
+            cols("repeat(AUTO-FIT, 100px)"),
+            vec![GridTrack::AutoRepeat {
+                fill: GridRepeatFill::Fit,
+                tracks: vec![GridTrack::One(GridSizing::Length(Length::Px(100.0)))],
+            }],
+            "the keyword is the keyword whatever its case"
+        );
+        // §7.2.3.1's `<fixed-size>`: the spec's own example shape — a floor
+        // and a share — and an inner list of more than one track.
+        assert_eq!(
+            cols("repeat(auto-fill, minmax(100px, 1fr))"),
+            vec![GridTrack::AutoRepeat {
+                fill: GridRepeatFill::Fill,
+                tracks: vec![GridTrack::MinMax(
+                    GridSizing::Length(Length::Px(100.0)),
+                    GridSizing::Fr(1.0),
+                )],
+            }],
+            "a floor and a share is a fixed size the form admits"
+        );
+        assert_eq!(
+            cols("repeat(auto-fit, 60px 90px)"),
+            vec![GridTrack::AutoRepeat {
+                fill: GridRepeatFill::Fit,
+                tracks: vec![
+                    GridTrack::One(GridSizing::Length(Length::Px(60.0))),
+                    GridTrack::One(GridSizing::Length(Length::Px(90.0))),
+                ],
+            }],
+            "the inner list repeats as a whole"
+        );
+        // A fixed term beside one is fine — §7.2.3.1's `<fixed-repeat>` and
+        // `<fixed-size>` tracks — as is a name set before the repetition: the
+        // name names the line the repetition starts at, and the lines inside
+        // it wear none, the count not being known here.
+        assert_eq!(cols("100px repeat(auto-fill, 50px)").len(), 2);
+        let st = applied(&["grid-template-columns: [a] repeat(auto-fill, 100px) 50px"]);
+        assert_eq!(
+            st.grid_template_column_names,
+            vec![vec!["a".to_string()], vec![], vec![]],
+            "one set for the repetition's own term, one for the track after it, and the trailing one"
+        );
+        // What is refused: a term that is not a fixed size — a share, an
+        // `auto`, an intrinsic keyword, a `minmax()` a share stands at the
+        // wrong end of; a second repetition, §7.2.3.1 admitting one; a fixed
+        // repetition beside one whose inner tracks are not fixed either; and
+        // the notation's own refusals — no comma, an empty inner list, a
+        // nested `repeat()`, a name set inside.
+        for bad in [
+            "grid-template-columns: repeat(auto-fill, 1fr)",
+            "grid-template-columns: repeat(auto-fill, auto)",
+            "grid-template-columns: repeat(auto-fill, min-content)",
+            "grid-template-columns: repeat(auto-fill, minmax(1fr, 100px))",
+            "grid-template-columns: repeat(auto-fill, minmax(auto, min-content))",
+            "grid-template-columns: repeat(auto-fill, 100px) repeat(auto-fit, 50px)",
+            "grid-template-columns: 1fr repeat(auto-fill, 100px)",
+            "grid-template-columns: repeat(2, 1fr) repeat(auto-fill, 50px)",
+            "grid-template-columns: repeat(auto-fill)",
+            "grid-template-columns: repeat(auto-fill, )",
+            "grid-template-columns: repeat(auto-fill, repeat(2, 50px))",
+            "grid-template-columns: repeat(auto-fill, 100px [a])",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+        assert!(verdict("grid-template-columns: repeat(auto-fill, 100px)"));
+        assert!(verdict(
+            "grid-template-columns: 100px repeat(auto-fill, 50px)"
+        ));
     }
 
     /// §Grid §7.3: `grid-template-areas` is counted out at parse time into the

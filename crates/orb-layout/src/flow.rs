@@ -14617,6 +14617,77 @@ mod tests {
     }
 
     #[test]
+    fn auto_fill_counts_the_repetitions_the_container_fits() {
+        // §Grid §7.2.3.2: `auto-fill` counts as many repetitions as fit the
+        // container's own size without overflowing it — three 100px tracks in
+        // 350px, a fourth needing 400. The count is the container's own, so it
+        // is settled here, at layout, and not at parse. The items stretch to
+        // their tracks, and the one placed in the third column stands at 200px
+        // and 100px wide: the third repetition is counted and kept, empty as
+        // it is — had the count come out two, that item would sit in an
+        // implicit track as wide as its empty content.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;width:350px;grid-template-columns:repeat(auto-fill,100px)}#a{grid-column:1}#b{grid-column:3}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect.x, 0.0, "the first of the three tracks");
+        assert_eq!(a.rect.w, 100.0, "stretched to its track");
+        assert_eq!(b.rect.x, 200.0, "after two tracks");
+        assert_eq!(
+            b.rect.w, 100.0,
+            "the third repetition, kept — an empty one among them"
+        );
+    }
+
+    #[test]
+    fn auto_fit_collapses_the_repetitions_no_item_lands_in() {
+        // §Grid §7.2.3.2: `auto-fit` counts like `auto-fill` — three 100px
+        // repetitions in 350px — but after placement the repetitions no item
+        // lands in collapse to nothing, gutters and all: the second holds no
+        // item, so the third's item stands where the collapsed track leaves
+        // it, at 100px and not at the 200px its column number would put it.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;width:350px;grid-template-columns:repeat(auto-fit,100px)}#a{grid-column:1}#b{grid-column:3}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect.x, 0.0, "the first track, which holds an item");
+        assert_eq!(
+            b.rect.x, 100.0,
+            "after the collapsed second track, not after two"
+        );
+        assert_eq!(b.rect.w, 100.0, "the third track, which holds an item");
+    }
+
+    #[test]
+    fn auto_fill_counts_rows_the_container_fits() {
+        // §Grid §7.2.3.2 on the block axis: the same counting against the
+        // container's own height — three 50px rows in 150px. The items stretch
+        // to their rows, and the one placed in the third stands as tall as a
+        // counted row: had the count come out two, it would sit in an implicit
+        // row as tall as its empty content.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;height:150px;grid-template-rows:repeat(auto-fill,50px)}#a{grid-row:1}#b{grid-row:3}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect.y, 0.0, "the first row");
+        assert_eq!(a.rect.h, 50.0, "stretched to its row");
+        assert_eq!(b.rect.y, 100.0, "after two rows");
+        assert_eq!(
+            b.rect.h, 50.0,
+            "the third repetition, counted from the height"
+        );
+    }
+
+    #[test]
     fn grid_auto_flow_column_fills_columns_in_turn() {
         // §Grid §7.7: `grid-auto-flow: column` turns the auto-placement axis —
         // items fill each column in turn rather than each row. Two named rows

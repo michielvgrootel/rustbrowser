@@ -304,18 +304,44 @@ pub enum Intrinsic {
 /// A fixed-count `repeat()` is not a variant of its own: the parser counts the
 /// repetition out into the tracks it names, which is exact because the count is
 /// the sheet's own number and nothing waits on the grid to answer for it. The
-/// template's line names are not a variant either — a name names the seam
-/// between tracks rather than a track, and travels beside the list as
+/// fill keywords are a variant of their own for the opposite reason — their
+/// count is the container's own, which no declaration has a road to, so the
+/// term travels as the repetition the sheet wrote it and the delegate counts it
+/// when it sizes the grid. The template's line names are not a variant either
+/// — a name names the seam between tracks rather than a track, and travels
+/// beside the list as
 /// [`grid_template_column_names`](ComputedStyle::grid_template_column_names).
-/// `auto-fill`/`auto-fit` are still not represented — the parser refuses a
-/// declaration that needs them, so a grid written with them falls back to no
-/// template rather than to a wrong one.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum GridTrack {
     /// A track sized by a single value.
     One(GridSizing),
     /// `minmax(a, b)`: a floor and a ceiling, each a length or a share.
     MinMax(GridSizing, GridSizing),
+    /// `repeat(auto-fill, ...)` / `repeat(auto-fit, ...)` — §Grid §7.2.3.2's
+    /// repetition, kept unexpanded: the count is the container's own, settled
+    /// when the grid sizes its tracks, so nothing here can count the repetition
+    /// out. The inner list is the `<fixed-size>` tracks §7.2.3.1's
+    /// `<auto-repeat>` asks for, and §7.2's `<auto-track-list>` asks that every
+    /// other term of the list be one too — a template that breaks either rule
+    /// is refused at parse rather than handed on to be quietly ignored.
+    AutoRepeat {
+        fill: GridRepeatFill,
+        tracks: Vec<GridTrack>,
+    },
+}
+
+/// Which of §Grid §7.2.3.2's two fill keywords an unexpanded `repeat()` wears.
+///
+/// The two count their repetitions the same way — the grid does the counting,
+/// from the container's own size — and differ only in what becomes of the
+/// repetitions no item lands in once the items are placed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GridRepeatFill {
+    /// `auto-fill`: the repetitions no item lands in keep their tracks.
+    Fill,
+    /// `auto-fit`: the repetitions no item lands in collapse to nothing after
+    /// placement, gutters and all.
+    Fit,
 }
 
 /// One side of a track's sizing: a length, or a share of the leftover space.

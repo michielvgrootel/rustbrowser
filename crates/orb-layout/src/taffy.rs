@@ -19,16 +19,18 @@
 
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridAutoFlow, GridLine, GridSizing,
-    GridTemplateAreas, GridTrack, Intrinsic, Length, Overflow, ResolveCtx, Sides,
+    Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridAutoFlow, GridLine,
+    GridRepeatFill, GridSizing, GridTemplateAreas, GridTrack, Intrinsic, Length, Overflow,
+    ResolveCtx, Sides,
 };
 use taffy::style_helpers::{line as tline, span as tspan};
 use taffy::{
     AlignContent, AlignItems, BoxSizing as TBoxSizing, Dimension, Display as TDisplay,
     FlexDirection as TFlexDirection, FlexWrap, GridAutoFlow as TGridAutoFlow, GridPlacement,
-    GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Line as TLine,
-    MaxTrackSizingFunction, MinTrackSizingFunction, Overflow as TOverflow, Position as TPosition,
-    Rect as TRect, Size as TSize, Style as TStyle, TrackSizingFunction,
+    GridTemplateComponent, GridTemplateRepetition, LengthPercentage, LengthPercentageAuto,
+    Line as TLine, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow as TOverflow,
+    Position as TPosition, Rect as TRect, RepetitionCount, Size as TSize, Style as TStyle,
+    TrackSizingFunction,
 };
 
 /// The style a flex or grid container hands the delegate.
@@ -353,18 +355,60 @@ fn toverflow(o: Overflow) -> TOverflow {
 /// only be a ceiling — see [`GridSizing::Fr`] — so it answers `auto` on the
 /// floor, leaving the track the content-based minimum §Grid §7.2.1 gives it.
 fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
-    list.iter()
-        .map(|t| {
-            let (min, max) = match *t {
-                GridTrack::One(s) => (s, s),
-                GridTrack::MinMax(a, b) => (a, b),
-            };
-            GridTemplateComponent::Single(TrackSizingFunction {
-                min: min_sizing(min, ctx),
-                max: max_sizing(max, ctx),
+    list.iter().map(|t| track_component(t, ctx)).collect()
+}
+
+/// One term of the list, into the delegate's vocabulary.
+///
+/// §Grid §7.2.3.2's fill repetition travels as the repetition it is: the
+/// delegate counts the repetitions from the container's own size when it sizes
+/// the grid, and the fill keyword tells it what to do with the repetitions no
+/// item lands in — `auto-fill` keeping them, `auto-fit` collapsing them after
+/// placement. The repetition's lines wear no names, the parser having given it
+/// none, and its inner tracks — the fixed sizes §7.2.3.1 asks for, never
+/// another repetition — are sized as any other term's.
+fn track_component(t: &GridTrack, ctx: &ResolveCtx) -> GridTemplateComponent<String> {
+    match t {
+        GridTrack::One(s) => GridTemplateComponent::Single(TrackSizingFunction {
+            min: min_sizing(*s, ctx),
+            max: max_sizing(*s, ctx),
+        }),
+        GridTrack::MinMax(a, b) => GridTemplateComponent::Single(TrackSizingFunction {
+            min: min_sizing(*a, ctx),
+            max: max_sizing(*b, ctx),
+        }),
+        GridTrack::AutoRepeat { fill, tracks } => {
+            GridTemplateComponent::Repeat(GridTemplateRepetition {
+                count: match fill {
+                    GridRepeatFill::Fill => RepetitionCount::AutoFill,
+                    GridRepeatFill::Fit => RepetitionCount::AutoFit,
+                },
+                tracks: tracks
+                    .iter()
+                    .map(|inner| match inner {
+                        GridTrack::One(s) => TrackSizingFunction {
+                            min: min_sizing(*s, ctx),
+                            max: max_sizing(*s, ctx),
+                        },
+                        GridTrack::MinMax(a, b) => TrackSizingFunction {
+                            min: min_sizing(*a, ctx),
+                            max: max_sizing(*b, ctx),
+                        },
+                        // §7.2.3.1: an auto-repetition's inner list is
+                        // `<fixed-size>` tracks, never another repetition —
+                        // the parser has refused the shape that would nest
+                        // one, and a term that somehow carried one would size
+                        // as content, `auto`'s answer.
+                        GridTrack::AutoRepeat { .. } => TrackSizingFunction {
+                            min: MinTrackSizingFunction::auto(),
+                            max: MaxTrackSizingFunction::auto(),
+                        },
+                    })
+                    .collect(),
+                line_names: Vec::new(),
             })
-        })
-        .collect()
+        }
+    }
 }
 
 /// The floor of a track. Every unit is resolved here, where the font and the
