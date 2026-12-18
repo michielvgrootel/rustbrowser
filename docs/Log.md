@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty newest entries kept the letter their address carried when they were written while their links
+thirty-one newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `4`, the first plain `4` the file now carries, and eleven of the letters these
-thirty-nine headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its four plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
+with `5`, the fifth plain `5` the file now carries, and eleven of the letters these
+forty headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its five plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty newest entries — `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-one newest entries — `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -31,10 +31,11 @@ the plane that carries its ink, the clip that cut the transformed group where it
 contents were written rather than where its sheet lands, the delegate that placed
 a flex or grid container's items where the block flow had stacked them, the grid
 that named tracks the delegate had never been told of, the grid item that named
-its lines, the delegate never having been told where it stood, and the grid
-template that repeated its tracks, the repetition having no road — keep the past tense. Fourteen of the commits
+its lines, the delegate never having been told where it stood, the grid
+template that repeated its tracks, the repetition having no road, and the grid
+template that named its lines, the item standing on one by name — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-three newest were written that way from the start. Nothing
+own message, while the twenty-four newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -44,6 +45,75 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5c93269d88eb39c228befbb7da68b1fb50e125d7) — A grid template named its lines, and the item stood on one by name
+
+The entry above left the refusal it named standing: named lines — `[name]` in
+a template, a bare ident in a placement — were still refused whole, so a sheet
+that wrote `[first] 60px [last]` got no template at all, and the item that
+named a line stood where the document order put it. The tracks entry had
+refused the named-line syntax with `repeat()` and the fill keywords, the
+placement entry had refused a name with the template's, and the repetition
+entry had left both refusals standing. This is the entry that gives the names
+their road.
+
+**The template keeps its line names beside its tracks.** §Grid §7.2's
+`<track-list>` admits `[ <custom-ident>* ]` sets — `<line-names>`, the grammar
+calls them — before each track and after the last, naming the seams between
+tracks rather than the tracks themselves: `[first] 60px [middle] 90px [last]`
+writes three names for the three lines a two-track template has. The names
+travel as one set per grid line — the set before a track naming the line its
+track starts at, the trailing set the line after the last — kept as the sheet
+wrote them, and the delegate is where a name is answered: it counts the lines
+wearing a name at placement time, the same late answer a line number's end
+gets. A set may wear more than one name, and `[]` is a set that names nothing;
+a template that names no line carries no names at all. The terms are split on
+whitespace as they always were, with a `[...]` set kept in one piece the way a
+`fn(...)` run is — a name set is one term of the list the way a function is.
+
+**§8.3's `<grid-line>` is read whole now.** A lone name is the first line
+wearing it — §8.3 reads a lone `<custom-ident>` as the integer one written
+beside it — a name beside an integer is the nth of them, in either order, and a
+negative integer counts back from the end of the explicit grid as a plain
+number does; a `span` may be counted to the nth named line, the integer
+defaulting to one. §8.3 excludes `span` and `auto` from the `<custom-ident>`
+every one of its productions wears, and the engine keeps the rest of its own
+keywords out of the names too: `none`, the template's word for no tracks, and
+the CSS-wide keywords are no names here. §8.4's shorthands answer for names
+the way they answer for numbers: an omitted end repeats a lone name —
+`grid-column: main` stands both edges on the line `main` names — and
+`grid-area` fills all four with a name alone.
+
+**The names reach the delegate as names.** The adapter carries the two
+templates' name sets to the delegate's `grid_template_column_names` and
+`grid_template_row_names` for a grid container alone, as it carries the
+tracks, and the four placement edges travel as the delegate's `NamedLine` and
+`NamedSpan`. A lone name travels as the delegate's zero — its reading of a name
+with no number beside it, the first line wearing it — which is also the shape
+the delegate resolves a named area's edge with, so the road
+`grid-template-areas` will need is already open. The `revert` door copies the
+names with the templates that wear them, and `all:` reaches them through the
+two template properties.
+
+Two tests lay out: an item placed on a named line stands on it — the second
+column, where document order would have left it in the first — and an item
+placed between two named edges covers the tracks between, the middle line's
+name no more a wall than it is in a grid that names nothing. The parser's test
+grows with them: the names join the kept tracks and the named placements the
+kept lines, and the refusals lose `grid-row: main` and `grid-area: a`, which
+became valid, and gain two name sets where the grammar has one, an unclosed
+set, names without a track, a name wearing a keyword and a name set inside
+`repeat()` — the repetition's sets being positional across its repetitions,
+the last of one collapsing with the first of the next, a shape the engine's
+counted-out form does not carry. 989 workspace tests, fmt clean.
+
+**What this did not touch**: `grid-template-areas` remains a property no sheet
+reads, so a named area has no edge to resolve to — `grid-area: main` is a line
+name like any other until an area wears the name, and the zero that travels
+for a lone name is ready for it when it comes. `auto-fill` and `auto-fit` keep
+their waiting, `subgrid` keeps its waiting, the block flow is untouched, and
+`word-spacing` keeps its waiting, until the shaping it would travel to takes
+one.
 
 ## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/49136b5f4f09203f927520176a182f106aee4e4a) — A grid template repeated its tracks, and the repetition had no road
 
