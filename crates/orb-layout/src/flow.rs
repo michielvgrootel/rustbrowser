@@ -14654,6 +14654,25 @@ mod tests {
     }
 
     #[test]
+    fn the_grid_template_shorthand_places_an_item_in_its_inline_area() {
+        // §Grid §7.4: `grid-template` sets the rows, the columns and the areas in
+        // one declaration — the area strings on the rows side, the tracks beside
+        // them — so an item placed by a bare area name stands on the area the
+        // shorthand wrote, exactly as the three longhands would have placed it.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template:'head head' 20px 'nav main' 40px / 60px 90px}#a{grid-area:main}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(60.0, 20.0, 90.0, 40.0),
+            "the area `main` the shorthand wrote inline: the second column's width, the second row's height"
+        );
+    }
+
+    #[test]
     fn an_area_wears_start_and_end_line_names_on_its_edges() {
         // §Grid §7.3.2: the area `main` wears the lines `main-start` and
         // `main-end` implicitly, on each of its edges — names that behave like

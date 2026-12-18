@@ -480,6 +480,16 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "gap" => style.gap = src.gap,
         "row-gap" => style.gap.0 = src.gap.0,
         "column-gap" => style.gap.1 = src.gap.1,
+        // §Grid §7.4: the shorthand speaks for the two templates and the areas
+        // together, so copying it copies what it set — both templates with the
+        // names they wrote, and the areas.
+        "grid-template" => {
+            style.grid_template_rows = src.grid_template_rows.clone();
+            style.grid_template_row_names = src.grid_template_row_names.clone();
+            style.grid_template_columns = src.grid_template_columns.clone();
+            style.grid_template_column_names = src.grid_template_column_names.clone();
+            style.grid_template_areas = src.grid_template_areas.clone();
+        }
         // Not inherited (§Grid §7.2), but copied like every other known property so
         // that `all: revert` and `revert` can put a template back. The line
         // names ride with the template they name.
@@ -3161,6 +3171,10 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        // §Grid §7.4: the shorthand reads the value as written — the area
+        // strings keep their case, §7.3's names being case-sensitive — beside
+        // the lowered form the lone `none` keyword is read from.
+        "grid-template" => grid_template_shorthand(style, v, t, ctx),
         "grid-template-columns" => match grid_tracks(ctx, t) {
             Some((list, names)) => {
                 style.grid_template_columns = list;
@@ -3598,6 +3612,192 @@ fn flush_cell(row: &mut Vec<Option<String>>, name: &mut String, dots: &mut usize
 /// begin with a digit, §7.3's own note giving `1st` as one.
 fn is_area_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
+}
+
+/// `grid-template` (§Grid §7.4) — the shorthand that sets the row template, the
+/// column template and the named areas in one declaration.
+///
+/// §7.4's value is `<'grid-template-rows'> / <'grid-template-columns'>`: the
+/// rows on one side of the one slash, the columns on the other, and a lone
+/// `none` for the template with no tracks and no areas at all. A shorthand
+/// resets what it speaks for, so the declaration puts the three longhands — the
+/// two templates and the areas — back to their initial values before it wears
+/// the two sides it was given: the rows side settles `grid-template-rows` and
+/// the names it wrote, the columns side `grid-template-columns` and its names,
+/// and the areas are whatever the rows side wore inline, `none` where it wore
+/// none.
+///
+/// The rows side is `<'grid-template-rows'>` with §7.3's area strings among its
+/// terms: a quoted string is a row of the area template, and the terms beside
+/// it — track sizes, line names, repetitions — are the row track list, the same
+/// list `grid-template-rows` reads. The strings keep their case, §7.3's area
+/// names being case-sensitive, while the track terms fold to the lower case the
+/// two longhand properties read theirs in. The columns side is a plain
+/// `<'grid-template-columns'>`, track list or `subgrid`, with no area strings:
+/// areas are rows, and there is no axis for them sideways.
+fn grid_template_shorthand(style: &mut ComputedStyle, v: &str, t: &str, ctx: &ValueCtx) -> bool {
+    // §7.4's lone keyword: no tracks and no areas, the three longhands' initial
+    // values together.
+    if t == "none" {
+        style.grid_template_rows = GridTemplate::Standalone(Vec::new());
+        style.grid_template_row_names = Vec::new();
+        style.grid_template_columns = GridTemplate::Standalone(Vec::new());
+        style.grid_template_column_names = Vec::new();
+        style.grid_template_areas = None;
+        return true;
+    }
+    // One slash and only one, no `/` of an area string or a bracket counted: the
+    // rows on its left, the columns on its right, neither side empty.
+    let (rows, cols) = match split_template_slash(v) {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let (rows_template, row_names, areas) = match grid_template_rows_side(ctx, rows) {
+        Some(parsed) => parsed,
+        None => return false,
+    };
+    let cols_lower = cols.trim().to_ascii_lowercase();
+    let (cols_template, col_names) = match grid_tracks(ctx, &cols_lower) {
+        Some(parsed) => parsed,
+        None => return false,
+    };
+    style.grid_template_rows = rows_template;
+    style.grid_template_row_names = row_names;
+    style.grid_template_columns = cols_template;
+    style.grid_template_column_names = col_names;
+    style.grid_template_areas = areas;
+    true
+}
+
+/// The rows side of a `grid-template` shorthand: `<'grid-template-rows'>` with
+/// §7.3's area strings among its terms.
+///
+/// The terms split into the area strings — quoted, and kept with their case —
+/// and the track terms beside them. The area strings are the area template,
+/// counted out the way `grid-template-areas` counts them; the track terms are
+/// the row track list, read by [`grid_tracks`] the way `grid-template-rows`
+/// reads it. A rows side of area strings and nothing else leaves the rows at
+/// `none`, the areas standing on their own the way §7.3 lets them; a rows side
+/// of neither is no rows side at all.
+fn grid_template_rows_side(
+    ctx: &ValueCtx,
+    v: &str,
+) -> Option<(GridTemplate, Vec<Vec<String>>, Option<GridTemplateAreas>)> {
+    let mut areas: Vec<&str> = Vec::new();
+    let mut tracks: Vec<&str> = Vec::new();
+    for part in split_template_terms(v) {
+        if is_area_string(part) {
+            areas.push(part);
+        } else {
+            tracks.push(part);
+        }
+    }
+    let areas = match areas.is_empty() {
+        true => None,
+        false => Some(grid_template_areas(&areas.join(" "))?),
+    };
+    let (template, names) = if tracks.is_empty() {
+        if areas.is_none() {
+            return None;
+        }
+        (GridTemplate::Standalone(Vec::new()), Vec::new())
+    } else {
+        let lower = tracks.join(" ").to_ascii_lowercase();
+        grid_tracks(ctx, &lower)?
+    };
+    Some((template, names, areas))
+}
+
+/// Split a `grid-template` value at its one top-level `/` — the rows on the
+/// left, the columns on the right. A `/` inside an area string, a `[...]` name
+/// set or a `fn(...)` run is no separator, and a value with no slash at all — or
+/// more than one — is no `<'grid-template-rows'> / <'grid-template-columns'>`.
+fn split_template_slash(t: &str) -> Option<(&str, &str)> {
+    let b = t.as_bytes();
+    let (mut depth, mut quote) = (0usize, None);
+    let mut found = None::<usize>;
+    for i in 0..b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth = depth.saturating_sub(1),
+                b'/' if depth == 0 => {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+                _ => {}
+            },
+        }
+    }
+    let at = found?;
+    let rows = &t[..at];
+    let cols = &t[at + 1..];
+    if rows.trim().is_empty() || cols.trim().is_empty() {
+        return None;
+    }
+    Some((rows, cols))
+}
+
+/// Split a `grid-template` side into its terms: whitespace separates them, and
+/// a quoted area string, a `[...]` name set and a `fn(...)` run each stay one
+/// piece — the two keepers [`split_track_parts`] and [`values::split_ws`] are
+/// between, together here because a rows side wears area strings and track
+/// terms at once.
+fn split_template_terms(t: &str) -> Vec<&str> {
+    let b = t.as_bytes();
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None, None::<usize>);
+    for i in 0..b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => {
+                    quote = Some(c);
+                    start = Some(start.unwrap_or(i));
+                }
+                b'[' | b'(' => {
+                    depth += 1;
+                    start = Some(start.unwrap_or(i));
+                }
+                b']' | b')' => {
+                    depth = depth.saturating_sub(1);
+                    start = Some(start.unwrap_or(i));
+                }
+                _ if depth == 0 && (c as char).is_ascii_whitespace() => {
+                    if let Some(st) = start.take() {
+                        out.push(&t[st..i]);
+                    }
+                }
+                _ => start = Some(start.unwrap_or(i)),
+            },
+        }
+    }
+    if let Some(st) = start {
+        out.push(&t[st..]);
+    }
+    out
+}
+
+/// Is this term one of §7.3's area strings — a quoted run, quotes and all? A
+/// track term is never quoted, so the quote is all the difference the rows side
+/// has to tell the two kinds of term by.
+fn is_area_string(part: &str) -> bool {
+    let b = part.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'"' | b'\'') && b[b.len() - 1] == b[0]
 }
 
 /// Split a track list into its terms: whitespace separates them, and a `[...]`
@@ -7628,6 +7828,171 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: subgrid [a] [b]"));
+    }
+
+    /// §Grid §7.4: `grid-template` sets the row template, the column template
+    /// and the named areas in one declaration. The rows side wears
+    /// `<'grid-template-rows'>` with §7.3's area strings among its terms, the
+    /// columns side `<'grid-template-columns'>`, and a lone `none` puts the
+    /// three longhands back to their initial values together.
+    #[test]
+    fn the_grid_template_shorthand_sets_the_two_templates_and_the_areas() {
+        let tpl = |text: &str| applied(&[&format!("grid-template: {text}")]);
+        // §7.4's lone keyword: no tracks, no areas, the initial values together.
+        let initial = tpl("none");
+        assert_eq!(
+            initial.grid_template_rows,
+            GridTemplate::Standalone(Vec::new()),
+            "`none` leaves the rows at `none`"
+        );
+        assert_eq!(
+            initial.grid_template_columns,
+            GridTemplate::Standalone(Vec::new()),
+            "`none` leaves the columns at `none`"
+        );
+        assert_eq!(initial.grid_template_areas, None, "`none` leaves no areas");
+        assert!(initial.grid_template_row_names.is_empty());
+        assert!(initial.grid_template_column_names.is_empty());
+        // The two sides of the slash, each a track list of its own.
+        let both = tpl("100px 1fr / 50px 2fr");
+        match both.grid_template_rows {
+            GridTemplate::Standalone(list) => assert_eq!(
+                list,
+                vec![
+                    GridTrack::One(GridSizing::Length(Length::Px(100.0))),
+                    GridTrack::One(GridSizing::Fr(1.0)),
+                ],
+                "the rows side is `grid-template-rows`"
+            ),
+            other => panic!("the rows wore no track list: {other:?}"),
+        }
+        match both.grid_template_columns {
+            GridTemplate::Standalone(list) => assert_eq!(
+                list,
+                vec![
+                    GridTrack::One(GridSizing::Length(Length::Px(50.0))),
+                    GridTrack::One(GridSizing::Fr(2.0)),
+                ],
+                "the columns side is `grid-template-columns`"
+            ),
+            other => panic!("the columns wore no track list: {other:?}"),
+        }
+        assert_eq!(both.grid_template_areas, None, "no area strings, no areas");
+        // The rows side wears §7.3's area strings beside the row tracks, and the
+        // strings' case is the area names' case.
+        let areas = tpl("'Head head' 20px 'nav Main' 40px / 60px 90px");
+        let template_areas = areas
+            .grid_template_areas
+            .as_ref()
+            .expect("the inline area strings set the areas");
+        let names: Vec<&str> = template_areas
+            .areas
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"Head"),
+            "the string's case is the name's case"
+        );
+        assert!(names.contains(&"Main"), "and the second string's too");
+        assert!(names.contains(&"nav"));
+        assert_eq!(template_areas.row_count, 2, "a row per string");
+        assert_eq!(template_areas.column_count, 2, "a column per cell");
+        match areas.grid_template_rows {
+            GridTemplate::Standalone(list) => assert_eq!(
+                list,
+                vec![
+                    GridTrack::One(GridSizing::Length(Length::Px(20.0))),
+                    GridTrack::One(GridSizing::Length(Length::Px(40.0))),
+                ],
+                "the terms beside the strings are the row track list"
+            ),
+            other => panic!("the rows wore no track list: {other:?}"),
+        }
+        // The area `Main`, counted out into its four edges as `grid-template-areas`
+        // counts it: the second row, the second column.
+        let main = template_areas
+            .areas
+            .iter()
+            .find(|a| a.name == "Main")
+            .expect("the area `Main`");
+        assert_eq!(
+            (
+                main.row_start,
+                main.row_end,
+                main.column_start,
+                main.column_end
+            ),
+            (2, 3, 2, 3),
+            "the area's four edges, §3.1's numbering from one"
+        );
+    }
+
+    /// The rows side of a `grid-template` wears the forms `<'grid-template-rows'>`
+    /// has — area strings standing alone, `subgrid`, line names — and a shorthand
+    /// resets what it speaks for, so one with no area strings puts
+    /// `grid-template-areas` back to `none`. What is refused is the value the
+    /// grammar does not have: no slash, an empty side, two slashes, an
+    /// unterminated string, ragged areas, a term of no shape on either side.
+    #[test]
+    fn the_grid_template_shorthand_wears_the_rows_side_forms_it_is_given() {
+        let tpl = |text: &str| applied(&[&format!("grid-template: {text}")]);
+        // Area strings and nothing else: the rows stay at `none`, the areas
+        // standing on their own the way §7.3 lets them.
+        let only_areas = tpl("'a a' 'b b' / 1fr 1fr");
+        assert_eq!(
+            only_areas.grid_template_rows,
+            GridTemplate::Standalone(Vec::new()),
+            "areas alone leave the rows at `none`"
+        );
+        assert!(
+            only_areas.grid_template_areas.is_some(),
+            "the areas still write"
+        );
+        // §7.2's fourth form travels through the shorthand too: the rows side
+        // wears `subgrid`, the columns side its own track list.
+        let sub = tpl("subgrid / 1fr 2fr");
+        assert_eq!(
+            sub.grid_template_rows,
+            GridTemplate::Subgrid(Vec::new()),
+            "the rows side wears the keyword"
+        );
+        match sub.grid_template_columns {
+            GridTemplate::Standalone(list) => assert_eq!(list.len(), 2),
+            other => panic!("the columns wore no track list: {other:?}"),
+        }
+        // The rows side keeps the line names `grid-template-rows` keeps.
+        let named = tpl("[first] 60px / 90px");
+        assert_eq!(
+            named.grid_template_row_names,
+            vec![vec!["first".to_string()], Vec::new()],
+            "the line name rides with the rows as it rides with `grid-template-rows`"
+        );
+        // A shorthand resets what it speaks for.
+        let reset = applied(&["grid-template-areas: 'a b'", "grid-template: 1fr / 1fr"]);
+        assert_eq!(
+            reset.grid_template_areas, None,
+            "a `grid-template` with no area strings resets the areas"
+        );
+        for bad in [
+            "grid-template: 1fr",
+            "grid-template: 1fr 1fr",
+            "grid-template: 1fr / ",
+            "grid-template:  / 1fr",
+            "grid-template: 1fr / 2fr / 3fr",
+            "grid-template: 'a",
+            "grid-template: 'a' 'b c' / 1fr",
+            "grid-template: @ / 1fr",
+            "grid-template: 1fr / @",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+        assert!(verdict("grid-template: 100px / 50px"));
+        assert!(verdict("grid-template: none"));
+        // The `copy` door the CSS-wide keywords reach copies what the shorthand
+        // set, so it answers them rather than dropping the declaration.
+        assert!(verdict("grid-template: initial"));
+        assert!(verdict("grid-template: inherit"));
     }
 
     /// §Grid §7.3: `grid-template-areas` is counted out at parse time into the
