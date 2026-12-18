@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-one newest entries kept the letter their address carried when they were written while their links
+thirty-two newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `5`, the fifth plain `5` the file now carries, and eleven of the letters these
-forty headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its four plain `c`s, its five plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
+with `a`, the third plain `a` the file now carries, and eleven of the letters these
+forty-one headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its five plain `5`s, its two plain `f`s, its four `b`s, its three plain `a`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-one newest entries — `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-two newest entries — `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -33,9 +33,10 @@ a flex or grid container's items where the block flow had stacked them, the grid
 that named tracks the delegate had never been told of, the grid item that named
 its lines, the delegate never having been told where it stood, the grid
 template that repeated its tracks, the repetition having no road, and the grid
-template that named its lines, the item standing on one by name — keep the past tense. Fourteen of the commits
+template that named its lines, the item standing on one by name, and the grid
+template that drew its named areas, the item standing on one by name — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-four newest were written that way from the start. Nothing
+own message, while the twenty-five newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -45,6 +46,68 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/abccb71d6adf605eb2c76652ffc498c9ab24e0f8) — A grid template drew its named areas, and the item stood on one by name
+
+The entry above left its waiting standing in the one place it was waiting for:
+`grid-template-areas` was a property no sheet read, so a named area had no
+edge to resolve to and `grid-area: main` was a line name like any other until
+an area wore the name. The zero a lone name travels as — the shape the
+delegate reads an area's edge with — was left ready for exactly this, and this
+is the entry that gives areas to resolve to.
+
+**The template's strings are read into cells.** §Grid §7.3's grammar is
+`none | <string>+`: a row is created for every separate string listed, and a
+column for each cell in it. Every string tokenizes §7.3's way — a run of
+ident code points a named cell wearing that name, a run of one or more `.` a
+null cell, whitespace nothing, and any other character a trash token that
+makes the declaration invalid — and all strings must define the same number
+of cells, at least one, or the declaration is invalid. The strings' case is
+the area names' case, so the strings are read from the value as written and
+only the `none` keyword from the lowered form; and §7.3's names are wider
+than `<ident>` syntax — `1st` is a cell like any other, the section's own
+note giving it. Escapes are no part of an area name here: the engine's
+strings carry no escape sequences to carry, so a `\` is a trash token like
+any other.
+
+**One name, one area, one rectangle.** The cells of one name — within and
+between rows — are a single named grid area, and §7.3 asks that they fill a
+single filled-in rectangle: a name whose cells are non-rectangular or
+disconnected is refused with the declaration. What is kept is each area's
+four edges as grid lines, §3.1's numbering from one, counted out at parse
+time the way a `repeat()` is counted out into tracks, with the template's own
+size counted beside them: a `.` cell wears no name but still makes a row or
+column, so the size is kept rather than derived from the areas, which is what
+keeps a template of nothing but `.` cells from answering for no grid at all.
+
+**The areas reach the delegate as edges.** The adapter carries them to the
+delegate's `grid_template_areas` for a grid container alone, as it carries
+the tracks and their names, and the delegate reads them where a name is
+answered: a lone name resolves to the edge of the area wearing it — the
+`main-start` edge for a start edge, `main-end` for an end — and §7.3.2's
+implicitly-assigned line names, which behave like any other line name but
+appear in no template's value, resolve to the same edges. The engine settles
+nothing the grid would settle differently: the edges are the cells counted
+out, and which line of a name a placement takes stays the delegate's. The
+`revert` door copies the areas with the property that wrote them, and `all:`
+reaches them through it.
+
+Two tests lay out: an item placed with `grid-area: main` stands on the area
+the template gives it — the second row and second column, stretched to the
+area, where document order would have left it in the first cell — and an item
+placed with `main-start` and `main-end` stands on the area's own four edges,
+named. The parser's test grows with them: the areas keep the edges the sheet
+wrote and the size the template counts, and the refusals gain rows of
+different lengths, a string with no cell, terms that are not strings, a trash
+token, a name whose cells do not fill one rectangle, and a string whose quote
+never closes. 992 workspace tests, fmt clean.
+
+**What this did not touch**: `auto-fill` and `auto-fit` keep their waiting —
+those repetitions are counted by the delegate at layout time, from the
+container's own size — `subgrid` keeps its waiting, the block flow is
+untouched, and `word-spacing` keeps its waiting, until the shaping it would
+travel to takes one. The `grid-template` shorthand (§7.4), which sets areas,
+rows and columns in one declaration, keeps its waiting too.
 
 ## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5c93269d88eb39c228befbb7da68b1fb50e125d7) — A grid template named its lines, and the item stood on one by name
 
