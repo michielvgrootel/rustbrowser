@@ -490,7 +490,7 @@ fn paint_box(
     // through them. So the box is walked with its background half held back, the letters are read off
     // what that walk put down, and the background is set between the two — under the box's own border
     // and over anything that sank behind it, which is the rung a background belongs to
-    // (§CSS21 Appendix E, §CSS-BG-3 §2.7).
+    // (§CSS21 Appendix E.2, §CSS-BG-3 §2.7).
     let held = !bg_is_canvas
         && element
         && b.style
@@ -597,7 +597,7 @@ fn paint_box(
             dl.items.splice(at..at, back.items);
         }
     }
-    // Step 10 of §CSS21 Appendix E: the rings this layer collected are drawn over everything the
+    // Step 10 of §CSS21 Appendix E.2: the rings this layer collected are drawn over everything the
     // layer holds, which is what puts a parent's ring over the child that overflows into it and a
     // box's ring over the sibling that came after it. A box that forms no layer of its own has
     // nothing to close here — its ring waits for the context above, as the step says it should.
@@ -4979,7 +4979,7 @@ mod glyph_tests {
     /// before the box's own border: the walk could not lay the background down where a background
     /// goes until it had been through the boxes below this one for the letters, so it walks the box
     /// with the background held back and puts it into the list at the rung the background owns —
-    /// under the border and over whatever sank behind the box (§CSS-BG-3 §2.7, §CSS21 Appendix E).
+    /// under the border and over whatever sank behind the box (§CSS-BG-3 §2.7, §CSS21 Appendix E.2).
     #[test]
     fn a_background_cut_to_letters_is_bracketed_by_the_words_it_came_from() {
         let dl = listed(
