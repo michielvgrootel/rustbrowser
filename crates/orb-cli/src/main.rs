@@ -30,9 +30,13 @@
 //! A page is asked for with an identity as well as a viewport, and the CLI lets a person choose that
 //! identity where a window would have built it up over weeks: `--user-agent` is the string put on the
 //! wire, `--cookie` plants one cookie in the tab's jar before anything is fetched, and `--cookie-jar`
-//! reads a file of them before the load and writes the persistent ones back afterwards. That last one
-//! is what a consent gate turns a command line into: the first run of a command is stopped by the gate,
-//! the second arrives with whatever the reader agreed to, and the two prints are comparable.
+//! reads a file of them before the load and writes the persistent ones back afterwards.
+//!
+//! A consent gate is a page that is not the page, and the gates orb knows by host are stepped past on
+//! the way in: the callback the site would have been handed once a reader agreed is read out of the
+//! document and asked for, which is the request the panel's own button makes, so the print is the page
+//! behind the gate rather than the gate. `--stop-at-gates` leaves one standing, and is the one way to
+//! see what a site asks rather than what it shows.
 
 use std::io::Write;
 use std::path::PathBuf;
