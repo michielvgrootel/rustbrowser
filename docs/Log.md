@@ -3,19 +3,20 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-eight newest entries kept the letter their address carried when they were written while their links
+thirty-nine newest entries kept the letter their address carried when they were written while their
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `8`, the fifth plain `8` the file now carries, and twelve of the letters these
-forty-seven headings open with are used more than once. The file's five plain `8`s, its four plain
-`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `e` pair and its `d` pair are the plainest kind
-of duplicate, every heading over an address that really does start with the letter it was filed
-under, where the sixth `8` and the fifth `c` are letters addresses have moved away from — which is
-the difference this paragraph was written to point out.
+with `0`, the second plain `0` the file now carries, and thirteen of the letters these forty-eight
+headings open with are used more than once. The file's five plain `8`s, its four plain `3`s, its four
+plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `0`
+pair, its `e` pair and its `d` pair are the plainest kind of duplicate, every heading over an address
+that really does start with the letter it was filed under, where the sixth `8` and the fifth `c` are
+letters addresses have moved away from — which is the difference this paragraph was written to
+point out.
 
-One part of that promise needs saying out loud. The thirty-eight newest entries — `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-nine newest entries — `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -39,10 +40,11 @@ keywords that travelled as the repetitions they are, and the subgrid that
 adopted the spanned tracks, the names and the gutters, and the grid-template
 shorthand that set the rows, the columns and the areas in one declaration, the
 word-break that cut the word where the line ran out, the word-spacing that
-widened the gap between words, and the hyphenation that broke the word, and the hyphen marked
-where the line ended — keep the past tense. Fourteen of the commits
+widened the gap between words, the hyphenation that broke the word, and the hyphen marked
+where the line ended, and the line that broke between the CJK ideographs, `keep-all` keeping the
+run whole — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty-one newest were written that way from the start. Nothing
+own message, while the thirty-two newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -52,6 +54,83 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`0`](https://github.com/michielvgrootel/rustbrowser/commit/0cd71ef6c35b87dc8c70460177a26af7550725d1) — The line broke between the CJK ideographs, and `keep-all` kept the run whole
+
+The entry above left the line-breaking rules waiting still — "The line-breaking rules that would give
+`word-break: keep-all` something to suppress are still untaken: a run of characters no space falls in,
+a CJK sentence say, still rides over the edge of the line it cannot fit" — and this is the entry that
+takes them. The property was never the piece that was missing: `word-break` was parsed, computed,
+inherited and stored, and the run it was written to govern reached the breaker as one word, because
+the breaker knew only where the spaces were. `keep-all` had a rule to forbid and nothing of the run's
+to forbid it of.
+
+**§5.1 specifies soft wrap opportunities between letters, and the list is Unicode's, not the
+engine's.** §CSS-TEXT-3 §5.1 does it by "treating non-letter typographic character units belonging
+to the NU, AL, AI, or ID Unicode line breaking classes as typographic letter units for this purpose
+(only)" — that is, UAX #14 is the list, and `normal` means "words break according to their customary
+rules". So the algorithm is not reimplemented here: the tree already carried `unicode-linebreak`
+0.1.5, the reference Rust implementation of UAX #14, as a dependency of cosmic-text 0.19, and
+orb-layout now names it directly rather than reaching for it through the shaper. A new `linebreak`
+module wraps it in one function, `opportunities(word, word_break)`, returning the byte offsets into
+the word at which a line may break. Only `normal` reaches in. `keep-all` returns none, and
+`break-all` and the deprecated `break-word` return none too — §5.1 has `break-all` treat letter
+units "as ID" so the breaker may cut there of its own accord, and a word already cut at every
+character has nowhere for the algorithm to add. The end of the word is left out of the list: that
+end is where the next atom begins, not a break inside this one, so four ideographs carry three
+places to break between them.
+
+**`keep-all` forbids exactly what UAX #14 offers, and nothing else.** §5.1: "Breaking is forbidden
+within 'words': implicit soft wrap opportunities between typographic letter units ... are suppressed"
+— and "In this style, sequences of CJK characters do not break." A run of ideographs is a run of ID
+characters, so under `normal` every gap between two of them is an opportunity and under `keep-all`
+every one of those gaps is taken away; that is the whole of the keyword, and the reason a Korean
+sentence written without spaces stays whole where a Latin word never was breakable to begin with.
+UAX #14's prohibitive rules come with the crate rather than being written here — a line does not
+break before a closing punctuation mark or after an opening one, nor between a letter and the
+combining mark that follows it — so `汉。` offers no break between the two, the U+3002 forbidding
+one before it.
+
+**The break is taken after hyphenation and before `overflow-wrap`'s last resort.** `Atom::Word` grew
+`lb` beside `cuts`: the hyphenation opportunities §CSS-TEXT-4 §6.3.1 gave it, and now the UAX #14
+opportunities alongside them. The flow tries the three in order — the conditional hyphen and the
+dictionary first, then the algorithm's own places, then §5.2's cut for the word no line of this width
+will hold — and each break rebases what it does not spend: the tail that opens the next line carries
+the opportunities after the cut, shifted to the string the tail now wears, while the head's are spent.
+`break_uax14` leaves no mark behind the break where the hyphenation break wears U+2010, because UAX
+#14 marks nothing; and a word no opportunity fits moves on whole, where `overflow-wrap` may yet have
+its say. The opportunities are searched with `partition_point` rather than scanned, a word only
+growing wider as it goes, so the last one that fits costs as many measurements as the word has places
+to break — heads the width cache has seen by the time a later line asks about one again.
+
+**Intrinsic sizing hears the run.** §5.1 closes with "The effects of `word-break` are taken into
+account when computing intrinsic sizes", and that reaches `min_content_width`, which now asks for the
+`word-break` of the text it measures: a CJK run under `normal` is only as narrow as its widest
+character, and the same run under `keep-all` is the whole run, because the breaks that would let a
+box shrink-wrap it are the very ones the keyword forbids. `break-all` and `break-word` already reached
+in here and still do, in the branch below.
+
+Seven tests: the opportunity sets at the unit level in five — a CJK run breaking between every two of
+its characters and nowhere at its end, `keep-all` forbidding those same breaks, `break-all` and
+`break-word` carrying none of their own, a Latin word carrying none between its letters, and no break
+before a closing punctuation mark — and at the layout tree in two, the run wrapping under `normal` and
+staying whole under `keep-all`, and the min-content width of a CJK run reaching one character under
+`normal` and the whole run under `keep-all`. 1037 workspace tests, fmt clean. The page through the
+binary was written and then dropped: the same sentence rendered twice over gave three ink bands under
+`normal` and two under `keep-all` in a 640×400 PNG, while the layout probe reported one line for the
+`keep-all` page — the extra band is the paint of the CJK fallback glyphs and not a second line, so
+the ink count does not track the line count and a test asserting either would assert a number the
+engine's own layout disagrees with. A CJK line box is also slightly taller than the nominal
+`line-height` under the default font, so a height assertion there has to sum the real line heights
+rather than multiply them.
+
+**What this did not touch**: the class tables and the rule set are the crate's own rather than a
+hand-rolled copy of them. The `line-break` property's tailoring of the same rules (§6.2, whose
+`strict` and `loose` values widen or narrow the kinsoku sets) and `text-spacing-trim` are not
+modelled, and the scripts that break by lexical resource rather than by rule alone — Thai and Khmer,
+which break at word boundaries a dictionary must find — are broken here by rule alone, as they were
+before. The block flow is untouched, and the shaper was asked nothing: the run is the breaker's to
+cut, on top of the letters the shaper shapes.
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/817139ad0c1b2408543a8b0bf10dc35fd943bd9f) — The hyphenation broke the word, and the hyphen marked where the line ended
 
