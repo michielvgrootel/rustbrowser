@@ -95,6 +95,14 @@ struct Cli {
     /// forgot them on quit forgets them here too.
     #[arg(long, global = true, value_name = "FILE")]
     cookie_jar: Option<PathBuf>,
+    /// Leave the consent gates standing, and report the gate instead of the page behind it.
+    ///
+    /// A gate is a page that is not the page: it holds the callback the site would have been handed
+    /// once a reader agreed, and that callback is what gets asked for. `--stop-at-gates` is the one
+    /// way to see the gate itself, which is worth having when the question is what a site asks
+    /// rather than what it shows.
+    #[arg(long, global = true)]
+    stop_at_gates: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -120,7 +128,8 @@ enum Command {
 
 /// The viewport, the scale, the patience and the standing a page is asked for with: the things every
 /// subcommand has to hand an engine before it can ask anything of it. The first three are what a window
-/// would have set; the last two are what a profile would have accumulated.
+/// would have set; the last three are what a profile would have accumulated, and what to do about the
+/// pages that stand between.
 struct View {
     width: f32,
     height: f32,
@@ -130,6 +139,7 @@ struct View {
     user_agent: Option<String>,
     cookies: Vec<String>,
     jar: Option<PathBuf>,
+    stop_at_gates: bool,
 }
 
 fn main() -> ExitCode {
@@ -143,6 +153,7 @@ fn main() -> ExitCode {
         user_agent: cli.user_agent,
         cookies: cli.cookies,
         jar: cli.cookie_jar,
+        stop_at_gates: cli.stop_at_gates,
     };
     match run(&cli.command, &view) {
         Ok(()) => ExitCode::SUCCESS,
@@ -157,7 +168,7 @@ fn run(command: &Command, view: &View) -> Result<(), String> {
     match command {
         Command::Caps => caps(),
         Command::Load { url } => {
-            let page = Tab::open(url, view)?;
+            let page = open_past_gates(url, view)?;
             page.report();
             // Kept before the verdict is handed back: a page that ended at a gate still learned whatever
             // it managed to set on the way there, and that is the next run's starting point.
@@ -165,19 +176,19 @@ fn run(command: &Command, view: &View) -> Result<(), String> {
             page.refuse()
         }
         Command::Text { url } => {
-            let page = Tab::open(url, view)?;
+            let page = open_past_gates(url, view)?;
             keep_cookies(&page.engine, view)?;
             page.refuse()?;
             write_stdout(&text(&page))
         }
         Command::Links { url } => {
-            let page = Tab::open(url, view)?;
+            let page = open_past_gates(url, view)?;
             keep_cookies(&page.engine, view)?;
             page.refuse()?;
             write_stdout(&links(&page))
         }
         Command::Render { url, out } => {
-            let mut page = Tab::open(url, view)?;
+            let mut page = open_past_gates(url, view)?;
             keep_cookies(&page.engine, view)?;
             page.refuse()?;
             render(&mut page, out.as_deref(), view)
@@ -253,6 +264,33 @@ impl Tab {
         }
         tab.measure();
         Ok(tab)
+    }
+
+    /// Ask this same tab for another address, keeping the jar it has already earned.
+    ///
+    /// A new tab would start with a new jar, which is the one thing a gate makes wrong: the whole
+    /// point of walking through it is the cookie it leaves behind. What the previous page said is
+    /// dropped, so the report afterwards is about the page that was reached and not the walk here.
+    fn sail(&mut self, url: &str, view: &View) -> Result<(), String> {
+        let mut request = LoadRequest::new(url, view.width, view.height);
+        request.scale = view.scale;
+        if let Some(agent) = &view.user_agent {
+            request.user_agent = agent.clone();
+        }
+        self.engine
+            .load(&request)
+            .map_err(|e| format!("{url}: {e}"))?;
+        self.events.clear();
+        self.title.clear();
+        self.failed_before = false;
+        self.settle(view.pumps);
+        self.failed_before = self.engine.page_info().loading || self.failure().is_some();
+        if view.scroll > 0.0 {
+            self.engine.scroll_by(0.0, view.scroll);
+            self.settle(view.pumps);
+        }
+        self.measure();
+        Ok(())
     }
 
     /// Pump until the engine has nothing pending, keeping everything it said.
@@ -481,6 +519,139 @@ fn keep_cookies(engine: &Engine, view: &View) -> Result<(), String> {
         path.display()
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The pages that stand between
+// ---------------------------------------------------------------------------
+
+/// Open `url`, and step past the gate if that is what it turned out to be.
+///
+/// Every subcommand wants the page it was asked for rather than the interstitial in front of it, so
+/// this is where all of them start. What was stepped past is said on the way, because a reader
+/// comparing two runs of a command needs to know that the second one went somewhere else first.
+fn open_past_gates(url: &str, view: &View) -> Result<Tab, String> {
+    let mut page = Tab::open(url, view)?;
+    if let Some(passed) = pass_gates(&mut page, view)? {
+        eprintln!("orb-cli: {passed}");
+    }
+    Ok(page)
+}
+
+/// Step past the gate `tab` is standing on, and name the one that was.
+///
+/// A consent gate is a page that is not the page: the thing worth reading is behind it, and the gate
+/// holds the address the site hands back to once a reader has agreed. The panel that would normally be
+/// clicked is drawn by a script this engine does not run, so the callback is read out of the document
+/// and asked for directly — which is the same request the panel's own button makes, and the reason the
+/// site's cookie arrives without anybody pretending to have clicked anything.
+///
+/// Only the gates named by [`gate_of`] are stepped past, and only once: a callback that leads to
+/// another gate is reported as the gate it is rather than chased.
+fn pass_gates(tab: &mut Tab, view: &View) -> Result<Option<String>, String> {
+    if view.stop_at_gates {
+        return Ok(None);
+    }
+    let Some(gate) = gate_of(&tab.url) else {
+        return Ok(None);
+    };
+    let Some(callback) = callback_to(tab) else {
+        // A gate with no callback in it cannot be walked through, and the page it is standing in
+        // front of is the honest answer: the gate is what there is.
+        return Ok(None);
+    };
+    tab.sail(&callback, view)?;
+    Ok(Some(format!("{gate} stepped past by asking {callback}")))
+}
+
+/// The gate `url` is standing on, by name, when it is one orb knows how to walk through.
+///
+/// Recognised by host rather than by what the page says about itself, because the page's own wording
+/// is written by a script from another domain and a reader should not have to know that to get a
+/// straight answer. Every name here is a consent platform rather than a publisher: the publishers
+/// change, the platforms the publishers rent are the stable part.
+fn gate_of(url: &str) -> Option<&'static str> {
+    let host = Url::parse(url).ok()?.host_str().to_ascii_lowercase();
+    match host.as_str() {
+        "myprivacy.dpgmedia.nl" | "myprivacy.dpgmedia.com" | "myprivacy.dpgmedia.net" => {
+            Some("the DPG Media privacy gate")
+        }
+        _ => None,
+    }
+}
+
+/// The address the gate hands back to, read out of the document it is standing on.
+///
+/// Both places it can be are looked at, because the two are the same address: a link the panel drew,
+/// or the callback the gate's own script was handed and would have been sent there. The script form is
+/// the one that survives a gate whose panel never got drawn, which is the usual case here.
+fn callback_to(tab: &Tab) -> Option<String> {
+    let page = tab.engine.page();
+    let doc = &page.doc;
+    let root = doc.html_root().unwrap_or(NodeId::ROOT);
+    let href = doc.lookup("href");
+    for id in doc.descendants(root) {
+        if tag_of(doc, id) != "a" {
+            continue;
+        }
+        let Some(raw) = href.and_then(|name| doc.attr(id, name)) else {
+            continue;
+        };
+        if !raw.contains("privacygate-confirm") {
+            continue;
+        }
+        if let Ok(target) = Url::parse_relative(raw, Some(&page.url)) {
+            return Some(target.serialize());
+        }
+    }
+    for id in doc.descendants(root) {
+        if tag_of(doc, id) != "script" {
+            continue;
+        }
+        let Some(found) = encoded_call(&doc.text_content(id)) else {
+            continue;
+        };
+        if found.contains("privacygate-confirm") {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The address inside the first `decodeURIComponent('…')` in `text`, decoded.
+///
+/// A gate hands its callback over percent-encoded and lets the page decode it, which is how the
+/// address is written down rather than how it is meant to be read.
+fn encoded_call(text: &str) -> Option<String> {
+    let open = text.find("decodeURIComponent('")? + "decodeURIComponent('".len();
+    let close = text[open..].find("')")? + open;
+    Some(percent_decode(&text[open..close]))
+}
+
+/// `%3A` back to `:`, which is all a percent-encoded address needs to come back.
+///
+/// Bytes that are not a `%` escape are copied through as they stand, so a document that wrote one
+/// literally still gets the address it meant.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit();
+        if escape {
+            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -757,4 +928,178 @@ fn caps() -> Result<(), String> {
         println!("  note: {note}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A gate that got as far as drawing its panel: the callback is the `href` the panel's own
+    /// button would have asked for, and the address it carries is the reader's destination.
+    const PANEL: &str = r#"<!doctype html><title>Privacygate</title>
+<body><a href="privacygate-confirm.html?redirectUri=%2Fnieuws">Akkoord</a>"#;
+
+    /// The same gate with the panel never drawn — the usual case here, since the panel is drawn by
+    /// a script this engine does not run. The callback survives as the argument the gate's own
+    /// script was handed, whole and percent-encoded.
+    const SCRIPTED: &str = r#"<!doctype html><title>Privacygate</title>
+<body><script>var r = decodeURIComponent('%2Fprivacygate-confirm%3FredirectUri%3D%2Fnieuws%2F255744');</script>"#;
+
+    /// A gate standing in front of nothing it can hand back: no panel's link and no script's
+    /// callback, so there is no address to ask for.
+    const BARE: &str = "<!doctype html><title>Privacygate</title><body><p>een moment</p>";
+
+    /// What the gate was standing in front of all along.
+    const BEHIND: &str = "<!doctype html><title>the page behind the gate</title><p>read me</p>";
+
+    /// A site behind the DPG Media gate is named by the host that runs it, and the list is a
+    /// property of this engine rather than of any one page — which is what lets the check run before
+    /// a single byte of the gate arrives, and lets a site nobody listed keep the gate it asked for.
+    #[test]
+    fn a_gate_is_recognised_by_the_host_that_runs_it() {
+        const GATE: &str = "the DPG Media privacy gate";
+        for host in [
+            "https://myprivacy.dpgmedia.net/privacygate",
+            "https://myprivacy.dpgmedia.nl/privacygate",
+            "https://myprivacy.dpgmedia.com/privacygate",
+        ] {
+            assert_eq!(gate_of(host), Some(GATE), "{host} is a gate");
+        }
+        // The publisher is not the platform: a page on the site itself is never a gate, whoever it
+        // belongs to, and an address that is not one is left exactly as it was handed over.
+        assert_eq!(gate_of("https://www.tweakers.net/nieuws"), None);
+        assert_eq!(gate_of("https://example.com/privacygate"), None);
+        assert_eq!(gate_of("not a url at all"), None);
+        assert_eq!(gate_of(""), None);
+    }
+
+    /// The address inside the first `decodeURIComponent('…')`, decoded — the form a gate uses when the
+    /// panel never got drawn and the callback only exists as an argument to a script that will not run.
+    #[test]
+    fn a_callback_handed_to_a_script_is_read_out_of_it() {
+        assert_eq!(
+            encoded_call(
+                "location='/privacygate-confirm?redirectUri=' + decodeURIComponent('%2Fnieuws');"
+            ),
+            Some("/nieuws".into())
+        );
+        assert_eq!(encoded_call("nothing here"), None);
+        // A call with nothing to decode still yields the empty address rather than a guess.
+        assert_eq!(encoded_call("decodeURIComponent('')"), Some(String::new()));
+    }
+
+    /// `%2F` back to `/`, which is all a percent-encoded address needs to come back. Bytes that are
+    /// not an escape are copied through as they stand, so a document that wrote one literally still
+    /// gets the address it meant.
+    #[test]
+    fn a_percent_encoded_address_is_read_back_as_the_address_it_was() {
+        assert_eq!(percent_decode("%2F"), "/");
+        assert_eq!(percent_decode("%2Fnieuws%2F255744"), "/nieuws/255744");
+        assert_eq!(percent_decode("%3A%2F%2F"), "://");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("trailing%"), "trailing%");
+        assert_eq!(percent_decode(""), "");
+    }
+
+    /// A page written to a directory of its own, and handed back canonical — on macOS the temp
+    /// directory is a symlink, and a gate's callback is resolved against the address it was
+    /// reached by. A name may carry directories, the way the integration tests' fixtures do.
+    fn workspace(files: &[(&str, &str)]) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("orb-cli-gate-{}-{slot}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("somewhere to write the fixtures");
+        for (name, body) in files {
+            let path = dir.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("a directory for the fixture");
+            }
+            std::fs::write(path, body).expect("a fixture written");
+        }
+        dir.canonicalize().expect("the directory is readable")
+    }
+
+    /// The view a gate is asked with: the viewport the integration tests use and nothing else —
+    /// no standing, no jar, and the gates left standing to be walked.
+    fn view() -> View {
+        View {
+            width: 640.0,
+            height: 400.0,
+            scale: 1.0,
+            scroll: 0.0,
+            pumps: 3000,
+            user_agent: None,
+            cookies: Vec::new(),
+            jar: None,
+            stop_at_gates: false,
+        }
+    }
+
+    /// The tab standing on `name` in `dir`, driven to rest the way every subcommand drives one.
+    fn opened(dir: &Path, name: &str) -> Tab {
+        let view = view();
+        Tab::open(&format!("file://{}", dir.join(name).display()), &view)
+            .expect("the fixture loads")
+    }
+
+    /// The link the panel drew, resolved the way a click would resolve it. A gate that got as far as
+    /// drawing its panel leaves the callback as an `href`, and that is the address handed back.
+    #[test]
+    fn a_gate_that_drew_its_panel_hands_back_the_link_it_made() {
+        let dir = workspace(&[("gate.html", PANEL)]);
+        let tab = opened(&dir, "gate.html");
+        let found = callback_to(&tab).expect("the panel's link is the callback");
+        assert!(
+            found.ends_with("/privacygate-confirm.html?redirectUri=%2Fnieuws"),
+            "resolved against the gate rather than read raw: {found}"
+        );
+    }
+
+    /// The callback a script was handed, which is the form that survives a panel that never got
+    /// drawn — the usual case, and the one the link alone cannot answer for.
+    #[test]
+    fn a_gate_whose_panel_never_got_drawn_hands_its_callback_to_a_script() {
+        let dir = workspace(&[("gate.html", SCRIPTED)]);
+        let tab = opened(&dir, "gate.html");
+        assert_eq!(
+            callback_to(&tab).as_deref(),
+            Some("/privacygate-confirm?redirectUri=/nieuws/255744"),
+            "decoded out of the call the script was handed"
+        );
+    }
+
+    /// A gate with no callback in it cannot be walked through, and the page it is standing in front
+    /// of is the honest answer: the gate is what there is.
+    #[test]
+    fn a_gate_with_no_callback_in_it_is_left_standing() {
+        let dir = workspace(&[("gate.html", BARE)]);
+        let tab = opened(&dir, "gate.html");
+        assert_eq!(callback_to(&tab), None);
+    }
+
+    /// The walk itself: the callback is read out of the gate, asked for on the same tab — so the
+    /// cookie the gate leaves behind is the one the next page is asked with — and the page behind
+    /// the gate is what the tab is standing on afterwards.
+    #[test]
+    fn asking_for_the_callback_lands_on_the_page_behind_the_gate() {
+        let dir = workspace(&[("gate.html", PANEL), ("privacygate-confirm.html", BEHIND)]);
+        let mut tab = opened(&dir, "gate.html");
+        let callback = callback_to(&tab).expect("the gate holds a callback");
+        tab.sail(&callback, &view())
+            .expect("the callback is asked for");
+        assert!(
+            tab.url
+                .ends_with("/privacygate-confirm.html?redirectUri=%2Fnieuws"),
+            "the tab is on the page the gate handed back to: {}",
+            tab.url
+        );
+        assert_eq!(
+            tab.title, "the page behind the gate",
+            "and it is the page that is reported, not the walk here"
+        );
+    }
 }

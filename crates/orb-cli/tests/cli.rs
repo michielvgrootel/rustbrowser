@@ -3620,3 +3620,34 @@ fn a_cookie_jar_carries_a_page_from_one_run_to_the_next() {
     );
     assert!(fresh.exists(), "and the jar is there for the next one");
 }
+
+/// The gate walk-through is keyed on the host a page arrived from, so a page that is not one of the
+/// consent platforms is answered exactly as it was before the walk-through existed. `--stop-at-gates`
+/// is the way to ask for the gate itself rather than the page behind it; on a page that is not a gate
+/// there is nothing to stop at, and both runs say the same thing.
+#[test]
+fn a_page_that_is_not_behind_a_gate_is_answered_the_same_way_either_way() {
+    let dir = workspace(&[
+        ("one.html", FIRST),
+        ("two.html", SECOND),
+        ("sheet.css", SHEET),
+    ]);
+    let plain = orb(&dir, &["load", &address(&dir, "one.html")]);
+    let held = orb(
+        &dir,
+        &["load", &address(&dir, "one.html"), "--stop-at-gates"],
+    );
+
+    assert!(plain.status.success(), "{}", err(&plain));
+    assert!(held.status.success(), "{}", err(&held));
+    assert_eq!(
+        title_of(&held),
+        title_of(&plain),
+        "the same page either way it was asked for"
+    );
+    assert!(
+        !err(&held).contains("gate"),
+        "and nothing is said about a gate that was never there: {}",
+        err(&held)
+    );
+}
