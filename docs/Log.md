@@ -94,7 +94,7 @@ one before it.
 **The break is taken after hyphenation and before `overflow-wrap`'s last resort.** `Atom::Word` grew
 `lb` beside `cuts`: the hyphenation opportunities §CSS-TEXT-4 §6.3.1 gave it, and now the UAX #14
 opportunities alongside them. The flow tries the three in order — the conditional hyphen and the
-dictionary first, then the algorithm's own places, then §5.2's cut for the word no line of this width
+dictionary first, then the algorithm's own places, then §5.4's cut for the word no line of this width
 will hold — and each break rebases what it does not spend: the tail that opens the next line carries
 the opportunities after the cut, shifted to the string the tail now wears, while the head's are spent.
 `break_uax14` leaves no mark behind the break where the hyphenation break wears U+2010, because UAX

@@ -2974,7 +2974,7 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// What the six properties below keep of a `<length>`: the terms [`font_relative`] keeps, and
 /// nothing that asks for a share of anything.
 ///
-/// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-4 §4.5
+/// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-3 §7.2
 /// names no reference a `150%` would be taken of, [`shadowing`] because §CSS-TEXT-DECOR-3 §5.4
 /// gives a shadow's distances no percentage in the grammar at all, [`shading`] because §CSS-BG-3
 /// §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
@@ -2995,7 +2995,7 @@ fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// `letter-spacing`'s `<length>` (§CSS-TEXT-4 §4.5): the terms [`font_relative`] keeps, and nothing
+/// `letter-spacing`'s `<length>` (§CSS-TEXT-3 §7.2): the terms [`font_relative`] keeps, and nothing
 /// that asks for a share of anything.
 ///
 /// A share is the whole difference between the two grammars. A decoration thickness is a
@@ -4731,9 +4731,9 @@ mod tests {
         assert_eq!(s.font.line_box(), 60.0);
     }
 
-    /// §CSS-TEXT-4 §4.5 gives `letter-spacing` `normal | <length>` and computes it "as specified, but
-    /// with lengths made absolute" — a length, then, and one that stays unweighed until a font is on
-    /// hand to make it absolute. A share is the one thing its grammar does not offer.
+    /// §CSS-TEXT-3 §7.2 gives `letter-spacing` `normal | <length>` and computes it to "an absolute
+    /// length" — a length, then, and one that stays unweighed until a font is on hand to make it
+    /// absolute. A share is the one thing its grammar does not offer.
     #[test]
     fn a_letter_spacing_is_kept_as_the_length_it_was_written_as() {
         assert_eq!(

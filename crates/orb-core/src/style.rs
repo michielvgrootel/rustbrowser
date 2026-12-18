@@ -155,7 +155,7 @@ impl WhiteSpace {
 ///
 /// A break here is not a soft wrap opportunity in the ordinary sense — it is the last resort taken
 /// once the word has nowhere else to go, which is why `BreakWord` and `Anywhere` differ by exactly
-/// one question: does the word fill a line on its own (§CSS-TEXT-3 §5.2)?
+/// one question: does the word fill a line on its own (§CSS-TEXT-3 §5.4)?
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum OverflowWrap {
     /// The word rides over the edge of the line, whole.
@@ -669,10 +669,10 @@ impl Length {
     }
 
     /// The same measurement answered as the length it computes to: `letter-spacing`'s computed value
-    /// is "as specified, but with lengths made absolute" (§CSS-TEXT-4 §4.5), so this is the figure a
-    /// box below takes on rather than the term it was written as. The `font` it asks for is never the
-    /// one of the box that inherits it — it is the font of the box that wrote the declaration, or has
-    /// already measured the length off its own font and holds the pixels this returns.
+    /// is "an absolute length" (§CSS-TEXT-3 §7.2), so this is the figure a box below takes on rather
+    /// than the term it was written as. The `font` it asks for is never the one of the box that
+    /// inherits it — it is the font of the box that wrote the declaration, or has already measured
+    /// the length off its own font and holds the pixels this returns.
     #[inline]
     pub fn made_absolute(&self, font: f32) -> Length {
         // A zero arrives as the zero every other path makes — `initial` routes through the same fold
@@ -971,12 +971,12 @@ pub struct FontSpec {
     pub style: FontStyle,
     /// `line-height`, in the shape §10.8 gives it: see [`LineHeight`].
     pub line_height: LineHeight,
-    /// `letter-spacing`, kept as the `<length>` it was written as. §CSS-TEXT-4 §4.5 computes it "as
-    /// specified, but with lengths made absolute", and the font that makes it absolute is the one the
-    /// box wearing it ends up with — which the cascade has often not settled yet, a `font-size`
-    /// written after this declaration being one declaration it applies at a time. The length
-    /// therefore waits for [`FontSpec::tracking`], and a box below is handed the pixels it computed
-    /// to rather than the term again.
+    /// `letter-spacing`, kept as the `<length>` it was written as. §CSS-TEXT-3 §7.2 computes it to
+    /// "an absolute length", and the font that makes it absolute is the one the box wearing it ends
+    /// up with — which the cascade has often not settled yet, a `font-size` written after this
+    /// declaration being one declaration it applies at a time. The length therefore waits for
+    /// [`FontSpec::tracking`], and a box below is handed the pixels it computed to rather than the
+    /// term again.
     pub letter_spacing: Length,
     /// `word-spacing`, kept as the `<length-percentage>` it was written as. §CSS-TEXT-4 §8.1 gives it
     /// `normal | <length-percentage>` and computes it to "an absolute length and/or a percentage",
@@ -1792,7 +1792,7 @@ pub struct ComputedStyle {
     pub font: FontSpec,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
-    /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.2).
+    /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.4).
     pub overflow_wrap: OverflowWrap,
     /// `word-break`: whether lines may break between any two characters within a word
     /// (§CSS-TEXT-3 §5.1).
@@ -2605,10 +2605,10 @@ mod tests {
         );
     }
 
-    /// §CSS-TEXT-4 §4.5 computes `letter-spacing` "as specified, but with lengths made absolute": the
-    /// term is weighed once, by the box that wrote it, and what a box below inherits is the distance
-    /// that weighing came to. It is the rule `line-height`'s length arm follows and not its ratio
-    /// arm — a smaller box does not get to weigh the `em` again off its own smaller font.
+    /// §CSS-TEXT-3 §7.2 computes `letter-spacing` to "an absolute length": the term is weighed once,
+    /// by the box that wrote it, and what a box below inherits is the distance that weighing came
+    /// to. It is the rule `line-height`'s length arm follows and not its ratio arm — a smaller box
+    /// does not get to weigh the `em` again off its own smaller font.
     #[test]
     fn a_letter_spacing_inherits_the_distance_and_not_the_term() {
         assert_eq!(

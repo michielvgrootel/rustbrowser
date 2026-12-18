@@ -1995,7 +1995,7 @@ fn chain_of(a: &Atom) -> &[usize] {
 /// is what a browser gives a word in a box too narrow for any of it, and it is what keeps the
 /// breaker moving when a line has no room left at all. `None` means there was nothing to cut and
 /// nothing was touched: a single character has no break inside it and CSS offers none
-/// (§CSS-TEXT-3 §5.2), and an atom that is not a word has less. The head's metrics come back with
+/// (§CSS-TEXT-3 §5.4), and an atom that is not a word has less. The head's metrics come back with
 /// it, so the breaker can place it without opening the atom again.
 ///
 /// The cut falls between characters. Grapheme clusters are not respected — the breaker has no
@@ -2454,7 +2454,7 @@ impl Flow<'_> {
                         // allows a break, so a run written without spaces is not one unbreakable
                         // atom. `keep-all` carries no such opportunities — the tokenizer gave it
                         // none — so its CJK stays whole. Tried after hyphenation and before
-                        // `overflow-wrap`, the last resort of §5.2; UAX #14 leaves no mark behind
+                        // `overflow-wrap`, the last resort of §5.4; UAX #14 leaves no mark behind
                         // the break, so the head wears none.
                         if too_wide && wraps {
                             let has_lb =
@@ -2497,7 +2497,7 @@ impl Flow<'_> {
                         // say: `break-word` cuts only a word no line of this width would hold, so
                         // one that merely does not fit what is left of *this* line still moves
                         // whole to the next; `anywhere` sees a break opportunity between every two
-                        // characters and so cuts where the line runs out (§CSS-TEXT-3 §5.2).
+                        // characters and so cuts where the line runs out (§CSS-TEXT-3 §5.4).
                         let may_cut = too_wide
                             && wraps
                             && match word_break {
@@ -7311,7 +7311,7 @@ mod tests {
     }
 
     /// A box below inherits the distance a `letter-spacing` computed to rather than the term it was
-    /// written as — §CSS-TEXT-4 §4.5 makes the absolute length the computed value — so a 10px box
+    /// written as — §CSS-TEXT-3 §7.2 makes the absolute length the computed value — so a 10px box
     /// under a `.5em` of 40px spaces by 20px, the same as one that wrote the `20px` down itself.
     #[test]
     fn an_inherited_letter_spacing_arrives_as_the_distance_and_not_the_term() {
@@ -7846,7 +7846,7 @@ mod tests {
 
     /// A word too wide for the line it stands on is the case `overflow-wrap` was written for. Left
     /// at `normal` it rides over the edge of the box; told `break-word` it is cut at the point the
-    /// line runs out, and the pieces go down the page instead of across it (§CSS-TEXT-3 §5.2).
+    /// line runs out, and the pieces go down the page instead of across it (§CSS-TEXT-3 §5.4).
     #[test]
     fn a_word_too_wide_for_its_line_is_cut_when_the_page_asks() {
         let html = "<div id=d>supercalifragilistic</div>";
@@ -7900,7 +7900,7 @@ mod tests {
     /// What `break-word` will not do: cut a word a line of its own would have held just because
     /// this line has no room left for it. That word goes whole to the next line, and only
     /// `anywhere` — which sees a break opportunity between every two letters, room or no room —
-    /// leaves a piece of it behind (§CSS-TEXT-3 §5.2).
+    /// leaves a piece of it behind (§CSS-TEXT-3 §5.4).
     #[test]
     fn a_word_a_line_would_hold_is_only_cut_by_anywhere() {
         let word = "extraordinarily";
@@ -7954,7 +7954,7 @@ mod tests {
     /// fall inside of. `overflow-wrap: anywhere` puts a break opportunity between every two
     /// characters of the word, so the box may then be as narrow as its widest letter; `break-word`
     /// leaves the word standing as the measure, since it cuts only where a line has run out, and a
-    /// box sized to its content has not run out of anything (§CSS-TEXT-3 §5.2).
+    /// box sized to its content has not run out of anything (§CSS-TEXT-3 §5.4).
     #[test]
     fn anywhere_lets_a_box_that_wraps_its_text_shrink_to_one_letter() {
         let word = "supercalifragilistic";
