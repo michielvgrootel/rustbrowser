@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-two newest entries kept the letter their address carried when they were written while their links
+thirty-three newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `a`, the third plain `a` the file now carries, and eleven of the letters these
-forty-one headings open with are used more than once. The file's four plain `8`s, its four plain
+with `0`, the first plain `0` the file now carries, and eleven of the letters these
+forty-two headings open with are used more than once. The file's four plain `8`s, its four plain
 `3`s, its four plain `c`s, its five plain `5`s, its two plain `f`s, its four `b`s, its three plain `a`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-two newest entries — `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-three newest entries — `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -34,9 +34,10 @@ that named tracks the delegate had never been told of, the grid item that named
 its lines, the delegate never having been told where it stood, the grid
 template that repeated its tracks, the repetition having no road, and the grid
 template that named its lines, the item standing on one by name, and the grid
-template that drew its named areas, the item standing on one by name — keep the past tense. Fourteen of the commits
+template that drew its named areas, the item standing on one by name, and the fill
+keywords that travelled as the repetitions they are — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-five newest were written that way from the start. Nothing
+own message, while the twenty-six newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -46,6 +47,62 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`0`](https://github.com/michielvgrootel/rustbrowser/commit/0eaaa245f5771d4beac4731618654749c6381263) — auto-fill and auto-fit travelled as the repetitions they are
+
+The entry above left its waiting standing in the one place it was waiting for:
+`auto-fill` and `auto-fit` were the repeat's other form, and the parser
+refused them whole — those repetitions are counted from the container's own
+size, which a declaration has no road to, so a grid written with a fill
+keyword fell back to no template at all. The count is the container's own,
+and nothing here can count it out — but the term itself need not be lost:
+this is the entry that gives the fill keywords their road.
+
+**The term travels unexpanded.** §Grid §7.2.3.2's repetition is kept as the
+repeat the sheet wrote it — the fill keyword, and the `<fixed-size>` inner
+list §7.2.3.1's `<auto-repeat>` asks for — and the delegate counts the
+repetitions from the container's own size when it sizes the grid: the largest
+possible positive integer that does not cause the grid to overflow its
+content box taking gap into account, one if any number of repetitions would
+overflow, and — where the axis has no definite size and a definite minimum —
+the smallest that fulfils that minimum. `auto-fit` behaves as `auto-fill`,
+except that after item placement the repetitions no item lands in collapse to
+nothing, gutters and all. The engine settles nothing the grid would settle
+differently: the term is the sheet's own, and the counting is the grid's.
+
+**§7.2.3.1's rules travel with the term.** At most one auto-repetition in a
+list, and every track in it a `<fixed-size>`, §7.2's `<auto-track-list>`
+holding nothing else — so a template that breaks either rule is refused with
+the declaration rather than handed on to be quietly ignored: a share, an
+`auto`, an intrinsic keyword, a `minmax()` a share stands at the wrong end
+of. The notation's own refusals travel too — it cannot be nested, and a name
+set inside the repetition is refused as it is inside a counted-out one, the
+lines inside wearing none the count not being known here — and a fixed term
+beside one is fine, `<fixed-repeat>` and `<fixed-size>` tracks alike: a name
+set before the repetition names the line it starts at, and the template's
+names keep their one-set-per-line shape, the repetition taking the one set
+its own term is written for. The keyword is the keyword whatever its case,
+as every keyword here is.
+
+Three tests lay out: three 100px repetitions are counted in 350px and the
+third stands 100px wide, empty as it is kept — a fourth repetition would
+overflow, and had the count come out two the item would sit in an implicit
+track as wide as its empty content; `auto-fit` collapses the second of the
+three so the third's item stands at 100px and not at the 200px its column
+number would put it; and rows are counted from the container's own height,
+the third standing as tall as a counted row. The parser's test grows with
+them: the fill repetitions keep the shape the sheet wrote them in — both
+keywords, either case, a floor and a share, an inner list of more than one
+track, a name set before the repetition — and the refusals gain the shapes
+§7.2.3.1 does not have: a track that is not a fixed size at either end, a
+second repetition, an unfixed fixed-repeat beside one, no comma, an empty
+inner list, a nested `repeat()`, a name set inside. 996 workspace tests, fmt
+clean.
+
+**What this did not touch**: `subgrid` keeps its waiting, the block flow is
+untouched, and `word-spacing` keeps its waiting, until the shaping it would
+travel to takes one. The `grid-template` shorthand (§7.4), which sets areas,
+rows and columns in one declaration, keeps its waiting too.
 
 ## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/abccb71d6adf605eb2c76652ffc498c9ab24e0f8) — A grid template drew its named areas, and the item stood on one by name
 
