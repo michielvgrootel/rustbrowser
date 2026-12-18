@@ -945,10 +945,10 @@ impl Engine {
     /// Every `background-image: url(…)` the laid-out page paints, as the key its picture is
     /// filed under and the address it has to come from.
     ///
-    /// The address is what the sheet wrote joined to the sheet (a relative
-    /// URL belongs to the stylesheet that carries it), with the document's own base standing
-    /// in for the declarations written in the page — `style="…"`, and any sheet the caller
-    /// never gave an address. A box that does not exist because `display: none` never
+    /// The address is what the sheet wrote joined to the sheet, since a relative URL belongs
+    /// to the stylesheet that carries it. The document's own base stands in for the
+    /// declarations written in the page — `style="…"`, and any sheet the caller never gave
+    /// an address. A box that does not exist because `display: none` never
     /// reaches the layout tree and so asks for nothing; a picture no box paints is a picture
     /// nobody downloads.
     fn background_needs(&self) -> FxHashMap<String, String> {
