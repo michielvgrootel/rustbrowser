@@ -324,6 +324,48 @@ pub enum GridSizing {
     Fr(f32),
 }
 
+/// One edge of a grid item's placement (§Grid §8.3): the line its grid area
+/// starts or ends at.
+///
+/// Kept as the sheet wrote it. A line number counts the grid's lines — the
+/// seams between tracks — positive from the start edge of the explicit grid and
+/// negative from its end, and only the grid, at placement time, knows how many
+/// lines there are, so neither a negative number nor a span can be settled
+/// here. `crate::taffy` turns one of these into the delegate's placement.
+///
+/// A named line is not represented — the parser refuses a declaration that
+/// needs one, exactly as it refuses `repeat()` in a template.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GridLine {
+    /// `auto`: the auto-placement algorithm decides (§Grid §8.5).
+    #[default]
+    Auto,
+    /// A line number: positive from the start of the explicit grid, negative
+    /// from its end. `0` is no line — §Grid §3.1 numbers lines from one — and
+    /// is refused at parse.
+    Line(i16),
+    /// `span N`: cover `N` tracks from the start line.
+    Span(u16),
+}
+
+/// `grid-auto-flow` (§Grid §7.7): the axis auto-placed items flow along, and
+/// whether a later item may reach back to fill an earlier hole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GridAutoFlow {
+    /// `row`: fill each row in turn, adding rows as necessary. The initial
+    /// value, and what a bare `dense` flows along.
+    #[default]
+    Row,
+    /// `row dense` / `dense`: as `row`, but later items may fill holes left
+    /// by larger ones.
+    RowDense,
+    /// `column`: fill each column in turn, adding columns as necessary.
+    Column,
+    /// `column dense`: as `column`, but later items may fill holes left by
+    /// larger ones.
+    ColumnDense,
+}
+
 impl Default for Length {
     fn default() -> Self {
         Length::Auto
@@ -1632,6 +1674,21 @@ pub struct ComputedStyle {
     pub grid_template_columns: Vec<GridTrack>,
     /// `grid-template-rows`, and the same reading as [`grid_template_columns`](Self::grid_template_columns).
     pub grid_template_rows: Vec<GridTrack>,
+    /// `grid-row-start`, as the sheet wrote it (§Grid §8.3). The four placement
+    /// longhands are what the `grid-row`, `grid-column` and `grid-area`
+    /// shorthands set; the delegate reads them for a grid item and the flex
+    /// algorithm never does.
+    pub grid_row_start: GridLine,
+    /// `grid-row-end`, and the same reading as [`grid_row_start`](Self::grid_row_start).
+    pub grid_row_end: GridLine,
+    /// `grid-column-start`, and the same reading as [`grid_row_start`](Self::grid_row_start).
+    pub grid_column_start: GridLine,
+    /// `grid-column-end`, and the same reading as [`grid_row_start`](Self::grid_row_start).
+    pub grid_column_end: GridLine,
+    /// `grid-auto-flow` (§Grid §7.7), the container's side of auto-placement:
+    /// the axis auto-placed items flow along. Read by the delegate for a grid
+    /// container alone.
+    pub grid_auto_flow: GridAutoFlow,
 }
 
 impl Default for ComputedStyle {
@@ -1750,6 +1807,11 @@ impl Default for ComputedStyle {
             // implicit ones.
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_row_start: GridLine::Auto,
+            grid_row_end: GridLine::Auto,
+            grid_column_start: GridLine::Auto,
+            grid_column_end: GridLine::Auto,
+            grid_auto_flow: GridAutoFlow::Row,
         }
     }
 }

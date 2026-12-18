@@ -14416,4 +14416,125 @@ mod tests {
             "packed after `#a` as a flex row packs, not at a 200px track"
         );
     }
+
+    #[test]
+    fn a_grid_item_placed_on_a_line_stands_where_the_line_puts_it() {
+        // §Grid §8.3: `grid-row: 2` places the item's grid area at the second
+        // row line, and the auto-placement algorithm gives it the first column
+        // of that row. Before the placement reached the delegate every item
+        // stood where the document order put it, whatever line it named.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px;grid-template-rows:20px 30px}#a{grid-row:2}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 20.0, 60.0, 30.0),
+            "the second row, the first column, stretched over both"
+        );
+    }
+
+    #[test]
+    fn a_grid_item_placed_out_of_order_keeps_its_place() {
+        // §Grid §8.4/§8.5: `grid-area: 1 / 2` resolves row-start, column-start
+        // and puts the item in the second column of the first row, while the
+        // item after it — placed by neither — takes the first empty cell, the
+        // first column of the first row. The explicit placement wins over the
+        // document order for the item that wears it.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px}#a{grid-area:1 / 2;height:20px}#b{height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(
+            a.rect,
+            Rect::new(60.0, 0.0, 90.0, 20.0),
+            "the second column"
+        );
+        assert_eq!(
+            b.rect,
+            Rect::new(0.0, 0.0, 60.0, 30.0),
+            "the first empty cell the auto-placement leaves"
+        );
+    }
+
+    #[test]
+    fn a_grid_item_spanning_two_tracks_covers_both() {
+        // §Grid §8.3: `grid-column: span 2` sets the start line to a span — the
+        // item covers two tracks from wherever the algorithm puts it, which is
+        // the first column here, so its grid area is the width of both.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px}#a{grid-column:span 2;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 150.0, 20.0),
+            "60 + 90 of tracks"
+        );
+    }
+
+    #[test]
+    fn a_negative_grid_line_counts_back_from_the_end() {
+        // §Grid §8.3: a negative line counts from the end edge of the explicit
+        // grid. Two columns give three lines, counted from the end `-1`, `-2`,
+        // `-3` — so `-2` is the line the last column starts at, and the item
+        // stands in it rather than in the first.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px}#a{grid-column:-2;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect, Rect::new(60.0, 0.0, 90.0, 20.0), "the last column");
+    }
+
+    #[test]
+    fn grid_auto_flow_column_fills_columns_in_turn() {
+        // §Grid §7.7: `grid-auto-flow: column` turns the auto-placement axis —
+        // items fill each column in turn rather than each row. Two named rows
+        // hold the first column, and the third item goes to the second.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div><div id=d></div></div>",
+            "#c{display:grid;grid-template-columns:60px 60px;grid-template-rows:10px 10px;grid-auto-flow:column}#a{height:10px}#b{height:10px}#d{height:10px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 10.0), "the first column");
+        assert_eq!(b.rect, Rect::new(0.0, 10.0, 60.0, 10.0), "below it");
+        assert_eq!(
+            d.rect,
+            Rect::new(60.0, 0.0, 60.0, 10.0),
+            "the second column, not a third row"
+        );
+    }
+
+    #[test]
+    fn a_flex_item_ignores_a_grid_placement() {
+        // §Grid §8.3: the placement edges are a grid item's. A flex item that
+        // carries one is laid out by §Flexbox in document order, the lines
+        // reaching nowhere — a second authority on the same axis as the flex
+        // algorithm, as a template on a flex row would be.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex}#a{grid-column:2;width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(
+            a.rect,
+            Rect::new(0.0, 0.0, 50.0, 20.0),
+            "still the first item"
+        );
+        assert_eq!(b.rect.x, 50.0, "packed after it as a flex row packs");
+    }
 }

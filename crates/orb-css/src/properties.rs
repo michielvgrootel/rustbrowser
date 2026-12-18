@@ -14,10 +14,11 @@ use orb_core::color::Color;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
-    FlexDirection, Float, FontStyle, GridSizing, GridTrack, Length, LineHeight, ObjectFit,
-    ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis,
-    ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    FlexDirection, Float, FontStyle, GridAutoFlow, GridLine, GridSizing, GridTrack, Length,
+    LineHeight, ObjectFit, ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis,
+    Radii, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow,
+    TextTransform, VerticalAlign, Visibility, WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH,
+    DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -483,6 +484,28 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         // that `all: revert` and `revert` can put a template back.
         "grid-template-columns" => style.grid_template_columns = src.grid_template_columns.clone(),
         "grid-template-rows" => style.grid_template_rows = src.grid_template_rows.clone(),
+        // The placement longhands (§Grid §8.3) and the flow (§Grid §7.7), and the
+        // shorthands that set them (§Grid §8.4) — copying a shorthand copies what
+        // it set, and `all:` reaches them through the four longhands alone.
+        "grid-row-start" => style.grid_row_start = src.grid_row_start,
+        "grid-row-end" => style.grid_row_end = src.grid_row_end,
+        "grid-column-start" => style.grid_column_start = src.grid_column_start,
+        "grid-column-end" => style.grid_column_end = src.grid_column_end,
+        "grid-auto-flow" => style.grid_auto_flow = src.grid_auto_flow,
+        "grid-row" => {
+            style.grid_row_start = src.grid_row_start;
+            style.grid_row_end = src.grid_row_end;
+        }
+        "grid-column" => {
+            style.grid_column_start = src.grid_column_start;
+            style.grid_column_end = src.grid_column_end;
+        }
+        "grid-area" => {
+            style.grid_row_start = src.grid_row_start;
+            style.grid_column_start = src.grid_column_start;
+            style.grid_row_end = src.grid_row_end;
+            style.grid_column_end = src.grid_column_end;
+        }
         _ => return false,
     }
     true
@@ -615,6 +638,11 @@ const KNOWN: &[&str] = &[
     "column-gap",
     "grid-template-columns",
     "grid-template-rows",
+    "grid-row-start",
+    "grid-row-end",
+    "grid-column-start",
+    "grid-column-end",
+    "grid-auto-flow",
 ];
 
 // ---------------------------------------------------------------------------
@@ -3137,6 +3165,67 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        "grid-row-start" => match grid_line(t) {
+            Some(l) => {
+                style.grid_row_start = l;
+                true
+            }
+            None => false,
+        },
+        "grid-row-end" => match grid_line(t) {
+            Some(l) => {
+                style.grid_row_end = l;
+                true
+            }
+            None => false,
+        },
+        "grid-column-start" => match grid_line(t) {
+            Some(l) => {
+                style.grid_column_start = l;
+                true
+            }
+            None => false,
+        },
+        "grid-column-end" => match grid_line(t) {
+            Some(l) => {
+                style.grid_column_end = l;
+                true
+            }
+            None => false,
+        },
+        "grid-row" => match grid_line_pair(t) {
+            Some((start, end)) => {
+                style.grid_row_start = start;
+                style.grid_row_end = end;
+                true
+            }
+            None => false,
+        },
+        "grid-column" => match grid_line_pair(t) {
+            Some((start, end)) => {
+                style.grid_column_start = start;
+                style.grid_column_end = end;
+                true
+            }
+            None => false,
+        },
+        "grid-area" => match grid_area(t) {
+            Some((row_start, col_start, row_end, col_end)) => {
+                style.grid_row_start = row_start;
+                style.grid_column_start = col_start;
+                style.grid_row_end = row_end;
+                style.grid_column_end = col_end;
+                true
+            }
+            None => false,
+        },
+        "grid-auto-flow" => match grid_auto_flow(t) {
+            Some(f) => {
+                style.grid_auto_flow = f;
+                true
+            }
+            None => false,
+        },
         _ => return None,
     })
 }
@@ -3199,6 +3288,92 @@ fn grid_sizing(ctx: &ValueCtx, t: &str) -> Option<GridSizing> {
         };
     }
     ctx.len(&lower).map(GridSizing::Length)
+}
+
+/// One side of a placement shorthand (§Grid §8.4): a `<grid-line>`, and the
+/// `auto` the grammar gives an omitted side.
+///
+/// The two sides are split on the slash. The one shape of the grammar this
+/// cannot answer is the named line — a second value that is a `<custom-ident>`
+/// repeats the name across the far side — and a name is refused here whole,
+/// as `repeat()` is in a template.
+fn grid_line_pair(t: &str) -> Option<(GridLine, GridLine)> {
+    let mut sides = t.split('/');
+    let start = grid_line(sides.next()?)?;
+    let end = match sides.next() {
+        None => GridLine::Auto,
+        Some(end) => grid_line(end)?,
+    };
+    if sides.next().is_some() {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// The four longhands `grid-area` sets, in the order the shorthand resolves
+/// them — row-start, column-start, row-end, column-end, counter-clockwise and
+/// not the way `margin` runs (§Grid §8.4). A side the value does not reach is
+/// `auto`: the one value that fills all four is a `<custom-ident>`, and a name
+/// is refused here, so a lone number reaches row-start and nothing else.
+fn grid_area(t: &str) -> Option<(GridLine, GridLine, GridLine, GridLine)> {
+    let mut sides = t.split('/');
+    let row_start = grid_line(sides.next()?)?;
+    let (col_start, row_end, col_end) = match (sides.next(), sides.next(), sides.next()) {
+        (None, _, _) => (GridLine::Auto, GridLine::Auto, GridLine::Auto),
+        (Some(cs), None, _) => (grid_line(cs)?, GridLine::Auto, GridLine::Auto),
+        (Some(cs), Some(re), None) => (grid_line(cs)?, grid_line(re)?, GridLine::Auto),
+        (Some(cs), Some(re), Some(ce)) => (grid_line(cs)?, grid_line(re)?, grid_line(ce)?),
+    };
+    if sides.next().is_some() {
+        return None;
+    }
+    Some((row_start, col_start, row_end, col_end))
+}
+
+/// One `<grid-line>` (§Grid §8.3): `auto`, a line number, or `span <integer>`.
+///
+/// A line number counts the grid's lines from either end — §Grid §3.1 numbers
+/// them from one, so `0` is no line and makes the declaration invalid, and a
+/// negative one counts back from the end of the explicit grid, which only the
+/// grid can answer for. A `span` covers whole tracks, so it takes an integer
+/// of one or more. A named line is refused whole: this engine has no lines to
+/// name, exactly as it has no tracks to name with `repeat()`.
+fn grid_line(t: &str) -> Option<GridLine> {
+    let parts = values::split_ws(t);
+    match parts.as_slice() {
+        [one] => grid_line_one(one),
+        [kw, n] if *kw == "span" => {
+            let n = values::parse_int(n)?;
+            if n < 1 {
+                return None;
+            }
+            u16::try_from(n).ok().map(GridLine::Span)
+        }
+        _ => None,
+    }
+}
+
+fn grid_line_one(t: &str) -> Option<GridLine> {
+    if t == "auto" {
+        return Some(GridLine::Auto);
+    }
+    let n = values::parse_int(t)?;
+    if n == 0 {
+        return None;
+    }
+    i16::try_from(n).ok().map(GridLine::Line)
+}
+
+/// `grid-auto-flow` (§Grid §7.7): `[ row | column ] || dense`. A bare `dense`
+/// flows along rows, the axis the algorithm starts on.
+fn grid_auto_flow(t: &str) -> Option<GridAutoFlow> {
+    match values::split_ws(t).as_slice() {
+        ["row"] => Some(GridAutoFlow::Row),
+        ["column"] => Some(GridAutoFlow::Column),
+        ["dense"] | ["row", "dense"] => Some(GridAutoFlow::RowDense),
+        ["column", "dense"] => Some(GridAutoFlow::ColumnDense),
+        _ => None,
+    }
 }
 
 /// Split on the commas that separate a function's arguments, leaving any comma
@@ -6526,6 +6701,123 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: 0fr"), "a share of nothing");
+    }
+
+    /// §Grid §8.3/§8.4: a placement edge is kept as the sheet wrote it — a line
+    /// number from either end, a span of whole tracks, or `auto` — and the
+    /// shorthands expand the way §8.4 says: `grid-row`/`grid-column` take one or
+    /// two sides across the slash, and `grid-area` resolves row-start,
+    /// column-start, row-end, column-end, a side the value does not reach
+    /// being `auto`.
+    #[test]
+    fn grid_placement_keeps_the_lines_the_sheet_wrote() {
+        let d = ComputedStyle::default();
+        assert_eq!(
+            d.grid_row_start,
+            GridLine::Auto,
+            "the initial value is `auto`"
+        );
+        assert_eq!(d.grid_column_end, GridLine::Auto);
+        assert_eq!(
+            d.grid_auto_flow,
+            GridAutoFlow::Row,
+            "the initial flow is `row`"
+        );
+
+        let s = applied(&["grid-row: 2 / 4"]);
+        assert_eq!(s.grid_row_start, GridLine::Line(2));
+        assert_eq!(s.grid_row_end, GridLine::Line(4));
+        assert_eq!(
+            s.grid_column_start,
+            GridLine::Auto,
+            "a row says nothing of a column"
+        );
+
+        let s = applied(&["grid-column: -1"]);
+        assert_eq!(
+            s.grid_column_start,
+            GridLine::Line(-1),
+            "counted back from the end"
+        );
+        assert_eq!(
+            s.grid_column_end,
+            GridLine::Auto,
+            "the omitted side is `auto`"
+        );
+
+        let s = applied(&["grid-row: span 2"]);
+        assert_eq!(s.grid_row_start, GridLine::Span(2));
+        assert_eq!(s.grid_row_end, GridLine::Auto);
+
+        // A longhand sets its one edge and leaves the other alone.
+        let s = applied(&["grid-row-start: 3", "grid-column-end: span 2"]);
+        assert_eq!(s.grid_row_start, GridLine::Line(3));
+        assert_eq!(s.grid_row_end, GridLine::Auto);
+        assert_eq!(s.grid_column_start, GridLine::Auto);
+        assert_eq!(s.grid_column_end, GridLine::Span(2));
+
+        // `grid-area` resolves counter-clockwise — row-start, column-start,
+        // row-end, column-end — and not the way `margin` runs.
+        let s = applied(&["grid-area: 2 / 1 / 4 / 3"]);
+        assert_eq!(s.grid_row_start, GridLine::Line(2));
+        assert_eq!(s.grid_column_start, GridLine::Line(1));
+        assert_eq!(s.grid_row_end, GridLine::Line(4));
+        assert_eq!(s.grid_column_end, GridLine::Line(3));
+        let s = applied(&["grid-area: 2 / 4"]);
+        assert_eq!(s.grid_row_start, GridLine::Line(2));
+        assert_eq!(s.grid_column_start, GridLine::Line(4));
+        assert_eq!(s.grid_row_end, GridLine::Auto);
+        assert_eq!(s.grid_column_end, GridLine::Auto);
+        // One value reaches row-start alone; the one value that fills all four
+        // is a name, and a name is refused.
+        let s = applied(&["grid-area: 2"]);
+        assert_eq!(s.grid_row_start, GridLine::Line(2));
+        assert_eq!(s.grid_column_start, GridLine::Auto);
+        assert_eq!(s.grid_row_end, GridLine::Auto);
+        assert_eq!(s.grid_column_end, GridLine::Auto);
+
+        // `grid-auto-flow`: the axis, and whether holes may be filled back.
+        assert_eq!(
+            applied(&["grid-auto-flow: column"]).grid_auto_flow,
+            GridAutoFlow::Column
+        );
+        assert_eq!(
+            applied(&["grid-auto-flow: dense"]).grid_auto_flow,
+            GridAutoFlow::RowDense,
+            "a bare `dense` flows along rows"
+        );
+        assert_eq!(
+            applied(&["grid-auto-flow: row dense"]).grid_auto_flow,
+            GridAutoFlow::RowDense
+        );
+        assert_eq!(
+            applied(&["grid-auto-flow: column dense"]).grid_auto_flow,
+            GridAutoFlow::ColumnDense
+        );
+
+        // What is refused: line zero, which is no line; a span of less than one
+        // track; a named line, which is a name on a line this engine has none
+        // of; a third slash; and a flow of no keyword the grammar has.
+        for bad in [
+            "grid-row: 0",
+            "grid-row: 1 / 0",
+            "grid-column: span 0",
+            "grid-column: span -2",
+            "grid-row: main",
+            "grid-column: [main] 2",
+            "grid-area: a",
+            "grid-row: 1 / 2 / 3",
+            "grid-area: 1 / 2 / 3 / 4 / 5",
+            "grid-auto-flow: sideways",
+            "grid-auto-flow: row column",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+        assert!(verdict("grid-row: auto"), "the initial value, written out");
+        assert!(
+            verdict("grid-area: auto / span 2"),
+            "a span on the far side"
+        );
     }
 
     #[test]

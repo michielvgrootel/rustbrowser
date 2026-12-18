@@ -19,14 +19,16 @@
 
 use orb_core::geometry::Edges;
 use orb_core::style::{
-    Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridSizing, GridTrack, Intrinsic,
-    Length, Overflow, ResolveCtx, Sides,
+    Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridAutoFlow, GridLine, GridSizing,
+    GridTrack, Intrinsic, Length, Overflow, ResolveCtx, Sides,
 };
+use taffy::style_helpers::{line as tline, span as tspan};
 use taffy::{
     AlignContent, AlignItems, BoxSizing as TBoxSizing, Dimension, Display as TDisplay,
-    FlexDirection as TFlexDirection, FlexWrap, GridTemplateComponent, LengthPercentage,
-    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, Overflow as TOverflow,
-    Position as TPosition, Rect as TRect, Size as TSize, Style as TStyle, TrackSizingFunction,
+    FlexDirection as TFlexDirection, FlexWrap, GridAutoFlow as TGridAutoFlow, GridPlacement,
+    GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Line as TLine,
+    MaxTrackSizingFunction, MinTrackSizingFunction, Overflow as TOverflow, Position as TPosition,
+    Rect as TRect, Size as TSize, Style as TStyle, TrackSizingFunction,
 };
 
 /// The style a flex or grid container hands the delegate.
@@ -95,6 +97,14 @@ pub(crate) fn container_style(
             tracks(&st.grid_template_rows, ctx)
         } else {
             Vec::new()
+        },
+        // §Grid §7.7: the flow direction is the grid's business alone, as the
+        // template is — a flex container that carries one gets the initial value
+        // handed over, exactly as the delegate would ignore it.
+        grid_auto_flow: if st.display == Display::Grid {
+            tauto_flow(st.grid_auto_flow)
+        } else {
+            TGridAutoFlow::Row
         },
         padding: rect4(padding),
         border: rect4(border),
@@ -175,7 +185,42 @@ pub(crate) fn item_style(
         flex_grow: st.flex_grow,
         flex_shrink: st.flex_shrink,
         flex_basis: dim(st.flex_basis, ctx),
+        // §Grid §8.3: the four placement edges. The delegate reads these for a
+        // grid item and the flex algorithm never does — an item's style is built
+        // without the container in scope, and a flex item that carries one is
+        // ignored by the flex layout exactly as the delegate ignores it.
+        grid_row: TLine {
+            start: tplacement(st.grid_row_start),
+            end: tplacement(st.grid_row_end),
+        },
+        grid_column: TLine {
+            start: tplacement(st.grid_column_start),
+            end: tplacement(st.grid_column_end),
+        },
         ..TStyle::default()
+    }
+}
+
+/// §Grid §8.3: one placement edge, into the delegate's vocabulary. A line
+/// number is handed over as the index it is — the delegate counts a negative
+/// one from the end of the explicit grid itself, and reads a `0` as the `auto`
+/// the parser has already refused — and a span clamps to the tracks it can
+/// cover. A named line has no shape here, the parser having refused one.
+fn tplacement(l: GridLine) -> GridPlacement<String> {
+    match l {
+        GridLine::Auto => GridPlacement::Auto,
+        GridLine::Line(n) => tline(n),
+        GridLine::Span(n) => tspan(n),
+    }
+}
+
+/// §Grid §7.7: the flow direction, into the delegate's vocabulary.
+fn tauto_flow(f: GridAutoFlow) -> TGridAutoFlow {
+    match f {
+        GridAutoFlow::Row => TGridAutoFlow::Row,
+        GridAutoFlow::RowDense => TGridAutoFlow::RowDense,
+        GridAutoFlow::Column => TGridAutoFlow::Column,
+        GridAutoFlow::ColumnDense => TGridAutoFlow::ColumnDense,
     }
 }
 
