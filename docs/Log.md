@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-twenty-eight newest entries kept the letter their address carried when they were written while their links
+twenty-nine newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `9`, the first plain `9` the file now carries, and ten of the letters these
-thirty-seven headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its three plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
+with `c`, the fourth plain `c` the file now carries, and ten of the letters these
+thirty-eight headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its four plain `5`s, its two plain `f`s, its four `b`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
-under, where the fifth `8` and the fourth `c` are letters addresses have moved away from — which is
+under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The twenty-eight newest entries — `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The twenty-nine newest entries — `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -29,10 +29,11 @@ inserted into the body the parser had just left, the origin a page wrote that th
 never read, the click that answered to the rect where layout left the box rather than to
 the plane that carries its ink, the clip that cut the transformed group where its
 contents were written rather than where its sheet lands, the delegate that placed
-a flex or grid container's items where the block flow had stacked them, and the grid
-that named tracks the delegate had never been told of — keep the past tense. Fourteen of the commits
+a flex or grid container's items where the block flow had stacked them, the grid
+that named tracks the delegate had never been told of, and the grid item that named
+its lines, the delegate never having been told where it stood — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-one newest were written that way from the start. Nothing
+own message, while the twenty-two newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -42,6 +43,55 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/cf7164fad6bb6687369462915a6bb999af0d0d00) — A grid item named its lines, and the delegate had never been told where it stood
+
+The entry that named the grid's tracks left the placement side of §Grid out of it, and said so:
+`grid-row`, `grid-column`, `grid-area` and `grid-auto-flow` were properties no sheet here read,
+dropped at the cascade, so every item stood where the document order put it — the first track
+across, then the next — whatever line it named. A grid could be templated and could be gapped and
+could not place: the item that named the second column stood in the first, the item that spanned
+two tracks covered one, and every grid flowed down its rows because no sheet had a word to turn
+the flow. This is the entry that gives the placement its road.
+
+**The four longhands are parsed into a line, and kept as the sheet wrote it.** §Grid §8.3's
+`<grid-line>` — `auto`, a line number, or `span <integer>` — is now read by `grid-row-start`,
+`grid-row-end`, `grid-column-start` and `grid-column-end` into `GridLine`, and the value is kept
+in the shape the sheet wrote it in, because a line number counts the grid's lines and only the
+grid, at placement time, knows how many there are: a negative one counts back from the end of the
+explicit grid, which a declaration has no road to answer for. Two refusals the grammar itself
+gives — line zero is no line, §Grid §3.1 numbering lines from one, and a span of less than one
+track is no span — and one the engine does: a named line is refused whole, as `repeat()` is in a
+template, this engine having no lines to name.
+
+**The three shorthands expand the way §Grid §8.4 says.** `grid-row` and `grid-column` take one or
+two `<grid-line>`s across the slash, the omitted side `auto`; `grid-area` resolves row-start,
+column-start, row-end, column-end — counter-clockwise, and not the way `margin` runs — a side the
+value does not reach being `auto`, the one value that fills all four being a name and refused.
+`grid-auto-flow` reads `[ row | column ] || dense` into `GridAutoFlow`, a bare `dense` flowing
+along rows, the axis the algorithm starts on.
+
+**The adapter hands the edges to the delegate, a grid container alone.** The four edges travel as
+the delegate's `grid_row` and `grid_column` placements and the flow as its `grid_auto_flow`; a
+flex item that carries a placement is ignored by the flex algorithm exactly as the delegate ignores
+it, and a flex container that carries a flow gets the initial value handed over, as it does a
+template. The `revert` door copies what the shorthands set, and `all:` reaches the four longhands;
+the initial values are `auto` and `row`, so a box that never writes a line stands where the
+algorithm puts it, as it always has.
+
+Seven tests. One at the parse insists the sheet's lines are kept — `2 / 4`, `-1`, `span 2`, the
+four-value `grid-area` and its two-value and one-value forms among them — and refuses line zero, a
+span of less than one track, a named line, a third slash and a flow of no keyword the grammar has.
+Six lay out: an item placed on a line stands where the line puts it; an item placed out of order
+keeps its place while the item after it takes the first empty cell; a span covers both tracks; a
+negative line counts back from the end; `grid-auto-flow: column` fills columns in turn; and a flex
+item carrying a placement is packed in document order. 985 workspace tests, fmt clean.
+
+**What this did not touch**: a named line is still refused at the declaration — `[name]` in a
+template or a bare ident — and `grid-template-areas` remains a property no sheet reads, so a named
+area has no edge to resolve to and `grid-area: a` is a refusal, not a placement. `subgrid` keeps
+its waiting, the block flow is untouched, and `word-spacing` keeps its waiting, until the shaping
+it would travel to takes one.
 
 ## [`9`](https://github.com/michielvgrootel/rustbrowser/commit/9bd08e6892e75d868cedab64d3f2e949f29a1304) — A grid named its tracks, and the delegate had never been told of one
 
