@@ -301,9 +301,12 @@ pub enum Intrinsic {
 /// tracks. `crate::taffy` turns one of these into the min/max pair the delegate
 /// reads.
 ///
-/// `repeat()`, named lines and `auto-fill`/`auto-fit` are not represented yet —
-/// the parser refuses a declaration that needs them, so a grid written with them
-/// falls back to no template rather than to a wrong one.
+/// A fixed-count `repeat()` is not a variant of its own: the parser counts the
+/// repetition out into the tracks it names, which is exact because the count is
+/// the sheet's own number and nothing waits on the grid to answer for it. Named
+/// lines and `auto-fill`/`auto-fit` are still not represented — the parser
+/// refuses a declaration that needs them, so a grid written with them falls back
+/// to no template rather than to a wrong one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GridTrack {
     /// A track sized by a single value.
@@ -334,7 +337,7 @@ pub enum GridSizing {
 /// here. `crate::taffy` turns one of these into the delegate's placement.
 ///
 /// A named line is not represented — the parser refuses a declaration that
-/// needs one, exactly as it refuses `repeat()` in a template.
+/// needs one, exactly as it refuses `auto-fill` in a template.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GridLine {
     /// `auto`: the auto-placement algorithm decides (§Grid §8.5).

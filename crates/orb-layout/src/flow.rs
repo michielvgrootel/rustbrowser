@@ -14353,6 +14353,49 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_template_counts_its_tracks_out() {
+        // §Grid §7.2.3: `repeat(2, 60px 90px)` names the list `60px 90px` twice —
+        // four tracks, the second copy after the first, and the items stand in
+        // them in that order. The count is the sheet's own number, so the parser
+        // can answer for it without asking the grid anything.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div><div id=d></div></div>",
+            "#c{display:grid;grid-template-columns:repeat(2,60px 90px)}#a{height:10px}#b{height:10px}#d{height:10px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 10.0));
+        assert_eq!(b.rect, Rect::new(60.0, 0.0, 90.0, 10.0), "the second term");
+        assert_eq!(
+            d.rect,
+            Rect::new(150.0, 0.0, 60.0, 10.0),
+            "the first term of the second copy"
+        );
+    }
+
+    #[test]
+    fn a_repeated_share_answers_for_the_leftover_space() {
+        // §Grid §7.2.3 / §7.2.1: a share inside a repetition stays a share — the
+        // expansion counts tracks out, it does not fold the fractions. Two `1fr`
+        // tracks split the container's width in half, as `1fr 1fr` would.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;width:400px;grid-template-columns:repeat(2,1fr)}#a{height:20px}#b{height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 200.0, 20.0), "one half in two");
+        assert_eq!(
+            b.rect,
+            Rect::new(200.0, 0.0, 200.0, 30.0),
+            "after the first track"
+        );
+    }
+
+    #[test]
     fn a_grid_wraps_its_items_into_implicit_rows() {
         // §Grid §8.5 / §7.5: a template of two columns is full after two items,
         // and the third goes to a row the template never named — an implicit

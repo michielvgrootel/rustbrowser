@@ -3237,12 +3237,11 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
 /// [`values::split_ws`] keeps a parenthesised run — `minmax(100px, 1fr)` — in one
 /// piece.
 ///
-/// What is *not* here is deliberate: `repeat()`, named lines and
-/// `auto-fill`/`auto-fit` are refused rather than approximated, so a grid written
-/// with them gets no template at all rather than a template that lies about the
-/// tracks. `auto-fill` and `auto-fit` in particular ask the grid to invent tracks
-/// to fill the container, which is a different question from the one a template
-/// answers.
+/// What is *not* here is deliberate: named lines and `auto-fill`/`auto-fit` are
+/// refused rather than approximated, so a grid written with them gets no template
+/// at all rather than a template that lies about the tracks. `auto-fill` and
+/// `auto-fit` in particular ask the grid to invent tracks to fill the container,
+/// which is a different question from the one a template answers.
 fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<Vec<GridTrack>> {
     if t == "none" {
         return Some(Vec::new());
@@ -3252,7 +3251,10 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<Vec<GridTrack>> {
         if part.is_empty() {
             continue;
         }
-        out.push(grid_track(ctx, part)?);
+        match values::strip_func(part, "repeat") {
+            Some(inner) => out.extend(grid_repeat(ctx, inner)?),
+            None => out.push(grid_track(ctx, part)?),
+        }
     }
     Some(out)
 }
@@ -3269,6 +3271,61 @@ fn grid_track(ctx: &ValueCtx, part: &str) -> Option<GridTrack> {
         return Some(GridTrack::MinMax(min, max));
     }
     Some(GridTrack::One(grid_sizing(ctx, part)?))
+}
+
+/// The most tracks one repetition may count out. §Grid §7.2.3 admits
+/// `<integer [1,∞]>` as the count and says nothing of a bound, but the parser
+/// counts the repetition out into tracks here, so the bound is the engine's own:
+/// a count past it is refused, as a negative count is, rather than asked for.
+const GRID_REPEAT_MAX_TRACKS: usize = 10_000;
+
+/// `repeat(N, <track-list>)` — §Grid §7.2.3's fixed form, counted out into the
+/// tracks it names.
+///
+/// This is the one form of the notation a declaration can answer for: the count
+/// is a number the sheet wrote and the inner list is tracks the parser already
+/// reads, so the expansion is exact and nothing is settled here that the grid
+/// would settle differently. The two fill keywords are the other form and stay
+/// refused — `auto-fill` and `auto-fit` count tracks from the container's own
+/// size, which a declaration has no road to.
+///
+/// Two refusals the notation itself gives: the count is `<integer [1,∞]>`, so a
+/// count below one is no count, and the notation "can't be nested", so a
+/// `repeat()` in the inner list is refused. One refusal the engine adds: the
+/// repetition is counted out into tracks here, so a count past
+/// [`GRID_REPEAT_MAX_TRACKS`] is refused rather than asked for.
+fn grid_repeat(ctx: &ValueCtx, inner: &str) -> Option<Vec<GridTrack>> {
+    let args = split_top_level_commas(inner);
+    if args.len() != 2 {
+        return None;
+    }
+    let n = values::parse_int(args[0])?;
+    if n < 1 {
+        return None;
+    }
+    let count = usize::try_from(n).ok()?;
+    let mut list = Vec::new();
+    for part in values::split_ws(args[1]) {
+        if part.is_empty() {
+            continue;
+        }
+        if values::strip_func(part, "repeat").is_some() {
+            return None;
+        }
+        list.push(grid_track(ctx, part)?);
+    }
+    if list.is_empty() {
+        return None;
+    }
+    let total = count.checked_mul(list.len())?;
+    if total > GRID_REPEAT_MAX_TRACKS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    for _ in 0..count {
+        out.extend_from_slice(&list);
+    }
+    Some(out)
 }
 
 /// One side of a track's sizing: `Nfr`, or a length, percentage or keyword.
@@ -6686,11 +6743,43 @@ mod tests {
             ]
         );
 
-        // What is refused: `repeat()` and the two fill keywords, which ask the grid
-        // to invent tracks rather than name them; a negative share; a `minmax` with
-        // one argument; and a term of none of the shapes above.
+        // §Grid §7.2.3: a fixed `repeat()` is counted out at parse time — the count
+        // is the sheet's own number and the inner list is tracks the parser already
+        // reads, so the expansion is exact and the tracks keep the shape the sheet
+        // wrote them in.
+        assert_eq!(
+            cols("repeat(2, 1fr)"),
+            vec![
+                GridTrack::One(GridSizing::Fr(1.0)),
+                GridTrack::One(GridSizing::Fr(1.0)),
+            ],
+            "the list repeats once more"
+        );
+        assert_eq!(
+            cols("repeat(2, 60px 90px)"),
+            vec![
+                GridTrack::One(GridSizing::Length(Length::Px(60.0))),
+                GridTrack::One(GridSizing::Length(Length::Px(90.0))),
+                GridTrack::One(GridSizing::Length(Length::Px(60.0))),
+                GridTrack::One(GridSizing::Length(Length::Px(90.0))),
+            ],
+            "a list inside the count repeats whole"
+        );
+
+        // What is refused: the two fill keywords, which ask the grid to invent
+        // tracks rather than name them; a count the notation does not admit —
+        // zero, a negative, one past the engine's own bound; a `repeat()` nested
+        // inside another, which §7.2.3 says the notation cannot be; a negative
+        // share; a `minmax` with one argument; and a term of none of the shapes
+        // above.
         for bad in [
-            "grid-template-columns: repeat(2, 1fr)",
+            "grid-template-columns: repeat(auto-fill, 1fr)",
+            "grid-template-columns: repeat(auto-fit, 100px)",
+            "grid-template-columns: repeat(0, 1fr)",
+            "grid-template-columns: repeat(-1, 60px)",
+            "grid-template-columns: repeat(10001, 1fr)",
+            "grid-template-columns: repeat(2)",
+            "grid-template-columns: repeat(2, repeat(2, 1fr))",
             "grid-template-columns: auto-fill 1fr",
             "grid-template-columns: auto-fit 100px",
             "grid-template-columns: -1fr",
