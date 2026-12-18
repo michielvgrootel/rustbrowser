@@ -1384,8 +1384,8 @@ mod tests {
         );
     }
 
-    /// `letter-spacing` is an inherited property whose computed value is an absolute length (§CSS-TEXT-4
-    /// §4.5), so what comes down a tree is the distance the box above measured and not the `em` it
+    /// `letter-spacing` is an inherited property whose computed value is an absolute length (§CSS-TEXT-3
+    /// §7.2), so what comes down a tree is the distance the box above measured and not the `em` it
     /// wrote — which a smaller box below would weigh off its own smaller font and space its letters by
     /// a quarter of what was asked.
     #[test]

@@ -1261,7 +1261,7 @@ impl<'a> Painter<'a> {
     }
 
     /// A `text-shadow`: the letters again, in the shadow's own colour, softened over `blur`
-    /// (§CSS-TEXT-DECOR-3 §5.4).
+    /// (§CSS-TEXT-DECOR-3 §4).
     ///
     /// A box shadow has only an outline to fall off from; a shadow of words has an image — the glyph
     /// sheet's own coverage — and this reads it the way [`Painter::blit`] reads it, with one
@@ -2174,7 +2174,7 @@ mod tests {
 
     /// A shadow of letters is the letters, elsewhere and in another colour: the same quads blitted at
     /// the place the page wrote, under the word that casts them. A word with a shadow costs two inks,
-    /// not one word with a fringe (§CSS-TEXT-DECOR-3 §5.4).
+    /// not one word with a fringe (§CSS-TEXT-DECOR-3 §4).
     #[test]
     fn a_shadow_of_letters_lands_where_the_page_put_it() {
         let glyph = |x: f32| GlyphQuad {
@@ -2217,7 +2217,7 @@ mod tests {
     /// pixel is sampled at, so ink reaches past the letters while the letters themselves give some of
     /// theirs back — and the mean is taken over the part of the sheet *this* letter was shaped into,
     /// not over the sheet: the cell next door belongs to another letter, and its ink leaking into this
-    /// word's shadow is the difference between a soft edge and a smudged one (§CSS-TEXT-DECOR-3 §5.4).
+    /// word's shadow is the difference between a soft edge and a smudged one (§CSS-TEXT-DECOR-3 §4).
     #[test]
     fn a_soft_shadow_spreads_past_the_letters_that_cast_it() {
         const INK: Color = Color::rgb(0, 0, 0);

@@ -150,7 +150,7 @@ pub enum PaintItem {
     /// Already-shaped glyphs.
     Text(TextRun),
     /// A `text-shadow`: the letters of a [`PaintItem::Text`] again, moved to where the shadow sits,
-    /// drawn in the shadow's own colour and softened over `blur` (§CSS-TEXT-DECOR-3 §5.4).
+    /// drawn in the shadow's own colour and softened over `blur` (§CSS-TEXT-DECOR-3 §4).
     ///
     /// Its own item rather than another run, because a shadow is not words: it counts no characters,
     /// and what a soft edge costs is its own business — the same blit at the same texels would leave a

@@ -1473,7 +1473,7 @@ impl BoxShadow {
     }
 }
 
-/// One `text-shadow` entry: the same letters again, where the shadow sits (§CSS-TEXT-DECOR-3 §5.4).
+/// One `text-shadow` entry: the same letters again, where the shadow sits (§CSS-TEXT-DECOR-3 §4).
 ///
 /// A shadow of letters has no `spread` to grow an edge and no `inset` to turn one inward — it is a
 /// copy rather than the shadow of a box — so what is left beside where it sits is how far its own
@@ -1482,7 +1482,7 @@ impl BoxShadow {
 /// are not, and is drawn whether they were inked at all or not.
 ///
 /// The three distances are the lengths the page wrote rather than the pixels they come to, because
-/// the section's computed value is "any length made absolute" and the property is inherited. A
+/// the section's computed value is "three absolute lengths" and the property is inherited. A
 /// `.1em` cast by a 40px paragraph therefore travels down to the `<em>` inside it as the 4px the
 /// paragraph measured — see [`TextShadow::made_absolute`] — and whoever draws the copy weighs what it
 /// holds with [`Length::off_font`]: the box's own settled size for a shadow written on that box, and
@@ -1845,7 +1845,7 @@ pub struct ComputedStyle {
     /// reaches; a strikeout goes through the middle of the word whatever it says.
     pub text_decoration_skip_ink: SkipInk,
     /// `text-shadow`, first-written first: the copies laid under a run of words, in the order the
-    /// page listed them meaning the first of them lies on top of the rest (§CSS-TEXT-DECOR-3 §5.4).
+    /// page listed them meaning the first of them lies on top of the rest (§CSS-TEXT-DECOR-3 §4).
     /// Empty is `none`, the initial value, and the property is inherited — a paragraph's shadow
     /// belongs to the words inside it as much as their colour does. Each entry carries the lengths it
     /// was written as, so the copies of a subtree all hold the distance the box that wrote them
@@ -2184,8 +2184,8 @@ impl ComputedStyle {
         // A shadow of words belongs to the words as much as their colour does: `<p style="text-shadow:
         // …">` shadows the words of the `<em>` inside it, which is why this is an inherited property
         // and the copies travel down the tree rather than being read of the box that painted them.
-        // What travels is each entry's computed value, and the section's is "any length made
-        // absolute": a `.1em` cast by a 40px paragraph is 4px by the time the 10px `<em>` below takes
+        // What travels is each entry's computed value, and the section's is "three absolute
+        // lengths": a `.1em` cast by a 40px paragraph is 4px by the time the 10px `<em>` below takes
         // it on, and not a `.1em` of the smaller letters — the same fold `text_indent` above and
         // `letter-spacing` below take, answered three times over because one property carries three
         // lengths inside each entry of its list rather than one field beside the rest.
@@ -2769,8 +2769,8 @@ mod tests {
     }
 
     /// The same fold taken three distances at once. `text-shadow` is inherited — the shadow of a
-    /// paragraph belongs to the words of the `<em>` inside it — and §CSS-TEXT-DECOR-3 §5.4 makes each
-    /// entry's computed value "any length made absolute", so what comes down is the distance the box
+    /// paragraph belongs to the words of the `<em>` inside it — and §CSS-TEXT-DECOR-3 §4 gives each
+    /// entry's computed value as "three absolute lengths", so what comes down is the distance the box
     /// above cast its shadow at rather than the term it wrote that distance in.
     #[test]
     fn a_text_shadow_inherits_the_distance_and_not_the_term() {

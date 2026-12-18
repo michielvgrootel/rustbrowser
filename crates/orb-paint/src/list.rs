@@ -48,7 +48,7 @@
 //! go down just before the run they were cast from, in the order the page listed them reversed —
 //! CSS stacks the first-written on top — and a word with no colour of its own is shaped for them as
 //! readily as for a cut above it, since `color: transparent` over a written shadow is a word the
-//! page shows (§CSS-TEXT-DECOR-3 §5.4).
+//! page shows (§CSS-TEXT-DECOR-3 §4).
 //!
 //! The list is not the end of the line: [`crate::raster`] walks it in order and blends
 //! it into a frame, and that is what makes the ordering above checkable — the `render`
@@ -442,7 +442,7 @@ fn paint_box(
 ) {
     // Group opacity has to be settled before anything inside is emitted: the
     // element and its descendants composite as one layer, so overlapping children
-    // cannot show through one another (§CSS-COLOR-4 §5.4). Zero opacity drops the
+    // cannot show through one another (§CSS-COLOR-4 §3.3). Zero opacity drops the
     // subtree outright — none of it can reach the screen. A generated box borrows the
     // value from the element it holds content for, and that element has already
     // opened the group: wrapping the same children twice would fade them twice.
@@ -733,7 +733,7 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     // theirs back (a box below paints again), and it hides them from a cut above as surely as from
     // the frame. A transparent colour keeps its shape where one is wanted — and a shadow of its own
     // is one thing that wants it, since `color: transparent` over `text-shadow: 2px 2px black` is a
-    // word the page shows, in its shadow if nowhere else (§CSS-TEXT-DECOR-3 §5.4).
+    // word the page shows, in its shadow if nowhere else (§CSS-TEXT-DECOR-3 §4).
     let Some(style) = b.style.as_ref() else {
         return;
     };
@@ -773,7 +773,7 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     }
     // A shadow lies under the words that cast it, so it goes down first; and a list of them goes down
     // last-written-first, because CSS stacks the first of them on top of the rest (§CSS-TEXT-DECOR-3
-    // §5.4). The quads are the run's own moved to where the shadow sits — the same letters, elsewhere
+    // §4). The quads are the run's own moved to where the shadow sits — the same letters, elsewhere
     // — so a shadow cannot drift away from the word it was cast from, and they are not words: a shadow
     // counts no characters. What takes none is the rule under a word: the property reaches text *and*
     // text decorations, and the engine stops at the text.
@@ -781,11 +781,11 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
     // The three distances are weighed here, off this box's own font — the size these very letters are
     // shaped at — rather than where the page wrote them, whose cascade had only a font half settled to
     // go by. For a shadow that came down from a block above there is nothing left to weigh: the entry
-    // arrived as the distance that block measured its `.1em` to (§CSS-TEXT-DECOR-3 §5.4, "any length
-    // made absolute"), and a copy of the smaller words below sits just as far from them as it sat from
-    // the words that wrote it. A softening that only turns negative once the font is settled — a
-    // `calc()` the grammar could not see the sign of — softens nothing, which the rasteriser already
-    // reads the same way.
+    // arrived as the distance that block measured its `.1em` to (§CSS-TEXT-DECOR-3 §4, "three
+    // absolute lengths"), and a copy of the smaller words below sits just as far from them as it
+    // sat from the words that wrote it. A softening that only turns negative once the font is
+    // settled — a `calc()` the grammar could not see the sign of — softens nothing, which the
+    // rasteriser already reads the same way.
     for shadow in style.text_shadow.iter().rev() {
         let (dx, dy) = (
             shadow.x.off_font(style.font.size),
@@ -5019,7 +5019,7 @@ mod glyph_tests {
     /// them topmost first — so they arrive on the list bottom-up, the last the page named laid down
     /// before the first. Each copy is the run's own letters moved to where its shadow sits and given
     /// that shadow's own softness, never a box the size of the word, so a shadow cannot drift away
-    /// from the ink it was cast from (§CSS-TEXT-DECOR-3 §5.4).
+    /// from the ink it was cast from (§CSS-TEXT-DECOR-3 §4).
     #[test]
     fn a_word_lays_its_shadows_under_itself_last_written_first() {
         let dl = listed(
@@ -5091,7 +5091,7 @@ mod glyph_tests {
     /// else — so the walk shapes it even though nothing will be blitted of it. This is the same
     /// leave-taking `background-clip: text` needed, taken for the same reason: what is wanted is the
     /// shape, and the shape is worth having whether the ink that came with it is any colour or
-    /// none (§CSS-TEXT-DECOR-3 §5.4).
+    /// none (§CSS-TEXT-DECOR-3 §4).
     #[test]
     fn a_word_with_no_ink_of_its_own_still_casts_the_shadow_it_was_writ() {
         let dl = listed(
@@ -5355,7 +5355,7 @@ mod glyph_tests {
     /// font is only settled once the cascade has finished writing the box — so a `.1em .2em .05em`
     /// written above its own `font-size: 40px` casts its copy 4px away and softens it 2px, which is
     /// what the same two declarations written in the other order have always cast (§CSS-TEXT-DECOR-3
-    /// §5.4: the computed value is "any length made absolute", and the measuring is the box's own).
+    /// §4: the computed value is "three absolute lengths", and the measuring is the box's own).
     #[test]
     fn a_shadow_written_before_its_size_casts_as_far_as_one_written_after() {
         let before = shadow_of(&listed(

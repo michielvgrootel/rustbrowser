@@ -1371,8 +1371,8 @@ the cascade has written it: `text-shadow: .1em .2em .05em` written above `font-s
 1.6px away and softened it 0.8, and the same two declarations in the other order cast it 4px and
 softened it 2.
 
-**The painter is where the font §CSS-TEXT-DECOR-3 §5.4 means already stands.** The section's computed
-value is "any length made absolute" and the property is inherited, a paragraph's shadow belonging to the
+**The painter is where the font §CSS-TEXT-DECOR-3 §4 means already stands.** The section's computed
+value is "three absolute lengths" and the property is inherited, a paragraph's shadow belonging to the
 words of the `<em>` inside it, so the three distances are measured by the box whose letters the copy is
 cut from and come down as the figure that box settled on. [`TextShadow`] holds `x`, `y` and `blur` as
 [`Length`]s now, `shadowing` keeps `px`, `em`, `ex`, `ch` and a `Calc` with no percent term in one, and
@@ -1393,7 +1393,7 @@ only way in which it differs from the three lengths that went through those two 
 above it.
 
 **A share no grammar offers, and a softening whose sign is the font's.** `shadowing` refuses a
-percentage, and of the three refusals [`length_no_share`] now carries this is the plainest: §5.4 has no
+percentage, and of the three refusals [`length_no_share`] now carries this is the plainest: §4 has no
 `<percentage>` in the grammar at all, so `10%` is not a value this engine is short of a reference for
 but a value the property does not take, and it takes the whole list down with it as `inset` and a fourth
 length do. Keeping the shape moved one more rule off the pixels and onto the length — a softening may
@@ -1459,8 +1459,8 @@ would hand `Em(1.5)` to a 10px block the moment it holds a term — 15px of blan
 `8` found this door for `line-height` and `letter-spacing`; here the fold is written before the hole is,
 and leaving it out is one of the five mutations below.
 
-**A percentage is refused, and this one is a real declaration.** `8` refused `150%` because §CSS-TEXT-4
-§4.5 names nothing for a share to be taken of. §16.1 is not so tight: it takes a `<percentage>`, measures
+**A percentage is refused, and this one is a real declaration.** `8` refused `150%` because §CSS-TEXT-3
+§7.2 names nothing for a share to be taken of. §16.1 is not so tight: it takes a `<percentage>`, measures
 it as "a percentage of the containing block width", and even leaves the share standing in the computed
 value. What this engine lacks is somewhere to put the answer — the width the section names belongs to the
 box *around* the one that wears the indent, the line breaker has only that inner width in hand, and
@@ -1527,7 +1527,7 @@ parse arm each now, and the split says which is which and why.
 
 **A share is still refused, and now for the property's own reason.** `ValueCtx::px` has no containing block
 to fold `150%` against, and the old fold took that for a verdict on the value; `spacing` refuses a
-percentage and any `Calc` carrying one because §CSS-TEXT-4 §4.5 writes the value as `normal | <length>` and
+percentage and any `Calc` carrying one because §CSS-TEXT-3 §7.2 writes the value as `normal | <length>` and
 names nothing a share here could be taken of. A bare `1.5` goes the same way — that spelling is
 `line-height`'s. `rem` and the four viewport terms fold where they stand, their references settled before
 the declaration is, and `normal` stays the zero it always was.

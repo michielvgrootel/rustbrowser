@@ -1480,7 +1480,7 @@ fn set_paint(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx)
         }
         // The same shape a box shadow is, minus the two things a box shadow can do to an edge: a copy
         // of letters has no edge to spread and none to turn inward, and `inset` is refused with the
-        // fourth length beside it (§CSS-TEXT-DECOR-3 §5.4).
+        // fourth length beside it (§CSS-TEXT-DECOR-3 §4).
         "text-shadow" => {
             if t == "none" {
                 style.text_shadow.clear();
@@ -2170,7 +2170,7 @@ fn box_shadows(raw: &str, ctx: &ValueCtx) -> Option<Vec<BoxShadow>> {
 
 /// `text-shadow: 1px 2px 3px #f00, 0 0 5px` — the copies a run of words lays under itself, in the
 /// order the page listed them, which is the order CSS stacks them: first written, topmost (§CSS-TEXT-
-/// DECOR-3 §5.4). Two offsets, an optional softening, an optional colour that is `currentColor` when
+/// DECOR-3 §4). Two offsets, an optional softening, an optional colour that is `currentColor` when
 /// the page writes none. What the grammar has neither of is a box shadow's `inset` or its fourth
 /// length, and a negative softening is refused with them: a copy of letters has no edge to work on.
 ///
@@ -2533,7 +2533,7 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "font-variant" => t == "normal" || t == "small-caps",
         "line-height" => return Some(line_height(style, t, ctx)),
         "letter-spacing" => match t {
-            // The initial value, and the only keyword §4.5's grammar holds besides a `<length>`: the
+            // The initial value, and the only keyword §7.2's grammar holds besides a `<length>`: the
             // glyphs keep the room the font gives them, which is no distance to add.
             "normal" => {
                 style.font.letter_spacing = Length::Zero;
@@ -2975,7 +2975,7 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// nothing that asks for a share of anything.
 ///
 /// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-3 §7.2
-/// names no reference a `150%` would be taken of, [`shadowing`] because §CSS-TEXT-DECOR-3 §5.4
+/// names no reference a `150%` would be taken of, [`shadowing`] because §CSS-TEXT-DECOR-3 §4
 /// gives a shadow's distances no percentage in the grammar at all, [`shading`] because §CSS-BG-3
 /// §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
 /// §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, [`parting`] because §CSS21 §17.6.1
@@ -3000,7 +3000,7 @@ fn length_no_share(ctx: &ValueCtx, t: &str) -> Option<Length> {
 ///
 /// A share is the whole difference between the two grammars. A decoration thickness is a
 /// `<length-percentage>` whose percentage means a share of the element's own font, so the helper
-/// above holds one for it; §4.5 names no reference for a percentage here, which makes `150%` a
+/// above holds one for it; §7.2 names no reference for a percentage here, which makes `150%` a
 /// declaration to drop rather than one to lend a reference to. A bare `1.5` is refused by the same
 /// reading — that spelling belongs to `line-height`, and a tracking of one and a half pixels would
 /// be a wrong answer to a question the page never asked.
@@ -3035,13 +3035,13 @@ fn indention(ctx: &ValueCtx, t: &str) -> Option<Length> {
     }
 }
 
-/// `text-shadow`'s three `<length>`s (§CSS-TEXT-DECOR-3 §5.4): the terms [`font_relative`] keeps, and
+/// `text-shadow`'s three `<length>`s (§CSS-TEXT-DECOR-3 §4): the terms [`font_relative`] keeps, and
 /// no percentage either.
 ///
 /// This refusal is the plainest of the three, because the section's grammar has no `<percentage>` in
-/// it at all — a shadow's offsets and its softening are lengths, and the computed value is "any length
-/// made absolute". So `10%` is not a value this engine is short of a reference for; it is a value the
-/// property does not take, and the whole shadow goes with it as `inset` and a fourth length do.
+/// it at all — a shadow's offsets and its softening are lengths, and the computed value is three
+/// absolute lengths. So `10%` is not a value this engine is short of a reference for; it is a value
+/// the property does not take, and the whole shadow goes with it as `inset` and a fourth length do.
 ///
 /// What is kept is weighed by the box whose words are drawn — the three distances of one entry always
 /// by the same font, since a copy of letters cannot sit half an `em` from words measured in another.
@@ -4771,7 +4771,7 @@ mod tests {
             "2rem is the root's 16px, not this box's 40"
         );
 
-        // A share has no reference to be a share of (§4.5 names none), and a bare number is the
+        // A share has no reference to be a share of (§7.2 names none), and a bare number is the
         // spelling `line-height` keeps for itself.
         for text in [
             "letter-spacing: 150%",
@@ -7330,9 +7330,9 @@ mod tests {
     /// The three distances reach the computed style as the lengths the page wrote them in: `em`,
     /// `ex`, `ch` and the `em` term of a `calc()` all keep their shape, and only the terms whose
     /// reference is settled before any declaration is written — `rem` and the viewport ones — come to
-    /// pixels on the way. What the grammar has no percentage in keeps none of either: §5.4 gives a
+    /// pixels on the way. What the grammar has no percentage in keeps none of either: §4 gives a
     /// shadow's offsets and its softening lengths and nothing else, so `10%` goes with the shadow it
-    /// belongs to just as `inset` and a fourth length do (§CSS-TEXT-DECOR-3 §5.4).
+    /// belongs to just as `inset` and a fourth length do (§CSS-TEXT-DECOR-3 §4).
     #[test]
     fn a_shadow_keeps_the_lengths_the_page_wrote_in() {
         let s = applied(&["text-shadow: .1em .2em"]);
@@ -7423,7 +7423,7 @@ mod tests {
 
     /// `text-shadow` takes a box shadow's shape and none of its edges: two offsets, an optional
     /// softening, an optional colour, and a list of them when the page writes commas — the first
-    /// written lying on top of the rest (§CSS-TEXT-DECOR-3 §5.4). `currentColor` is what a page gets
+    /// written lying on top of the rest (§CSS-TEXT-DECOR-3 §4). `currentColor` is what a page gets
     /// for the colour it does not write, `none` is the whole list emptied, and the two things a box
     /// shadow can do to an edge are refused here rather than read and ignored.
     #[test]

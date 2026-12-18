@@ -488,7 +488,7 @@ fn a_background_cut_to_letters_is_cut_to_the_letters_a_page_shows() {
 /// shadow's own colour, under ink that need not be there at all. The fixture writes one word twice —
 /// the first with `color: transparent` and a red shadow six pixels along, the second inked black with
 /// nothing cast — and asks whether the red is the black, six pixels on, column for column
-/// (§CSS-TEXT-DECOR-3 §5.4).
+/// (§CSS-TEXT-DECOR-3 §4).
 #[test]
 fn a_word_casts_its_shadow_across_the_page() {
     const CAST: &str = "\
