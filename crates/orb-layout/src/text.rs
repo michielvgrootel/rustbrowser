@@ -133,10 +133,12 @@ impl TextMeasurer {
     /// Width of the longest unbreakable run in `text`: the min-content width of
     /// a text run, which shrink-to-fit sizing needs.
     ///
-    /// `break_anywhere` is `overflow-wrap: anywhere`, the one value of the
-    /// property that has a say in sizing: a run that may be cut between any two
-    /// characters is only as wide as its widest one, so a box that wraps its
-    /// text can be that narrow. `break-word` is deliberately not — it is a last
+    /// `break_anywhere` is `overflow-wrap: anywhere`, or `word-break: break-all`
+    /// (and the deprecated `break-word` that acts as it): the effects of
+    /// `word-break` are taken into account when computing intrinsic sizes
+    /// (§CSS-TEXT-3 §5.1), and a run that may be cut between any two characters is
+    /// only as wide as its widest one, so a box that wraps its text can be that
+    /// narrow. `overflow-wrap: break-word` is deliberately not — it is a last
     /// resort for a line that has run out, and a box sized to its content still
     /// has to be wide enough for the whole word.
     ///

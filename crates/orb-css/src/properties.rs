@@ -18,7 +18,7 @@ use orb_core::style::{
     GridTemplate, GridTemplateAreas, GridTrack, Intrinsic, Length, LineHeight, ObjectFit,
     ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis,
     ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    Visibility, WhiteSpace, Widths, WordBreak, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -249,6 +249,7 @@ pub fn is_inherited(name: &str) -> bool {
             | "white-space"
             | "overflow-wrap"
             | "word-wrap"
+            | "word-break"
             | "text-indent"
             | "text-transform"
             | "vertical-align"
@@ -419,6 +420,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "white-space" => style.white_space = src.white_space,
         // `word-wrap` is the name the draft gave the property, and pages still write it.
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = src.overflow_wrap,
+        "word-break" => style.word_break = src.word_break,
         // An indent folds at this same door for the same reason the two above do — its computed value is
         // the distance the block that wrote it measured (§CSS21 §16.1) — but it sits here among the text
         // properties rather than up with the font's, so the fold has to be repeated rather than shared.
@@ -632,6 +634,7 @@ const KNOWN: &[&str] = &[
     "text-align",
     "white-space",
     "overflow-wrap",
+    "word-break",
     "text-indent",
     "text-decoration-line",
     "text-decoration-style",
@@ -2406,12 +2409,22 @@ const WHITE_SPACE: &[(&str, WhiteSpace)] = &[
     ("break-spaces", WhiteSpace::BreakSpaces),
 ];
 
-/// `overflow-wrap`'s keywords. `break-all` is the value CSS Text gained later and this breaker has
-/// no drawing for it: a word is still only broken where the words around it could have broken.
+/// `overflow-wrap`'s keywords. `break-all` is `word-break`'s value (§CSS-TEXT-3 §5.1), where the
+/// breaker honours it; written here it is refused rather than taken for its neighbours.
 const OVERFLOW_WRAP: &[(&str, OverflowWrap)] = &[
     ("normal", OverflowWrap::Normal),
     ("break-word", OverflowWrap::BreakWord),
     ("anywhere", OverflowWrap::Anywhere),
+];
+
+/// `word-break`'s keywords (§CSS-TEXT-3 §5.1), the last of them the deprecated one: for
+/// compatibility with legacy content it has the same effect as `word-break: normal` and
+/// `overflow-wrap: anywhere` together, whatever the sheet says of that property.
+const WORD_BREAK: &[(&str, WordBreak)] = &[
+    ("normal", WordBreak::Normal),
+    ("break-all", WordBreak::BreakAll),
+    ("keep-all", WordBreak::KeepAll),
+    ("break-word", WordBreak::BreakWord),
 ];
 
 const FONT_STYLE: &[(&str, FontStyle)] = &[
@@ -2538,6 +2551,7 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
         "overflow-wrap" | "word-wrap" => kw_into(t, OVERFLOW_WRAP, |w| style.overflow_wrap = w),
+        "word-break" => kw_into(t, WORD_BREAK, |w| style.word_break = w),
         "text-indent" => match indention(ctx, t) {
             Some(l) => {
                 style.text_indent = l;
@@ -4378,9 +4392,8 @@ mod tests {
     }
 
     /// `overflow-wrap` has one question to answer — which words may be cut — and the name the
-    /// draft left behind answers it too. `break-all` is the value CSS Text gained later and this
-    /// breaker has no drawing for, so it is refused rather than taken for its neighbours
-    /// (§CSS-TEXT-3 §5.2).
+    /// draft left behind answers it too. `break-all` belongs to `word-break` (§CSS-TEXT-3 §5.1),
+    /// so it is refused here rather than taken for its neighbours.
     #[test]
     fn overflow_wrap_says_which_words_may_be_cut() {
         assert_eq!(
@@ -4405,6 +4418,44 @@ mod tests {
             "overflow-wrap: break-all",
             "overflow-wrap: break-words",
             "word-wrap: maybe",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+    }
+
+    /// `word-break` says where lines may break within a word: `break-all` puts a break
+    /// opportunity between every two characters, `keep-all` forbids breaking within words the
+    /// breaker already keeps whole, and the deprecated `break-word` acts as `overflow-wrap:
+    /// anywhere` whatever the sheet says of that property (§CSS-TEXT-3 §5.1).
+    #[test]
+    fn word_break_says_where_lines_may_break_within_a_word() {
+        assert_eq!(
+            applied(&["word-break: break-all"]).word_break,
+            WordBreak::BreakAll
+        );
+        assert_eq!(
+            applied(&["word-break: keep-all"]).word_break,
+            WordBreak::KeepAll
+        );
+        assert_eq!(
+            applied(&["word-break: normal"]).word_break,
+            WordBreak::Normal,
+            "the initial value, written out"
+        );
+        assert_eq!(
+            applied(&["word-break: break-word"]).word_break,
+            WordBreak::BreakWord,
+            "the deprecated keyword is still a keyword"
+        );
+        assert_eq!(
+            applied_from(&applied(&["word-break: break-all"]), &["color: red"]).word_break,
+            WordBreak::BreakAll,
+            "and it is inherited: a paragraph's cut words are the words inside it"
+        );
+        for bad in [
+            "word-break: anywhere",
+            "word-break: break-words",
+            "word-break: maybe",
         ] {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }

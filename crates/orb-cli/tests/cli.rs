@@ -3102,6 +3102,80 @@ fn a_word_cut_in_two_paints_its_pieces_where_the_line_ends() {
     );
 }
 
+/// The same word in the same box, once left to itself and once with `word-break: break-all`
+/// asking for it to be cut between any two characters. The asking changes where the ink lands —
+/// off the right edge of the box, or onto the lines below it — so this counts the letters' pixels
+/// in those two places rather than asking which glyph was drawn where.
+#[test]
+fn a_word_broken_between_any_two_characters_keeps_its_ink_inside_its_box() {
+    let page = |cls: &str| {
+        "<title>Break-all fixture</title>\
+         <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+         p{margin:0;width:60px;color:rgb(0,0,0);font-family:sans-serif;font-size:24px;\
+         line-height:40px}\
+         .cut{word-break:break-all}</style>\
+         <p class=%s>extralargeword</p>"
+            .replace("%s", cls)
+    };
+    let (cut, whole) = (page("cut"), page("none"));
+    let dir = workspace(&[("cut.html", cut.as_str()), ("whole.html", whole.as_str())]);
+    let picture = |name: &str| -> image::RgbaImage {
+        let shot = orb(
+            &dir,
+            &["render", &address(&dir, name), "-o", "cut-word.png"],
+        );
+        assert!(shot.status.success(), "{}", err(&shot));
+        image::open(dir.join("cut-word.png"))
+            .expect("a PNG")
+            .to_rgba8()
+    };
+    let (cut, whole) = (picture("cut.html"), picture("whole.html"));
+
+    // Ink is any pixel the black letters left on the white page, counted either inside the sixty
+    // pixels the paragraph was given or past them, and one line of rows at a time.
+    let ink = |p: &image::RgbaImage, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| -> u32 {
+        ys.flat_map(|y| xs.clone().map(move |x| p.get_pixel(x, y).0[0] < 128))
+            .filter(|dark| *dark)
+            .count() as u32
+    };
+    let (first, second) = (0..40, 40..80);
+    let (boxed, past) = (0..60, 60..200);
+
+    // Left to itself the word rides over the edge of the box and leaves the line below it empty —
+    // what `word-break: normal` asks for, and all the breaker could do before the property.
+    assert!(
+        ink(&whole, past.clone(), first.clone()) > 40,
+        "the word overflowed its box"
+    );
+    assert_eq!(
+        ink(&whole, 0..200, second.clone()),
+        0,
+        "and nothing came to the next line"
+    );
+
+    // Told to cut it between any two characters, the same letters stay inside the box and go down
+    // instead of across.
+    assert!(
+        ink(&cut, boxed.clone(), first.clone()) > 40,
+        "the head of the word, in the box"
+    );
+    assert!(
+        ink(&cut, boxed.clone(), second.clone()) > 40,
+        "the rest of it on the line below"
+    );
+    assert!(
+        ink(&cut, past.clone(), 0..160) * 4 < ink(&whole, past.clone(), first.clone()),
+        "barely any letter left the box once the word was cut"
+    );
+
+    // Every letter was drawn in both pictures: cutting moved the ink about, it did not lose any.
+    let (cut_all, whole_all) = (ink(&cut, 0..200, 0..240), ink(&whole, 0..200, 0..240));
+    assert!(
+        cut_all > whole_all * 7 / 10 && whole_all > cut_all * 7 / 10,
+        "the same word cut or not: {cut_all} vs {whole_all}"
+    );
+}
+
 #[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();

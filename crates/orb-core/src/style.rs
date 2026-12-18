@@ -171,6 +171,36 @@ pub enum OverflowWrap {
     Anywhere,
 }
 
+/// `word-break`: whether a line may break within a word, and where (§CSS-TEXT-3 §5.1).
+///
+/// Where `overflow-wrap` asks what becomes of a word that has nowhere to go, this property asks
+/// the question one step earlier: is a word a thing a line may not cross at all, or a run of
+/// characters a line may break between any two of? The breaker knows a word only as a run between
+/// two spaces, so of the four keywords only `BreakAll` has work to do here: `KeepAll` forbids
+/// breaking within words the breaker already keeps whole, and the deprecated `BreakWord` acts as
+/// `overflow-wrap: anywhere` whatever the sheet says of that property.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WordBreak {
+    /// Words break according to their customary rules — which in this engine means between
+    /// words, and nowhere within one.
+    #[default]
+    Normal,
+    /// Breaking is allowed within words: a break opportunity sits between every two characters,
+    /// so a word that does not fit what is left of the line is cut where the line runs out and
+    /// its tail goes down to the next. Like `overflow-wrap: anywhere` it reaches intrinsic
+    /// sizing: a box that shrink-wraps this text may be as narrow as its widest character.
+    BreakAll,
+    /// Breaking is forbidden within words. The engine breaks a word nowhere but at its ends — a
+    /// run between two spaces is the smallest thing a line may break inside of — so there is
+    /// nothing here to forbid and the value is worn as [`WordBreak::Normal`] until the
+    /// line-breaking rules that would give it something to suppress take a road.
+    KeepAll,
+    /// The deprecated keyword, kept for compatibility with legacy content: the same effect as
+    /// `word-break: normal` and `overflow-wrap: anywhere` together, whatever the sheet says of
+    /// `overflow-wrap`.
+    BreakWord,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BorderStyle {
     #[default]
@@ -1721,6 +1751,9 @@ pub struct ComputedStyle {
     pub white_space: WhiteSpace,
     /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.2).
     pub overflow_wrap: OverflowWrap,
+    /// `word-break`: whether lines may break between any two characters within a word
+    /// (§CSS-TEXT-3 §5.1).
+    pub word_break: WordBreak,
     /// `text-indent`: the blank space left before the first line a block container flows (§CSS21 §16.1).
     ///
     /// A [`Length`] kept in the shape it was written in, and weighed by [`Length::off_font`] where the
@@ -1930,6 +1963,7 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
             overflow_wrap: OverflowWrap::Normal,
+            word_break: WordBreak::Normal,
             text_indent: Length::Zero,
             text_decoration: 0,
             text_decoration_style: DecoStyle::Solid,
@@ -2070,6 +2104,7 @@ impl ComputedStyle {
         self.text_align = parent.text_align;
         self.white_space = parent.white_space;
         self.overflow_wrap = parent.overflow_wrap;
+        self.word_break = parent.word_break;
         // An indent of `2em` on a 40px block is 80px of blank space by the time it is a computed value
         // (§CSS21 §16.1), and a 10px block below inherits that computed value: the 80px, and not a fresh
         // `2em` of its own 10px, which would indent it by 20px — a quarter of what was asked. A

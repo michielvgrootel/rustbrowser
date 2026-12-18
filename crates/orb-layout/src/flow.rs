@@ -39,7 +39,12 @@
 //!
 //! ## Not here yet
 //!
-//! `word-break: break-all` and hyphenation. Nothing of `vertical-align` is left unread: `sub`,
+//! Hyphenation, and the line-breaking rules that would give `word-break: keep-all` something to
+//! forbid: `word-break` says where lines may break within a word (§CSS-TEXT-3 §5.1), but the
+//! breaker knows a word only as a run between spaces and no break opportunity inside one beyond
+//! the cuts `overflow-wrap` and `word-break` make, so a run of characters no space falls in — a
+//! CJK sentence, say — rides over the edge of the line it cannot fit, `keep-all`'s answer for it
+//! whether the page asked or not. Nothing of `vertical-align` is left unread: `sub`,
 //! `super` and `middle` move a box off the baseline its line was given, a `<length>` and a
 //! `<percentage>` — a `calc` sum of the two included — move it by just that distance, a share in
 //! such a distance being taken of the line-height of the box the value was written on,
@@ -53,8 +58,8 @@
 //! `rowspan` reaches, and a table's borders are settled by either of §17.6's models: the separated one
 //! as each box paints its own, the collapsing one line by line before a box of the table is measured.
 //! A word too wide for its line does
-//! break where `overflow-wrap` says it may, and the cut falls between characters: no cluster table
-//! backs it, so a combining mark can be left off the letter it belongs to.
+//! break where `overflow-wrap` or `word-break` says it may, and the cut falls between characters: no
+//! cluster table backs it, so a combining mark can be left off the letter it belongs to.
 //! Of the replaced boxes a page writes, the formatter reads the picture's own size and
 //! the `width` and `height` the page asked for — and it reads those two only because
 //! [`orb_css::hints`] turns them into the properties they are hints for (§HTML15.4.3), so no size
@@ -76,7 +81,7 @@ use orb_core::paint::ImageBits;
 use orb_core::style::{
     BorderCollapse, BorderStyle, Clear, ComputedStyle, Display, Float as CssFloat, FontSpec,
     Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign, VerticalAlign, Visibility,
-    WhiteSpace,
+    WhiteSpace, WordBreak,
 };
 use orb_core::Color;
 use rustc_hash::FxHashMap;
@@ -2071,6 +2076,10 @@ impl Flow<'_> {
         let wraps = st.white_space.wraps();
         // `overflow-wrap`: whether a word too wide for its line may be cut, and at what point.
         let breaks = st.overflow_wrap;
+        // `word-break`: whether lines may break between any two characters whatever the word
+        // (§CSS-TEXT-3 §5.1), and the deprecated keyword that acts as `overflow-wrap: anywhere`
+        // whatever `breaks` says.
+        let word_break = st.word_break;
 
         let mut boxes: Vec<LayoutBox> = Vec::new();
         let mut lines: Vec<LineBox> = Vec::new();
@@ -2148,17 +2157,24 @@ impl Flow<'_> {
                         let (rise, pin) =
                             self.align_box(container, chain_of(&atoms[i]), None, (a, d));
                         let too_wide = x + w > line_x + line_w + 0.5;
-                        // Which word `overflow-wrap` lets be cut here. `break-word` cuts only a
-                        // word no line of this width would hold, so one that merely does not fit
-                        // what is left of *this* line still moves whole to the next; `anywhere`
-                        // sees a break opportunity between every two characters and so cuts where
-                        // the line runs out (§CSS-TEXT-3 §5.2).
+                        // Which word may be cut here. `word-break` answers first: `break-all`
+                        // puts a break opportunity between every two characters whatever the word
+                        // (§CSS-TEXT-3 §5.1), and the deprecated `break-word` acts as
+                        // `overflow-wrap: anywhere` whatever the sheet says of that property, so
+                        // both cut where the line runs out. Otherwise `overflow-wrap` has its
+                        // say: `break-word` cuts only a word no line of this width would hold, so
+                        // one that merely does not fit what is left of *this* line still moves
+                        // whole to the next; `anywhere` sees a break opportunity between every two
+                        // characters and so cuts where the line runs out (§CSS-TEXT-3 §5.2).
                         let may_cut = too_wide
                             && wraps
-                            && match breaks {
-                                OverflowWrap::Normal => false,
-                                OverflowWrap::BreakWord => w > line_w + 0.5,
-                                OverflowWrap::Anywhere => true,
+                            && match word_break {
+                                WordBreak::BreakAll | WordBreak::BreakWord => true,
+                                WordBreak::Normal | WordBreak::KeepAll => match breaks {
+                                    OverflowWrap::Normal => false,
+                                    OverflowWrap::BreakWord => w > line_w + 0.5,
+                                    OverflowWrap::Anywhere => true,
+                                },
                             };
                         if too_wide && wraps && !frags.is_empty() && !may_cut {
                             break; // the word starts the next line
@@ -2982,8 +2998,8 @@ impl Flow<'_> {
     /// depend on its siblings), and for an inline run the sum for max-content
     /// against the widest single atom for min-content — a line break can only
     /// happen between atoms, never inside one, unless `overflow-wrap: anywhere`
-    /// says the word itself may be cut, which is the one thing that value does
-    /// here that `break-word` does not. A replaced element answers with its
+    /// or `word-break: break-all` says the word itself may be cut, which is what
+    /// those two values do here that `break-word` does not. A replaced element answers with its
     /// picture's own width, or with nothing at all while the picture is still on the
     /// wire — there is no intrinsic size to know without the image itself.
     fn content_widths(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> (f32, f32) {
@@ -2992,11 +3008,16 @@ impl Flow<'_> {
         if node.is_text() {
             let raw = node.text.as_ref().map(|s| s.as_str()).unwrap_or("");
             let full = text.measure(raw, &st.font).w;
-            // `anywhere` is the value that reaches in here: a run it lets be cut
-            // anywhere is only as wide as its widest character, so a box sized to its
-            // content may be that narrow. `break-word` keeps the word whole for
-            // sizing, and text that is not allowed to wrap offers no cut at all.
-            let anywhere = st.overflow_wrap == OverflowWrap::Anywhere && st.white_space.wraps();
+            // `anywhere` is the value of `overflow-wrap` that reaches in here: a run it lets
+            // be cut anywhere is only as wide as its widest character, so a box sized to its
+            // content may be that narrow. `break-word` keeps the word whole for sizing, and text
+            // that is not allowed to wrap offers no cut at all. `word-break` reaches in too —
+            // §5.1 takes its effects into account when computing intrinsic sizes — and
+            // `break-all`, and the deprecated `break-word` that acts as `anywhere`, put a break
+            // opportunity between every two characters just as `anywhere` does.
+            let anywhere = st.white_space.wraps()
+                && (st.overflow_wrap == OverflowWrap::Anywhere
+                    || matches!(st.word_break, WordBreak::BreakAll | WordBreak::BreakWord));
             let min = text.min_content_width(raw, &st.font, anywhere);
             return (min.min(full), full);
         }
@@ -7602,6 +7623,151 @@ mod tests {
         assert!(
             lone.iter().all(|p| p.w > 0.0),
             "and each line carries its letter: {lone:?}"
+        );
+    }
+
+    /// What `break-all` does that `overflow-wrap: normal` does not: cut a word that merely does
+    /// not fit what is left of *this* line. `word-break` answers before `overflow-wrap` —
+    /// `break-all` puts a break opportunity between every two characters (§CSS-TEXT-3 §5.1) — so
+    /// the word is cut where the line runs out and its tail goes down, where `normal` would have
+    /// moved it whole to the next line. The deprecated `break-word` keyword cuts here too: it has
+    /// the same effect as `overflow-wrap: anywhere` whatever the sheet says of that property, so
+    /// it is cut even with `overflow-wrap: break-word` written beside it, which alone would have
+    /// moved the word whole.
+    #[test]
+    fn break_all_cuts_a_word_the_line_has_no_room_for() {
+        let word = "extraordinarily";
+        let slack = 8.0;
+        assert!(
+            width_of("one ") > slack,
+            "the fixture needs `one ` to crowd `{word}` out"
+        );
+        let wide = (width_of(word) + slack).ceil();
+
+        // `normal` is the breaker's own answer: the word that does not fit what is left of the
+        // line moves whole to the next, and no line is the narrower for the cut.
+        let (doc, root, _) = layout(
+            "<div id=d>one extraordinarily</div>",
+            &format!("#d{{width:{wide}px;line-height:20px;word-break:normal}}"),
+            400.0,
+        );
+        let mut whole = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut whole);
+        assert_eq!(whole.len(), 2, "the long word stayed whole: {whole:?}");
+        assert!(
+            (whole[1].y - 20.0).abs() < 0.01,
+            "and went to the line below: {whole:?}"
+        );
+
+        // Told `break-all`, the word is cut where the line runs out: its head finishes the line
+        // it was reached on, and its tail goes down to the next.
+        let (doc, root, _) = layout(
+            "<div id=d>one extraordinarily</div>",
+            &format!("#d{{width:{wide}px;line-height:20px;word-break:break-all}}"),
+            400.0,
+        );
+        let mut cut = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut cut);
+        assert!(
+            cut.len() > 2,
+            "`break-all` cut the word rather than move it: {cut:?}"
+        );
+        assert_eq!(
+            cut[1].y, 0.0,
+            "its head finished the line it was reached on: {cut:?}"
+        );
+        assert!(cut[1].x > 0.0, "behind the word already there: {cut:?}");
+        for p in &cut {
+            assert!(p.right() <= wide + 0.5, "no piece escapes the box: {p:?}");
+        }
+
+        // The deprecated keyword acts as `overflow-wrap: anywhere` whatever the sheet says of
+        // that property: cut even with `overflow-wrap: break-word` written beside it, which
+        // alone would have moved the word whole to the next line.
+        let (doc, root, _) = layout(
+            "<div id=d>one extraordinarily</div>",
+            &format!("#d{{width:{wide}px;line-height:20px;word-break:break-word;overflow-wrap:break-word}}"),
+            400.0,
+        );
+        let mut cut = Vec::new();
+        texts(by_id(&root, &doc, "d"), &mut cut);
+        assert!(
+            cut.len() > 2,
+            "the deprecated keyword cut the word rather than move it: {cut:?}"
+        );
+    }
+
+    /// §5.1 takes `word-break`'s effects into account when computing intrinsic sizes, and
+    /// `break-all`'s effect is a break opportunity between every two characters: a box that
+    /// shrink-wraps the text may then be as narrow as its widest letter, exactly as
+    /// `overflow-wrap: anywhere` lets one be.
+    #[test]
+    fn break_all_lets_a_box_that_wraps_its_text_shrink_to_one_letter() {
+        let word = "supercalifragilistic";
+        let wrapped = |v: &str| {
+            let (doc, root, _) = layout(
+                &format!("<div id=d><span id=i>{word}</span></div>"),
+                &format!(
+                    "#d{{width:60px;line-height:20px;word-break:{}}}#i{{display:inline-block}}",
+                    v
+                ),
+                400.0,
+            );
+            let i = by_id(&root, &doc, "i");
+            (i.rect.w, i.lines.len())
+        };
+
+        let word_w = width_of(word);
+        assert!(
+            word_w > 60.0,
+            "the word must not fit the box it is written in"
+        );
+
+        let (left_alone, left_alone_lines) = wrapped("normal");
+        let (one_letter, one_letter_lines) = wrapped("break-all");
+
+        assert!(
+            (left_alone - word_w).abs() < 0.01,
+            "`normal` sizes to the word: {left_alone} vs {word_w}"
+        );
+        assert_eq!(left_alone_lines, 1, "and cuts nothing either");
+        assert!(
+            (one_letter - 60.0).abs() < 0.01,
+            "break-all shrinks the box to the line: {one_letter}"
+        );
+        assert!(
+            one_letter + 0.01 < word_w,
+            "the box shrank: {one_letter} vs {word_w}"
+        );
+        assert!(
+            one_letter_lines > 1,
+            "the word is cut inside it: {one_letter_lines} lines"
+        );
+    }
+
+    /// `keep-all` forbids breaking within words — which in this engine is already what the breaker
+    /// does, knowing no break opportunity inside a whitespace-delimited word but the cuts
+    /// `overflow-wrap` and `word-break` make. The keyword is parsed and worn as `normal` until the
+    /// line-breaking rules give it something to forbid (§CSS-TEXT-3 §5.1).
+    #[test]
+    fn keep_all_forbids_nothing_the_breaker_already_kept_whole() {
+        let (doc, root, _) = layout(
+            "<div id=d>supercalifragilistic</div>",
+            "#d{width:40px;line-height:20px;word-break:keep-all}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let mut whole = Vec::new();
+        texts(d, &mut whole);
+        assert_eq!(whole.len(), 1, "one word, one fragment: {whole:?}");
+        assert!(
+            whole[0].right() > 40.0,
+            "and it rides over the edge of the box, as `normal` would have it: {whole:?}"
+        );
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            1,
+            "one line, however wide"
         );
     }
 
