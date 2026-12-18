@@ -92,6 +92,7 @@ use ::taffy::{
     LengthPercentage, Size as TSize, TaffyTree,
 };
 
+use crate::hyphen::{self, HYPHEN};
 use crate::subgrid;
 use crate::taffy;
 use crate::text::{FragMetrics, TextMeasurer};
@@ -1634,7 +1635,9 @@ fn translate(b: &mut LayoutBox, dx: f32, dy: f32) {
 /// The line breaker works on these rather than on DOM nodes: after `white-space`
 /// processing, what matters is which pieces can be pulled apart and which cannot.
 enum Atom {
-    /// Text with no break opportunity inside — usually one word, always measured.
+    /// Text — usually one word — measured as one piece. `cuts` says where a line may break
+    /// inside it: the places the word's conditional hyphens and the dictionary left it, per
+    /// §CSS-TEXT-4 §6.3. Empty for every word this engine will not hyphenate.
     Word {
         owner: usize,
         chain: Vec<usize>,
@@ -1642,6 +1645,7 @@ enum Atom {
         w: f32,
         asc: f32,
         desc: f32,
+        cuts: Vec<usize>,
     },
     /// A space between words. `hard` ones (`white-space: pre`) never collapse and
     /// never hang off the end of a line.
@@ -1777,7 +1781,8 @@ impl Flow<'_> {
         self.flush_word(&mut word, st, owner, chain, text, out);
     }
 
-    /// Emit the word accumulated so far, measured as one unbreakable run.
+    /// Emit the word accumulated so far, measured as one piece: the hyphenation opportunities
+    /// inside it travel with the atom, not as breaks of their own.
     fn flush_word(
         &self,
         word: &mut String,
@@ -1790,7 +1795,15 @@ impl Flow<'_> {
         if word.is_empty() {
             return;
         }
-        let s: Arc<String> = Arc::new(std::mem::take(word));
+        // §CSS-TEXT-4 §6.3: the soft hyphen is a control character for line breaking and
+        // never ink, so it is lifted out of the word whatever `hyphens` says; what remains,
+        // and the places a line may break there, travel with the atom.
+        let taken = std::mem::take(word);
+        let (word, cuts) = hyphen::opportunities(&taken, st.hyphens);
+        if word.is_empty() {
+            return;
+        }
+        let s: Arc<String> = Arc::new(word);
         let m = text.measure(&s, &st.font);
         out.push(Atom::Word {
             owner,
@@ -1799,6 +1812,7 @@ impl Flow<'_> {
             w: m.w,
             asc: m.ascent,
             desc: m.descent,
+            cuts,
         });
     }
 }
@@ -1984,10 +1998,14 @@ fn break_word(
     avail: f32,
 ) -> Option<(f32, f32, f32)> {
     // The word, taken out of the list so the list can be written back to.
-    let (owner, chain, s) = match &atoms[at] {
+    let (owner, chain, s, hyphen_cuts) = match &atoms[at] {
         Atom::Word {
-            owner, chain, s, ..
-        } => (*owner, chain.clone(), s.clone()),
+            owner,
+            chain,
+            s,
+            cuts,
+            ..
+        } => (*owner, chain.clone(), s.clone(), cuts.clone()),
         _ => return None,
     };
     // Every place the word could be cut, in order: the offset of each character but the first.
@@ -2004,19 +2022,101 @@ fn break_word(
     let tail_s: Arc<String> = Arc::new(s[cut..].to_string());
     let head_m = text.measure(&head_s, font);
     let tail_m = text.measure(&tail_s, font);
-    let piece = |s: Arc<String>, m: FragMetrics, chain: Vec<usize>| Atom::Word {
+    let piece = |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, chain: Vec<usize>| Atom::Word {
         owner,
         chain,
         s,
         w: m.w,
         asc: m.ascent,
         desc: m.descent,
+        cuts,
+    };
+    // The hyphenation opportunities after the cut travel with the tail, rebased to the
+    // string the tail now wears; the head is placed on this line, and its places to break
+    // are spent.
+    let tail_cuts: Vec<usize> = hyphen_cuts
+        .iter()
+        .copied()
+        .filter(|c| *c > cut)
+        .map(|c| c - cut)
+        .collect();
+    atoms.splice(
+        at..at + 1,
+        [
+            piece(head_s, head_m, Vec::new(), chain.clone()),
+            piece(tail_s, tail_m, tail_cuts, chain),
+        ],
+    );
+    Some((head_m.w, head_m.ascent, head_m.descent))
+}
+
+/// Cut the word standing at `at` in `atoms` at a hyphenation opportunity (§CSS-TEXT-4 §6.3),
+/// and leave the head that ends this line and the tail that opens the next where the one word
+/// stood.
+///
+/// The head takes as much of the word as fits, ending at the last opportunity where the head
+/// and the hyphen together fit in `avail`; the hyphen is the mark §6.3.2's `auto` leaves to
+/// the language's typographic conventions, and the one this engine's dictionary writes.
+/// `None` means no opportunity fits and nothing was touched: the word moves whole to the next
+/// line, where `overflow-wrap` may yet have its say. A word only grows wider as it goes, so
+/// the last opportunity that fits is found in as many measurements as the word has
+/// opportunities — the width cache has seen each of those heads by the time a later line asks
+/// about one again.
+fn break_hyphenated(
+    text: &mut TextMeasurer,
+    atoms: &mut Vec<Atom>,
+    at: usize,
+    font: &FontSpec,
+    avail: f32,
+) -> Option<(f32, f32, f32)> {
+    // The word and its opportunities, taken out of the list so the list can be written back to.
+    let (owner, chain, s, cuts) = match &atoms[at] {
+        Atom::Word {
+            owner,
+            chain,
+            s,
+            cuts,
+            ..
+        } => (*owner, chain.clone(), s.clone(), cuts.clone()),
+        _ => return None,
+    };
+    if cuts.is_empty() {
+        return None;
+    }
+    // The head as it will be drawn — the letters and the hyphen the break was marked with —
+    // is what has to fit, so it is the head as it will be drawn that is measured.
+    let fits =
+        cuts.partition_point(|&cut| text.width(&format!("{}{}", &s[..cut], HYPHEN), font) <= avail);
+    if fits == 0 {
+        return None;
+    }
+    let cut = cuts[fits - 1];
+    let head_s: Arc<String> = Arc::new(format!("{}{}", &s[..cut], HYPHEN));
+    let tail_s: Arc<String> = Arc::new(s[cut..].to_string());
+    let head_m = text.measure(&head_s, font);
+    let tail_m = text.measure(&tail_s, font);
+    // The opportunities after the cut travel with the tail, rebased to the string the tail
+    // now wears; the head is placed on this line, and its places to break are spent.
+    let tail_cuts: Vec<usize> = cuts
+        .iter()
+        .copied()
+        .filter(|c| *c > cut)
+        .map(|c| c - cut)
+        .collect();
+    let piece = |s: Arc<String>, m: FragMetrics, cuts: Vec<usize>, chain: Vec<usize>| Atom::Word {
+        owner,
+        chain,
+        s,
+        w: m.w,
+        asc: m.ascent,
+        desc: m.descent,
+        cuts,
     };
     atoms.splice(
         at..at + 1,
         [
-            piece(head_s, head_m, chain.clone()),
-            piece(tail_s, tail_m, chain),
+            piece(head_s, head_m, Vec::new(), chain.clone()),
+            piece(tail_s, tail_m, tail_cuts, chain),
         ],
     );
     Some((head_m.w, head_m.ascent, head_m.descent))
@@ -2196,6 +2296,44 @@ impl Flow<'_> {
                         let (rise, pin) =
                             self.align_box(container, chain_of(&atoms[i]), None, (a, d));
                         let too_wide = x + w > line_x + line_w + 0.5;
+                        // §CSS-TEXT-4 §6.3: a hyphenation opportunity is a soft wrap opportunity
+                        // within the word, and it is taken before `overflow-wrap`'s last resort —
+                        // the head takes as much of the word as fits, ending at the last
+                        // opportunity where head and hyphen together fit, and the tail opens the
+                        // next line. A word no opportunity fits moves on whole, where
+                        // `overflow-wrap` may yet have its say.
+                        let has_cuts =
+                            matches!(&atoms[i], Atom::Word { cuts, .. } if !cuts.is_empty());
+                        if too_wide && wraps && has_cuts {
+                            let room = (line_x + line_w - x).max(0.0);
+                            if let Some((hw, ha, hd)) = break_hyphenated(
+                                text,
+                                &mut atoms,
+                                i,
+                                &self.tree.node(owner).style.font,
+                                room,
+                            ) {
+                                // Where one atom stood there are now two, as for
+                                // `overflow-wrap`'s cut — only this head ends with the hyphen the
+                                // break was marked with.
+                                let head = Frag {
+                                    atom: i,
+                                    x,
+                                    w: hw,
+                                    asc: ha,
+                                    desc: hd,
+                                    atomic: None,
+                                    rise,
+                                    pin,
+                                };
+                                let (up, down) = line_room(&head);
+                                asc = asc.max(up);
+                                desc = desc.max(down);
+                                frags.push(head);
+                                i += 1;
+                                break;
+                            }
+                        }
                         // Which word may be cut here. `word-break` answers first: `break-all`
                         // puts a break opportunity between every two characters whatever the word
                         // (§CSS-TEXT-3 §5.1), and the deprecated `break-word` acts as
@@ -3046,11 +3184,15 @@ impl Flow<'_> {
         let st = &node.style;
         if node.is_text() {
             let raw = node.text.as_ref().map(|s| s.as_str()).unwrap_or("");
+            // §CSS-TEXT-4 §6.3: the soft hyphen is never ink, so neither width hears it — the
+            // max-content width measures the word without it, and the min-content width weighs
+            // the hyphenation opportunities the section says it considers below.
+            let plain = hyphen::opportunities(raw, st.hyphens).0;
             // §CSS-TEXT-4 §8.1: the max-content width is the whole run on one line, and every word
             // gap of it carries the distance `word-spacing` asks for — counted the way the tokenizer
             // emits the gaps. The min-content width takes no share of them: a gap is what a line
             // breaks at, and a line broken there holds none.
-            let full = text.measure(raw, &st.font).w
+            let full = text.measure(&plain, &st.font).w
                 + st.font.word_gap() * word_gaps(raw, st.white_space) as f32;
             // `anywhere` is the value of `overflow-wrap` that reaches in here: a run it lets
             // be cut anywhere is only as wide as its widest character, so a box sized to its
@@ -3062,7 +3204,7 @@ impl Flow<'_> {
             let anywhere = st.white_space.wraps()
                 && (st.overflow_wrap == OverflowWrap::Anywhere
                     || matches!(st.word_break, WordBreak::BreakAll | WordBreak::BreakWord));
-            let min = text.min_content_width(raw, &st.font, anywhere);
+            let min = text.min_content_width(raw, &st.font, anywhere, st.hyphens);
             return (min.min(full), full);
         }
         let cb = CB {
@@ -7904,6 +8046,163 @@ mod tests {
             line_owner(d).expect("line boxes").lines.len(),
             1,
             "one line, however wide"
+        );
+    }
+
+    /// §CSS-TEXT-4 §6.3.1's `manual`: the conditional hyphen is the word's only opportunity,
+    /// and the break it offers is marked with the hyphen §6.3.2's `auto` leaves to the
+    /// language — the soft hyphen itself is never ink, whether the break takes it or not.
+    #[test]
+    fn hyphens_manual_breaks_at_the_conditional_hyphen_and_marks_it() {
+        let (doc, root, _) = layout(
+            "<div id=d>ex\u{ad}ample</div>",
+            "#d{width:40px;line-height:20px}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        assert!(
+            width_of("example") > 40.0,
+            "the word must not fit the box it is written in"
+        );
+        let mut frags = Vec::new();
+        texts(d, &mut frags);
+        assert_eq!(
+            frags.len(),
+            2,
+            "the word broke at its soft hyphen: {frags:?}"
+        );
+        assert!(
+            frags[1].y > frags[0].y,
+            "the tail opened the next line: {frags:?}"
+        );
+        assert_eq!(
+            shown(d, &doc, "d"),
+            "ex\u{2010}ample",
+            "the head wears the hyphen the break was marked with"
+        );
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            2,
+            "and the tail is on the line below"
+        );
+    }
+
+    /// §6.3.1's `auto`: the dictionary's opportunities, where the word carries no conditional
+    /// hyphen of its own to take their place.
+    #[test]
+    fn hyphens_auto_breaks_where_the_dictionary_says() {
+        let head = width_of("happi\u{2010}");
+        let full = width_of("happiness");
+        assert!(head < full, "the break must leave room for the tail");
+        // A box wide enough for the head but not the word: the break is the only way in.
+        let w = (head + full) / 2.0;
+        let (doc, root, _) = layout(
+            "<div id=d>happiness</div>",
+            &format!("#d{{width:{}px;line-height:20px;hyphens:auto}}", w),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(shown(d, &doc, "d"), "happi\u{2010}ness");
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            2,
+            "the dictionary's opportunity took the break"
+        );
+    }
+
+    /// §6.3.1's `none`: neither the dictionary nor the conditional hyphen breaks the word, and
+    /// the soft hyphen is not ink — the word rides over the edge whole, as `overflow-wrap:
+    /// normal` leaves it.
+    #[test]
+    fn hyphens_none_keeps_the_word_whole_and_hides_the_soft_hyphen() {
+        let (doc, root, _) = layout(
+            "<div id=d>ex\u{ad}ample</div>",
+            "#d{width:40px;line-height:20px;hyphens:none}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let mut frags = Vec::new();
+        texts(d, &mut frags);
+        assert_eq!(frags.len(), 1, "one word, one fragment: {frags:?}");
+        assert!(
+            frags[0].right() > 40.0,
+            "and it rides over the edge of the box: {frags:?}"
+        );
+        assert_eq!(
+            shown(d, &doc, "d"),
+            "example",
+            "the soft hyphen is not ink, however the word is broken"
+        );
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            1,
+            "one line, however wide"
+        );
+    }
+
+    /// §6.3.1's rule for `auto`: a word carrying a conditional hyphen is hyphenated at those
+    /// alone — "automatic hyphenation opportunities elsewhere within a word must be ignored
+    /// if the word contains a conditional hyphen". The box below fits the conditional
+    /// hyphen's head and not the dictionary's, so the break that happens proves which one
+    /// the word was hyphenated at.
+    #[test]
+    fn a_conditional_hyphen_beats_the_dictionary_under_auto() {
+        // "exhappiness": the conditional hyphen after "ex", the dictionary's after "exhappi".
+        let shy_head = width_of("ex\u{2010}");
+        let dict_head = width_of("exhappi\u{2010}");
+        assert!(shy_head < dict_head, "the two breaks must differ");
+        let w = (shy_head + dict_head) / 2.0;
+        let (doc, root, _) = layout(
+            "<div id=d>ex\u{ad}happiness</div>",
+            &format!("#d{{width:{}px;line-height:20px;hyphens:auto}}", w),
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(
+            shown(d, &doc, "d"),
+            "ex\u{2010}happiness",
+            "the break fell at the conditional hyphen, not the dictionary's"
+        );
+        assert_eq!(
+            line_owner(d).expect("line boxes").lines.len(),
+            2,
+            "and the tail went down with the word it belongs to"
+        );
+    }
+
+    /// §6.3's note: hyphenation opportunities are considered when calculating min-content
+    /// sizes — a box that shrink-wraps the text may be as narrow as the widest fragment the
+    /// dictionary leaves it, hyphen included, where `none` sizes to the whole word. The box
+    /// is written narrower than either measure, so shrink-to-fit settles on the minimum: a
+    /// wider box would have room for the whole word and would take it.
+    #[test]
+    fn hyphenation_reaches_the_min_content_width() {
+        let word = "happiness";
+        let wrapped = |v: &str| {
+            let (doc, root, _) = layout(
+                &format!("<div id=d><span id=i>{word}</span></div>"),
+                &format!("#d{{width:30px;line-height:20px;hyphens:{v}}}#i{{display:inline-block}}"),
+                400.0,
+            );
+            by_id(&root, &doc, "i").rect.w
+        };
+
+        let word_w = width_of(word);
+        let head_w = width_of("happi\u{2010}");
+        assert!(head_w < word_w, "the widest fragment must be narrower");
+
+        let (left_alone, hyphenated) = (wrapped("none"), wrapped("auto"));
+        assert!(
+            (left_alone - word_w).abs() < 0.01,
+            "`none` sizes to the whole word: {left_alone} vs {word_w}"
+        );
+        assert!(
+            (hyphenated - head_w).abs() < 0.5,
+            "`auto` sizes to the widest fragment, hyphen included: {hyphenated} vs {head_w}"
+        );
+        assert!(
+            hyphenated + 0.01 < word_w,
+            "the box shrank: {hyphenated} vs {word_w}"
         );
     }
 

@@ -3234,6 +3234,75 @@ fn a_word_spacing_widens_the_gap_and_rides_the_ink_with_it() {
 }
 
 #[test]
+fn hyphens_manual_broke_the_word_at_its_soft_hyphen_and_drew_the_hyphen() {
+    let page = |val: &str| {
+        "<title>Hyphenation fixture</title>\
+         <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+         p{margin:0;width:60px;color:rgb(0,0,0);font-family:sans-serif;font-size:24px;\
+         line-height:40px;hyphens:%s}</style>\
+         <p>ex&shy;ample</p>"
+            .replace("%s", val)
+    };
+    let (manual, none) = (page("manual"), page("none"));
+    let dir = workspace(&[
+        ("manual.html", manual.as_str()),
+        ("none.html", none.as_str()),
+    ]);
+    let picture = |name: &str| -> image::RgbaImage {
+        let shot = orb(&dir, &["render", &address(&dir, name), "-o", "hyphen.png"]);
+        assert!(shot.status.success(), "{}", err(&shot));
+        image::open(dir.join("hyphen.png"))
+            .expect("a PNG")
+            .to_rgba8()
+    };
+    let (manual, none) = (picture("manual.html"), picture("none.html"));
+
+    // Ink is any pixel the black letters left on the white page, counted whole, by how much
+    // of it starts on the line below the first, and by how far right the rightmost of it
+    // reaches.
+    let ink = |p: &image::RgbaImage| -> (u32, u32, u32) {
+        let mut count = 0u32;
+        let mut below = 0u32;
+        let mut rightmost = 0u32;
+        for (x, y, px) in p.enumerate_pixels() {
+            if px.0[0] < 128 {
+                count += 1;
+                if y >= 40 {
+                    below += 1;
+                }
+                rightmost = rightmost.max(x);
+            }
+        }
+        (count, below, rightmost)
+    };
+    let (manual_ink, manual_below, manual_right) = ink(&manual);
+    let (none_ink, none_below, none_right) = ink(&none);
+
+    // The same word in both pictures, told `manual` and told `none`: the soft hyphen is
+    // never ink, so neither picture shows it — but the manual one broke at it, and the
+    // hyphen the break was marked with is ink the none one does not carry.
+    assert!(
+        manual_ink > none_ink,
+        "the break drew the hyphen: {none_ink} vs {manual_ink}"
+    );
+    assert!(
+        manual_ink < none_ink + none_ink / 2,
+        "and the break lost no letters to the word: {none_ink} vs {manual_ink}"
+    );
+    // The tail went down to the line below, which the unbroken word never reaches — and the
+    // unbroken word rides further past the right edge of the sixty pixels it was given.
+    assert!(
+        manual_below > 0,
+        "the tail opened the line below: {manual_below} pixels of it"
+    );
+    assert_eq!(none_below, 0, "`none` left the word on one line");
+    assert!(
+        none_right > manual_right + 20,
+        "the unbroken word rode further past the box: {manual_right} vs {none_right}"
+    );
+}
+
+#[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
     let dir = workspace(&[("tall.html", tall.as_str())]);

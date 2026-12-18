@@ -23,6 +23,7 @@
 
 mod flow;
 mod glyphs;
+mod hyphen;
 mod subgrid;
 mod taffy;
 mod text;

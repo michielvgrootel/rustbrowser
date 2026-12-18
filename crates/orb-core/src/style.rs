@@ -201,6 +201,31 @@ pub enum WordBreak {
     BreakWord,
 }
 
+/// `hyphens`: whether words may be broken at hyphenation opportunities, and by what
+/// (§CSS-TEXT-4 §6.3.1).
+///
+/// Where [`WordBreak`] asks whether a line may break between any two characters and
+/// [`OverflowWrap`] asks what becomes of a word that has nowhere to go, this property asks
+/// whether a word may break where hyphenation says it may, and with what mark. The engine
+/// knows two sources of those places: the conditional hyphen — U+00AD SOFT HYPHEN, `&shy;`
+/// in a page — which [`Manual`] and [`Auto`] both honour, and a dictionary of patterns,
+/// which [`Auto`] adds. A word that carries a conditional hyphen of its own is hyphenated
+/// at those alone, §6.3.1's rule; [`None`] takes neither. The soft hyphen is never ink
+/// under any of the three — it is a control character for line breaking, shown only as the
+/// hyphen the break leaves behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Hyphens {
+    /// Words are not hyphenated, even where a conditional hyphen says they may be.
+    None,
+    /// Words are hyphenated only where a conditional hyphen (U+00AD) sits — §6.3.1's
+    /// initial value.
+    #[default]
+    Manual,
+    /// Words are hyphenated at the places the engine's dictionary finds, in addition to any
+    /// conditional hyphen — which a word carrying one of its own is hyphenated at alone.
+    Auto,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BorderStyle {
     #[default]
@@ -1768,6 +1793,10 @@ pub struct ComputedStyle {
     /// `word-break`: whether lines may break between any two characters within a word
     /// (§CSS-TEXT-3 §5.1).
     pub word_break: WordBreak,
+    /// `hyphens`: whether words may be broken at hyphenation opportunities, and by what
+    /// (§CSS-TEXT-4 §6.3.1). Inherited, and worn by the line breaker, which owns the word's
+    /// places to break as it owns the word's gaps.
+    pub hyphens: Hyphens,
     /// `text-indent`: the blank space left before the first line a block container flows (§CSS21 §16.1).
     ///
     /// A [`Length`] kept in the shape it was written in, and weighed by [`Length::off_font`] where the
@@ -1978,6 +2007,8 @@ impl Default for ComputedStyle {
             white_space: WhiteSpace::Normal,
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
+            // §6.3.1's initial value: the soft hyphen is honoured, the dictionary is not.
+            hyphens: Hyphens::Manual,
             text_indent: Length::Zero,
             text_decoration: 0,
             text_decoration_style: DecoStyle::Solid,
@@ -2119,6 +2150,7 @@ impl ComputedStyle {
         self.white_space = parent.white_space;
         self.overflow_wrap = parent.overflow_wrap;
         self.word_break = parent.word_break;
+        self.hyphens = parent.hyphens;
         // An indent of `2em` on a 40px block is 80px of blank space by the time it is a computed value
         // (§CSS21 §16.1), and a 10px block below inherits that computed value: the 80px, and not a fresh
         // `2em` of its own 10px, which would indent it by 20px — a quarter of what was asked. A

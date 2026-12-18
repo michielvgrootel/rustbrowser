@@ -15,7 +15,7 @@ use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
     FlexDirection, Float, FontStyle, GridArea, GridAutoFlow, GridLine, GridRepeatFill, GridSizing,
-    GridTemplate, GridTemplateAreas, GridTrack, Intrinsic, Length, LineHeight, ObjectFit,
+    GridTemplate, GridTemplateAreas, GridTrack, Hyphens, Intrinsic, Length, LineHeight, ObjectFit,
     ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis,
     ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign,
     Visibility, WhiteSpace, Widths, WordBreak, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
@@ -250,6 +250,7 @@ pub fn is_inherited(name: &str) -> bool {
             | "overflow-wrap"
             | "word-wrap"
             | "word-break"
+            | "hyphens"
             | "text-indent"
             | "text-transform"
             | "vertical-align"
@@ -430,6 +431,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         // `word-wrap` is the name the draft gave the property, and pages still write it.
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = src.overflow_wrap,
         "word-break" => style.word_break = src.word_break,
+        "hyphens" => style.hyphens = src.hyphens,
         // An indent folds at this same door for the same reason the three above do — its computed value is
         // the distance the block that wrote it measured (§CSS21 §16.1) — but it sits here among the text
         // properties rather than up with the font's, so the fold has to be repeated rather than shared.
@@ -644,6 +646,7 @@ const KNOWN: &[&str] = &[
     "white-space",
     "overflow-wrap",
     "word-break",
+    "hyphens",
     "text-indent",
     "text-decoration-line",
     "text-decoration-style",
@@ -2426,6 +2429,15 @@ const WORD_BREAK: &[(&str, WordBreak)] = &[
     ("break-word", WordBreak::BreakWord),
 ];
 
+/// `hyphens`'s keywords (§CSS-TEXT-4 §6.3.1): whether words may be broken at hyphenation
+/// opportunities, and by what. `break-all` and friends are `word-break`'s values and are
+/// refused here rather than taken for their neighbours.
+const HYPHENS: &[(&str, Hyphens)] = &[
+    ("none", Hyphens::None),
+    ("manual", Hyphens::Manual),
+    ("auto", Hyphens::Auto),
+];
+
 const FONT_STYLE: &[(&str, FontStyle)] = &[
     ("normal", FontStyle::Normal),
     ("italic", FontStyle::Italic),
@@ -2558,6 +2570,7 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
         "overflow-wrap" | "word-wrap" => kw_into(t, OVERFLOW_WRAP, |w| style.overflow_wrap = w),
         "word-break" => kw_into(t, WORD_BREAK, |w| style.word_break = w),
+        "hyphens" => kw_into(t, HYPHENS, |h| style.hyphens = h),
         "text-indent" => match indention(ctx, t) {
             Some(l) => {
                 style.text_indent = l;
@@ -4462,6 +4475,39 @@ mod tests {
             "word-break: anywhere",
             "word-break: break-words",
             "word-break: maybe",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
+    }
+
+    /// `hyphens` says whether words may be broken at hyphenation opportunities, and by what:
+    /// the conditional hyphen under `manual`, the dictionary's under `auto`, neither under
+    /// `none` (§CSS-TEXT-4 §6.3.1). The initial value is `manual` — the soft hyphen is
+    /// honoured, the dictionary is not.
+    #[test]
+    fn hyphens_says_where_words_may_break() {
+        assert_eq!(applied(&["hyphens: auto"]).hyphens, Hyphens::Auto);
+        assert_eq!(
+            applied(&["hyphens: manual"]).hyphens,
+            Hyphens::Manual,
+            "the initial value, written out"
+        );
+        assert_eq!(applied(&["hyphens: none"]).hyphens, Hyphens::None);
+        assert_eq!(
+            ComputedStyle::default().hyphens,
+            Hyphens::Manual,
+            "the initial value is `manual`: the soft hyphen is honoured, the dictionary is not"
+        );
+        assert_eq!(
+            applied_from(&applied(&["hyphens: auto"]), &["color: red"]).hyphens,
+            Hyphens::Auto,
+            "and it is inherited: a paragraph's hyphenation is the words inside it"
+        );
+        for bad in [
+            "hyphens: anywhere",
+            "hyphens: break-all",
+            "hyphens: maybe",
+            "hyphens: 2",
         ] {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }

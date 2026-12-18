@@ -15,10 +15,11 @@
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as CtStyle, Weight, Wrap,
 };
-use orb_core::style::{FontSpec, FontStyle as CssFontStyle};
+use orb_core::style::{FontSpec, FontStyle as CssFontStyle, Hyphens};
 use rustc_hash::FxHashMap;
 
 use crate::glyphs::{Glyphs, Sheet};
+use crate::hyphen::HYPHEN;
 
 /// Metrics of one shaped line.
 ///
@@ -149,10 +150,27 @@ impl TextMeasurer {
     /// `word-spacing` takes no share of this either: a word gap is what a
     /// line breaks at, and a line broken at a gap holds none of it
     /// (§CSS-TEXT-4 §8.1).
-    pub fn min_content_width(&mut self, text: &str, font: &FontSpec, break_anywhere: bool) -> f32 {
+    ///
+    /// Hyphenation is the one thing that does reach in here: §CSS-TEXT-4 §6.3's
+    /// note that hyphenation opportunities are considered when calculating
+    /// min-content sizes — the narrowest a word can be squeezed to is its widest
+    /// fragment, and every fragment but the last wears the hyphen the break leaves
+    /// behind it. The soft hyphen is never ink, so it is lifted out of each piece
+    /// here as it is before the piece is ever drawn.
+    pub fn min_content_width(
+        &mut self,
+        text: &str,
+        font: &FontSpec,
+        break_anywhere: bool,
+        hyphens: Hyphens,
+    ) -> f32 {
         let mut max = 0.0f32;
         let mut buf = [0u8; 4];
         for piece in text.split(char::is_whitespace) {
+            // §CSS-TEXT-4 §6.3: what the piece will be drawn as, and where a line
+            // may break inside it — the conditional hyphens and the dictionary's,
+            // per the `hyphens` the piece was written under.
+            let (piece, cuts) = crate::hyphen::opportunities(piece, hyphens);
             if piece.is_empty() {
                 continue;
             }
@@ -165,8 +183,21 @@ impl TextMeasurer {
                     }
                 }
                 widest
+            } else if cuts.is_empty() {
+                self.width(&piece, font)
             } else {
-                self.width(piece, font)
+                // The widest fragment decides, hyphen included: every fragment the loop
+                // parts is a fragment a line breaks at, so every one of them wears the
+                // mark the break was left with — and it is the fragment as it will be
+                // drawn that is weighed. The piece after the last opportunity wears none.
+                let mut widest = 0.0f32;
+                let mut start = 0usize;
+                for &cut in cuts.iter() {
+                    let fw = self.width(&format!("{}{}", &piece[start..cut], HYPHEN), font);
+                    widest = widest.max(fw);
+                    start = cut;
+                }
+                widest.max(self.width(&piece[start..], font))
             };
             if w > max {
                 max = w;
