@@ -164,7 +164,7 @@ pub struct RuleRec {
     /// Position in the flattened sheet list — the cascade's last tie-breaker.
     pub order: u32,
     /// Where the rule was written, which is what a `url()` inside it is relative to
-    /// (§CSS-DISPLAY-3 §url-syntax). `None` for the UA sheet and for a sheet parsed
+    /// (§CSS-VALUES-3 §3.4.1). `None` for the UA sheet and for a sheet parsed
     /// without an address, and shared between the rules of one sheet.
     pub base_url: Option<Arc<str>>,
 }

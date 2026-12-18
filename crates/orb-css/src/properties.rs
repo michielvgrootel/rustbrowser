@@ -46,7 +46,7 @@ pub struct ValueCtx {
     /// The address of the sheet the declaration being applied was written in, and `None`
     /// for a declaration this engine cannot place — the UA sheet, or a sheet parsed from
     /// a string with no address of its own. A `url()` is relative to exactly this
-    /// (§CSS-DISPLAY-3 §url-syntax), so a value cannot be finalised without it; it
+    /// (§CSS-VALUES-3 §3.4.1), so a value cannot be finalised without it; it
     /// travels as an `Arc<str>` because the cascade hands one out per declaration, and a
     /// `String` per declaration is a lot of allocating to say one URL.
     pub sheet_url: Option<Arc<str>>,
@@ -1074,7 +1074,7 @@ fn edge_colors(ctx: &ValueCtx, t: &str) -> Option<[Color; 4]> {
 /// A `<line-width>` kept as a [`Length`]: the three keywords, or a `<length>` whose font-relative
 /// terms wait for the font of the box the border is drawn round. `rem` and the viewport terms fold
 /// here, the root's font and the window being settled before a declaration is applied. What is not
-/// a length is refused: a percentage has no `<line-width>` to be a share of (§CSS-BG-3 §4.1), and
+/// a length is refused: a percentage has no `<line-width>` to be a share of (§CSS-BG-3 §3.3), and
 /// neither has `auto` or one of the intrinsic keywords.
 fn line_width_len(ctx: &ValueCtx, t: &str) -> Option<Length> {
     if let Some(w) = line_width(t) {
@@ -1377,7 +1377,7 @@ const BG_ATTACHMENT: &[(&str, BgAttachment)] = &[
 ];
 
 /// The three boxes a background is measured against and painted to — the `<visual-box>` both
-/// `background-origin` and `background-clip` are written with (§CSS-BG-3 §4.2, §4.1). These three
+/// `background-origin` and `background-clip` are written with (§CSS-BG-3 §2.7, §2.8). These three
 /// are `background-origin`'s whole vocabulary: it asks which rect to measure a picture from, and a
 /// rect is what all three are.
 const BG_BOX: &[(&str, BgBox)] = &[
@@ -1386,7 +1386,7 @@ const BG_BOX: &[(&str, BgBox)] = &[
     ("content-box", BgBox::ContentBox),
 ];
 
-/// The same three, and `background-clip`'s own fourth word (§CSS-BG-3 §4.1): `text`, which cuts the
+/// The same three, and `background-clip`'s own fourth word (§CSS-BG-3 §2.7): `text`, which cuts the
 /// background to the shape of the letters lying over the box rather than to any edge of it. It is
 /// the one clip here that names no rect, which is why `background-origin` above has no use for it
 /// and why `background-origin: text` is as much no value as `background-origin: 3px`.
@@ -1532,7 +1532,7 @@ enum Negative {
 }
 
 /// `object-position: left 10px top 20%` — the two axes the kept part of a picture is
-/// pinned along (§CSS-IMAGES-3 §o-object-position).
+/// pinned along (§CSS-IMAGES-3 §4.6).
 fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     let parts = values::split_ws(raw.trim());
     match position(&parts, ctx, Negative::No) {
@@ -1616,7 +1616,7 @@ fn bg_size_value(toks: &[&str], ctx: &ValueCtx) -> Option<BgSize> {
     })
 }
 
-/// The `<position>` both of those are written in (§CSS-VALUES-3 §position).
+/// The `<position>` both of those are written in (§CSS-VALUES-3 §7.3).
 ///
 /// The grammar's one trick is that a length belongs to the side keyword *in front of*
 /// it rather than to whichever axis it happens to land on, so a keyword has to read the
@@ -1689,7 +1689,7 @@ fn position(parts: &[&str], ctx: &ValueCtx, negative: Negative) -> Option<Object
 /// by then — but an `em` does not, the cascade having still to settle the font of the element the
 /// value lands on, and a percentage does not either, because what it is a share of is the room the
 /// picture leaves over rather than the box. Both therefore travel to the painter, which is the one
-/// that has the box's font and that room both (§CSS-IMAGES-3 §o-object-position). Whether a
+/// that has the box's font and that room both (§CSS-IMAGES-3 §4.6). Whether a
 /// negative one is a value at all is the property's business, not the unit's, and
 /// `background-position` says yes where `object-position` says no.
 fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffset> {
@@ -2310,13 +2310,13 @@ fn transform(raw: &str, ctx: &ValueCtx) -> Option<[f32; 6]> {
 }
 
 /// `transform-origin: right 10px bottom` — the point a box's transform is measured
-/// from (§CSS-TRANSFORM-1 §4). The value is the `<position>` `background-position` is
+/// from (§CSS-TRANSFORM-1 §5). The value is the `<position>` `background-position` is
 /// written in and settled by, and the property's own computed-value note says as much
 /// — "see background-position" — so it travels as the same [`ObjectPosition`] and is
 /// settled by the same arithmetic. Two things differ: an origin may sit outside its box
 /// on either side, so a distance here may be negative; and a percentage is a share of
 /// the box's own border box rather than of the room a picture leaves over, which is a
-/// question for whoever has the box (§CSS-VALUES-3 §position).
+/// question for whoever has the box (§CSS-VALUES-3 §7.3).
 fn transform_origin(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     let parts = values::split_ws(raw.trim());
     match position(&parts, ctx, Negative::Yes) {
@@ -2980,7 +2980,7 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// §6.1 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
 /// §CSS-UI-4 §3.5 gives a ring's stand-off the same grammar, [`parting`] because §CSS21 §17.6.1
 /// gives the separated model's gap `<length> {1,2}` and nothing else, and [`rounding`] because
-/// §CSS-BG-3 §4.4's percentage needs the box's own size, which this value has no road to either —
+/// §CSS-BG-3 §4.1's percentage needs the box's own size, which this value has no road to either —
 /// but what they hold on to is the same handful of terms. [`indention`] was the seventh, until the
 /// road to §16.1's containing block was built: a `text-indent` percentage is kept now, and folded
 /// one box up where it is worn.
@@ -3104,7 +3104,7 @@ fn parting(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
-/// `border-radius`'s `<length>` (§CSS-BG-3 §4.4): the terms [`font_relative`] keeps, and no
+/// `border-radius`'s `<length>` (§CSS-BG-3 §4.1): the terms [`font_relative`] keeps, and no
 /// percentage, keyword or share of anything.
 ///
 /// A percentage is the one refusal here with a box's own size behind it — §4.4 does name a
@@ -5755,7 +5755,7 @@ mod tests {
     /// is put inside, the area the tiling covers, and the one a percentage of
     /// `background-position` is a share of. Three keywords answer it. CSS's fourth, `text`, belongs
     /// to `background-clip` alone: it names no rect for anything to be counted from, which is the
-    /// whole question this property asks (§CSS-BG-3 §4.2, §4.1).
+    /// whole question this property asks (§CSS-BG-3 §2.7, §2.8).
     #[test]
     fn a_background_is_counted_from_the_box_the_page_asks() {
         let from = |text: &str| applied(&[&format!("background-origin: {text}")]).background_origin;
@@ -5787,7 +5787,7 @@ mod tests {
     /// is measured from inside the border and painted as far as the border goes, which is why a
     /// colour shows under a translucent one. The fourth keyword, `text`, is this property's alone:
     /// it cuts the background to the shape of the letters lying over the box, and is as little an
-    /// answer `background-origin` could take as a length is (§CSS-BG-3 §4.1).
+    /// answer `background-origin` could take as a length is (§CSS-BG-3 §2.7).
     #[test]
     fn a_background_is_cut_to_the_box_the_page_asks() {
         let to = |text: &str| applied(&[&format!("background-clip: {text}")]).background_clip;
@@ -6845,7 +6845,7 @@ mod tests {
         );
     }
     /// Both of the distances a rule carries are measured by the element's own font — a thickness's
-    /// percentage because §CSS-TEXT-DECOR-4 §3.3 says so, and an `em` because it is an `em`. Neither
+    /// percentage because §CSS-TEXT-DECOR-4 §2.4 says so, and an `em` because it is an `em`. Neither
     /// reference is settled where a declaration is applied, so both are stored as written; `rem`,
     /// whose reference is settled, still folds.
     #[test]
@@ -7061,7 +7061,7 @@ mod tests {
     /// reason a shadow's distances do: the cascade applies one declaration as it comes to it, and
     /// the box's own font — what an `em` is a share of — is exactly what a declaration written
     /// beside `border-radius` may still change. A percentage is refused as it always has been: its
-    /// reference is the box's own size, which the declaration has no road to (§CSS-BG-3 §4.4).
+    /// reference is the box's own size, which the declaration has no road to (§CSS-BG-3 §4.1).
     #[test]
     fn a_border_radius_keeps_the_lengths_the_page_wrote_in() {
         let s = applied(&["border-radius: 1em 2ex 3ch calc(.1em + 2px)"]);
@@ -7521,7 +7521,7 @@ mod tests {
     }
 
     /// `transform-origin` is the `<position>` the spec says it is computed as — "see
-    /// background-position" (§CSS-TRANSFORM-1 §4) — with negatives allowed, since an
+    /// background-position" (§CSS-TRANSFORM-1 §5) — with negatives allowed, since an
     /// origin may sit outside its box on either side. What a percentage is a share *of*
     /// is the reader's business: the box's own width and height, which the paint tests in
     /// `orb-paint` answer. These ask the questions the declaration itself can answer:

@@ -175,7 +175,7 @@ impl LayoutBox {
     /// cuts its overflow against, or `None` when the box lets it through to its
     /// ancestors.
     ///
-    /// CSS clips at the padding box (§CSS-OVERFLOW-3 §1.2), which is what the
+    /// CSS clips at the padding box (§CSS-OVERFLOW-3 §2), which is what the
     /// `border` field holds — `rect` is the border box, `padding` the content box.
     ///
     /// Only an element is a scroll container. A wrapper invented for mixed content
@@ -335,7 +335,7 @@ impl LayoutBox {
 
     /// The matrix this box wears: its `transform` folded against its `transform-origin`
     /// — move the plane to the origin, apply the matrix there, move back, which is
-    /// §CSS-TRANSFORM-1 §4's own definition — or `None` for a box that wears no
+    /// §CSS-TRANSFORM-1 §5's own definition — or `None` for a box that wears no
     /// transform: no style, no transform, or the identity, which is the paint the box
     /// would have had with no transform at all. Only an element's own box wears one;
     /// a generated box borrows a style but generates no paint of its own.
@@ -646,11 +646,11 @@ fn is_identity(m: [f32; 6]) -> bool {
 /// turning or growing about the point the page named rather than about the page's corner.
 /// `font` is the box's own font, which is what an `em` of an origin is measured by — the
 /// same late measurement the pictures take, for the same reason: the cascade applied one
-/// declaration at a time (§CSS-TRANSFORM-1 §4).
+/// declaration at a time (§CSS-TRANSFORM-1 §5).
 fn worn(m: [f32; 6], rect: Rect, origin: &ObjectPosition, font: f32) -> [f32; 6] {
     let (a, b, c, d, tx, ty) = (m[0], m[1], m[2], m[3], m[4], m[5]);
     let r = rect.norm();
-    // Where the origin sits, measured in the way §CSS-TRANSFORM-1 asks of the property:
+    // Where the origin sits, measured in the way §CSS-TRANSFORM-1 §5 asks of the property:
     // an offset from the top-left corner of the reference box, a percentage a share of
     // the box's own width or height — which is `place` answered with the box's own
     // dimension as the span and nothing drawn inside it, the share of a transform's

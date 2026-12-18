@@ -647,7 +647,7 @@ impl Length {
     /// properties that store a length unresolved and have no box to measure a share against: a
     /// border's weight, a rule's thickness and its stand-off, and the distance and softening of a
     /// shadow of letters. A percentage is read as a share of
-    /// this same font, which is the reference §CSS-TEXT-DECOR-4 §3.3 gives a decoration thickness
+    /// this same font, which is the reference §CSS-TEXT-DECOR-4 §2.4 gives a decoration thickness
     /// and the one this engine has always given an underline's stand-off.
     ///
     /// `rem` and the viewport terms never reach here: the cascade folds them, their references
@@ -761,7 +761,7 @@ impl Sides {
 /// cascade applies one declaration at a time, so a `font-size` written beside a width may not have
 /// landed when the width is; the fold belongs to whoever has the box's own font, which is
 /// [`Widths::at`]. There are two slots' worth of terms rather than three because a `<line-width>`
-/// is a length and not a `<length-percentage>` (§CSS-BG-3 §4.1) — a share of nothing is refused by
+/// is a length and not a `<length-percentage>` (§CSS-BG-3 §3.3) — a share of nothing is refused by
 /// the parser rather than carried here.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Widths {
@@ -1032,7 +1032,7 @@ impl FontSpec {
 }
 
 /// How the picture of a replaced box fills the box it was given (§CSS-IMAGES-3
-/// §o-object-fit). Every value but `Fill` keeps the picture's own ratio and gives up
+/// §4.5). Every value but `Fill` keeps the picture's own ratio and gives up
 /// something for it: the box's leftover room, or the picture's leftover pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ObjectFit {
@@ -1069,7 +1069,7 @@ pub enum Pin {
 /// How far in from the edge a picture is set. A length, plus a share of the room the
 /// picture leaves over: the percentage here is not a share of the box but of what is
 /// left once the picture is drawn, which is nobody's business until the picture has
-/// been scaled (§CSS-IMAGES-3 §o-object-position) — so it stays a share rather than
+/// been scaled (§CSS-IMAGES-3 §4.6) — so it stays a share rather than
 /// being folded into the length like every other percentage on the style.
 ///
 /// The length is held in two slots for the same reason. An `em` written here is measured by the
@@ -1124,7 +1124,7 @@ impl PositionAxis {
 }
 
 /// `object-position`: where the picture a fit has kept sits in the box it was kept for
-/// (§CSS-IMAGES-3 §o-object-position). The initial value is the middle of the box on
+/// (§CSS-IMAGES-3 §4.6). The initial value is the middle of the box on
 /// both axes, which is what every fit has been doing since it was written.
 ///
 /// `background-position` is the same `<position>` written out again — same keywords, same
@@ -1155,7 +1155,7 @@ impl ObjectPosition {
 }
 
 /// How far a background reaches, and what it is measured against: the three boxes of a box, each
-/// one inside the last (§CSS-BG-3 §4.2, §4.1).
+/// one inside the last (§CSS-BG-3 §2.7, §2.8).
 ///
 /// The same three words answer two questions, which is why one enum serves the two properties.
 /// As `background-origin` the box is the area a picture is positioned within and tiled across; as
@@ -1166,14 +1166,14 @@ impl ObjectPosition {
 /// `background-clip`'s fourth keyword, `text`, is not one of the three: it cuts a background to the
 /// shape of the letters over the box rather than to one of the box's own edges, so it names no
 /// rectangle, and `background-origin` — whose entire business is which rectangle to measure from —
-/// has no use for it. It is a clip's answer alone (§CSS-BG-3 §4.1).
+/// has no use for it. It is a clip's answer alone (§CSS-BG-3 §2.7).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BgBox {
     /// The whole box, border included: the area a background is painted to.
     #[default]
     BorderBox,
     /// Inside the border — the area a background is measured from, and the one a scroll container
-    /// clips its own overflow to (§CSS-OVERFLOW-3 §1.2).
+    /// clips its own overflow to (§CSS-OVERFLOW-3 §2).
     PaddingBox,
     /// Inside the border and the padding both, where the box's content stands.
     ContentBox,
@@ -1186,11 +1186,11 @@ pub enum BgBox {
 
 impl BgBox {
     /// The box a background is counted against when nothing has said otherwise: the padding box, so
-    /// a picture starts its tiling inside the border rather than under it (§CSS-BG-3 §4.2).
+    /// a picture starts its tiling inside the border rather than under it (§CSS-BG-3 §2.8).
     pub const ORIGIN: BgBox = BgBox::PaddingBox;
     /// The box a background is painted to when nothing has said otherwise — all of it, border and
     /// all, which is why a box's background colour shows under a translucent
-    /// border (§CSS-BG-3 §4.1).
+    /// border (§CSS-BG-3 §2.7).
     pub const CLIP: BgBox = BgBox::BorderBox;
 
     /// Whether this is the clip that cuts a background to letters rather than to a box edge. The
@@ -1318,7 +1318,7 @@ pub enum BgAttachment {
 pub enum BgImage {
     /// A picture named by address. Two strings rather than one, because `url(bg.png)`
     /// says which file is meant only to whoever knows where the declaration was written
-    /// (§CSS-DISPLAY-3 §url-syntax: a relative URL resolves against the stylesheet that
+    /// (§CSS-VALUES-3 §3.4.1: a relative URL resolves against the stylesheet that
     /// carries it, or against the document when the declaration is the page's own), and
     /// this crate has no URL parser and no business having one. Whoever fetches joins the
     /// pair; [`BgImage::key`] is how whoever paints finds the fetched picture again.
@@ -1391,9 +1391,9 @@ pub struct BgLayer {
     /// Which area this layer stands still for. `fixed` is asked of the layer and not of the
     /// background as a whole, which is why it travels with the layer (§CSS-BG-3 §2.5).
     pub attachment: BgAttachment,
-    /// The area this layer's copies are counted from (§CSS-BG-3 §4.2).
+    /// The area this layer's copies are counted from (§CSS-BG-3 §2.8).
     pub origin: BgBox,
-    /// The area this layer is painted over and cut back to (§CSS-BG-3 §4.1).
+    /// The area this layer is painted over and cut back to (§CSS-BG-3 §2.7).
     pub clip: BgBox,
 }
 
@@ -1707,7 +1707,7 @@ pub struct ComputedStyle {
     // ---- outline ----
     // A border that takes no room: it goes round the border box and layout never hears
     // of it, which is why it is one width, one style and one colour rather than four
-    // (§CSS-UI-4 §2.1).
+    // (§CSS-UI-4 §3.1).
     pub outline_width: Length,
     pub outline_style: BorderStyle,
     /// `None` is `currentColor` — the initial value, which only whoever knows the
@@ -1746,10 +1746,10 @@ pub struct ComputedStyle {
     /// picture stands still for while the page moves (§CSS-BG-3 §2.5).
     pub background_attachment: BgAttachment,
     /// Which box the two above are asked against: the area the copies are counted from, and so the
-    /// one a percentage of `background_position` is a share of (§CSS-BG-3 §4.2).
+    /// one a percentage of `background_position` is a share of (§CSS-BG-3 §2.8).
     pub background_origin: BgBox,
     /// How far the background is painted before it is cut back — the same three boxes, asked for
-    /// the paint rather than for the measuring (§CSS-BG-3 §4.1). `text` is the fourth keyword CSS
+    /// the paint rather than for the measuring (§CSS-BG-3 §2.7). `text` is the fourth keyword CSS
     /// has here, and the one this painter cannot do: cutting a background to the shape of the
     /// letters over it wants a mask of those letters.
     pub background_clip: BgBox,
@@ -1770,7 +1770,7 @@ pub struct ComputedStyle {
     /// `transform-origin`: the point the matrix above is measured from. The same
     /// `<position>` `background-position` is written in and settled by — the spec's own
     /// computed-value note for the property is "see background-position"
-    /// (§CSS-TRANSFORM-1 §4) — with one difference of meaning: a percentage here is a
+    /// (§CSS-TRANSFORM-1 §5) — with one difference of meaning: a percentage here is a
     /// share of the box's own border box rather than of the room a picture leaves over,
     /// which is a question for whoever has the box, and the painter answers it with the
     /// box's own width and height. The initial value is the middle of the box on both
@@ -2231,7 +2231,7 @@ impl ComputedStyle {
     ///
     /// A style decides that, not a width: `outline-style: none` — the initial value —
     /// means no outline whatever `outline-width` says, and a width of zero leaves a ring
-    /// with nothing to draw with (§CSS-UI-4 §2.1). The colour is the one place the
+    /// with nothing to draw with (§CSS-UI-4 §3.3). The colour is the one place the
     /// initial value cannot be written down ahead of time, so `currentColor` is settled
     /// here, from the element's own `color`. The stand-off is weighed here too, against
     /// the same settled font the width is — a ring written before its box's size had

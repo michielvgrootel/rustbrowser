@@ -6374,7 +6374,7 @@ fn table_wrapper(
     b.style = Some(st);
     b.used_borders = used_borders;
     // The names are the laid-out box's: `padding` holds the content box, `border` the
-    // box inside the border — the padding box (§CSS-OVERFLOW-3 §1.2 calls it the scroll
+    // box inside the border — the padding box (§CSS-OVERFLOW-3 §2 calls it the scroll
     // port, and nothing here clips a row).
     b.padding = content;
     b.border = Rect::new(

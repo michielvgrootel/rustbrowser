@@ -729,7 +729,7 @@ impl<'a> Painter<'a> {
 }
 
 /// The letters a background is being cut to, as one byte of coverage per device pixel
-/// (§CSS-BG-3 §4.1). Made once when a [`PaintItem::PushTextClip`] opens — see
+/// (§CSS-BG-3 §2.7). Made once when a [`PaintItem::PushTextClip`] opens — see
 /// [`Painter::text_mask`] — because what lies inside the scope can be any of the things this file
 /// knows how to draw and each of them wants the same coverage per pixel: one lookup per sample beats
 /// walking the glyphs and decoding the sheet again for every item, let alone every sample.
@@ -1098,7 +1098,9 @@ impl<'a> Painter<'a> {
     /// pixel taking the style and colour of whichever edge claims it. The claim goes to
     /// the smallest normalised distance — how far in, as a fraction of that edge's own
     /// width — which mitres a corner along its diagonal when two widths match and hands
-    /// it to the wider edge when they do not, as §CSS-BG-3's trapezoid rule does.
+    /// it to the wider edge when they do not. BG-3 shapes a corner the page has made
+    /// *rounded* and says nothing about where two straight borders of unequal width part
+    /// company, so this rule is the engine's own and owes no section to anyone.
     fn paint_border(
         &mut self,
         rect: Rect,
@@ -2273,7 +2275,7 @@ mod tests {
 
     /// A background cut to letters keeps as much of itself as the ink keeps: the coverage is read out
     /// of the very texels the word is blitted from, so the background has the letter's own edge —
-    /// half-inked edge and all — rather than a harder one this file invented (§CSS-BG-3 §4.1).
+    /// half-inked edge and all — rather than a harder one this file invented (§CSS-BG-3 §2.7).
     #[test]
     fn a_background_cut_to_letters_lands_where_the_ink_lands() {
         // Three cells of one row: whole ink, half ink, none.

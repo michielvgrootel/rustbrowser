@@ -378,7 +378,7 @@ fn a_field_paints_what_it_holds() {
 /// word: the first with its red background cut to letters and its own colour transparent, the second
 /// with the same background left to its box's edges, the third with no background at all and its
 /// letters inked in black. What the cut leaves of its red is the black of the third paragraph's
-/// letters, and what it leaves is not the second paragraph's bar (§CSS-BG-3 §4.1).
+/// letters, and what it leaves is not the second paragraph's bar (§CSS-BG-3 §2.7).
 #[test]
 fn a_background_cut_to_letters_paints_the_letters_and_not_the_box() {
     const CUT: &str = "\
@@ -2593,7 +2593,7 @@ fn a_fixed_wallpaper_stays_put_while_the_page_moves_under_it() {
 /// corner, which moves to the far corner of whichever area was counted from while the colour behind
 /// it goes on filling the box the clip named. Pointed at different areas the two disagree in the
 /// plainest way of all: a copy the origin sets outside the painted area is not painted at all
-/// (§CSS-BG-3 §4.1, §4.2).
+/// (§CSS-BG-3 §2.7, §2.8).
 #[test]
 fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
     // 16 × 12 all told: 2px of border, 2px of padding, and the box's own 8 × 4 inside them. The

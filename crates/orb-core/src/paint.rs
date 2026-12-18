@@ -61,7 +61,7 @@ pub struct GlyphQuad {
 }
 
 /// One letter of a [`PaintItem::PushTextClip`]: the quad a word is blitted from, and the clip that
-/// word was seen through when the walk reached it (§CSS-BG-3 §4.1, §3.2).
+/// word was seen through when the walk reached it (§CSS-BG-3 §2.7, §3.2).
 ///
 /// The clip travels with the quad because a background cut to letters is laid down *before* the boxes
 /// that clip its words: the lines of a paragraph inside a scroll port are on the list, and so is the
@@ -210,7 +210,7 @@ pub enum PaintItem {
     /// word under the box whose `background-clip: text` is doing the cutting, in the same page
     /// coordinates a [`PaintItem::Text`] carries them in, and each carries the part of the glyph
     /// sheet it was shaped into *and* the clip that word was standing behind when the walk reached it
-    /// (§CSS-BG-3 §4.1, §3.2). A background is laid out first as though its area were the box the
+    /// (§CSS-BG-3 §2.7, §3.2). A background is laid out first as though its area were the box the
     /// layer names and only then cut to these, which is why a gradient or a tiling keeps the geometry
     /// the box gave it and loses everything that falls between the letters.
     ///

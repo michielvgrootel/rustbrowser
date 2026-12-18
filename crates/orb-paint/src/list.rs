@@ -83,7 +83,7 @@
 //!   `background-clip` has is read too: `text` lays a background out over the box as any other is
 //!   and then cuts it to the shape of the letters lying on the box, which the walk can do now that
 //!   a list can carry a mask of glyphs and not only a rect — the words below are shaped first, the
-//!   background set down inside their shape, at the rung a background owns (§CSS-BG-3 §4.1). What
+//!   background set down inside their shape, at the rung a background owns (§CSS-BG-3 §2.7). What
 //!   the cut is made of is the words a page shows rather than every word on the list: a letter comes
 //!   back wearing the clip it was reached inside, because the clip an inner scroll port pushes opens
 //!   and closes inside the very stretch the cut is read from while the background goes over the whole
@@ -165,7 +165,7 @@ pub fn display_list_with_glyphs(
     // The canvas backdrop, which is not an item: the frame is cleared to it before
     // anything paints. A background cut to letters is the one thing that cannot be a frame's
     // clearing, since a frame is cleared to a colour and to nothing else — that colour comes down as
-    // an item with letters to stand on and the frame stays clear (§CSS-BG-3 §4.1).
+    // an item with letters to stand on and the frame stays clear (§CSS-BG-3 §2.11.1).
     let canvas = canvas_source(&tree.root);
     let canvas_style = canvas.and_then(|b| b.style.as_ref());
     dl.backdrop = match canvas_style {
@@ -307,7 +307,7 @@ fn paint_canvas(
 ) {
     // A background cut to letters cannot be the colour the frame is cleared to, because a frame is
     // cleared to a colour and to nothing else: the colour comes down as a fill that has letters to
-    // stand on, and whoever set the frame clear leaves it alone (§CSS-BG-3 §4.1). The canvas is the
+    // stand on, and whoever set the frame clear leaves it alone (§CSS-BG-3 §2.11.1). The canvas is the
     // root's background with no box left to keep it to, so the words it is cut to are the page's own
     // — every one of them, which is all the root's text amounts to.
     if style.background_clip.is_text() && style.background_color.a != 0 {
@@ -459,7 +459,7 @@ fn paint_box(
     // everything the box paints — the layer that sank behind it, its own background and
     // border, its children, its words and its ring — is drawn into the plane the box was
     // measured in, and the scope that opens here is what carries that plane onto the page
-    // (§CSS-TRANSFORM-1). The plane is the box's own number — [`LayoutBox::plane`], its
+    // (§CSS-TRANSFORM-1 §3). The plane is the box's own number — [`LayoutBox::plane`], its
     // `transform` folded against its `transform-origin` — and the hit test walks the same
     // number back, so the click lands where the ink does.
     let plane = b.plane();
@@ -490,7 +490,7 @@ fn paint_box(
     // through them. So the box is walked with its background half held back, the letters are read off
     // what that walk put down, and the background is set between the two — under the box's own border
     // and over anything that sank behind it, which is the rung a background belongs to
-    // (§CSS21 Appendix E, §CSS-BG-3 §4.1).
+    // (§CSS21 Appendix E, §CSS-BG-3 §2.7).
     let held = !bg_is_canvas
         && element
         && b.style
@@ -833,7 +833,7 @@ fn paint_text(dl: &mut DisplayList, b: &LayoutBox, glyphs: Option<&mut Glyphs<'_
 }
 
 /// Whether any part of a background has to be cut to letters, and so whether the walk has to collect
-/// the words under a box before it can lay that background down (§CSS-BG-3 §4.1). The colour rides
+/// the words under a box before it can lay that background down (§CSS-BG-3 §2.7). The colour rides
 /// on the layer every longhand reaches, which is why that layer's clip is the first one asked.
 fn cuts_to_text(style: &ComputedStyle) -> bool {
     style.background_clip.is_text()
@@ -893,7 +893,7 @@ fn letters(items: &[PaintItem]) -> Vec<MaskQuad> {
 /// asks for them: such a layer is laid out over the box as any other is — a gradient runs the box's
 /// width, a tiling counts its copies in the box — and is cut to the words afterwards, which is the
 /// whole of what the property turns out to want of a painter that can already cut to a rect
-/// (§CSS-BG-3 §4.1). The colour is part of the background and so takes the same cut when it is the
+/// (§CSS-BG-3 §2.7). The colour is part of the background and so takes the same cut when it is the
 /// bottom layer that was given it; the border, the shadows and the ring are not a background and take
 /// none, whichever way the page cut one.
 ///
@@ -1008,7 +1008,7 @@ fn paint_self(
     }
     // A replaced box draws its picture into the content box — over the background it was
     // given, under the border that covers the same edge. Where the picture's ratio and the
-    // box's disagree, `object-fit` decides which of them gives way (§CSS-IMAGES-3):
+    // box's disagree, `object-fit` decides which of them gives way (§CSS-IMAGES-3 §4.5):
     // `fill`, the initial value, stretches the picture to the box, and the four fits that
     // keep the picture's ratio trade either the box's spare room or the picture's spare
     // pixels. `object-position` then says where in the box what survives of it lands.
@@ -1067,7 +1067,7 @@ fn paint_self(
 }
 
 /// One layer of a box's background — its gradient or its wallpaper — laid over the box and cut back
-/// to the area that layer names (§CSS-BG-3 §2.8).
+/// to the area that layer names (§CSS-BG-3 §2.7).
 ///
 /// Which area that is comes out of the layer and not out of the box, because a stack is free to
 /// give each of its layers a different `background-clip` to paint to and a different
@@ -1173,7 +1173,7 @@ fn background_picture(layer: &BgLayer, backgrounds: &Backgrounds) -> Option<Arc<
 /// not the same one to start with: `background-origin` moves the first off the padding box and
 /// `background-clip` moves the second off the border box, each of them to the border, padding or
 /// content box. The pattern is clipped to the area it is painted over, and counted from the area it
-/// is measured in, so the two can be asked apart (§CSS-BG-3 §4.1, §4.2).
+/// is measured in, so the two can be asked apart (§CSS-BG-3 §2.7, §2.8).
 ///
 /// `background-attachment: fixed` changes which area the copies are counted against without
 /// changing which one they are painted over: the window takes the padding box's place, so a `cover`
@@ -1315,7 +1315,7 @@ fn bg_size(size: BgSize, area: Rect, bits: &ImageBits, font: f32) -> Sz {
     }
 }
 
-/// Where a picture goes inside the box layout gave it (§CSS-IMAGES-3 §object-fit).
+/// Where a picture goes inside the box layout gave it (§CSS-IMAGES-3 §4.5).
 ///
 /// The pair it hands back is the part of the content box the picture covers and the
 /// part of the picture that survives the fit, in texels; the rasteriser samples the
@@ -1421,7 +1421,7 @@ const SPILL: f32 = 0.1;
 
 /// Whether a picture needs clipping to its box, and what that clip would be: the content
 /// box it was fitted into, rounded by whatever is left of the box's corners by the time
-/// they reach the picture (§CSS-IMAGES-3 §o-object-fit).
+/// they reach the picture (§CSS-IMAGES-3 §4.5).
 ///
 /// `None` — no clip, no mask — is the common answer, and the walk would hand nearly every
 /// picture on the page one if it did not ask: `fill` hands back exactly the box it was
@@ -1442,7 +1442,7 @@ fn picture_clip(b: &LayoutBox, style: &ComputedStyle, drawn: Rect) -> Option<Cli
 }
 
 /// The area of the box one of the two background boxes names, and the corner that area is cut
-/// with (§CSS-BG-3 §4.1, §4.2).
+/// with (§CSS-BG-3 §2.7, §4.1).
 ///
 /// The three are nested, each one eaten by whatever edge stands outside it: the border box is the
 /// rect layout drew, the padding box the rect inside the border — the `border` field layout leaves
@@ -1469,7 +1469,7 @@ fn bg_box(b: &LayoutBox, style: &ComputedStyle, which: BgBox) -> (Rect, Corners)
 /// The corner a replaced box's picture is cut to: the box's own radii seen from the
 /// content edge, which is as far in as the picture is allowed to go. Everything between
 /// the two — the border and the padding, whose widths only layout has settled — eats into
-/// the curve before the picture arrives (§CSS-BG-3 §4.4). The two rects layout left
+/// the curve before the picture arrives (§CSS-BG-3 §4.2). The two rects layout left
 /// behind say how far that is, which spares the walk resolving a single length of its own.
 fn picture_radii(b: &LayoutBox, style: &ComputedStyle) -> Corners {
     let (frame, into) = (b.rect, b.content());
@@ -1486,7 +1486,7 @@ fn picture_radii(b: &LayoutBox, style: &ComputedStyle) -> Corners {
 
 /// Radii as they cut something `inset` inside the box they are written on: a radius
 /// shrinks by the edges in front of it before it reaches what is being cut, and one the
-/// edges have entirely eaten goes square rather than concave (§CSS-BG-3 §4.4). `inset` is
+/// edges have entirely eaten goes square rather than concave (§CSS-BG-3 §4.2). `inset` is
 /// [top, right, bottom, left]. Orb keeps circular radii, so a corner takes the wider of
 /// the two edges it sits on.
 fn inner_radii(corners: Corners, inset: [f32; 4]) -> Corners {
@@ -1501,7 +1501,7 @@ fn inner_radii(corners: Corners, inset: [f32; 4]) -> Corners {
 }
 
 /// The radii of the corner `overflow` cuts, which sits on the padding edge: each radius
-/// shrinks by the border outside it (§CSS-BG-3 §4.4).
+/// shrinks by the border outside it (§CSS-BG-3 §4.2).
 fn clip_radii(b: &LayoutBox) -> Corners {
     let Some(style) = b.style.as_ref() else {
         return Corners::ZERO;
@@ -2134,7 +2134,7 @@ mod tests {
     fn an_outline_rings_the_box_without_taking_room() {
         let page = |css: &str| display_list(&tree("<div></div>", css, 400.0));
         // A width with no style behind it is no ring at all — the reverse of a border,
-        // whose width a missing style takes away (§CSS-UI-4 §2.1).
+        // whose width a missing style takes away (§CSS-UI-4 §3.3).
         assert_eq!(
             sketch(&page("div{width:20px;height:20px;outline-width:4px}")),
             ""
@@ -2276,7 +2276,7 @@ mod tests {
     /// A radius written before the box's own size and one written after it now round the same
     /// corner, because the curve is weighed by the font the box ends up wearing — the size its
     /// background and border are drawn at — and not by the font the cascade happened to have
-    /// written when the declaration was applied (§CSS-BG-3 §4.4).
+    /// written when the declaration was applied (§CSS-BG-3 §4.1).
     #[test]
     fn a_radius_written_before_its_own_size_rounds_as_much_as_after_it() {
         let before = display_list(&tree(
@@ -3325,7 +3325,7 @@ mod tests {
     /// The three boxes are nested, so each answer is a smaller rect and a corner eaten by the edges
     /// standing outside it — the fill, the gradient and the wallpaper all three take the same one,
     /// and the border, the shadows and the ring are asked of the box whatever the background was
-    /// cut to (§CSS-BG-3 §4.1).
+    /// cut to (§CSS-BG-3 §2.7).
     #[test]
     fn a_background_is_cut_to_the_box_the_page_names() {
         // A box of 48 × 28: a 2px border, 4px of padding, and a 6px corner written on the outside.
@@ -3437,7 +3437,7 @@ mod tests {
     /// get over — while the area it is painted over stays where `background-clip` puts it. A
     /// background starts the two apart, and a page can write both at once: the first box of a
     /// `background` value is the one to count from, the second the one to cut back to
-    /// (§CSS-BG-3 §4.2, §4.1).
+    /// (§CSS-BG-3 §2.7, §2.8).
     #[test]
     fn a_wallpaper_is_counted_from_the_box_the_page_names() {
         let papered = |extra: &str| {
@@ -4227,7 +4227,7 @@ mod tests {
     fn a_percentage_origin_is_a_share_of_the_boxes_own_dimension() {
         // `100%` across is the box's own right edge — not the containing block's, and
         // not the room a picture leaves over: a percentage of a transform's origin is a
-        // share of the reference box's width (§CSS-TRANSFORM-1 §4). The box is (100, 0,
+        // share of the reference box's width (§CSS-TRANSFORM-1 §5). The box is (100, 0,
         // 10, 10), so the origin is (110, 0) and a scale about it leaves that edge where
         // it is: (110, y) maps to (110, 2y) and (100, y) to (90, 2y).
         let dl = display_list(&tree(
@@ -4979,7 +4979,7 @@ mod glyph_tests {
     /// before the box's own border: the walk could not lay the background down where a background
     /// goes until it had been through the boxes below this one for the letters, so it walks the box
     /// with the background held back and puts it into the list at the rung the background owns —
-    /// under the border and over whatever sank behind the box (§CSS-BG-3 §4.1, §CSS21 Appendix E).
+    /// under the border and over whatever sank behind the box (§CSS-BG-3 §2.7, §CSS21 Appendix E).
     #[test]
     fn a_background_cut_to_letters_is_bracketed_by_the_words_it_came_from() {
         let dl = listed(

@@ -958,7 +958,7 @@ and the paint disagreed with every browser showing it. This is the entry that gi
 reader.
 
 **The value is the `<position>` it is computed as.** The spec's own computed-value note for
-`transform-origin` is "see background-position" (§CSS-TRANSFORM-1 §4), and the grammar is the one
+`transform-origin` is "see background-position" (§CSS-TRANSFORM-1 §5), and the grammar is the one
 `<position>` already is: keywords, lengths, percentages, `calc()`, a distance beside the side
 keyword it belongs to, and a lone value with the second assumed to be `center`. It travels as the
 same [`ObjectPosition`] the pictures' positions travel in, is carried on the style beside the matrix
@@ -1089,7 +1089,7 @@ transformed box paints — the layer that sank behind it, its own background and
 its words and its ring — and the list carries the plane as [`PushTransform`] / [`PopTransform`], the
 scope an opacity group already had, the box painting inside it as though the page were its own
 ground. The matrix the cascade settled is folded where it is worn the way `transform-origin`'s
-default asks: §CSS-TRANSFORM-1 measures a transform from the middle of the box's border box, and
+default asks: §CSS-TRANSFORM-1 §5 measures a transform from the middle of the box's border box, and
 the matrix carries no origin with it, so [`worn`] moves the plane to the box's centre, applies the
 matrix there and moves back — a scale or a rotation turns about the box's own middle, and a
 translation is itself however the plane is measured. An identity matrix costs no scope, being the
@@ -1193,7 +1193,7 @@ answers the four [`Corners`] the display list has always carried, weighed by the
 font; `Corners` itself is unchanged, being the measured half the rasteriser draws with, and the six
 places the painter read `style.radii` now ask for that fold. [`rounding`] is the seventh user of
 [`length_no_share`], beside `spacing`, `indention`, `shadowing`, `shading`, `offsetting` and
-`parting`, because §CSS-BG-3 §4.4's percentage names the box's own size as its reference — a road
+`parting`, because §CSS-BG-3 §4.1's percentage names the box's own size as its reference — a road
 the declaration has not, the reading [`indention`] takes of §16.1's width — so it is refused as it
 always has been, with a bare number, `auto` and a keyword beside it. The four `border-*-radius`
 longhands keep the term into the one corner each names through a new `corner_into`, and the
@@ -1631,7 +1631,7 @@ took. `background-position: left 2em` is still on the axis its keyword spoke for
 `c` left one reader folding where it stood, and it was the last of them. `font_relative` measured a
 rule's weight and its stand-off against `ValueCtx::font_size` — the element's font as far as the
 cascade had written it — because a thickness's percentage is a share of that figure
-(§CSS-TEXT-DECOR-4 §3.3) and [`ValueCtx::px`] has no such reference to fall back on. An `em` shares the
+(§CSS-TEXT-DECOR-4 §2.4) and [`ValueCtx::px`] has no such reference to fall back on. An `em` shares the
 figure and folded with it, so the order of two declarations reached the picture:
 `text-decoration-thickness: 0.5em` written above `font-size: 24px` drew a rule of eight pixels and below
 it one of twelve, on a page where nothing about the word had changed.
@@ -1687,7 +1687,7 @@ the fold they were written for, `Widths::from_1_4` doing the shorthand's mirrori
 [`Edges`] do theirs.
 
 **A percentage stays refused, and worth finding out why**: `<line-width>` is `<length [0,∞]>`
-(§CSS-BG-3 §4.1) rather than a `<length-percentage>`, so `border-width: calc(1em + 10%)` is no value at
+(§CSS-BG-3 §3.3) rather than a `<length-percentage>`, so `border-width: calc(1em + 10%)` is no value at
 all. The refusal already sitting there is the property's own reading, then, and not the `vertical-align`
 symptom wearing another property's clothes — it is pinned as one now, alongside `auto` and the intrinsic
 keywords.
