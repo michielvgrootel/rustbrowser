@@ -2184,7 +2184,7 @@ mod tests {
     fn an_outline_stands_off_the_box_on_its_own_initial_values() {
         // Nothing declared but a style: `medium` wide, `currentColor` in colour, and six
         // pixels clear of the border box — the three initial values and the one property
-        // `outline` has that `border` does not (§CSS-UI-4 §2.5).
+        // `outline` has that `border` does not (§CSS-UI-4 §3.5).
         let dl = display_list(&tree(
             "<div></div>",
             "div{margin:20px;width:20px;height:20px;color:#000003;outline-style:dashed;outline-offset:6px}",
@@ -2217,7 +2217,7 @@ mod tests {
     /// A stand-off written before the box's own size and one written after it now stand off the
     /// same distance, because the ring is weighed by the font the box ends up wearing — the size
     /// its border and background are drawn at — and not by the font the cascade happened to have
-    /// written when the declaration was applied (§CSS-UI-4 §2.5).
+    /// written when the declaration was applied (§CSS-UI-4 §3.5).
     #[test]
     fn an_outline_offset_written_before_its_own_size_stands_off_as_much_as_after_it() {
         // A 20px box at (40, 40), a ring of `medium` stood off by `1em` of the box's own 10px:

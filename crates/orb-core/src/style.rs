@@ -1713,7 +1713,7 @@ pub struct ComputedStyle {
     /// `None` is `currentColor` — the initial value, which only whoever knows the
     /// element's own colour can settle, so [`ComputedStyle::outline`] does it.
     pub outline_color: Option<Color>,
-    /// How far the ring stands off the border box, in each direction (§CSS-UI-4 §2.5). The
+    /// How far the ring stands off the border box, in each direction (§CSS-UI-4 §3.5). The
     /// grammar is a `<length>` and nothing else — no keyword, no share of anything — so the
     /// term is kept as it was written and weighed by the box's own font when
     /// [`ComputedStyle::outline`] answers, the way [`outline_width`] is: a stand-off written
@@ -1973,7 +1973,7 @@ impl Default for ComputedStyle {
             outline_style: BorderStyle::None,
             outline_color: None,
             // No stand-off to begin with: the ring stands on the border box until a page
-            // asks it to stand clear (§CSS-UI-4 §2.5).
+            // asks it to stand clear (§CSS-UI-4 §3.5).
             outline_offset: Length::Zero,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,

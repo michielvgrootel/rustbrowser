@@ -1278,7 +1278,7 @@ ring measured at the 16px every box starts on.
 
 **One reader, one door, and no fold to write.** [`offsetting`] is the fifth user of
 [`length_no_share`], beside `spacing`, `indention`, `shadowing` and `shading`, because §CSS-UI-4
-§2.5 gives the stand-off a `<length>` grammar with no percentage, no keyword and no share of
+§3.5 gives the stand-off a `<length>` grammar with no percentage, no keyword and no share of
 anything in it: `10%` is a declaration to drop like `auto` or a bare number, and so is `thin` — a
 stand-off is not a `<line-width>`. A negative stand-off is a real distance — the ring may be drawn
 back inside the box it rings — and travels whole, and a `calc` whose sign only the font can settle

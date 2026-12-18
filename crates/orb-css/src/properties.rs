@@ -1250,7 +1250,7 @@ fn set_border(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx
         // ---- outline ----
         // The border that takes no room, so one value of each rather than four edges, and
         // `outline-offset` beside them — which `border` has no need of, a border being
-        // where the box already is (§CSS-UI-4 §2).
+        // where the box already is (§CSS-UI-4 §3.1).
         "outline" => return Some(outline_shorthand(style, t, ctx)),
         "outline-width" => edge_into(ctx, t, |w| style.outline_width = w),
         "outline-style" => kw_into(t, BORDER_STYLE, |s| style.outline_style = s),
@@ -1325,7 +1325,7 @@ fn border_shorthand(style: &mut ComputedStyle, name: &str, t: &str, ctx: &ValueC
 /// exactly as `border` takes them.
 ///
 /// Two things set it apart. It resets the two longhands it does not mention
-/// (§CSS-UI-4 §2.6): a border's width is a thing the layout has already spent by the time
+/// (§CSS-UI-4 §3.1): a border's width is a thing the layout has already spent by the time
 /// a second declaration arrives, while an outline's is only ever a painting instruction,
 /// so carrying a stale one over costs nothing but a ring of the wrong weight. And it says
 /// nothing about `outline-offset`, which is not part of the shorthand and stays where the
@@ -2978,7 +2978,7 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// names no reference a `150%` would be taken of, [`shadowing`] because §CSS-TEXT-DECOR-3 §4
 /// gives a shadow's distances no percentage in the grammar at all, [`shading`] because §CSS-BG-3
 /// §6.1 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
-/// §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, [`parting`] because §CSS21 §17.6.1
+/// §CSS-UI-4 §3.5 gives a ring's stand-off the same grammar, [`parting`] because §CSS21 §17.6.1
 /// gives the separated model's gap `<length> {1,2}` and nothing else, and [`rounding`] because
 /// §CSS-BG-3 §4.4's percentage needs the box's own size, which this value has no road to either —
 /// but what they hold on to is the same handful of terms. [`indention`] was the seventh, until the
@@ -3069,7 +3069,7 @@ fn shading(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
-/// `outline-offset`'s `<length>` (§CSS-UI-4 §2.5): the terms [`font_relative`] keeps, and no
+/// `outline-offset`'s `<length>` (§CSS-UI-4 §3.5): the terms [`font_relative`] keeps, and no
 /// percentage, keyword or share of anything.
 ///
 /// The grammar is a `<length>` and nothing else, so this refusal is [`shading`]'s again in yet
@@ -6514,7 +6514,7 @@ mod tests {
     /// The stand-off reaches the computed style as the length the page wrote it in, for the reason
     /// a shadow's distances do: the cascade applies one declaration as it comes to it, and the
     /// element's own font — what an `em` is a share of — is exactly what a declaration written
-    /// beside `outline-offset` may still change. §CSS-UI-4 §2.5's grammar is a `<length>` with no
+    /// beside `outline-offset` may still change. §CSS-UI-4 §3.5's grammar is a `<length>` with no
     /// percentage in it, so a share is a declaration to drop, and a negative stand-off is a real
     /// distance — the ring may be drawn back inside the box it rings.
     #[test]
