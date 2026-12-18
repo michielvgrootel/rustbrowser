@@ -3,20 +3,21 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-forty newest entries kept the letter their address carried when they were written while their links
-moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
-show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
+forty-one newest entries kept the letter their address carried when they were written while their
+links moved on to the new one — so it is the link that says which commit an entry is, and why two of
+them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `8`, the sixth plain `8` the file now carries, and thirteen of the letters these forty-nine
+with `2`, the second plain `2` the file now carries, and thirteen of the letters these fifty
 headings open with are used more than once. The file's six plain `8`s, its four plain `3`s, its four
 plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `0`
-pair, its `e` pair and its `d` pair are the plainest kind of duplicate, every heading over an address
-that really does start with the letter it was filed under, where the seventh `8` and the fifth `c` are
+pair, its `2` pair, its `e` pair and its `d` pair are the plainest kind of duplicate, every heading
+over an address that really does start with the letter it was filed under, where the seventh `8` and
+the fifth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The forty newest entries — `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The forty-one newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -42,10 +43,10 @@ shorthand that set the rows, the columns and the areas in one declaration, the
 word-break that cut the word where the line ran out, the word-spacing that
 widened the gap between words, the hyphenation that broke the word, and the hyphen marked
 where the line ended, and the line that broke between the CJK ideographs, `keep-all` keeping the
-run whole, and the empty container that was handed to the delegate as its own item — keep the past
-tense. Fourteen of the commits
+run whole, and the empty container that was handed to the delegate as its own item, and the pages that
+stand between that were stepped past — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty-three newest were written that way from the start. Nothing
+own message, while the thirty-four newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -55,6 +56,58 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/227be93c9284dd544065ff1a5a2c8ab4d6471b3c) — The pages that stand between were stepped past, and `--stop-at-gates` was added to leave them
+
+A consent gate is a page that is not the page. The thing worth reading is behind it, and what the gate
+holds is the callback the site would have been handed once a reader agreed — so every subcommand opened
+the gate and reported the gate, and a page behind one could not be read by this engine at all: the
+title was the gate's, the links were the gate's, and the render was the gate's.
+
+Every subcommand now starts at `open_past_gates`, which steps past the gate and says on stderr what it
+did, because a reader comparing two runs of a command needs to know that the second one went somewhere
+else first. The gate is recognised by the host that runs it rather than by what the page says about
+itself: the page's wording is written by a script from another domain, and a reader should not have to
+know that to get a straight answer. The list names consent platforms rather than publishers, since the
+publishers change and the platforms they rent are the stable part; three TLDs of one platform are three
+entries, and a publisher's own site is never a gate whoever it belongs to. Only the gates named there
+are stepped past, and only once — a callback that leads to another gate is reported as the gate it is
+rather than chased.
+
+**The panel is not clicked, because the callback it would have sent is read instead.** The panel that
+would normally be clicked is drawn by a script this engine does not run, so the callback is read out of
+the document and asked for directly: the same request the panel's own button makes, and the reason the
+site's cookie arrives without anybody pretending to have clicked anything. Both places it can be are
+looked at, since the two are the same address — a link the panel drew, or the callback the gate's own
+script was handed — and the second is the one that survives a panel that never got drawn, which is the
+usual case. It is read out of the first `decodeURIComponent('…')` and percent-decoded, a gate handing
+its callback over encoded and letting the page decode it, which is how the address is written down
+rather than how it is meant to be read; a `%` that is not an escape is copied through as it stands, so
+a document that wrote one literally still gets the address it meant.
+
+The walk happens on the same tab rather than a new one, because a new tab would start with a new jar
+and the cookie the gate leaves behind is the whole point of walking through it. What the gate said is
+dropped on the way, so the report afterwards is about the page that was reached and not the walk here.
+`--stop-at-gates` is the one way to see the gate itself, which is worth having when the question is
+what a site asks rather than what it shows.
+
+Eight tests. Seven at the unit level: the gate named by the host that runs it and no other, on three
+TLDs and against a publisher, a non-gate and a malformed address; the callback read out of a
+`decodeURIComponent` call, and out of nothing at all; `%2F` back to `/` with a literal `%` copied
+through and a trailing `%` left standing; the callback read out of a gate that drew its panel's link,
+out of a gate whose panel never got drawn, and the absence of one in a gate holding neither; and the
+walk itself, which lands on the page behind the gate and reports that page rather than the walk. One
+integration test drives the binary and confirms a page that is not behind a gate is answered the same
+way either way the flag is set, and says nothing about a gate that was never there. The unit tests
+write their fixtures to a directory of their own and canonicalise it, since a callback is resolved
+against the address it was reached by and a temp directory handed out as a symlink resolves to a
+different one. 1048 workspace tests, fmt clean.
+
+**What this did not touch**: the gates that are not named. A consent wall this engine does not know by
+host is left standing exactly as it was handed over, and the flag is the only way to see it — which is
+the honest answer rather than a heuristic, since reading a page's own wording would make the engine's
+behaviour depend on how loudly a site advertises itself. No click is synthesised and no cookie is
+forged: the callback is asked for the way the panel's own button asks for it.
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/85d3bfdd732e4b34a97179da958eed0cb9001f86) — An empty flex or grid container was handed to the delegate as its own item
 
