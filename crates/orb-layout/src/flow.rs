@@ -1087,7 +1087,7 @@ impl Flow<'_> {
         // A clipper's scroll area, measured from its scroll port (the padding box,
         // which `border` holds) and floored at the port: the content can fall
         // short of it, and a scroll offset of `scroll - client` must not go
-        // negative (§CSS-Overflow-3 §6.6.1).
+        // negative (§CSS-OVERFLOW-3 §6.6.1).
         if st.clips() {
             b.scroll_width = (run.max_right - b.border.x).max(b.border.w);
             b.scroll_height = (run.max_bottom - b.border.y).max(b.border.h);
@@ -6374,7 +6374,7 @@ fn table_wrapper(
     b.style = Some(st);
     b.used_borders = used_borders;
     // The names are the laid-out box's: `padding` holds the content box, `border` the
-    // box inside the border — the padding box (§CSS-Overflow-3 §1.2 calls it the scroll
+    // box inside the border — the padding box (§CSS-OVERFLOW-3 §1.2 calls it the scroll
     // port, and nothing here clips a row).
     b.padding = content;
     b.border = Rect::new(
@@ -10227,7 +10227,7 @@ mod tests {
     fn a_scroll_area_is_measured_from_the_scroll_port() {
         // The port is the padding box, so border and padding are part of the area
         // that scrolls: the 15px the content sits in from the border box counts,
-        // and so does reaching past the port's far edge (§CSS-Overflow-3 §6.6.1).
+        // and so does reaching past the port's far edge (§CSS-OVERFLOW-3 §6.6.1).
         let (doc, root, _) = layout(
             "<div id=p><div id=c></div></div>",
             "#p{width:100px;height:40px;padding:10px;border:5px solid #000;overflow:auto}#c{width:200px;height:150px}",

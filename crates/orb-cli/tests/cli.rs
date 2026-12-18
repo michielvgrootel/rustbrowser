@@ -2390,7 +2390,7 @@ fn a_shorthand_takes_back_the_parts_its_value_leaves_out() {
     );
 }
 
-/// §CSS-BG-3 §3.11, at the size of a frame. Two pages, both with the UA's own `body` margin left
+/// §CSS-BG-3 §2.11, at the size of a frame. Two pages, both with the UA's own `body` margin left
 /// in. The first tiles a `body` wallpaper: a browser paints that on the *canvas*, so the copies
 /// start at the frame's own corner rather than at the box's, run on past where the box ends, and
 /// leave no bare pixel anywhere. The second gives the root a picture of its own — a background as
@@ -2482,7 +2482,7 @@ fn a_canvas_background_covers_the_frame_and_not_the_box_that_named_it() {
     );
 }
 
-/// §CSS-BG-3 §3.11, on a frame that moved. Two pages, each a tall block on a `body` wallpaper: one
+/// §CSS-BG-3 §2.11, on a frame that moved. Two pages, each a tall block on a `body` wallpaper: one
 /// anchored to the page it covers, the other to the frame it is seen through. At the top of the two
 /// the frames are one picture; three pixels down the first has slid a cell of its pattern under the
 /// frame and the second has not moved a pixel, which is all a page means when it writes `fixed`.
@@ -2783,7 +2783,7 @@ fn a_background_is_cut_to_and_counted_from_the_box_the_page_named() {
 /// the area *its own* `background-clip` names and counted from the area its own
 /// `background-origin` names. The two layers are two files in the same directory — one a solid
 /// colour that tiles seamlessly, one a 2 × 2 of four colours whose corners a test can point at — so
-/// a single pixel says which layer painted it (§CSS-BG-3 §3.10, §4.1, §4.2).
+/// a single pixel says which layer painted it (§CSS-BG-3 §2.1, §4.1, §4.2).
 #[test]
 fn a_background_paints_one_layer_over_another() {
     // The box of the test above: 16 × 12 all told, a 2px transparent border, 2px of padding and the
@@ -2929,7 +2929,7 @@ fn a_background_paints_one_layer_over_another() {
 /// which are two different places the moment the page has moved: the copy keeps the corner of the
 /// frame it was counted from, while the box it may show it through travels on without it. The layer
 /// under the pinned one goes the other way, with its box, since that is what leaving it alone means
-/// (§CSS-BG-3 §3.11).
+/// (§CSS-BG-3 §2.11).
 #[test]
 fn a_pinned_layer_of_a_stack_is_cut_to_the_box_it_came_from() {
     let cells: [u8; 16] = [

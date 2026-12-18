@@ -1351,7 +1351,7 @@ impl<'a> Painter<'a> {
     }
 
     /// A background picture copied over its box as often as the box will hold — the
-    /// tiling of §CSS-BG-3 §3.10, whose one piece of arithmetic that matters is on the
+    /// tiling of §CSS-BG-3 §2.4, whose one piece of arithmetic that matters is on the
     /// cut. A copy the area has no room for loses the part of the *picture* that falls
     /// outside it, exactly as an `<img>` cropped by `object-fit: cover` does; squeezing the
     /// whole picture into the strip that is left is the difference between a wallpaper and
@@ -1486,7 +1486,7 @@ impl<'a> Painter<'a> {
 }
 
 /// Where a tiling's first copy of a `step`-wide grid begins in an axis whose area starts at
-/// `at`, given that the copy the page positioned sits at `anchor` (§CSS-BG-3 §3.10).
+/// `at`, given that the copy the page positioned sits at `anchor` (§CSS-BG-3 §2.4).
 ///
 /// The copies step back from the anchor as far as the grid goes, not just forward from it, so
 /// the one that begins before the area is the copy the area cuts rather than a copy the area
@@ -1500,7 +1500,7 @@ fn grid_start(at: f32, anchor: f32, step: f32) -> f32 {
 
 /// One axis of a tiling, worked out: where its copies begin, how big along that axis one of them
 /// is, how far the next one stands, and how many of them there are — `u32::MAX` for as many as
-/// reach the area's far edge, which is what a tiling that runs on asks for (§CSS-BG-3 §3.10).
+/// reach the area's far edge, which is what a tiling that runs on asks for (§CSS-BG-3 §2.4).
 struct Axis {
     first: f32,
     copy: f32,
@@ -1521,7 +1521,7 @@ impl Axis {
     }
 }
 
-/// One axis of a background tiling (§CSS-BG-3 §3.10): what `background-repeat` written on this
+/// One axis of a background tiling (§CSS-BG-3 §2.4): what `background-repeat` written on this
 /// axis means once the room and the size the page asked for are known.
 ///
 /// `paint_at` is where the copies may be drawn — the border box, a background painting under its
@@ -2576,7 +2576,7 @@ mod tests {
 
     /// A background picture repeats at its own size: two CSS pixels here, so a six-by-four
     /// area is three copies across and two down, and every copy shows the same four cells in
-    /// the same order (§CSS-BG-3 §3.10).
+    /// the same order (§CSS-BG-3 §2.4).
     #[test]
     fn a_tiled_background_repeats_at_its_own_size() {
         let dl = list(vec![tile(
@@ -2659,7 +2659,7 @@ mod tests {
     }
 
     /// A picture pushed along its box moves the tiling's grid with it, and the grid runs both
-    /// ways from where the position put it (§CSS-BG-3 §3.10). So the area's leading edge shows
+    /// ways from where the position put it (§CSS-BG-3 §2.4). So the area's leading edge shows
     /// the tail of the copy that began before it — a wallpaper shifted right by three pixels
     /// does not begin with three pixels of bare background colour, it begins mid-picture.
     #[test]
@@ -2844,7 +2844,7 @@ mod tests {
 
     /// `repeat-x` is `repeat no-repeat` written as one word: the copies run the area's whole width
     /// and the pattern is one row deep, so the second row down stays the colour behind however far
-    /// the area goes down (§CSS-BG-3 §3.10).
+    /// the area goes down (§CSS-BG-3 §2.4).
     #[test]
     fn repeating_along_one_axis_leaves_the_other_a_single_row() {
         let dl = list(vec![
@@ -2905,7 +2905,7 @@ mod tests {
 
     /// `space` takes the copies the positioning area holds whole and shares the room they leave
     /// over out between them, the first pinned to the area's near edge and the last to its far one
-    /// (§CSS-BG-3 §3.10). Three four-pixel copies over fourteen pixels therefore stand five pixels
+    /// (§CSS-BG-3 §2.4). Three four-pixel copies over fourteen pixels therefore stand five pixels
     /// apart and leave a pixel of background colour at each seam — and the position the page wrote
     /// asks nothing, because an axis that fills its area has no room left to put one in.
     #[test]
@@ -2960,7 +2960,7 @@ mod tests {
 
     /// Room for one copy is room to share out among nothing, and `space` comes back to the copy the
     /// page positioned — the one case left where its position is asked, and the reason the copy
-    /// starts at the pixel the page asked for rather than at the area's edge (§CSS-BG-3 §3.10).
+    /// starts at the pixel the page asked for rather than at the area's edge (§CSS-BG-3 §2.4).
     #[test]
     fn a_spaced_axis_with_room_for_one_copy_is_the_positioned_copy() {
         let dl = list(vec![
@@ -2997,7 +2997,7 @@ mod tests {
     }
 
     /// `round` counts the copies as `space` does and then scales them, along its own axis only,
-    /// until they fill the area exactly — gaps and all (§CSS-BG-3 §3.10). Five-pixel copies over
+    /// until they fill the area exactly — gaps and all (§CSS-BG-3 §2.4). Five-pixel copies over
     /// twelve pixels fit two of them with a pixel and a half to spare, so two copies of six pixels
     /// are drawn instead: no third copy starts at five, and the area's far edge is picture rather
     /// than background colour.
@@ -3049,7 +3049,7 @@ mod tests {
     }
 
     /// An area with room for less than one copy is not an area with room for none: `round` scales
-    /// that one copy down to the room it was given (§CSS-BG-3 §3.10). A copy cut at the edge
+    /// that one copy down to the room it was given (§CSS-BG-3 §2.4). A copy cut at the edge
     /// instead would leave the picture's own right-hand column off the area altogether.
     #[test]
     fn a_rounded_axis_with_room_for_less_than_one_copy_shrinks_it_to_fit() {
@@ -3085,7 +3085,7 @@ mod tests {
     }
 
     /// The copies `space` and `round` count are counted against the positioning area and stop
-    /// there, while a tiling that runs on paints under the border as well (§CSS-BG-3 §3.10, §4.6).
+    /// there, while a tiling that runs on paints under the border as well (§CSS-BG-3 §2.4, §4.6).
     /// Eight pixels of padding box inside twelve of border box is four copies of two, and the
     /// border's own band on either side stays the colour behind it.
     #[test]

@@ -1369,7 +1369,7 @@ fn outline_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool
 // ---------------------------------------------------------------------------
 
 /// `background-attachment`: the three areas a background picture is pinned to, and the one of them
-/// that is not the box it belongs to (§CSS-BG-3 §3.11).
+/// that is not the box it belongs to (§CSS-BG-3 §2.5).
 const BG_ATTACHMENT: &[(&str, BgAttachment)] = &[
     ("scroll", BgAttachment::Scroll),
     ("fixed", BgAttachment::Fixed),
@@ -1545,7 +1545,7 @@ fn object_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool
 }
 
 /// `background-position: right 10px` — where in the box the first copy of a background
-/// picture goes, and therefore where the tiling is anchored (§CSS-BG-3 §3.8).
+/// picture goes, and therefore where the tiling is anchored (§CSS-BG-3 §2.6).
 ///
 /// The value is a `<position>`, which is to say the same grammar `object-position` is
 /// written in and the same arithmetic that settles it. The one difference is that a
@@ -1563,7 +1563,7 @@ fn background_position(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> 
 }
 
 /// `background-size: 50% 20px` — how big one copy of a background picture is drawn, and
-/// therefore how far apart its neighbours stand (§CSS-BG-3 §3.9).
+/// therefore how far apart its neighbours stand (§CSS-BG-3 §2.9).
 fn background_size(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool {
     let parts = values::split_ws(raw.trim());
     match bg_size_value(&parts, ctx) {
@@ -1575,7 +1575,7 @@ fn background_size(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool
     }
 }
 
-/// The `<bg-size>` both `background-size` and the shorthand read (§CSS-BG-3 §3.9): `cover`,
+/// The `<bg-size>` both `background-size` and the shorthand read (§CSS-BG-3 §2.9): `cover`,
 /// `contain`, or one or two of `auto` and `<length-percentage>`.
 ///
 /// A second value nobody wrote is `auto`, which is what makes one token a whole value and
@@ -1735,7 +1735,7 @@ fn axis_offset(raw: &str, ctx: &ValueCtx, negative: Negative) -> Option<AxisOffs
 /// third is a value CSS does not have, and throws the layer.
 ///
 /// What a shorthand says is the whole of a layer, and everything it does not say is that part's
-/// initial value over again (§CSS-BG-3 §3.10): a `background: red` also says `background-image:
+/// initial value over again (§CSS-BG-3 §2.10): a `background: red` also says `background-image:
 /// none`, `background-repeat: repeat`, `background-position: 0% 0%` and `background-size: auto`. So
 /// a page that writes `background-size: cover` and then `background: url(a.png)` gets a picture at
 /// the file's own size, and one that paints a colour over a wallpaper loses the wallpaper — which
@@ -1961,7 +1961,7 @@ fn bg_layer(text: &str, ctx: &ValueCtx) -> Option<(BgLayer, Option<Color>)> {
 }
 
 /// The `<position>` a `background` shorthand's tokens open with, and how many of them it
-/// took (§CSS-BG-3 §3.8).
+/// took (§CSS-BG-3 §2.6).
 ///
 /// Longest first, because a position is between one and four tokens long and the tokens
 /// behind it belong to other properties: `center no-repeat` is a position and a repeat, and
@@ -1978,7 +1978,7 @@ fn leading_position(toks: &[&str], ctx: &ValueCtx) -> Option<(usize, ObjectPosit
 }
 
 /// One axis of a `<repeat-style>`: the keywords that can hold an axis of a pair, which is not
-/// every keyword the property takes (§CSS-BG-3 §3.10).
+/// every keyword the property takes (§CSS-BG-3 §2.4).
 fn repeat_axis(word: &str) -> Option<RepeatAxis> {
     match word {
         "repeat" => Some(RepeatAxis::Repeat),
@@ -1996,7 +1996,7 @@ fn is_repeat_word(word: &str) -> bool {
 }
 
 /// The `<repeat-style>` a value opens with, and how many of its tokens that took
-/// (§CSS-BG-3 §3.10): one keyword both axes take, one keyword for each axis, or one of the two
+/// (§CSS-BG-3 §2.4): one keyword both axes take, one keyword for each axis, or one of the two
 /// keywords that name a single axis and leave the other at `repeat`.
 ///
 /// `repeat-x` and `repeat-y` are one token and never one axis of a pair: they each name both
@@ -2977,7 +2977,7 @@ fn font_relative(ctx: &ValueCtx, t: &str) -> Option<Length> {
 /// Each of the six refuses a share for a reason of its own — [`spacing`] because §CSS-TEXT-3 §7.2
 /// names no reference a `150%` would be taken of, [`shadowing`] because §CSS-TEXT-DECOR-3 §4
 /// gives a shadow's distances no percentage in the grammar at all, [`shading`] because §CSS-BG-3
-/// §4.12 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
+/// §6.1 gives a box shadow's four lengths `<length>` and nothing else, [`offsetting`] because
 /// §CSS-UI-4 §2.5 gives a ring's stand-off the same grammar, [`parting`] because §CSS21 §17.6.1
 /// gives the separated model's gap `<length> {1,2}` and nothing else, and [`rounding`] because
 /// §CSS-BG-3 §4.4's percentage needs the box's own size, which this value has no road to either —
@@ -3051,7 +3051,7 @@ fn shadowing(ctx: &ValueCtx, t: &str) -> Option<Length> {
     length_no_share(ctx, t)
 }
 
-/// `box-shadow`'s four `<length>`s (§CSS-BG-3 §4.12): the terms [`font_relative`] keeps, and no
+/// `box-shadow`'s four `<length>`s (§CSS-BG-3 §6.1): the terms [`font_relative`] keeps, and no
 /// percentage either.
 ///
 /// This refusal is [`shadowing`]'s again in another property: the grammar is `inset? &&
@@ -5552,7 +5552,7 @@ mod tests {
 
     /// `background-repeat` says what each axis does with the copies it is handed, and the value is
     /// one keyword both axes take, one keyword per axis, or one of the two keywords that name a
-    /// single axis and leave the other at `repeat` (§CSS-BG-3 §3.10). Those two are the only ones
+    /// single axis and leave the other at `repeat` (§CSS-BG-3 §2.4). Those two are the only ones
     /// that cannot stand behind another keyword: `repeat-x repeat-y` names both axes between them,
     /// and CSS lets neither of them answer for the other.
     #[test]
@@ -5663,7 +5663,7 @@ mod tests {
     }
 
     /// `background-attachment` says what a wallpaper is pinned to, and three keywords answer it
-    /// (§CSS-BG-3 §3.11): the box it belongs to, the viewport, or that box's own contents. The last
+    /// (§CSS-BG-3 §2.5): the box it belongs to, the viewport, or that box's own contents. The last
     /// is a value this engine reads and cannot yet tell from the first, since the only thing that
     /// scrolls here is the page. Reading it is what keeps such a line from costing the page its
     /// wallpaper, which is all a page writing it means by it.
@@ -5850,7 +5850,7 @@ mod tests {
     /// names no rect for a picture to be counted from. That makes it order-free beside the boxes that
     /// do — `content-box text` and `text content-box` are one background written twice — and it makes
     /// a second `text` one clip too many. Like the two boxes and the anchor, it belongs to the layer
-    /// it was written on and to none of the others (§CSS-BG-3 §4.1, §3.10).
+    /// it was written on and to none of the others (§CSS-BG-3 §2.1).
     #[test]
     fn a_shorthand_cuts_one_layer_of_its_stack_to_letters() {
         let s = applied(&["background: url(a.png) text"]);
@@ -5902,7 +5902,7 @@ mod tests {
     }
 
     /// A `background` writes a layer, and a layer has eight parts whether the value named them or
-    /// not: each part a value leaves out is that part's initial value over again (§CSS-BG-3 §3.10).
+    /// not: each part a value leaves out is that part's initial value over again (§CSS-BG-3 §2.10).
     /// Two things fall out of writing a layer whole rather than patching one. A longhand behind the
     /// shorthand still has its own turn, because a reset is not an override. And a value that turns
     /// out to be no value leaves the style as it was, the parts its own tokens had read included —
@@ -6081,7 +6081,7 @@ mod tests {
     /// stack of them, topmost first, and every one is read: the last lands where a single layer has
     /// always landed — the layer the longhands reach, and the one the colour belongs to — and the
     /// rest stand over it, each carrying the position, size, repeat, anchor and pair of boxes
-    /// written for it and for no other layer (§CSS-BG-3 §3.10).
+    /// written for it and for no other layer (§CSS-BG-3 §2.1).
     #[test]
     fn a_background_value_lists_a_stack_of_layers() {
         let url = |src: &str| {
@@ -7224,9 +7224,9 @@ mod tests {
     /// The four distances reach the computed style as the lengths the page wrote them in, for the
     /// reason a shadow of letters' three do: the cascade applies one declaration as it comes to
     /// it, and the element's own font — what an `em` is a share of — is exactly what a declaration
-    /// written beside `box-shadow` may still change. §4.12's grammar is `<length>{2,4}` with no
+    /// written beside `box-shadow` may still change. §6.1's grammar is `<length>{2,4}` with no
     /// percentage in it, so a share goes with the shadow it belongs to just as a too-few length
-    /// does; a negative offset or spread is a real distance and stays one (§CSS-BG-3 §4.12).
+    /// does; a negative offset or spread is a real distance and stays one (§CSS-BG-3 §6.1).
     #[test]
     fn a_box_shadow_keeps_the_lengths_the_page_wrote_in() {
         let s = applied(&["box-shadow: .1em .2em 4px 1px"]);

@@ -945,7 +945,7 @@ impl Engine {
     /// Every `background-image: url(…)` the laid-out page paints, as the key its picture is
     /// filed under and the address it has to come from.
     ///
-    /// The address is what the sheet wrote joined to the sheet (§CSS-BG-3 §3.10: a relative
+    /// The address is what the sheet wrote joined to the sheet (a relative
     /// URL belongs to the stylesheet that carries it), with the document's own base standing
     /// in for the declarations written in the page — `style="…"`, and any sheet the caller
     /// never gave an address. A box that does not exist because `display: none` never
@@ -955,7 +955,7 @@ impl Engine {
         fn walk(b: &LayoutBox, doc: &Url, out: &mut FxHashMap<String, String>) {
             // Every layer of a box's background names a picture of its own, and every one of
             // them is painted, so a page that wrote `background: a.png, b.png` is holding two
-            // files and not the one it happened to list first (§CSS-BG-3 §3.10).
+            // files and not the one it happened to list first (§CSS-BG-3 §2.1).
             if let Some(style) = b.style.as_ref() {
                 let pictures = style.background_image.iter().chain(
                     style
@@ -7170,7 +7170,7 @@ mod tests {
     /// A `background` that lists two layers names two files, and the load waits on both: the walk
     /// paints one over the other rather than only the one it happened to read first, which is what
     /// the page means and the opposite of what a stack with a layer missing from it would look like
-    /// (§CSS-BG-3 §3.10).
+    /// (§CSS-BG-3 §2.1).
     #[test]
     fn every_layer_of_a_background_asks_for_its_own_picture() {
         let page = concat!(

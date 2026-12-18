@@ -1139,7 +1139,7 @@ pub struct ObjectPosition {
 
 impl ObjectPosition {
     /// `background-position`'s initial value, `0% 0%`: the positioning area's own top-left
-    /// corner (§CSS-BG-3 §3.8). A share of the room left over is nothing, so a pinned-to-the-
+    /// corner (§CSS-BG-3 §2.6). A share of the room left over is nothing, so a pinned-to-the-
     /// start edge with no distance is that corner written the other way — and it is decidedly
     /// not `default()`, which is the middle that `object-position` starts from.
     pub const CORNER: ObjectPosition = ObjectPosition {
@@ -1202,7 +1202,7 @@ impl BgBox {
 }
 
 /// `background-size`: how big one copy of a background picture is drawn, and therefore how
-/// wide the tiling's stride is (§CSS-BG-3 §3.9). The initial value is the picture's own
+/// wide the tiling's stride is (§CSS-BG-3 §2.9). The initial value is the picture's own
 /// pixels, which is every copy this engine has ever drawn.
 ///
 /// The distances are [`AxisOffset`] again, but read against another reference than the one a
@@ -1230,7 +1230,7 @@ pub enum BgSize {
 }
 
 /// One axis of `background-repeat`: what happens to the copies along it once the first of them
-/// has been put where `background-position` put it (§CSS-BG-3 §3.10).
+/// has been put where `background-position` put it (§CSS-BG-3 §2.6).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RepeatAxis {
     /// Copies at the size they were given, shoulder to shoulder and cut at the area's edge. The
@@ -1253,7 +1253,7 @@ pub enum RepeatAxis {
 }
 
 /// `background-repeat`: what each axis of a tiling does with the copies it is handed
-/// (§CSS-BG-3 §3.10). `repeat repeat` to begin with, which is a picture covering its box.
+/// (§CSS-BG-3 §2.4). `repeat repeat` to begin with, which is a picture covering its box.
 ///
 /// `repeat-x` and `repeat-y` are not tilings of their own but pairs — `repeat no-repeat` and
 /// `no-repeat repeat` — which is why the style holds two axes and whoever parses the shorthand
@@ -1289,7 +1289,7 @@ impl BgRepeat {
 }
 
 /// `background-attachment`: which area a background picture is counted against, and which one it
-/// stands still for (§CSS-BG-3 §3.11). The initial value anchors the picture to its own box, which
+/// stands still for (§CSS-BG-3 §2.5). The initial value anchors the picture to its own box, which
 /// is the only reading a box that cannot scroll and a page that has not moved can give.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BgAttachment {
@@ -1362,7 +1362,7 @@ impl BgImage {
 }
 
 /// One layer of a background: what a `background` value says about one picture, and where in the
-/// box that picture goes (§CSS-BG-3 §3.10).
+/// box that picture goes (§CSS-BG-3 §2.6).
 ///
 /// A background is a stack, and the value lists it topmost first — `background: a.png, b.png` is
 /// `a` over `b` — so one layer on its own says nothing about the ones under it. This engine keeps
@@ -1381,15 +1381,15 @@ pub struct BgLayer {
     /// a wallpaper rather than no wallpaper.
     pub image: Option<BgImage>,
     /// Where in this layer's positioning area its first copy stands, and where its tiling is
-    /// therefore anchored (§CSS-BG-3 §3.8).
+    /// therefore anchored (§CSS-BG-3 §2.6).
     pub position: ObjectPosition,
     /// How big this layer's copies are drawn, and therefore how far apart they stand
-    /// (§CSS-BG-3 §3.9).
+    /// (§CSS-BG-3 §2.9).
     pub size: BgSize,
-    /// What each of this layer's axes does with the copies it is handed (§CSS-BG-3 §3.10).
+    /// What each of this layer's axes does with the copies it is handed (§CSS-BG-3 §2.4).
     pub repeat: BgRepeat,
     /// Which area this layer stands still for. `fixed` is asked of the layer and not of the
-    /// background as a whole, which is why it travels with the layer (§CSS-BG-3 §3.11).
+    /// background as a whole, which is why it travels with the layer (§CSS-BG-3 §2.5).
     pub attachment: BgAttachment,
     /// The area this layer's copies are counted from (§CSS-BG-3 §4.2).
     pub origin: BgBox,
@@ -1416,7 +1416,7 @@ impl BgLayer {
 }
 
 /// One `box-shadow` entry: where a copy of the box is cast and how far its edge is softened, as
-/// the lengths the page wrote rather than the pixels they come to (§CSS-BG-3 §4.12).
+/// the lengths the page wrote rather than the pixels they come to (§CSS-BG-3 §6.1).
 ///
 /// The four distances are kept in the shape they were written in because the cascade applies one
 /// declaration as it comes to it, and the element's own font is exactly what a declaration written
@@ -1731,19 +1731,19 @@ pub struct ComputedStyle {
     pub background_color: Color,
     pub background_image: Option<BgImage>,
     /// `background-repeat`: what each axis does with the copies — `repeat repeat`, so a picture
-    /// fills its box, until a page says otherwise (§CSS-BG-3 §3.10).
+    /// fills its box, until a page says otherwise (§CSS-BG-3 §2.4).
     pub background_repeat: BgRepeat,
     /// Where in the box the first copy of that picture is put, and where the tiling is
-    /// therefore anchored (§CSS-BG-3 §3.8). The same `<position>` as `object_position`, and
+    /// therefore anchored (§CSS-BG-3 §2.6). The same `<position>` as `object_position`, and
     /// answered by the same arithmetic; what differs is the starting place — `0% 0%`, the
     /// positioning area's corner, not its middle — and that the picture is a wallpaper rather
     /// than the box's own content, so the box is under no obligation to keep it.
     pub background_position: ObjectPosition,
     /// How big each of those copies is drawn, which is also how far apart they stand
-    /// (§CSS-BG-3 §3.9). `auto auto` to begin with: the picture's own pixels.
+    /// (§CSS-BG-3 §2.9). `auto auto` to begin with: the picture's own pixels.
     pub background_size: BgSize,
     /// Which areas those two ask about — the box's own, or the viewport's — and so which of them a
-    /// picture stands still for while the page moves (§CSS-BG-3 §3.11).
+    /// picture stands still for while the page moves (§CSS-BG-3 §2.5).
     pub background_attachment: BgAttachment,
     /// Which box the two above are asked against: the area the copies are counted from, and so the
     /// one a percentage of `background_position` is a share of (§CSS-BG-3 §4.2).
@@ -1756,7 +1756,7 @@ pub struct ComputedStyle {
     /// The layers a `background` value stacked over the one every `background_*` longhand reaches:
     /// `background: a.png, b.png` is a stack of two, of which this holds `a` — topmost first, the
     /// way the value lists them — while the seven fields above hold `b` and the colour both
-    /// (§CSS-BG-3 §3.10).
+    /// (§CSS-BG-3 §2.1).
     ///
     /// Only the shorthand can fill it. A longhand has one value and no way of naming the layer it
     /// belongs to, so the longhands stay what they have always been, writers of the bottom layer;
@@ -2059,7 +2059,7 @@ impl Default for ComputedStyle {
 impl ComputedStyle {
     /// True when nothing of this box's own paints: no background colour, image or
     /// shadow, no border edge that actually draws — `border-style: none | hidden`
-    /// computes the used width to zero (§CSS-BG-3 §4.1.1) — and no outline round it.
+    /// computes the used width to zero (§CSS-BG-3 §3.3) — and no outline round it.
     /// `visibility: hidden` costs the box its own paint too, whatever it declares.
     ///
     /// A box like this has no background for something to hide behind, which is what
@@ -2096,7 +2096,7 @@ impl ComputedStyle {
     /// writes to. A box with one layer has only this one; a box with a stack has this one under
     /// [`ComputedStyle::background_over`], and whoever paints the whole of it starts here — a
     /// background's pictures go down bottom-up, the order the stack is seen through
-    /// (§CSS-BG-3 §3.10).
+    /// (§CSS-BG-3 §2.1).
     pub fn background_layer(&self) -> BgLayer {
         BgLayer {
             image: self.background_image.clone(),

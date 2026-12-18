@@ -166,7 +166,7 @@ pub enum PaintItem {
     /// Already-decoded image.
     Image(ImageInstance),
     /// A decoded picture repeated over `area` — a `background-image` that tiles (§CSS-BG-3
-    /// §3.10). `size` is how big one copy is drawn and how far apart the copies stand: the
+    /// §2.4). `size` is how big one copy is drawn and how far apart the copies stand: the
     /// picture's own width and height until `background-size` says otherwise, and then that, with
     /// the picture sampled to fit rather than squeezed at the cut. The copies are laid out on the
     /// grid `origin` anchors, and cut off at `area`'s edges: the copy that does not fit is a

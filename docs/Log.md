@@ -1326,7 +1326,7 @@ unchanged and now more often reached: a `calc(1em - 4px)` kept whole travels to 
 there, as the style's docs promise.
 
 **A share no grammar offers, and a door that hands the terms on raw.** Of the four refusals
-[`length_no_share`] now carries, this is [`shadowing`]'s again in another property: §CSS-BG-3 §4.12's
+[`length_no_share`] now carries, this is [`shadowing`]'s again in another property: §CSS-BG-3 §6.1's
 grammar is `inset? && <length>{2,4} && <color>?`, and `<length>` is a length — the section names no
 reference a share would be taken of. So `10%` is not a value this engine is short of a reference for
 but one the property does not take, and it takes the whole shadow down with it as a too-few length

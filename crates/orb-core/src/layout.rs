@@ -61,7 +61,7 @@ pub struct LayoutBox {
     /// How far the content of a clipping box reaches, measured from the top edge
     /// of its scroll port and never less than the port itself. Zero when the box
     /// lets its overflow through, so `scroll_height - border.h` is the offset a
-    /// scroll clamps to and it cannot come out negative (§CSS-Overflow-3 §6.6.1).
+    /// scroll clamps to and it cannot come out negative (§CSS-OVERFLOW-3 §6.6.1).
     pub scroll_height: f32,
     /// The horizontal twin of `scroll_height`, from the left edge of the port.
     pub scroll_width: f32,
@@ -175,7 +175,7 @@ impl LayoutBox {
     /// cuts its overflow against, or `None` when the box lets it through to its
     /// ancestors.
     ///
-    /// CSS clips at the padding box (§CSS-Overflow-3 §1.2), which is what the
+    /// CSS clips at the padding box (§CSS-OVERFLOW-3 §1.2), which is what the
     /// `border` field holds — `rect` is the border box, `padding` the content box.
     ///
     /// Only an element is a scroll container. A wrapper invented for mixed content
@@ -359,7 +359,7 @@ impl LayoutBox {
     /// ordered between from outside — a stacking context (§CSS21 Appendix E §E.2).
     ///
     /// - A `position` other than `static` with a resolved `z-index`, and
-    ///   `position: fixed` even at `z-index: auto` (§CSS-Position-3 §6.6.1).
+    ///   `position: fixed` even at `z-index: auto` (§CSS-POSITION-3 §6.6.1).
     /// - Anything translucent: the subtree has to be composited as a group before
     ///   the rest of the page is put down around it, so a sibling cannot slip in
     ///   between a box and its own children.

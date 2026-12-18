@@ -93,7 +93,7 @@
 //!   value lists between its commas. They go down bottom-up — the layer the longhands reach under
 //!   the ones written over it — and each is cut to the area *its own* `background-clip` names and
 //!   counted from the area its own `background-origin` names, so one picture can be measured in
-//!   the content box while the one under it fills the border box (§CSS-BG-3 §3.10). The colour is
+//!   the content box while the one under it fills the border box (§CSS-BG-3 §2.7, §2.8). The colour is
 //!   the one part that does not travel with a layer: CSS gives it to the last of them, under all
 //!   of them.
 //! * **Table borders.** The layout tree has no table to hang them on yet: `display: table` lays
@@ -253,7 +253,7 @@ pub fn display_list_with_glyphs(
 
 /// The box whose background becomes the canvas: the root's own, or the root's first
 /// child's — `body` in every tree the box builder makes — when the root has no
-/// background of its own (§CSS-BG-3 §3.11). Whichever it is must not paint that
+/// background of its own (§CSS-BG-3 §2.11). Whichever it is must not paint that
 /// background a second time, which is why the box itself is returned rather than
 /// just its style.
 ///
@@ -268,7 +268,7 @@ fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
         b.style.as_ref().is_some_and(|s| {
             // A stack travels whole, so a box whose bottom layer carries neither colour nor picture
             // and whose only picture sits a layer up still owns the background the canvas is made
-            // from (§CSS-BG-3 §3.11).
+            // from (§CSS-BG-3 §2.11).
             s.background_color.a != 0
                 || s.background_image.is_some()
                 || !s.background_over.is_empty()
@@ -282,7 +282,7 @@ fn canvas_source(root: &LayoutBox) -> Option<&LayoutBox> {
 }
 
 /// The part of a propagated background that is not a colour, laid over the canvas `area` as the
-/// list's first items (§CSS-BG-3 §3.11). A gradient covers the canvas as it covers a box; a
+/// list's first items (§CSS-BG-3 §2.11). A gradient covers the canvas as it covers a box; a
 /// picture is tiled across it by the same arithmetic a box's wallpaper gets.
 ///
 /// The one difference is the area a copy is counted against. A box hands its wallpaper its padding
@@ -322,7 +322,7 @@ fn paint_canvas(
     // The stack goes down bottom-up — the layer every longhand reaches under whatever a
     // `background` value's commas put over it — which is the order a box's own background goes
     // down as well, the canvas being that background with no box left to keep it to
-    // (§CSS-BG-3 §3.10, §3.11).
+    // (§CSS-BG-3 §2.11, §2.1).
     let bottom = style.background_layer();
     for layer in std::iter::once(&bottom).chain(style.background_over.iter().rev()) {
         // The canvas's own rect, or the window's: `fixed` is the page asking for the second,
@@ -419,7 +419,7 @@ struct Rings {
 ///
 /// `window` is the viewport measured from the frame's own corner — the area a `fixed` background is
 /// counted against instead of the box it belongs to, and the one a `cover` has to get over
-/// (§CSS-BG-3 §3.11). Every other wallpaper never looks at it.
+/// (§CSS-BG-3 §2.5). Every other wallpaper never looks at it.
 ///
 /// `glyphs` is the sheet to shape text into; `None` keeps the walk to rectangles.
 ///
@@ -903,7 +903,7 @@ fn letters(items: &[PaintItem]) -> Vec<MaskQuad> {
 /// page twice, once to the canvas's size and once to the box's.
 ///
 /// `window` is the viewport measured from the frame's own corner, which is what a `fixed` background
-/// is measured against instead of this box (§CSS-BG-3 §3.11).
+/// is measured against instead of this box (§CSS-BG-3 §2.5).
 fn paint_backdrop(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -919,7 +919,7 @@ fn paint_backdrop(
     // itself, whatever the background was cut to.
     let (paper, paper_radii) = bg_box(b, style, style.background_clip);
     // An outset shadow sits under the background it is cast from, and is not part of it: a page that
-    // cuts its background to letters keeps the shadow the same box cast (§CSS-BG-3 §4.12).
+    // cuts its background to letters keeps the shadow the same box cast (§CSS-BG-3 §6.1).
     for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
         dl.push(PaintItem::Shadow {
             rect: b.rect,
@@ -955,7 +955,7 @@ fn paint_backdrop(
         // A background is a stack and it goes down bottom-up: the layer every longhand reaches,
         // then whatever a `background` value's commas stacked over it — which the style carries
         // topmost first, so the walk takes it backwards and the picture underneath gets laid
-        // first (§CSS-BG-3 §3.10). Each layer brings its own boxes with it, which is how one page
+        // first (§CSS-BG-3 §2.1). Each layer brings its own boxes with it, which is how one page
         // can count a wallpaper from the content box and paint it to the border box while the
         // picture under it is neither, and can cut one layer to letters while the one under it
         // keeps its edges.
@@ -976,7 +976,7 @@ fn paint_backdrop(
 /// wallpaper on the page twice, once to the canvas's size and once to the box's.
 ///
 /// `window` is the viewport measured from the frame's own corner, which is what a `fixed`
-/// background is measured against instead of this box (§CSS-BG-3 §3.11).
+/// background is measured against instead of this box (§CSS-BG-3 §2.5).
 fn paint_self(
     dl: &mut DisplayList,
     b: &LayoutBox,
@@ -996,7 +996,7 @@ fn paint_self(
         paint_backdrop(dl, b, style, bg_is_canvas, backgrounds, window, &[]);
     }
     // An inset shadow is clipped to the padding box, so it lands over the background and under the
-    // border that covers the same edge (§CSS-BG-3 §4.12). The outset ones belong to the background
+    // border that covers the same edge (§CSS-BG-3 §6.1). The outset ones belong to the background
     // half above, being under it, and so travel with it when it is held.
     for shadow in style.box_shadow.iter().filter(|s| s.inset) {
         dl.push(PaintItem::Shadow {
@@ -1067,7 +1067,7 @@ fn paint_self(
 }
 
 /// One layer of a box's background — its gradient or its wallpaper — laid over the box and cut back
-/// to the area that layer names (§CSS-BG-3 §3.10).
+/// to the area that layer names (§CSS-BG-3 §2.8).
 ///
 /// Which area that is comes out of the layer and not out of the box, because a stack is free to
 /// give each of its layers a different `background-clip` to paint to and a different
@@ -1151,7 +1151,7 @@ fn background_picture(layer: &BgLayer, backgrounds: &Backgrounds) -> Option<Arc<
 }
 
 /// The picture behind a box, laid out over it the way CSS tiling lays one out (§CSS-BG-3
-/// §3.10, §4.11): copies of the picture at the size `background-size` asks for — its own pixels
+/// §2.4, §2.9): copies of the picture at the size `background-size` asks for — its own pixels
 /// until a page says otherwise — side by side and stacked, the first one put where
 /// `background-position` puts it inside the area it is counted from — the padding box to start
 /// with, not the border box the colour fills — and the rest of them hung off that at the size's
@@ -1205,7 +1205,7 @@ fn paint_tiling(
     // `object-position`. `fixed` asks the same questions of the window instead and gets the same
     // answers back — about a different room, and no box's room at all, which is why it leaves
     // `background-origin` out of the counting while keeping the box's own area to be painted
-    // over and cut to (§CSS-BG-3 §3.11).
+    // over and cut to (§CSS-BG-3 §2.8).
     if matches!(layer.attachment, BgAttachment::Fixed) {
         pad = window;
     }
@@ -1267,7 +1267,7 @@ fn tiling(layer: &BgLayer, area: Rect, pad: Rect, bits: &Arc<ImageBits>, font: f
     }
 }
 
-/// How big one copy of a background picture is drawn (§CSS-BG-3 §3.9), given the positioning
+/// How big one copy of a background picture is drawn (§CSS-BG-3 §2.9), given the positioning
 /// area `area` the copies go over and the picture's own pixels. The answer is also the grid's
 /// stride, which is why a size moves the whole pattern the way a position does.
 ///
@@ -1401,7 +1401,7 @@ fn fit_axis(start: f32, at: f32, span: f32, drawn: f32, full: f32) -> (f32, f32,
 
 /// Border widths as they actually paint, in CSS order (top, right, bottom, left):
 /// `border-style: none | hidden` computes the used width to zero (§CSS-BG-3
-/// §4.1.1), so a box that declares widths without a style draws nothing at all.
+/// §3.3), so a box that declares widths without a style draws nothing at all.
 fn painted_widths(style: &ComputedStyle) -> [f32; 4] {
     let w = style.border_widths.at(style.font.size);
     let mut widths = [w.top, w.right, w.bottom, w.left];
@@ -1746,7 +1746,7 @@ mod tests {
 
     #[test]
     fn a_body_background_clears_the_frame_instead_of_painting() {
-        // §CSS-BG-3 §3.11: with nothing on the root, `body`'s background becomes the
+        // §CSS-BG-3 §2.11.2: with nothing on the root, `body`'s background becomes the
         // canvas — and body must not paint it again, or the page would be body's box
         // with its margins showing through.
         let dl = display_list(&tree(
@@ -1773,7 +1773,7 @@ mod tests {
         );
     }
 
-    /// §CSS-BG-3 §3.11 again, this time for the part of a background that is not a colour: the
+    /// §CSS-BG-3 §2.11 again, this time for the part of a background that is not a colour: the
     /// `body`'s wallpaper belongs to the canvas, so it is laid out over the whole layer and
     /// counted against it. The `body`'s own box — a 400 × 10 strip, since that is all the block in
     /// it asks for, in an 800-tall viewport — is not in the answer at all, and neither is a second
@@ -1822,7 +1822,7 @@ mod tests {
     /// The two boxes a background asks about are boxes *of a box*, and the canvas is not one: a
     /// propagated background covers the canvas however the element that named it was bordered or
     /// padded, so `background-origin` and `background-clip` have no edge to work from there and
-    /// both areas stay the canvas itself (§CSS-BG-3 §3.11, §4.1, §4.2).
+    /// both areas stay the canvas itself (§CSS-BG-3 §2.11, §4.1, §4.2).
     #[test]
     fn a_propagated_background_leaves_the_two_boxes_on_the_canvas() {
         let counted = |extra: &str| {
@@ -1879,7 +1879,7 @@ mod tests {
         }
     }
 
-    /// §3.11's other half: `fixed` on a propagated wallpaper is the page asking for the window
+    /// §2.5's other half: `fixed` on a propagated wallpaper is the page asking for the window
     /// instead of for the whole page that wallpaper covers. The picture is then sized to the frame
     /// and carried across no more of the page than the frame holds — so a page twice the frame tall
     /// shows the wallpaper once, which is exactly what a fixed canvas background looks like in a
@@ -2107,7 +2107,7 @@ mod tests {
 
     #[test]
     fn a_border_needs_a_style_to_paint() {
-        // Widths alone compute to a used width of zero (§CSS-BG-3 §4.1.1), so the
+        // Widths alone compute to a used width of zero (§CSS-BG-3 §3.3), so the
         // box draws nothing and the list carries nothing for it.
         let bare = display_list(&tree(
             "<div></div>",
@@ -2803,7 +2803,7 @@ mod tests {
     /// `font-size` that decides them: `box-shadow: 2em 0 1em 2em` on a box told `font-size: 30px`
     /// casts its copy 60px off and softens it 30, whether the shadow was written first or the size
     /// was. Before the lengths travelled to this walk, the first order answered for the 16px the
-    /// box starts on — the order artifact §CSS-BG-3 §4.12's lengths are kept whole to avoid.
+    /// box starts on — the order artifact §CSS-BG-3 §6.1's lengths are kept whole to avoid.
     #[test]
     fn a_shadow_casts_by_the_font_the_box_ends_up_wearing() {
         let offsets = |css: &str| {
@@ -2846,7 +2846,7 @@ mod tests {
 
     /// A `background-image: url(…)` whose picture has arrived takes the same rung of the
     /// ladder a gradient takes — over the colour, under the border — and is laid out the way
-    /// §CSS-BG-3 §3.10 and §4.11 say: copies of the picture's own size across the border box,
+    /// §CSS-BG-3 §2.4 and §2.9 say: copies of the picture's own size across the border box,
     /// starting at the padding box's corner, so a wallpaper reaches into the border's band.
     #[test]
     fn a_background_picture_lands_between_the_colour_and_the_border() {
@@ -2966,7 +2966,7 @@ mod tests {
     /// `background-repeat` reaches the tiling as the two axes it is written on: `repeat-x` is
     /// `repeat no-repeat` and nothing else, a pair of keywords is one axis each in the order they
     /// were written, and the room an axis fills is the positioning area rather than the border box
-    /// the picture paints over — which is why both rects travel (§CSS-BG-3 §3.10).
+    /// the picture paints over — which is why both rects travel (§CSS-BG-3 §2.8).
     #[test]
     fn each_axis_of_the_repeat_travels_with_the_tiling() {
         let repeated = |css: &str| {
@@ -3117,7 +3117,7 @@ mod tests {
     /// `background-attachment: fixed` asks the viewport the questions a wallpaper otherwise asks
     /// its own box — what a `cover` has to get over, what a percentage is a share of, and where
     /// the first copy stands — while the box stays the rect the copies are carried across and cut
-    /// to (§CSS-BG-3 §3.11). What travels with the frame instead is the scope the picture is drawn
+    /// to (§CSS-BG-3 §2.5). What travels with the frame instead is the scope the picture is drawn
     /// in, which is the only answer a list written once for a whole page can give: the box keeps
     /// its place on the page and the pattern its place on the screen.
     #[test]
@@ -3553,7 +3553,7 @@ mod tests {
     /// the longhands reach goes first and whatever the page listed above it goes over that, each of
     /// them asked of its own two boxes — one to count its copies in, one to be cut back to. The
     /// colour under all of them follows the last layer of the list, which is the layer CSS gives it
-    /// to (§CSS-BG-3 §3.10, §4.1, §4.2).
+    /// to (§CSS-BG-3 §2.1, §2.7, §2.8).
     #[test]
     fn a_background_stacks_one_wallpaper_over_another() {
         // The same box the two tests above use: 48 × 28 outside, a 2px border, 4px of padding, and
@@ -3652,7 +3652,7 @@ mod tests {
 
         // A propagated background carries its whole stack: the canvas is painted from every
         // layer of the box it came from, and that box paints none of them a second time
-        // (§CSS-BG-3 §3.11).
+        // (§CSS-BG-3 §2.11).
         let dl = listed(
             "<div id=a></div>",
             "body{background:url(top.png) no-repeat right bottom, url(bottom.png) rgb(1,0,0)}\
@@ -3699,7 +3699,7 @@ mod tests {
     /// asked of each layer the way its two boxes are. Both directions are written down because a
     /// walk that asked the question of the box gets one of the two wrong whichever way the page
     /// listed them, and the one it gets wrong would be the layer the page bothered to name
-    /// (§CSS-BG-3 §3.11).
+    /// (§CSS-BG-3 §2.11).
     #[test]
     fn one_layer_of_a_stack_can_stand_while_the_rest_of_it_moves() {
         let papered = |extra: &str| {
@@ -5254,7 +5254,7 @@ mod glyph_tests {
 
     /// A stack may cut one layer to letters and leave the one under it to its box's edges, the way
     /// it gives them different boxes to count from and paint to and different anchors to stand on
-    /// (§CSS-BG-3 §3.10, §4.1).
+    /// (§CSS-BG-3 §2.1, §2.7, §2.8).
     #[test]
     fn one_layer_of_a_stack_can_be_cut_while_the_one_under_it_is_not() {
         let dl = listed(
