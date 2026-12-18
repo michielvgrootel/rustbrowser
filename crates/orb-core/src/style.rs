@@ -949,10 +949,14 @@ pub struct FontSpec {
     /// therefore waits for [`FontSpec::tracking`], and a box below is handed the pixels it computed
     /// to rather than the term again.
     pub letter_spacing: Length,
-    /// `word-spacing`, still folded where it is written: nothing in the engine reads it — the
-    /// shaping this field would travel to has no word-spacing to be handed (§orb-layout's `attrs`) —
-    /// so a length kept here would be measured by nobody.
-    pub word_spacing: f32,
+    /// `word-spacing`, kept as the `<length-percentage>` it was written as. §CSS-TEXT-4 §8.1 gives it
+    /// `normal | <length-percentage>` and computes it to "an absolute length and/or a percentage",
+    /// and the font that makes the length absolute — or takes the share of — is the one the box
+    /// wearing it ends up with, which the cascade has often not settled yet. The figure therefore
+    /// waits for [`FontSpec::word_gap`], and a box below is handed the distance the box above
+    /// measured rather than the term again — except a share, which §8.1's own note keeps intact for
+    /// the used font-size of the box that ends up wearing it.
+    pub word_spacing: Length,
 }
 
 impl Default for FontSpec {
@@ -964,7 +968,7 @@ impl Default for FontSpec {
             style: FontStyle::Normal,
             line_height: LineHeight::Normal,
             letter_spacing: Length::Zero,
-            word_spacing: 0.0,
+            word_spacing: Length::Zero,
         }
     }
 }
@@ -980,6 +984,16 @@ impl FontSpec {
     /// written and already pixels for a box that inherited it.
     pub fn tracking(&self) -> f32 {
         self.letter_spacing.off_font(self.size)
+    }
+
+    /// The distance `word-spacing` asks for between two words of this font — the figure above weighed
+    /// by the font that sets them, which is this box's own size where the declaration was written:
+    /// pixels for a box that inherited a distance, and a share of this very size for one that
+    /// inherited §8.1's "intact" percentage. It is extra spacing on top of the inter-word spacing
+    /// the font itself gives a space, and a negative value narrows the gap the way a negative
+    /// tracking crowds the letters.
+    pub fn word_gap(&self) -> f32 {
+        self.word_spacing.off_font(self.size)
     }
 
     /// CSS font weight -> bold-enough-for-synthetic-bold flag.
@@ -2156,7 +2170,15 @@ impl ComputedStyle {
         // A tracking of `.5em` on a 40px paragraph is 20px by the time it is a computed value, and a
         // 10px span below inherits that computed value — the 20px, not a fresh `.5em` of its own 10px.
         self.font.letter_spacing = parent.font.letter_spacing.made_absolute(parent.font.size);
-        self.font.word_spacing = parent.font.word_spacing;
+        // A word gap of `.5em` on a 40px paragraph is 20px by the time it is a computed value, and
+        // the 10px span below inherits that computed value — the same fold `letter-spacing` takes.
+        // A share is §8.1's exception and travels as the share it was written as: the used
+        // font-size it is a share of belongs to the box that wears it, the reason `text-indent`'s
+        // share above travels untouched.
+        self.font.word_spacing = match parent.font.word_spacing {
+            share @ Length::Percent(_) => share,
+            l => l.made_absolute(parent.font.size),
+        };
     }
 
     #[inline]
@@ -2590,6 +2612,47 @@ mod tests {
             Length::Zero,
             "a zero stays the zero the style struct starts on, which is what stepping a property back \
              to its initial value has to land on"
+        );
+    }
+
+    /// §CSS-TEXT-4 §8.1 computes `word-spacing` to "an absolute length and/or a percentage": the
+    /// length half inherits the distance the box that wrote it measured — the rule `letter-spacing`
+    /// follows — and the share half travels as the share it was written as, for the used font-size
+    /// of the box that wears it to take, the way `text-indent`'s does.
+    #[test]
+    fn a_word_spacing_inherits_the_distance_and_not_the_term() {
+        let mut parent = ComputedStyle::default();
+        parent.font.size = 40.0;
+        parent.font.word_spacing = Length::Em(0.5);
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        // Inheritance carries the size down with everything else; this box then settles on its own,
+        // which is the order the cascade works in and the reason the term could not travel.
+        child.font.size = 10.0;
+        assert_eq!(
+            child.font.word_gap(),
+            20.0,
+            "the 20px the paragraph measured, and not 5px of this box's own 10px"
+        );
+
+        // §8.1's note keeps a share intact on the way down, "resolved against the used font-size of
+        // the current element" — so the box below weighs it off its own smaller font, not the one
+        // the paragraph was written in.
+        let mut share_parent = ComputedStyle::default();
+        share_parent.font.size = 40.0;
+        share_parent.font.word_spacing = Length::Percent(0.5);
+        let mut share_child = ComputedStyle::default();
+        share_child.inherit_from(&share_parent);
+        share_child.font.size = 10.0;
+        assert_eq!(
+            share_child.font.word_spacing,
+            Length::Percent(0.5),
+            "the share travels as the share it was written as"
+        );
+        assert_eq!(
+            share_child.font.word_gap(),
+            5.0,
+            "and half of the 10px it now wears is 5px, not 20px of the paragraph's"
         );
     }
 

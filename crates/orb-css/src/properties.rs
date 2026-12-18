@@ -403,25 +403,34 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "font-size" => style.font.size = src.font.size,
         "font-weight" => style.font.weight = src.font.weight,
         "font-style" | "font-variant" => style.font.style = src.font.style,
-        // The two whose computed value is a figure the box that wrote it settled its font over. What
+        // The three whose computed value is a figure the box that wrote it settled its font over. What
         // `inherit`, `unset`, `all:` and `revert` hand on is that computed value and not the term it
-        // was written as, so a `line-height: 1.5em` or a `letter-spacing: .5em` of a 40px paragraph
-        // comes to a 10px span as the 60px and the 20px they computed to — the same figures
-        // inheritance already brings down, and not as an `em` for the span to weigh off its own font.
-        // A bare `line-height: 2` is not one of these: a ratio computes to itself.
+        // was written as, so a `line-height: 1.5em`, a `letter-spacing: .5em` or a `word-spacing:
+        // .5em` of a 40px paragraph comes to a 10px span as the 60px and the 20px and the 20px they
+        // computed to — the same figures inheritance already brings down, and not as an `em` for the
+        // span to weigh off its own font. A bare `line-height: 2` is not one of these: a ratio
+        // computes to itself.
         "line-height" => {
             style.font.line_height = src.font.line_height.inherit(src.font.size);
         }
         "letter-spacing" => {
             style.font.letter_spacing = src.font.letter_spacing.made_absolute(src.font.size);
         }
-        "word-spacing" => style.font.word_spacing = src.font.word_spacing,
+        // A word gap folds the way its tracking neighbour does, except the share: §CSS-TEXT-4 §8.1's
+        // note keeps percentages intact for the used font-size of the box that ends up wearing them,
+        // the way `text-indent`'s share below travels as the share it was written as.
+        "word-spacing" => {
+            style.font.word_spacing = match src.font.word_spacing {
+                share @ Length::Percent(_) => share,
+                l => l.made_absolute(src.font.size),
+            };
+        }
         "text-align" => style.text_align = src.text_align,
         "white-space" => style.white_space = src.white_space,
         // `word-wrap` is the name the draft gave the property, and pages still write it.
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = src.overflow_wrap,
         "word-break" => style.word_break = src.word_break,
-        // An indent folds at this same door for the same reason the two above do — its computed value is
+        // An indent folds at this same door for the same reason the three above do — its computed value is
         // the distance the block that wrote it measured (§CSS21 §16.1) — but it sits here among the text
         // properties rather than up with the font's, so the fold has to be repeated rather than shared.
         // A percentage is §16.1's other computed value — "the percentage as specified" — and travels
@@ -687,16 +696,6 @@ fn len_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(Length)) -> bool {
     match ctx.len(t) {
         Some(l) => {
             set(l);
-            true
-        }
-        None => false,
-    }
-}
-
-fn px_into(ctx: &ValueCtx, t: &str, set: impl FnOnce(f32)) -> bool {
-    match ctx.px(t) {
-        Some(p) => {
-            set(p);
             true
         }
         None => false,
@@ -2536,16 +2535,23 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
                 None => false,
             },
         },
-        // Folded where it stands, and not for want of a shape: nothing in this engine reads the
-        // figure. §orb-layout's `attrs` asks a font for letter tracking alone, and the word gaps of a
-        // shaped run are the shaping's own business, so a length kept here would be measured by
-        // nobody and would only look settled.
+        // §CSS-TEXT-4 §8.1 gives `word-spacing` `normal | <length-percentage>`, and what it keeps
+        // stays unweighed for the font of the box that wears it: the length waits for
+        // [`orb_core::style::FontSpec::word_gap`], and the share for the used font-size §8.1's note
+        // resolves it against. The reader is the line breaker, which widens the word gaps it places
+        // by that figure; the shaper is not, for cosmic-text's attributes carry tracking alone.
         "word-spacing" => match t {
             "normal" => {
-                style.font.word_spacing = 0.0;
+                style.font.word_spacing = Length::Zero;
                 true
             }
-            _ => px_into(ctx, t, |p| style.font.word_spacing = p),
+            _ => match font_relative(ctx, t) {
+                Some(l) => {
+                    style.font.word_spacing = l;
+                    true
+                }
+                None => false,
+            },
         },
         "font" => return Some(font_shorthand(style, v, ctx)),
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
@@ -4731,9 +4737,98 @@ mod tests {
             assert!(!verdict(text), "`{text}` is not a letter-spacing");
         }
 
-        // The keyword that starts both properties off is understood by both, even though only one of
-        // them keeps a length.
-        assert_eq!(applied(&["word-spacing: normal"]).font.word_spacing, 0.0);
+        // The keyword that starts both properties off is understood by both, and both keep what it
+        // computes to: zero, the length the style struct starts on.
+        assert_eq!(
+            applied(&["word-spacing: normal"]).font.word_spacing,
+            Length::Zero
+        );
+    }
+
+    /// §CSS-TEXT-4 §8.1 gives `word-spacing` `normal | <length-percentage>` and computes it to "an
+    /// absolute length and/or a percentage" — a length kept whole for the font of the box that wears
+    /// it to weigh, and a share kept as a share, since §8.1's note resolves it against the used
+    /// font-size of the element it applies to.
+    #[test]
+    fn a_word_spacing_is_kept_as_the_length_or_share_it_was_written_as() {
+        assert_eq!(
+            applied(&["word-spacing: normal"]).font.word_spacing,
+            Length::Zero,
+            "the keyword computes to zero"
+        );
+        for (text, want) in [
+            ("word-spacing: 4px", Length::Px(4.0)),
+            ("word-spacing: -2px", Length::Px(-2.0)),
+            ("word-spacing: .5em", Length::Em(0.5)),
+            ("word-spacing: 50%", Length::Percent(0.5)),
+            (
+                "word-spacing: calc(1em + 2px)",
+                Length::Calc {
+                    px: 2.0,
+                    em: 1.0,
+                    percent: 0.0,
+                },
+            ),
+            (
+                "word-spacing: calc(1em + 10%)",
+                Length::Calc {
+                    px: 0.0,
+                    em: 1.0,
+                    percent: 0.1,
+                },
+            ),
+        ] {
+            assert_eq!(
+                applied(&[text]).font.word_spacing,
+                want,
+                "`{text}` is kept whole for the font to weigh"
+            );
+        }
+
+        // `rem` is the root's measure and the viewport the window's, both settled before this box was
+        // styled, so those fold where they land — as they do for every other property.
+        let s = applied(&["font-size: 40px", "word-spacing: 2rem"]);
+        assert_eq!(
+            s.font.word_spacing,
+            Length::Px(32.0),
+            "2rem is the root's 16px, not this box's 40"
+        );
+
+        // A share is weighed by the used font-size §8.1 names — here the box's own, already settled.
+        assert_eq!(
+            applied(&["font-size: 30px", "word-spacing: 50%"])
+                .font
+                .word_gap(),
+            15.0
+        );
+
+        // A bare number is the spelling `line-height` keeps for itself, and the keywords above belong
+        // to neither property.
+        for text in [
+            "word-spacing: 1.5",
+            "word-spacing: auto",
+            "word-spacing: wide",
+        ] {
+            assert!(!verdict(text), "`{text}` is not a word-spacing");
+        }
+    }
+
+    /// The `em` of a word gap is weighed by the box that wears it, and that box's size is only settled
+    /// once its block has been read — so two declarations of one block cannot be allowed to disagree
+    /// about the distance by the order they happen to be written in.
+    #[test]
+    fn a_word_spacing_written_before_its_own_size_means_the_same_as_after_it() {
+        for lines in [
+            ["word-spacing: 2em", "font-size: 30px"],
+            ["font-size: 30px", "word-spacing: 2em"],
+        ] {
+            let s = applied(&lines);
+            assert_eq!(
+                s.font.word_gap(),
+                60.0,
+                "{lines:?}: two `em` of the size the block settles on, whichever came first"
+            );
+        }
     }
 
     /// The `em` of a tracking is weighed by the box that wears it, and that box's size is only settled

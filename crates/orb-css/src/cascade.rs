@@ -1412,6 +1412,51 @@ mod tests {
         );
     }
 
+    /// `word-spacing` is an inherited property whose computed value is "an absolute length and/or a
+    /// percentage" (§CSS-TEXT-4 §8.1), so a length comes down as the distance the box above measured
+    /// — the rule `letter-spacing` follows — and a share comes down as the share it was, §8.1's note
+    /// keeping percentages intact for the used font-size of the element they apply to.
+    #[test]
+    fn a_word_spacing_comes_down_as_the_distance_and_the_share_the_box_above_wrote() {
+        let doc = styled(
+            "<p>x<span>y</span></p>",
+            &au("p { font-size: 40px; word-spacing: .5em } span { font-size: 10px }"),
+        );
+        assert_eq!(
+            of(&doc, "p").font.word_spacing,
+            Length::Em(0.5),
+            "the paragraph keeps the term it wrote until its own size is settled"
+        );
+        let span = of(&doc, "span");
+        assert_eq!(
+            span.font.word_spacing,
+            Length::Px(20.0),
+            "the span is handed 20px, which is what `.5em` computed to above"
+        );
+        assert_eq!(
+            span.font.word_gap(),
+            20.0,
+            "and the breaker weighs that by the font it spaces, which is already the distance"
+        );
+
+        // A share travels intact, to be weighed by the font of the box that wears it.
+        let share = styled(
+            "<p>x<span>y</span></p>",
+            &au("p { word-spacing: 50% } span { font-size: 10px }"),
+        );
+        let span = of(&share, "span");
+        assert_eq!(
+            span.font.word_spacing,
+            Length::Percent(0.5),
+            "the share is inherited as the share it was written as"
+        );
+        assert_eq!(
+            span.font.word_gap(),
+            5.0,
+            "half of the span's own 10px, and not of the paragraph's font"
+        );
+    }
+
     /// `text-indent` inherits as well, and §CSS21 §16.1 computes it to an absolute length in the same
     /// breath, so a 10px block under a `2em` of 40px is handed the 80px the block above measured — and
     /// weighing that by its own smaller font, which is what the line breaker does, leaves it at 80px.

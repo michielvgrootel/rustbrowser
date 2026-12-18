@@ -3177,6 +3177,63 @@ fn a_word_broken_between_any_two_characters_keeps_its_ink_inside_its_box() {
 }
 
 #[test]
+fn a_word_spacing_widens_the_gap_and_rides_the_ink_with_it() {
+    let page = |cls: &str| {
+        "<title>Word-spacing fixture</title>\
+         <style>html,body{margin:0;padding:0;background:rgb(255,255,255)}\
+         p{margin:0;width:300px;color:rgb(0,0,0);font-family:sans-serif;font-size:24px;\
+         line-height:40px}\
+         .loose{word-spacing:40px}</style>\
+         <p class=%s>aa bb</p>"
+            .replace("%s", cls)
+    };
+    let (loose, tight) = (page("loose"), page("none"));
+    let dir = workspace(&[
+        ("loose.html", loose.as_str()),
+        ("tight.html", tight.as_str()),
+    ]);
+    let picture = |name: &str| -> image::RgbaImage {
+        let shot = orb(
+            &dir,
+            &["render", &address(&dir, name), "-o", "word-gap.png"],
+        );
+        assert!(shot.status.success(), "{}", err(&shot));
+        image::open(dir.join("word-gap.png"))
+            .expect("a PNG")
+            .to_rgba8()
+    };
+    let (loose, tight) = (picture("loose.html"), picture("tight.html"));
+
+    // Ink is any pixel the black letters left on the white page, counted whole and by how far right
+    // the rightmost of them reaches.
+    let ink = |p: &image::RgbaImage| -> (u32, u32) {
+        let mut count = 0u32;
+        let mut rightmost = 0u32;
+        for (x, _, px) in p.enumerate_pixels() {
+            if px.0[0] < 128 {
+                count += 1;
+                rightmost = rightmost.max(x);
+            }
+        }
+        (count, rightmost)
+    };
+    let (loose_ink, loose_right) = ink(&loose);
+    let (tight_ink, tight_right) = ink(&tight);
+
+    // The same two words in both pictures — the spacing moved the ink about, it did not lose any —
+    // and the forty pixels `word-spacing` asked for are the distance the second word's ink moved
+    // right with the gap that widened.
+    assert!(
+        loose_ink > tight_ink * 7 / 10 && tight_ink > loose_ink * 7 / 10,
+        "the same letters, spaced or not: {tight_ink} vs {loose_ink}"
+    );
+    assert!(
+        loose_right >= tight_right + 30,
+        "forty pixels of extra spacing between the words: {tight_right} → {loose_right}"
+    );
+}
+
+#[test]
 fn scrolling_moves_the_page_under_the_window() {
     let tall = tall();
     let dir = workspace(&[("tall.html", tall.as_str())]);

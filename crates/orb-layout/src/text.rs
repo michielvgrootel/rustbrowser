@@ -145,6 +145,10 @@ impl TextMeasurer {
     /// The cut is taken between characters, which is where the line breaker
     /// takes it too; with no cluster table, a mark and the letter it belongs to
     /// are measured apart here, the same approximation the breaker works under.
+    ///
+    /// `word-spacing` takes no share of this either: a word gap is what a
+    /// line breaks at, and a line broken at a gap holds none of it
+    /// (§CSS-TEXT-4 §8.1).
     pub fn min_content_width(&mut self, text: &str, font: &FontSpec, break_anywhere: bool) -> f32 {
         let mut max = 0.0f32;
         let mut buf = [0u8; 4];
@@ -230,6 +234,10 @@ impl TextMeasurer {
 ///
 /// Shared with [`crate::glyphs`]: measuring a word and rasterising its glyphs have to ask the
 /// font for the same thing, or the letters would not land where the advance said they would.
+///
+/// Word gaps are not asked of the shaper: cosmic-text's attributes carry tracking alone, and
+/// `word-spacing` (§CSS-TEXT-4 §8.1) is the line breaker's to widen — it adds the distance the box
+/// asks for to the gap atoms it places, on top of the space the font itself gives.
 pub(crate) fn attrs(font: &FontSpec) -> Attrs<'_> {
     let family = match font.families.first() {
         Some(name) => Family::Name(name.as_str()),

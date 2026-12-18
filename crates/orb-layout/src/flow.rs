@@ -1759,8 +1759,13 @@ impl Flow<'_> {
                     // nothing in front of it.
                     let already = matches!(out.last(), Some(Atom::Space { hard: false, .. }));
                     if !collapses || !already {
+                        // §CSS-TEXT-4 §8.1: `word-spacing` is extra spacing *in addition to* the
+                        // inter-word spacing the font itself gives a space, so the gap the breaker
+                        // places is the font's own space weighed plus the distance the box wearing
+                        // this text asks for — a negative asking for less, and crowding the words
+                        // the way a negative tracking crowds the letters.
                         out.push(Atom::Space {
-                            w: text.width(" ", &st.font),
+                            w: text.width(" ", &st.font) + st.font.word_gap(),
                             hard: !collapses,
                         });
                     }
@@ -2015,6 +2020,40 @@ fn break_word(
         ],
     );
     Some((head_m.w, head_m.ascent, head_m.descent))
+}
+
+/// The word gaps `word-spacing` widens in `raw`, counted the way [`Flow::tokenize`] emits them: one
+/// per collapsible run, one per preserved space, and neither a forced break nor the `\r` of a `\r\n`
+/// pair. The max-content width is the whole run on one line, so every gap the tokenizer would place
+/// counts in it; the min-content width takes no share of them, a gap being what a line breaks at
+/// and a line broken there holding none.
+fn word_gaps(raw: &str, ws: WhiteSpace) -> usize {
+    let collapses = ws.collapses();
+    let keeps_newlines = ws.preserves_newlines() || ws == WhiteSpace::PreLine;
+    let mut gaps = 0usize;
+    let mut in_run = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{c}' {
+            let newline = c == '\n' || c == '\r' || c == '\u{c}';
+            if newline && keeps_newlines {
+                // A forced break ends the run: the count starts afresh after it.
+                in_run = false;
+                continue;
+            }
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                // The pair is one break the tokenizer skips, and the run carries on through it.
+                continue;
+            }
+            if !collapses || !in_run {
+                gaps += 1;
+            }
+            in_run = true;
+        } else {
+            in_run = false;
+        }
+    }
+    gaps
 }
 
 impl Flow<'_> {
@@ -3007,7 +3046,12 @@ impl Flow<'_> {
         let st = &node.style;
         if node.is_text() {
             let raw = node.text.as_ref().map(|s| s.as_str()).unwrap_or("");
-            let full = text.measure(raw, &st.font).w;
+            // §CSS-TEXT-4 §8.1: the max-content width is the whole run on one line, and every word
+            // gap of it carries the distance `word-spacing` asks for — counted the way the tokenizer
+            // emits the gaps. The min-content width takes no share of them: a gap is what a line
+            // breaks at, and a line broken there holds none.
+            let full = text.measure(raw, &st.font).w
+                + st.font.word_gap() * word_gaps(raw, st.white_space) as f32;
             // `anywhere` is the value of `overflow-wrap` that reaches in here: a run it lets
             // be cut anywhere is only as wide as its widest character, so a box sized to its
             // content may be that narrow. `break-word` keeps the word whole for sizing, and text
@@ -6985,6 +7029,98 @@ mod tests {
         assert_eq!(
             under,
             tracked("#d{font-size:40px}#i{font-size:10px;letter-spacing:20px}"),
+            "the 20px the paragraph measured, not 5px of the small box's own font"
+        );
+    }
+
+    /// The gap between two words is the font's own space plus the distance `word-spacing` asks for
+    /// (§CSS-TEXT-4 §8.1: extra spacing "in addition to the intrinsic inter-word spacing defined by
+    /// the font"), so widening the property by twenty pixels widens every gap by twenty pixels and
+    /// by nothing else.
+    #[test]
+    fn a_word_spacing_widens_every_gap_by_just_what_it_asked() {
+        let page = "<div id=d>aa bb cc</div>";
+        let gaps = |css: &str| {
+            let (doc, root, _) = layout(page, css, 400.0);
+            let mut rects = Vec::new();
+            texts(by_id(&root, &doc, "d"), &mut rects);
+            assert_eq!(rects.len(), 3, "the three words of the run");
+            (1..rects.len())
+                .map(|i| rects[i].x - (rects[i - 1].x + rects[i - 1].w))
+                .sum::<f32>()
+        };
+        let tight = gaps("#d{font-size:16px}");
+        let loose = gaps("#d{font-size:16px;word-spacing:20px}");
+        assert!(
+            (loose - tight - 40.0).abs() < 0.01,
+            "two gaps widened by 20px each: {tight} → {loose}"
+        );
+    }
+
+    /// A gap wide enough that the two words no longer share a line sends the second to the next one:
+    /// the breaker compares the widened gap against the room that is left, and §8.1's extra spacing
+    /// is part of what the gap carries.
+    #[test]
+    fn a_word_spacing_wide_enough_sends_the_second_word_to_its_own_line() {
+        let page = "<div id=d>aa bb</div>";
+        let lines = |css: &str| {
+            let (doc, root, _) = layout(page, css, 400.0);
+            by_id(&root, &doc, "d").lines.len()
+        };
+        let tight = lines("#d{width:60px;font-size:16px}");
+        let loose = lines("#d{width:60px;font-size:16px;word-spacing:80px}");
+        assert_eq!(
+            tight, 1,
+            "the two words share a line at the font's own spacing"
+        );
+        assert!(
+            loose >= 2,
+            "80px of extra spacing does not fit what is left of the line"
+        );
+    }
+
+    /// A tracking is weighed by the font the box ends up wearing, and so is a word gap: the order of
+    /// the two declarations that decide it cannot be allowed to decide it — §CSS-TEXT-4 §8.1 weighs
+    /// the length by the used font-size, and the used font-size is the size the block settles on.
+    #[test]
+    fn a_word_spacing_written_before_its_own_size_spaces_as_much_as_after_it() {
+        let page = "<div id=d>aa bb</div>";
+        let gap = |css: &str| {
+            let (doc, root, _) = layout(page, css, 400.0);
+            let mut rects = Vec::new();
+            texts(by_id(&root, &doc, "d"), &mut rects);
+            rects[1].x - (rects[0].x + rects[0].w)
+        };
+        let before = gap("#d{word-spacing:1em;font-size:30px}");
+        let after = gap("#d{font-size:30px;word-spacing:1em}");
+        assert_eq!(
+            before, after,
+            "one `em` of the 30px the block settles on, whichever declaration came first"
+        );
+        assert_eq!(
+            before,
+            gap("#d{font-size:30px;word-spacing:30px}"),
+            "and the `em` was weighed by that 30px rather than by the 16px the box started with"
+        );
+    }
+
+    /// A box below inherits the distance a `word-spacing` computed to rather than the term it was
+    /// written as — §CSS-TEXT-4 §8.1 computes it to "an absolute length and/or a percentage" — so a
+    /// 10px box under a `.5em` of 40px spaces its words by 20px, the same as one that wrote the
+    /// `20px` down itself.
+    #[test]
+    fn an_inherited_word_spacing_arrives_as_the_distance_and_not_the_term() {
+        let page = "<div id=d><div id=i>aa bb</div></div>";
+        let gap = |css: &str| {
+            let (doc, root, _) = layout(page, css, 400.0);
+            let mut rects = Vec::new();
+            texts(by_id(&root, &doc, "i"), &mut rects);
+            rects[1].x - (rects[0].x + rects[0].w)
+        };
+        let under = gap("#d{font-size:40px;word-spacing:.5em}#i{font-size:10px}");
+        assert_eq!(
+            under,
+            gap("#d{font-size:40px}#i{font-size:10px;word-spacing:20px}"),
             "the 20px the paragraph measured, not 5px of the small box's own font"
         );
     }
