@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-three newest entries kept the letter their address carried when they were written while their links
+thirty-four newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `0`, the first plain `0` the file now carries, and eleven of the letters these
-forty-two headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its four plain `c`s, its five plain `5`s, its two plain `f`s, its four `b`s, its three plain `a`s and its `d` pair are the plainest kind
+with `f`, the third plain `f` the file now carries, and eleven of the letters these
+forty-three headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its three plain `a`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-three newest entries — `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-four newest entries — `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -35,9 +35,10 @@ its lines, the delegate never having been told where it stood, the grid
 template that repeated its tracks, the repetition having no road, and the grid
 template that named its lines, the item standing on one by name, and the grid
 template that drew its named areas, the item standing on one by name, and the fill
-keywords that travelled as the repetitions they are — keep the past tense. Fourteen of the commits
+keywords that travelled as the repetitions they are, and the subgrid that
+adopted the spanned tracks, the names and the gutters — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-six newest were written that way from the start. Nothing
+own message, while the twenty-seven newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -47,6 +48,80 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/fc31c6f5914e9e508763154cb52a20bda906d86b) — the subgrid adopted the spanned tracks, the names and the gutters
+
+The entry above left `subgrid` waiting still — the keyword that had kept its
+waiting since the grid's tracks were first named, every entry since saying
+so: a template that would inherit the tracks of its parent, waiting until
+the shaping it would travel to took one. This is the entry that gives the
+keyword its road: §Grid §9's subgrid adopts the spanned portion of its parent
+grid in each axis it wears the keyword in, and the flow walk — where the
+parent's template and the item's placement are both in hand — answers for
+the adoption.
+
+**The keyword is §7.2's value's fourth form and its own.** `none`, a
+`<track-list>`, an `<auto-track-list>`, and `subgrid <line-name-list>?`:
+the first three are a list of tracks, `none` being the empty one, and the
+fourth is another — `GridTemplate::Subgrid` keeps the keyword with the
+`<line-name-list>` §7.2's grammar makes part of its value, the names a track
+list writes still travelling beside the list. A `<name-repeat>` —
+`repeat(N, <line-names>+)`, "for adding line names to subgrids" — whose
+count is the sheet's own number is counted out at parse, as a fixed
+`repeat()` is counted out into tracks; its `auto-fill` form is refused,
+§7.2.6.2 counting it out to the subgrid's own span, which no declaration has
+a road to — the fill keywords' own reason, a second time. A value wearing
+the keyword beside a track, or twice over, is refused with the declaration
+rather than handed on to be quietly ignored.
+
+**The flow walk counts the span out, and hands the adoption over.** Where a
+grid container places an item that is itself a grid container wearing the
+keyword, the item's area is counted out of its placement — numbers and names
+alike, §7.3.2's `<name>-start`/`<name>-end` lines among them, §8.3.1's
+conflict rules settling the two edges into an order, §9's clamping to the
+parent's explicit grid — and the subgrid's style then wears the parent's
+tracks over the span, term for term: a fixed track stays fixed, a share
+stays a share, because the subgrid's free space is the spanned tracks' own
+and the fractions divide the same over both. The subgrid's lines wear the
+names the parent's lines wear beside the ones it writes locally, an area's
+names following §9's own example: an edge inside the span lending its name
+to the line it stands on, an edge outside it lending to the nearer end
+"such that a named grid area exists", and an area the subgrid does not
+overlap lending nothing. The gutters a `normal` leaves unanswered are the
+parent's — `gap` keeps the word as it was written until the parent is in
+scope to read it against — and a subgrid of a subgrid reads its parent's
+answer the same way a sheet's template would have been read, the chain
+running as far as the placements reach.
+
+**The keyword that reaches the delegate untouched keeps the initial
+value.** No parent grid, an auto-placed start line, a parent counting its
+tracks when the grid sizes them: each is §7.2's own answer for a grid with
+no parent to answer to — `none`, and a standalone grid — and the delegate,
+which knows no subgrid at all, is handed none.
+
+Eight tests: the parser keeping the keyword as the sheet wrote it — alone,
+with its `<line-name-list>`, an empty set, an integer `<name-repeat>` counted
+out — and refusing the shapes the grammar does not have; seven laying out:
+two 100px tracks adopted of three, the subgrid's item standing on a line the
+parent's template wore by name; the parent's 20px gutter worn by a subgrid
+that writes none, and a subgrid that writes its own worn as written, the
+drift it leaves written down as the boundary it is; the keyword under a
+block parent keeping `none`; rows adopted on the block axis; and the subgrid
+of a subgrid adopting the track its parent adopted, not the sheet's. 1004
+workspace tests, fmt clean.
+
+**What this did not touch**: §9 asks more of a subgrid than the adoption,
+and each piece of it keeps its waiting, written down where it lands: the
+gutters a subgrid writes that differ from the parent's are worn as written
+rather than center-aligned by the difference-as-margin arithmetic; §9's
+no-implicit-track clamping of the subgrid's own items is the delegate's
+implicit tracks rather than the clamping; the names an area wears are
+inherited one level deep, from the grid that declared them; and the subgrid's
+content sizes the parent's tracks as the one item it is, not as §9's
+hypothetical items the section's track sizing reads. The block flow is
+untouched, and `word-spacing` keeps its waiting, until the shaping it would
+travel to takes one. The `grid-template` shorthand (§7.4), which sets areas,
+rows and columns in one declaration, keeps its waiting too.
 
 ## [`0`](https://github.com/michielvgrootel/rustbrowser/commit/0eaaa245f5771d4beac4731618654749c6381263) — auto-fill and auto-fit travelled as the repetitions they are
 
