@@ -1239,6 +1239,38 @@ impl Flow<'_> {
                 }
             }
         }
+        // A container with nothing in it has nothing to hand the delegate, and the hand-off would
+        // be a trap: a root fed no children is a *leaf* to the delegate, and a leaf is measured.
+        // The measure function is then asked a question with no context behind it — the container
+        // was never given one, being the root — and the only box it could name is the container
+        // itself, which would lay this container out as one of its own items and come round here
+        // again for ever. The empty answer is the right one in its own terms too: §Flexbox §4
+        // makes the items the container's content, so with no items there is no content height.
+        // The out-of-flow children are still owed the place the block path would have given them.
+        if items.is_empty() {
+            for &id in &oof {
+                pending.push(Pending {
+                    id,
+                    static_pt: Pt::new(child_cb.x, child_cb.y),
+                });
+            }
+            let empty_h = match child_cb.h {
+                Some(h) => h,
+                None => 0.0,
+            };
+            return Run {
+                boxes: Vec::new(),
+                lines: Vec::new(),
+                height: empty_h,
+                // Nothing is laid out, so nothing escapes through either edge (§10.6): a flex or
+                // grid container roots a formatting context and no margin collapses out of it.
+                first_top: 0.0,
+                last_bottom: 0.0,
+                baseline: None,
+                max_bottom: (child_cb.y + empty_h).max(child_cb.y),
+                max_right: child_cb.x + child_cb.w,
+            };
+        }
         let root = if solved {
             let mut root_style = taffy::container_style(st, &ctx, padding, border);
             // The flow walk above has already settled the container's width
@@ -1313,7 +1345,17 @@ impl Flow<'_> {
                        ctx: Option<&mut usize>,
                        _style: &::taffy::Style|
          -> LayoutOutput {
-            let item = ctx.map(|c| *c).unwrap_or(container);
+            // Every item above arrived as a leaf with its own context, so a question with nothing
+            // behind it can only be the container coming back as one of its own items. Answering
+            // that by laying the container out again would re-enter this closure for ever, so a
+            // contextless question is answered with nothing rather than with a box that cannot be
+            // measured here.
+            let Some(item) = ctx.map(|c| *c) else {
+                return LayoutOutput::from_outer_size(TSize {
+                    width: 0.0,
+                    height: 0.0,
+                });
+            };
             // A known dimension is the item's own `width`/`height`, already
             // settled; what is left is the space the delegate offers, and an
             // intrinsic request asks the item's content for its size.
@@ -15256,6 +15298,66 @@ mod tests {
             "the absolute child kept its place"
         );
     }
+
+    #[test]
+    fn an_empty_flex_container_is_nothing_rather_than_its_own_item() {
+        // §Flexbox §4: the items are the container's content, so a container with no
+        // items has no content height. The hand-off is refused for it all the same: a
+        // root fed no children is a *leaf* to the delegate, and a leaf is measured —
+        // which would ask the measure function a question with no box behind it, the
+        // container itself being the only one left to name, and lay this container out
+        // as one of its own items for ever.
+        let (doc, root, _) = layout(
+            "<div id=c></div><div id=after>below</div>",
+            "#c{display:flex}#after{height:10px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let after = by_id(&root, &doc, "after");
+        assert_eq!(c.rect.h, 0.0, "nothing in it, so nothing to be tall by");
+        assert_eq!(
+            after.rect.y, 0.0,
+            "and the box below it is not held down by a height that was never there"
+        );
+    }
+
+    #[test]
+    fn an_empty_grid_container_is_measured_as_nothing_rather_than_as_itself() {
+        // The same hand-off on the other axis' vocabulary: a grid with no items has no
+        // rows, however many tracks the template declares — §Grid §7.2's tracks are
+        // where items go, and with no items going anywhere there is nothing to measure.
+        let (doc, root, _) = layout(
+            "<div id=c></div>",
+            "#c{display:grid;grid-template-columns:60px 90px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        assert_eq!(
+            c.rect.h, 0.0,
+            "no items, so no rows filled and no height asked for"
+        );
+    }
+
+    #[test]
+    fn an_absolute_child_of_an_empty_flex_container_still_waits_at_its_content_box() {
+        // Refusing the hand-off must not cost the out-of-flow child the place the
+        // block path would have given it: §Flexbox §4 says it was never an item, so
+        // there was never an item to be missing.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=abs></div></div>",
+            "#c{display:flex;position:relative}#abs{position:absolute;left:10px;top:5px;width:20px;height:20px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let abs = by_id(&root, &doc, "abs");
+        assert_eq!(c.rect.h, 0.0, "the container is still empty of items");
+        assert_eq!(
+            abs.rect,
+            Rect::new(10.0, 5.0, 20.0, 20.0),
+            "and the absolute child kept its place against the content box"
+        );
+    }
+
     #[test]
     fn grid_template_rows_sets_the_height_of_a_track() {
         // §Grid §7.2: the row template is the column template turned. One column
