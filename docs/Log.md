@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-six newest entries kept the letter their address carried when they were written while their links
+thirty-seven newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `e`, the second plain `e` the file now carries, and twelve of the letters these
-forty-five headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its four plain `a`s, its `e` pair and its `d` pair are the plainest kind
+with `a`, the fifth plain `a` the file now carries, and twelve of the letters these
+forty-six headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `e` pair and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-six newest entries — `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-seven newest entries — `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -37,11 +37,11 @@ template that named its lines, the item standing on one by name, and the grid
 template that drew its named areas, the item standing on one by name, and the fill
 keywords that travelled as the repetitions they are, and the subgrid that
 adopted the spanned tracks, the names and the gutters, and the grid-template
-shorthand that set the rows, the columns and the areas in one declaration, and the
-word-break that cut the word where the line ran out — keep
-the past tense. Fourteen of the commits
+shorthand that set the rows, the columns and the areas in one declaration, the
+word-break that cut the word where the line ran out, and the word-spacing that
+widened the gap between words — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-nine newest were written that way from the start. Nothing
+own message, while the thirty newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -51,6 +51,73 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/a128d7c51b828742f598df3a7b6ad35db22ac375) — The word-spacing widened the gap between words, and the ink moved right with it
+
+The entry above left `word-spacing` waiting still — the last of the two
+spacings this engine parsed but never read, its figure folded to pixels where
+it was written, because cosmic-text 0.19's attributes carry tracking alone and
+the word gaps of a shaped run were the shaping's own business. The shaping it
+would travel to never took one. This is the entry that gives the property its
+road anyway: §CSS-TEXT-4 §8.1's `normal | <length-percentage>`, computed style
+and inherited, read by the line breaker — which owns the word gaps the shaper
+does not.
+
+**§8.1's grammar is `normal | <length-percentage>`, and neither half is folded
+where it is written.** `normal` computes to zero, the length the style struct
+starts on. A length is kept whole — pixels, `em`, `ex`, a share, a `calc` of
+them — for the font of the box that wears it to weigh, `rem` and the viewport
+terms folding where they land as they do for every other property; a share is
+kept as a share, the section's note resolving it "against the used font-size
+of the current element", "unlike em units which are resolved against" the font
+of the declaration. A bare number is refused, the spelling `line-height` keeps
+for itself. Inheritance folds the two halves their own ways: a length comes
+down as the distance the box above measured, the rule `letter-spacing`
+follows, and a share travels as the share it was written as, the rule
+`text-indent` follows — weighed by the font of the box that ends up wearing
+it.
+
+**The distance is extra spacing on top of the font's own.** §8.1 gives the
+space the font itself allows and makes the property add to it, so the gap the
+breaker places is the font's own space weighed plus [`FontSpec::word_gap`],
+and a negative value narrows the gap the way a negative tracking crowds the
+letters. The tokenizer widens every `Space` atom it emits by that distance, so
+the gap a word carries into the breaker's fit arithmetic and out onto the page
+as ink is one figure — and a gap wide enough sends the second word to its own
+line.
+
+**The max-content width hears it, and the min-content width does not.**
+`content_widths` adds the distance per word gap to the max-content width,
+counted the way the tokenizer emits the gaps — one per collapsible run, one
+per preserved space, neither a forced break nor a `\r\n` pair — so a float or
+an inline-block shrink-wrapping the text wraps wider by just what the spacing
+asked. The min-content width takes no share: a gap is what a line breaks at,
+and a line broken there holds none. The width cache needs no new key, for the
+distance is added outside the shaping rather than asked of the font within it,
+and the shaper is asked nothing new at all.
+
+Nine tests: the parser's two readings the shapes §8.1 keeps — `normal`
+computing to zero, pixels, `em`, a share and two `calc`s kept whole, `rem`
+folded where it lands, a bare number, `auto` and `wide` refused, and `2em`
+read the same before and after the size that decides it — and the inheritance
+twice over, at the style and at the cascade, where a length comes down as the
+distance the box above measured and a share as the share it was, weighed by
+the font of the box that wears it. The breaker at the layout tree in four:
+every gap widened by just what it asked; a gap wide enough to send the second
+word to its own line; the two declaration orders each insisting on the
+distance; and the inheriting 10px box spacing by the 20px the 40px paragraph
+measured rather than 5px of its own font. Then one page through the binary,
+where the same two words are written twice over: told forty pixels of
+spacing, the second word's ink moves right with the gap that widened, with
+the same ink counted overall, so the spacing moved the words about rather than
+losing part of them. 1021 workspace tests, fmt clean.
+
+**What this did not touch**: hyphenation keeps its waiting, and with it the
+line-breaking rules that would give `word-break: keep-all` something to
+suppress — a run of characters no space falls in, a CJK sentence say, rides
+over the edge of the line it cannot fit. The block flow is untouched, and the
+shaping this property was waiting on still has no word-spacing to be handed:
+the distance is the breaker's own to add, on top of the space the font gives.
 
 ## [`e`](https://github.com/michielvgrootel/rustbrowser/commit/ef6b56094c20d5c15277e4b161c4c990be2fb200) — The word-break cut the word where the line ran out
 
