@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-five newest entries kept the letter their address carried when they were written while their links
+thirty-six newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `a`, the fourth plain `a` the file now carries, and eleven of the letters these
-forty-four headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its four plain `a`s and its `d` pair are the plainest kind
+with `e`, the second plain `e` the file now carries, and twelve of the letters these
+forty-five headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its four plain `a`s, its `e` pair and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-five newest entries — `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-six newest entries — `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -37,10 +37,11 @@ template that named its lines, the item standing on one by name, and the grid
 template that drew its named areas, the item standing on one by name, and the fill
 keywords that travelled as the repetitions they are, and the subgrid that
 adopted the spanned tracks, the names and the gutters, and the grid-template
-shorthand that set the rows, the columns and the areas in one declaration — keep
+shorthand that set the rows, the columns and the areas in one declaration, and the
+word-break that cut the word where the line ran out — keep
 the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-eight newest were written that way from the start. Nothing
+own message, while the twenty-nine newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -50,6 +51,67 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`e`](https://github.com/michielvgrootel/rustbrowser/commit/ef6b56094c20d5c15277e4b161c4c990be2fb200) — The word-break cut the word where the line ran out
+
+`word-break` was the first name in the flow's not-here-yet note: the property
+that says where lines may break within a word (§CSS-TEXT-3 §5.1), kept waiting
+while the breaker knew a word only as a run between spaces, and had
+`overflow-wrap`'s last-resort cut as its one way into a word. This is the entry
+that gives the property its road: §5.1's four keywords, computed style and
+answered where inline content is broken into lines — before `overflow-wrap` has
+its say.
+
+**The four keywords are §5.1's, the last of them the deprecated one.** `normal`
+asks nothing of the breaker; `break-all` answers with a break opportunity
+between every two characters; `keep-all` forbids breaking within words; and the
+deprecated `break-word` has the same effect as `word-break: normal` and
+`overflow-wrap: anywhere` together, whatever the sheet says of that property. A
+value the grammar does not have is refused with the declaration rather than
+taken for a neighbour — `anywhere` among them, `break-all` being this
+property's value — and the property is inherited: a paragraph's cut words are
+the words inside it.
+
+**`word-break` answers before `overflow-wrap`.** `break-all` cuts a word that
+merely does not fit what is left of *this* line, where `normal` would
+have moved it whole to the next, and the deprecated keyword cuts even where
+`overflow-wrap: break-word` written beside it would have moved the word whole.
+`keep-all` forbids nothing the breaker did not already keep whole — it knows no
+break opportunity inside a run between spaces but the cuts `overflow-wrap` and
+`word-break` make — so the keyword is worn as `normal` until the line-breaking
+rules that would give it something to suppress take a road.
+
+**The cut is `overflow-wrap`'s cut, and the measurer hears it.** The word is
+still one atom becoming two: `break_word` measures the prefixes of the word,
+splices a head and a tail into the run where the whole word stood, and the head
+never takes nothing — a box too narrow for any of the word gives it one letter
+to a line, and it is what keeps the breaker moving when a line has no room at
+all. §5.1's note that the effects of `word-break` are taken into
+account when computing intrinsic sizes reaches the min-content width too: a box
+that shrink-wraps its text under `break-all` may be as narrow as its widest
+letter, exactly as `overflow-wrap: anywhere` lets one be, and `overflow-wrap:
+break-word` stays out of sizing as it was.
+
+Five tests: the parser's one reading the four keywords, the inheritance and
+the refusals the grammar does not have; the breaker at the layout tree in three
+— `break-all` cutting the word the line had no room for where `normal` moved it
+whole, and the deprecated keyword cutting it with `overflow-wrap: break-word`
+written beside it, a box that wraps its text shrinking to one letter to a line
+under `break-all` where `normal` sized to the whole word, and `keep-all`
+leaving the word riding over the edge of its box as `normal` would have it —
+and one page through the binary, where the word is written twice over: left
+alone it puts its ink past the right edge of its box and leaves the line below
+empty, and told `break-all` the same letters stay inside the sixty pixels it
+was given and go down instead of across — with the same ink counted overall, so
+the cut moved the word about rather than losing part of it. 1012 workspace
+tests, fmt clean.
+
+**What this did not touch**: hyphenation keeps its waiting, and with it the
+line-breaking rules §5.1's other half would give `keep-all` something to
+suppress — a run of characters no space falls in, a CJK sentence say, rides
+over the edge of the line it cannot fit, `keep-all`'s answer for it whether the
+page asked or not. The block flow is untouched, and `word-spacing` keeps its
+waiting, until the shaping it would travel to takes one.
 
 ## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/aa8c8f5856b076456f7e1e447746d1e10aa58a7e) — The grid-template shorthand set the rows, the columns and the areas in one declaration
 
