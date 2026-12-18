@@ -382,6 +382,46 @@ pub enum GridAutoFlow {
     ColumnDense,
 }
 
+/// One named grid area (§Grid §7.3): the cells of a `grid-template-areas`
+/// template that wear one name, counted out into the four grid lines its edges
+/// stand on — §3.1's numbering from one, so the lines are the cells the area
+/// covers plus one at each end. A name wears `<name>-start` and `<name>-end`
+/// on each of them (§7.3.2), line names the delegate resolves placements
+/// against like any other.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GridArea {
+    /// The area's name — the template string's own code points, which §7.3's
+    /// tokenizer admits wider than `<ident>` syntax: `1st` is a name like any
+    /// other.
+    pub name: String,
+    /// The row line the area starts at, and [`GridArea::row_end`] the one it
+    /// ends at.
+    pub row_start: u16,
+    /// The row line the area ends at.
+    pub row_end: u16,
+    /// The column line the area starts at, and [`GridArea::column_end`] the
+    /// one it ends at.
+    pub column_start: u16,
+    /// The column line the area ends at.
+    pub column_end: u16,
+}
+
+/// The named areas `grid-template-areas` wrote (§Grid §7.3), with the size of
+/// the area template in tracks: a row per string, a column per cell. The
+/// template can be larger than the reach of the named areas — a `.` cell
+/// wears no name but still makes a row or column — so its size is counted out
+/// here rather than derived from the areas, which is what keeps a template of
+/// nothing but `.` cells from answering for no grid at all.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct GridTemplateAreas {
+    /// The named areas, each counted out into its four edges.
+    pub areas: Vec<GridArea>,
+    /// The number of rows the template wrote — one per string.
+    pub row_count: u16,
+    /// The number of columns the template wrote — one per cell.
+    pub column_count: u16,
+}
+
 impl Default for Length {
     fn default() -> Self {
         Length::Auto
@@ -1701,6 +1741,16 @@ pub struct ComputedStyle {
     /// `grid-template-rows`' line names, and the same reading as
     /// [`grid_template_column_names`](Self::grid_template_column_names).
     pub grid_template_row_names: Vec<Vec<String>>,
+    /// The named areas `grid-template-areas` wrote (§Grid §7.3): the cells of
+    /// the template that wear a name, counted out at parse time into the four
+    /// edges of each area, for the delegate to resolve placements against — a
+    /// lone name reads the edge of the area wearing it, and §7.3.2's
+    /// `<name>-start`/`<name>-end` lines read with it. `None` is `none`, the
+    /// initial value: a template with no named areas. A template of nothing
+    /// but `.` cells is not that — its areas are none, but it still counts
+    /// the grid's rows and columns out, and the count travels with it. Read
+    /// by the delegate for a grid container alone.
+    pub grid_template_areas: Option<GridTemplateAreas>,
     /// `grid-row-start`, as the sheet wrote it (§Grid §8.3). The four placement
     /// longhands are what the `grid-row`, `grid-column` and `grid-area`
     /// shorthands set; the delegate reads them for a grid item and the flex
@@ -1838,6 +1888,8 @@ impl Default for ComputedStyle {
             // that names no line carries none.
             grid_template_column_names: Vec::new(),
             grid_template_row_names: Vec::new(),
+            // §Grid §7.3: the initial value is `none` — no named areas at all.
+            grid_template_areas: None,
             grid_row_start: GridLine::Auto,
             grid_row_end: GridLine::Auto,
             grid_column_start: GridLine::Auto,

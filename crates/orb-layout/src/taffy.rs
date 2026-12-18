@@ -20,7 +20,7 @@
 use orb_core::geometry::Edges;
 use orb_core::style::{
     Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridAutoFlow, GridLine, GridSizing,
-    GridTrack, Intrinsic, Length, Overflow, ResolveCtx, Sides,
+    GridTemplateAreas, GridTrack, Intrinsic, Length, Overflow, ResolveCtx, Sides,
 };
 use taffy::style_helpers::{line as tline, span as tspan};
 use taffy::{
@@ -119,6 +119,14 @@ pub(crate) fn container_style(
             st.grid_template_row_names.clone()
         } else {
             Vec::new()
+        },
+        // §Grid §7.3: the named areas are the grid's business alone, as the
+        // template and its names are — a flex container that carries one gets
+        // none handed over, exactly as it gets no tracks.
+        grid_template_areas: if st.display == Display::Grid {
+            st.grid_template_areas.as_ref().map(template_areas)
+        } else {
+            None
         },
         padding: rect4(padding),
         border: rect4(border),
@@ -222,8 +230,8 @@ pub(crate) fn item_style(
 /// cover. A name travels as the name it is: the delegate counts the lines
 /// wearing it at placement time, and a lone name travels as `0`, its reading
 /// of a name with no number beside it — the first line wearing it, which is
-/// also the shape it resolves a named area's edge with once a template can
-/// write areas.
+/// also the shape it resolves a named area's edge with now that §Grid §7.3
+/// lets a template write areas.
 fn tplacement(l: &GridLine) -> GridPlacement<String> {
     match l {
         GridLine::Auto => GridPlacement::Auto,
@@ -231,6 +239,30 @@ fn tplacement(l: &GridLine) -> GridPlacement<String> {
         GridLine::Span(n) => tspan(*n),
         GridLine::Named(name, n) => GridPlacement::NamedLine(name.clone(), *n),
         GridLine::NamedSpan(name, n) => GridPlacement::NamedSpan(name.clone(), *n),
+    }
+}
+
+/// §Grid §7.3: the named areas, into the delegate's vocabulary. The parser has
+/// already counted the template out into each area's four edges — §3.1's
+/// lines numbered from one — and the edges are handed over as they are: the
+/// delegate reads them to resolve a lone name to the edge of the area wearing
+/// it, and §7.3.2's `<name>-start`/`<name>-end` lines to the same edges, while
+/// the template's own size tells it how much of the grid the areas cover.
+fn template_areas(a: &GridTemplateAreas) -> taffy::GridTemplateAreas<String> {
+    taffy::GridTemplateAreas {
+        areas: a
+            .areas
+            .iter()
+            .map(|area| taffy::GridTemplateArea {
+                name: area.name.clone(),
+                row_start: area.row_start,
+                row_end: area.row_end,
+                column_start: area.column_start,
+                column_end: area.column_end,
+            })
+            .collect(),
+        row_count: a.row_count,
+        column_count: a.column_count,
     }
 }
 

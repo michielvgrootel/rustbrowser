@@ -14578,6 +14578,45 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_item_placed_in_a_named_area_sits_on_it() {
+        // §Grid §7.3: `grid-area: main` is the name of the area the template
+        // gives `main` — a lone name the delegate reads as the area's four
+        // edges — so the item stands on the template's second row and second
+        // column, stretched to the area, rather than where document order
+        // would have left it in the first cell.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px;grid-template-rows:20px 40px;grid-template-areas:\"head head\" \"nav main\"}#a{grid-area:main}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(60.0, 20.0, 90.0, 40.0),
+            "the area `main` wears: the second column's width and the second row's height"
+        );
+    }
+
+    #[test]
+    fn an_area_wears_start_and_end_line_names_on_its_edges() {
+        // §Grid §7.3.2: the area `main` wears the lines `main-start` and
+        // `main-end` implicitly, on each of its edges — names that behave like
+        // any other line name — so a placement written with them stands the
+        // item on the area's own edges, one axis at a time or both together.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px;grid-template-rows:20px 40px;grid-template-areas:\"head head\" \"nav main\"}#a{grid-row:main-start / main-end;grid-column:main-start / main-end;width:10px;height:10px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(60.0, 20.0, 10.0, 10.0),
+            "the area's own four edges, named"
+        );
+    }
+
+    #[test]
     fn grid_auto_flow_column_fills_columns_in_turn() {
         // §Grid §7.7: `grid-auto-flow: column` turns the auto-placement axis —
         // items fill each column in turn rather than each row. Two named rows

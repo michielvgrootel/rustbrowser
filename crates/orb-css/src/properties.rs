@@ -14,11 +14,11 @@ use orb_core::color::Color;
 use orb_core::style::{
     Align, AxisOffset, BgAttachment, BgBox, BgImage, BgLayer, BgRepeat, BgSize, BorderCollapse,
     BorderStyle, BoxShadow, BoxSizing, Clear, ComputedStyle, Cursor, DecoStyle, Display,
-    FlexDirection, Float, FontStyle, GridAutoFlow, GridLine, GridSizing, GridTrack, Length,
-    LineHeight, ObjectFit, ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis,
-    Radii, RepeatAxis, ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow,
-    TextTransform, VerticalAlign, Visibility, WhiteSpace, Widths, DECO_OVERLINE, DECO_THROUGH,
-    DECO_UNDERLINE,
+    FlexDirection, Float, FontStyle, GridArea, GridAutoFlow, GridLine, GridSizing,
+    GridTemplateAreas, GridTrack, Length, LineHeight, ObjectFit, ObjectPosition, Overflow,
+    OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis, ResolveCtx, Sides, SkipInk,
+    TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    Widths, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -491,6 +491,8 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             style.grid_template_rows = src.grid_template_rows.clone();
             style.grid_template_row_names = src.grid_template_row_names.clone();
         }
+        // §Grid §7.3: the named areas ride with the template that wrote them.
+        "grid-template-areas" => style.grid_template_areas = src.grid_template_areas.clone(),
         // The placement longhands (§Grid §8.3) and the flow (§Grid §7.7), and the
         // shorthands that set them (§Grid §8.4) — copying a shorthand copies what
         // it set, and `all:` reaches them through the four longhands alone.
@@ -645,6 +647,7 @@ const KNOWN: &[&str] = &[
     "column-gap",
     "grid-template-columns",
     "grid-template-rows",
+    "grid-template-areas",
     "grid-row-start",
     "grid-row-end",
     "grid-column-start",
@@ -3174,6 +3177,25 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        // §Grid §7.3: `none` is the word for a template with no named areas;
+        // any other value is the template strings, and the strings' case is
+        // the area names' case — which is why the strings are read from the
+        // value as written, and only the keyword from the lowered form.
+        // `none` answers `Some(None)`: valid, and no template.
+        "grid-template-areas" => {
+            let parsed = if t == "none" {
+                Some(None)
+            } else {
+                grid_template_areas(v).map(Some)
+            };
+            match parsed {
+                Some(areas) => {
+                    style.grid_template_areas = areas;
+                    true
+                }
+                None => false,
+            }
+        }
         "grid-row-start" => match grid_line(t) {
             Some(l) => {
                 style.grid_row_start = l;
@@ -3309,6 +3331,140 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(Vec<GridTrack>, Vec<Vec<Strin
     // the trailing one the set written after the last track, or none.
     names.push(pending.take().unwrap_or_default());
     Some((tracks, names))
+}
+
+/// `grid-template-areas` (§Grid §7.3): `none | <string>+`, the named areas a
+/// grid draws its layout from.
+///
+/// A row per string, a column per cell: every string tokenizes into named
+/// cells — a run of ident code points, the name the cell wears — null cells,
+/// a run of one or more `.`, and nothing, whitespace; any other character is
+/// a trash token, and a trash token makes the declaration invalid. The names
+/// are the string's own code points: §7.3's tokenizer admits names `<ident>`
+/// syntax would not — `1st` is a cell like any other — and the strings' case
+/// is the area names' case, which is why this reads the value as written.
+///
+/// The cells of one name are a single named grid area, and §7.3 asks that
+/// they fill a single rectangle — a name whose cells are non-rectangular or
+/// disconnected is refused with the declaration. What is kept is each area's
+/// four edges as grid lines, §3.1's numbering from one, counted out here the
+/// way a `repeat()` is counted out into tracks: the delegate reads the edges
+/// to resolve placements against — a lone name to the edge of the area
+/// wearing it, `<name>-start` and `<name>-end` (§7.3.2) with it — and needs
+/// nothing settled here that the grid would settle differently.
+///
+/// Escapes are no part of an area name here: the engine's strings carry no
+/// escape sequences to carry, so a `\` is a trash token like any other.
+fn grid_template_areas(v: &str) -> Option<GridTemplateAreas> {
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    for part in values::split_ws(v) {
+        let b = part.as_bytes();
+        if b.len() < 2 || !matches!(b[0], b'"' | b'\'') || b[b.len() - 1] != b[0] {
+            // §7.3's grammar is `<string>+`: a term that is not a string — or
+            // one whose quote never closes — is no part of the template.
+            return None;
+        }
+        rows.push(template_row(&part[1..part.len() - 1])?);
+    }
+    // §7.3: all strings must define the same number of cell tokens, and at
+    // least one cell token — rows of different lengths make no rectangle, and
+    // a template of nothing at all is `none` spelled the long way.
+    let columns = rows.first()?.len();
+    if columns == 0 || !rows.iter().all(|row| row.len() == columns) {
+        return None;
+    }
+    let row_count = u16::try_from(rows.len()).ok()?;
+    let column_count = u16::try_from(columns).ok()?;
+    Some(GridTemplateAreas {
+        areas: collect_area_boxes(rows)?,
+        row_count,
+        column_count,
+    })
+}
+
+/// The cells of one name, counted out into the bounding box they must fill —
+/// §7.3 asks that they fill a single rectangle, and as many cells as the box
+/// they span has means exactly the box is filled, while fewer means the
+/// name's cells are not one rectangle at all.
+fn collect_area_boxes(rows: Vec<Vec<Option<String>>>) -> Option<Vec<GridArea>> {
+    let mut boxes: Vec<(String, usize, usize, usize, usize, usize)> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let Some(name) = cell else { continue };
+            match boxes.iter_mut().find(|(n, ..)| n == name) {
+                Some((_, min_r, min_c, max_r, max_c, cells)) => {
+                    *min_r = (*min_r).min(r);
+                    *min_c = (*min_c).min(c);
+                    *max_r = (*max_r).max(r);
+                    *max_c = (*max_c).max(c);
+                    *cells += 1;
+                }
+                None => boxes.push((name.clone(), r, c, r, c, 1)),
+            }
+        }
+    }
+    let mut areas = Vec::with_capacity(boxes.len());
+    for (name, min_r, min_c, max_r, max_c, cells) in boxes {
+        if cells != (max_r - min_r + 1) * (max_c - min_c + 1) {
+            return None;
+        }
+        areas.push(GridArea {
+            name,
+            // §3.1 numbers the lines from one: a cell at row `r` stands
+            // between the lines `r + 1` and `r + 2`.
+            row_start: u16::try_from(min_r + 1).ok()?,
+            row_end: u16::try_from(max_r + 2).ok()?,
+            column_start: u16::try_from(min_c + 1).ok()?,
+            column_end: u16::try_from(max_c + 2).ok()?,
+        });
+    }
+    Some(areas)
+}
+
+/// One template string's cells — §7.3's tokenizer: a run of ident code points
+/// a named cell, a run of one or more `.` a null cell, whitespace nothing,
+/// and any other character a trash token the declaration cannot wear.
+fn template_row(inner: &str) -> Option<Vec<Option<String>>> {
+    let mut row: Vec<Option<String>> = Vec::new();
+    let mut name = String::new();
+    let mut dots = 0usize;
+    for c in inner.chars() {
+        if c.is_ascii_whitespace() {
+            flush_cell(&mut row, &mut name, &mut dots);
+        } else if c == '.' {
+            if !name.is_empty() {
+                flush_cell(&mut row, &mut name, &mut dots);
+            }
+            dots += 1;
+        } else if is_area_ident_char(c) {
+            if dots > 0 {
+                flush_cell(&mut row, &mut name, &mut dots);
+            }
+            name.push(c);
+        } else {
+            return None;
+        }
+    }
+    flush_cell(&mut row, &mut name, &mut dots);
+    Some(row)
+}
+
+/// One cell's worth of accumulator, settled into the row: a name's run a
+/// named cell, a run of dots a null cell, and a half-finished cell nothing.
+fn flush_cell(row: &mut Vec<Option<String>>, name: &mut String, dots: &mut usize) {
+    if !name.is_empty() {
+        row.push(Some(core::mem::take(name)));
+    } else if *dots > 0 {
+        *dots = 0;
+        row.push(None);
+    }
+}
+
+/// §7.3's cell names are runs of ident code points — letters and digits of
+/// any script, `-` and `_` — which is wider than `<ident>` syntax: a name may
+/// begin with a digit, §7.3's own note giving `1st` as one.
+fn is_area_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || c == '_'
 }
 
 /// Split a track list into its terms: whitespace separates them, and a `[...]`
@@ -3618,8 +3774,8 @@ fn grid_line_one(t: &str) -> Option<GridLine> {
     }
     // A lone `<custom-ident>`: the first line wearing the name, which §8.3
     // reads as the integer one written beside it. The zero says a name with no
-    // number beside it — the shape the delegate resolves an area's edge with
-    // once a template can write areas.
+    // number beside it — the shape the delegate resolves an area's edge with,
+    // now that §7.3 lets a template write areas.
     grid_ident(t).map(|name| GridLine::Named(name, 0))
 }
 
@@ -7050,6 +7206,133 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: 0fr"), "a share of nothing");
+    }
+
+    /// §Grid §7.3: `grid-template-areas` is counted out at parse time into the
+    /// four edges of each named area — a row per string, a column per cell, the
+    /// cells of one name filling a single rectangle — with the template's own
+    /// size counted beside them, so a template of nothing but `.` cells still
+    /// counts the grid out. The strings' case is the area names' case, and a
+    /// name may be wider than `<ident>` syntax — §7.3's own note gives `1st`.
+    #[test]
+    fn grid_template_areas_keep_the_areas_the_sheet_wrote() {
+        let areas =
+            |text: &str| applied(&[&format!("grid-template-areas: {text}")]).grid_template_areas;
+        assert!(
+            ComputedStyle::default().grid_template_areas.is_none(),
+            "the initial value is `none`"
+        );
+        assert!(areas("none").is_none(), "written out, it says the same");
+        assert!(
+            areas("NONE").is_none(),
+            "and the keyword is case-insensitive"
+        );
+        assert_eq!(
+            areas("\"head head\" \"nav main\""),
+            Some(GridTemplateAreas {
+                areas: vec![
+                    GridArea {
+                        name: "head".to_string(),
+                        row_start: 1,
+                        row_end: 2,
+                        column_start: 1,
+                        column_end: 3,
+                    },
+                    GridArea {
+                        name: "nav".to_string(),
+                        row_start: 2,
+                        row_end: 3,
+                        column_start: 1,
+                        column_end: 2,
+                    },
+                    GridArea {
+                        name: "main".to_string(),
+                        row_start: 2,
+                        row_end: 3,
+                        column_start: 2,
+                        column_end: 3,
+                    },
+                ],
+                row_count: 2,
+                column_count: 2,
+            }),
+            "a row per string, a column per cell, the edges counted from one"
+        );
+        // A template can be larger than the reach of its named areas: a `.`
+        // cell wears no name but still makes a column, and a template of
+        // nothing but `.` cells is no `none` — it counts the grid out all the
+        // same.
+        assert_eq!(
+            areas("\"a .\""),
+            Some(GridTemplateAreas {
+                areas: vec![GridArea {
+                    name: "a".to_string(),
+                    row_start: 1,
+                    row_end: 2,
+                    column_start: 1,
+                    column_end: 2,
+                }],
+                row_count: 1,
+                column_count: 2,
+            }),
+            "the null cell still makes a column"
+        );
+        assert_eq!(
+            areas("\". .\""),
+            Some(GridTemplateAreas {
+                areas: Vec::new(),
+                row_count: 1,
+                column_count: 2,
+            }),
+            "a template of nothing but `.` cells is not `none`"
+        );
+        // Single-quoted strings are strings, and the case of a name is the
+        // string's own: `Head` is not `head`, and `1st` is a name §7.3's note
+        // gives, though `<ident>` syntax would not admit it.
+        assert_eq!(
+            areas("'Head'"),
+            Some(GridTemplateAreas {
+                areas: vec![GridArea {
+                    name: "Head".to_string(),
+                    row_start: 1,
+                    row_end: 2,
+                    column_start: 1,
+                    column_end: 2,
+                }],
+                row_count: 1,
+                column_count: 1,
+            }),
+            "the string's case is the area's name"
+        );
+        assert!(areas("\"1st\"").is_some(), "a name may begin with a digit");
+        assert!(
+            areas("\"a..b\"").is_some(),
+            "a run of dots is one null cell"
+        );
+        // A later declaration settles the property over the earlier one.
+        assert_eq!(
+            applied(&["grid-template-areas: \"a\"", "grid-template-areas: none"])
+                .grid_template_areas,
+            None,
+            "and a later `none` puts the template back"
+        );
+
+        // What is refused: rows of different lengths, a string with no cell at
+        // all, terms that are not strings, a trash token — any character the
+        // tokenizer does not admit — a name's cells that do not fill a single
+        // rectangle, and a string whose quote never closes.
+        for bad in [
+            "grid-template-areas: \"a\" \"b c\"",
+            "grid-template-areas: \"\"",
+            "grid-template-areas: a b",
+            "grid-template-areas: \"a\" b",
+            "grid-template-areas: \"a@b\"",
+            "grid-template-areas: \"a a\" \"a .\"",
+            "grid-template-areas: \"a a\" \". a\"",
+            "grid-template-areas: \"a b",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
     }
 
     /// §Grid §8.3/§8.4: a placement edge is kept as the sheet wrote it — a line
