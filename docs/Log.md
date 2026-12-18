@@ -3,19 +3,19 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-thirty-four newest entries kept the letter their address carried when they were written while their links
+thirty-five newest entries kept the letter their address carried when they were written while their links
 moved on to the new one — so it is the link that says which commit an entry is, and why two of them can
 show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
 carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `f`, the third plain `f` the file now carries, and eleven of the letters these
-forty-three headings open with are used more than once. The file's four plain `8`s, its four plain
-`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its three plain `a`s and its `d` pair are the plainest kind
+with `a`, the fourth plain `a` the file now carries, and eleven of the letters these
+forty-four headings open with are used more than once. The file's four plain `8`s, its four plain
+`3`s, its four plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its four plain `a`s and its `d` pair are the plainest kind
 of duplicate, every heading over an address that really does start with the letter it was filed
 under, where the fifth `8` and the fifth `c` are letters addresses have moved away from — which is
 the difference this paragraph was written to point out.
 
-One part of that promise needs saying out loud. The thirty-four newest entries — `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+One part of that promise needs saying out loud. The thirty-five newest entries — `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
 `1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
@@ -36,9 +36,11 @@ template that repeated its tracks, the repetition having no road, and the grid
 template that named its lines, the item standing on one by name, and the grid
 template that drew its named areas, the item standing on one by name, and the fill
 keywords that travelled as the repetitions they are, and the subgrid that
-adopted the spanned tracks, the names and the gutters — keep the past tense. Fourteen of the commits
+adopted the spanned tracks, the names and the gutters, and the grid-template
+shorthand that set the rows, the columns and the areas in one declaration — keep
+the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the twenty-seven newest were written that way from the start. Nothing
+own message, while the twenty-eight newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -48,6 +50,56 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/aa8c8f5856b076456f7e1e447746d1e10aa58a7e) — The grid-template shorthand set the rows, the columns and the areas in one declaration
+
+The entry above left the `grid-template` shorthand waiting — §7.4's value, the
+one declaration that sets the row template, the column template and the named
+areas together. A shorthand no sheet could write, so a page that meant to set
+all three had to write the three longhands out. This is the entry that gives
+the shorthand its road.
+
+**The shorthand is §7.4's two sides of the one slash, and a lone `none`.** The
+rows on one side, the columns on the other, and `none` for the template with no
+tracks and no areas at all. A shorthand resets what it speaks for, so the
+declaration puts the three longhands — the two templates and the areas — back
+to their initial values before it wears the two sides it was given: the rows
+side settles `grid-template-rows` and the names it wrote, the columns side
+`grid-template-columns` and its names, and the areas are whatever the rows side
+wore inline, `none` where it wore none. The one slash is found where no area
+string, `[...]` name set or `fn(...)` run hides a `/`, and a value with no
+slash or more than one, an empty side, a ragged area template or a term of no
+shape the grammar has is refused with the declaration.
+
+**The rows side wears §7.3's area strings among its terms.** A quoted string is
+a row of the area template, kept with its case — §7.3's area names are
+case-sensitive — and the terms beside it are the row track list, read the way
+`grid-template-rows` reads it: track sizes, line names, `repeat()` and all. The
+area strings are counted out into their areas' four edges the way
+`grid-template-areas` counts them, and a rows side of area strings and nothing
+else leaves the rows at `none`, the areas standing on their own the way §7.3
+lets them. The columns side is a plain `<'grid-template-columns'>`, track list
+or `subgrid`, with no area strings: areas are rows, and there is no axis for
+them sideways.
+
+**The shorthand writes the fields the longhands write.** So the delegate and
+the flow walk read them unchanged: the areas reach the delegate as edges, and
+an item placed by a bare area name stands on the area the shorthand wrote. The
+`copy` door copies what the shorthand set — both templates with the names they
+wrote, and the areas — so the CSS-wide keywords reach it, and `all:` reaches
+the three longhands alone.
+
+Three tests: the parser setting the two templates and the areas in one
+declaration — a lone `none`, the two sides of the slash, the area strings' case
+kept and an area counted out into its four edges — the rows side's other forms
+(areas standing alone, `subgrid`, a line name riding with the rows), a
+`grid-template` with no area strings resetting the areas, the `copy` door
+answering the CSS-wide keywords, the refusals the grammar does not have, and
+the layout placing an item in the area the shorthand wrote inline. 1007
+workspace tests, fmt clean.
+
+**What this did not touch**: the block flow is untouched, and `word-spacing`
+keeps its waiting, until the shaping it would travel to takes one.
 
 ## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/fc31c6f5914e9e508763154cb52a20bda906d86b) — the subgrid adopted the spanned tracks, the names and the gutters
 
