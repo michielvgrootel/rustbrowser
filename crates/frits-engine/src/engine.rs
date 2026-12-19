@@ -3854,7 +3854,7 @@ impl EngineBackend for Engine {
         } else {
             self.page.title.clone()
         };
-        let (_, max_y) = self.scroll_max();
+        let (max_x, max_y) = self.scroll_max();
         PageInfo {
             url: self.doc_url.clone(),
             title,
@@ -3866,6 +3866,8 @@ impl EngineBackend for Engine {
             audio_playing: false,
             scroll_y: self.page.scroll.y,
             scroll_max: max_y,
+            scroll_x: self.page.scroll.x,
+            scroll_max_x: max_x,
         }
     }
 
@@ -4157,7 +4159,7 @@ mod tests {
             .rgba;
         let canvas = &frame[0..4];
         assert!(
-            frame.chunks_exact(4).any(|pixel| pixel != canvas),
+            frame.as_chunks::<4>().0.iter().any(|pixel| pixel != canvas),
             "a page of text is not a blank rectangle"
         );
 
@@ -4178,7 +4180,7 @@ mod tests {
             .expect("a CPU buffer")
             .rgba;
         assert!(
-            moved.chunks_exact(4).any(|pixel| pixel != canvas),
+            moved.as_chunks::<4>().0.iter().any(|pixel| pixel != canvas),
             "and it paints"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -4217,8 +4219,10 @@ mod tests {
             .rgba;
         assert!(
             frame
-                .chunks_exact(4)
-                .any(|pixel| pixel == [10, 20, 30, 255]),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel == [10, 20, 30, 255]),
             "the sheet the two pages share was applied to the one that just arrived"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -4282,7 +4286,9 @@ mod tests {
             .expect("a CPU buffer")
             .rgba;
         let inked = frame
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] < 60 && p[1] < 60 && p[2] < 60)
             .count();
         assert!(
@@ -5266,7 +5272,9 @@ mod tests {
             .expect("a CPU buffer")
             .rgba;
         let lit = frame
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] == HIGHLIGHT.r && p[1] == HIGHLIGHT.g && p[2] == HIGHLIGHT.b)
             .count();
         assert!(
@@ -7085,7 +7093,12 @@ mod tests {
         assert_eq!(frame.rgba.len(), 800 * 600 * 4, "RGBA8, one run per pixel");
         let canvas = &frame.rgba[0..4];
         assert!(
-            frame.rgba.chunks_exact(4).any(|pixel| pixel != canvas),
+            frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel != canvas),
             "forty blocks in the way of the canvas colour is not one flat colour"
         );
         // The list is a layer and the frame is a window onto it, so what a scroll changes is
@@ -7766,7 +7779,7 @@ mod tests {
         let rgba = &info.pixels.expect("a CPU buffer").rgba;
         let canvas = &rgba[0..4];
         assert!(
-            rgba.chunks_exact(4).all(|p| p == canvas),
+            rgba.as_chunks::<4>().0.iter().all(|p| p == canvas),
             "nothing is on the blank page"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");

@@ -959,6 +959,7 @@ dependencies = [
  "clap",
  "frits-core",
  "frits-engine",
+ "frits-gates",
  "frits-layout",
  "frits-net",
  "frits-paint",
@@ -982,6 +983,7 @@ dependencies = [
  "clap",
  "frits-core",
  "frits-engine",
+ "frits-gates",
  "frits-layout",
  "frits-net",
  "frits-paint",
@@ -1027,6 +1029,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "frits-gates"
+version = "0.1.0"
+dependencies = [
+ "frits-core",
+ "frits-html",
+ "frits-net",
 ]
 
 [[package]]

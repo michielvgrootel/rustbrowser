@@ -1,0 +1,12 @@
+[package]
+name = "frits-gates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frits-core.workspace = true
+frits-net.workspace = true
+
+[dev-dependencies]
+frits-html.workspace = true

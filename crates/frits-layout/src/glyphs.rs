@@ -663,12 +663,20 @@ mod tests {
         let mut m = TextMeasurer::new();
         let (_, atlas) = shape(&mut m, "Hx", 40.0);
         let atlas = atlas.expect("two letters ink something");
-        let inks = atlas.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let inks = atlas
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
         assert!(inks > 100, "a 40px capital covers more than {inks} texels");
         assert!(
             atlas
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
             "the sheet carries coverage, not colour"
         );

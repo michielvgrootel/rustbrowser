@@ -15,6 +15,7 @@ frits-webkit.workspace = true
 frits-paint.workspace = true
 frits-layout.workspace = true
 frits-net.workspace = true
+frits-gates.workspace = true
 url.workspace = true
 image.workspace = true
 clap.workspace = true

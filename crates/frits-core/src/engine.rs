@@ -226,9 +226,34 @@ impl PixelVec {
     }
 
     pub fn fill(&mut self, rgba: [u8; 4]) {
-        for chunk in self.rgba.chunks_exact_mut(4) {
+        for chunk in self.rgba.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&rgba);
         }
+    }
+
+    /// This frame laid onto white, as the flat RGBA8 a picture wants.
+    ///
+    /// A page that names no canvas background paints onto a transparent one, because in a window
+    /// the reader's canvas is the window — and a PNG has no window to show through. Laying it on
+    /// white is what a browser's canvas looks like when nobody has painted one, and it is the
+    /// difference between a file that opens as a page and one that opens as a blank rectangle.
+    /// The window wants the same answer: its frame is premultiplied over a canvas that may be
+    /// nothing, so it goes onto white before the alpha byte is dropped rather than applied twice.
+    ///
+    /// The frame is premultiplied, which makes this one blend rather than a division: a texel
+    /// contributes what it holds and white fills the part of it nothing covered.
+    pub fn onto_white(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.rgba.len());
+        for pixel in self.rgba.as_chunks::<4>().0 {
+            let cover = pixel[3] as u32;
+            // A premultiplied texel over white is itself plus the white the texel left uncovered.
+            let bare = 255 - cover;
+            for channel in &pixel[..3] {
+                out.push((u32::from(*channel) + bare).min(255) as u8);
+            }
+            out.push(255);
+        }
+        out
     }
 
     /// Fraction of pixels differing from the most common colour. The smoke
@@ -238,8 +263,8 @@ impl PixelVec {
             return 0.0;
         }
         let mut hist: std::collections::HashMap<[u8; 4], u64> = Default::default();
-        for px in self.rgba.chunks_exact(4) {
-            *hist.entry([px[0], px[1], px[2], px[3]]).or_insert(0) += 1;
+        for px in self.rgba.as_chunks::<4>().0 {
+            *hist.entry(*px).or_insert(0) += 1;
         }
         let total = (self.width * self.height) as f64;
         match hist.values().max() {
@@ -447,8 +472,13 @@ pub struct PageInfo {
     pub can_back: bool,
     pub can_forward: bool,
     pub audio_playing: bool,
+    /// How far down the page has been scrolled, and how much further down there is to go.
     pub scroll_y: f32,
     pub scroll_max: f32,
+    /// The same pair sideways. A page wider than the window is scrolled here, and the bar a
+    /// reader drags is the one across the foot of it.
+    pub scroll_x: f32,
+    pub scroll_max_x: f32,
 }
 
 /// The one trait a rendering backend must satisfy.
@@ -515,6 +545,36 @@ mod tests {
         px.fill([1, 2, 3, 4]);
         assert_eq!(px.pixel(3, 3), [1, 2, 3, 4]);
         assert!(!px.is_non_blank(0.5));
+    }
+
+    #[test]
+    fn a_frame_laid_on_white_gives_white_only_what_the_texel_left_uncovered() {
+        let mut px = PixelVec::blank(2, 1, 1.0);
+        // Premultiplied half-covered red: it holds 128 of 255 red, and the other half is the
+        // white nothing covered, so what reaches the paper is red at full strength.
+        px.rgba[0..4].copy_from_slice(&[128, 0, 0, 128]);
+        // Opaque blue is already finished and stays itself.
+        px.rgba[4..8].copy_from_slice(&[0, 0, 255, 255]);
+
+        let out = px.onto_white();
+
+        assert_eq!(out.len(), 8, "one run per pixel, alpha and all");
+        assert_eq!(&out[0..4], &[255, 127, 127, 255], "red over white");
+        assert_eq!(&out[4..8], &[0, 0, 255, 255], "opaque is left alone");
+        assert!(
+            out[3..].iter().step_by(4).all(|c| *c == 255),
+            "the finished picture is opaque, as a PNG on white must be"
+        );
+    }
+
+    #[test]
+    fn a_blank_frame_is_white_and_an_empty_one_is_still_empty() {
+        let white = PixelVec::blank(2, 1, 1.0).onto_white();
+        assert_eq!(white, vec![255; 8], "nothing painted reads as the canvas");
+        assert!(
+            PixelVec::blank(0, 0, 1.0).onto_white().is_empty(),
+            "no pixels, no bytes"
+        );
     }
 
     #[test]

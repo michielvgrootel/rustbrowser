@@ -11,6 +11,7 @@ members = [
     "crates/frits-paint",
     "crates/frits-engine",
     "crates/frits-webkit",
+    "crates/frits-gates",
     "crates/frits-chrome",
     "crates/frits-cli",
 ]
@@ -18,7 +19,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+# Measured, not guessed: `cargo +<ver> check --workspace --all-targets` passes on 1.91.0 and is
+# rejected below it. The floor is set by dependencies rather than by our own code — `boa_*` 0.22
+# requires 1.91.0, `cosmic-text` 0.19 and `smol_str` 0.3.7 require 1.89. The oldest thing our own
+# source needs is `as_chunks`, stabilised in 1.88.0.
+# Note no member crate inherits this field yet, so it is documentation rather than a gate;
+# `rust-version.workspace = true` in a member is what would make cargo enforce it.
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 authors = ["Frits"]
 repository = "https://github.com/michielvgrootel/rustbrowser"
@@ -34,6 +41,8 @@ frits-layout = { path = "crates/frits-layout", version = "0.1.0" }
 frits-paint = { path = "crates/frits-paint", version = "0.1.0" }
 frits-engine = { path = "crates/frits-engine", version = "0.1.0" }
 frits-webkit = { path = "crates/frits-webkit", version = "0.1.0" }
+# Not a pipeline stage but a fact both shells need: the consent gates, and where each hands back to.
+frits-gates = { path = "crates/frits-gates", version = "0.1.0" }
 
 # --- support ---
 url = "2"
@@ -92,6 +101,9 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",
+    "NSBox",
+    "NSButton",
+    "NSButtonCell",
     "NSCell",
     "NSColor",
     "NSControl",

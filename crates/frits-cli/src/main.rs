@@ -552,112 +552,31 @@ fn open_past_gates(url: &str, view: &View) -> Result<Tab, String> {
 /// and asked for directly — which is the same request the panel's own button makes, and the reason the
 /// site's cookie arrives without anybody pretending to have clicked anything.
 ///
-/// Only the gates named by [`gate_of`] are stepped past, and only once: a callback that leads to
-/// another gate is reported as the gate it is rather than chased.
+/// Which gates there are, and where each leads, is [`frits_gates`]' — the same reading the window in
+/// `frits-chrome` makes, so the two cannot drift into stepping past different things.
+///
+/// Only the gates it names are stepped past, and only once: a callback that leads to another gate is
+/// reported as the gate it is rather than chased.
 fn pass_gates(tab: &mut Tab, view: &View) -> Result<Option<String>, String> {
     if view.stop_at_gates {
         return Ok(None);
     }
-    let Some(gate) = gate_of(&tab.url) else {
+    let Some(gate) = frits_gates::gate_of(&tab.url) else {
         return Ok(None);
     };
-    let Some(callback) = callback_to(tab) else {
+    // The gate is read off the document and the borrow of the tab ended before it is asked for:
+    // sailing the tab needs the tab, and the address is an owned thing by then.
+    let callback = {
+        let page = tab.engine.page();
+        frits_gates::callback_to(&page.doc, &page.url)
+    };
+    let Some(callback) = callback else {
         // A gate with no callback in it cannot be walked through, and the page it is standing in
         // front of is the honest answer: the gate is what there is.
         return Ok(None);
     };
     tab.sail(&callback, view)?;
     Ok(Some(format!("{gate} stepped past by asking {callback}")))
-}
-
-/// The gate `url` is standing on, by name, when it is one frits knows how to walk through.
-///
-/// Recognised by host rather than by what the page says about itself, because the page's own wording
-/// is written by a script from another domain and a reader should not have to know that to get a
-/// straight answer. Every name here is a consent platform rather than a publisher: the publishers
-/// change, the platforms the publishers rent are the stable part.
-fn gate_of(url: &str) -> Option<&'static str> {
-    let host = Url::parse(url).ok()?.host_str().to_ascii_lowercase();
-    match host.as_str() {
-        "myprivacy.dpgmedia.nl" | "myprivacy.dpgmedia.com" | "myprivacy.dpgmedia.net" => {
-            Some("the DPG Media privacy gate")
-        }
-        _ => None,
-    }
-}
-
-/// The address the gate hands back to, read out of the document it is standing on.
-///
-/// Both places it can be are looked at, because the two are the same address: a link the panel drew,
-/// or the callback the gate's own script was handed and would have been sent there. The script form is
-/// the one that survives a gate whose panel never got drawn, which is the usual case here.
-fn callback_to(tab: &Tab) -> Option<String> {
-    let page = tab.engine.page();
-    let doc = &page.doc;
-    let root = doc.html_root().unwrap_or(NodeId::ROOT);
-    let href = doc.lookup("href");
-    for id in doc.descendants(root) {
-        if tag_of(doc, id) != "a" {
-            continue;
-        }
-        let Some(raw) = href.and_then(|name| doc.attr(id, name)) else {
-            continue;
-        };
-        if !raw.contains("privacygate-confirm") {
-            continue;
-        }
-        if let Ok(target) = Url::parse_relative(raw, Some(&page.url)) {
-            return Some(target.serialize());
-        }
-    }
-    for id in doc.descendants(root) {
-        if tag_of(doc, id) != "script" {
-            continue;
-        }
-        let Some(found) = encoded_call(&doc.text_content(id)) else {
-            continue;
-        };
-        if found.contains("privacygate-confirm") {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// The address inside the first `decodeURIComponent('…')` in `text`, decoded.
-///
-/// A gate hands its callback over percent-encoded and lets the page decode it, which is how the
-/// address is written down rather than how it is meant to be read.
-fn encoded_call(text: &str) -> Option<String> {
-    let open = text.find("decodeURIComponent('")? + "decodeURIComponent('".len();
-    let close = text[open..].find("')")? + open;
-    Some(percent_decode(&text[open..close]))
-}
-
-/// `%3A` back to `:`, which is all a percent-encoded address needs to come back.
-///
-/// Bytes that are not a `%` escape are copied through as they stand, so a document that wrote one
-/// literally still gets the address it meant.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let escape = bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit();
-        if escape {
-            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +780,7 @@ fn render(tab: &mut Tab, out: Option<&std::path::Path>, view: &View) -> Result<(
         .unwrap_or_else(|| suggested(&tab.url));
     image::save_buffer(
         &path,
-        &flatten(&pixels),
+        &pixels.onto_white(),
         pixels.width,
         pixels.height,
         image::ColorType::Rgba8,
@@ -883,29 +802,6 @@ fn render(tab: &mut Tab, out: Option<&std::path::Path>, view: &View) -> Result<(
         println!("  scrolled {:.0} of {:.0} px", tab.scroll.0, tab.scroll.1);
     }
     Ok(())
-}
-
-/// The frame as a picture: the engine's buffer laid onto white.
-///
-/// A page that names no canvas background paints onto a transparent one, because in a window
-/// the reader's canvas is the window — and a PNG has no window to show through. Laying it on
-/// white is what a browser's canvas looks like when nobody has painted one, and it is the
-/// difference between a file that opens as a page and one that opens as a blank rectangle.
-///
-/// The frame is premultiplied, which makes this one blend rather than a division: a texel
-/// contributes what it holds and white fills the part of it nothing covered.
-fn flatten(frame: &PixelVec) -> Vec<u8> {
-    let mut out = Vec::with_capacity(frame.rgba.len());
-    for pixel in frame.rgba.chunks_exact(4) {
-        let cover = pixel[3] as u32;
-        // A premultiplied texel over white is itself plus the white the texel left uncovered.
-        let bare = 255 - cover;
-        for channel in &pixel[..3] {
-            out.push((u32::from(*channel) + bare).min(255) as u8);
-        }
-        out.push(255);
-    }
-    out
 }
 
 /// The name to write to when none was given: the last part of the address, as a PNG beside the
@@ -940,91 +836,6 @@ fn caps() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::path::Path;
-
-    /// A gate that got as far as drawing its panel: the callback is the `href` the panel's own
-    /// button would have asked for, and the address it carries is the reader's destination.
-    const PANEL: &str = r#"<!doctype html><title>Privacygate</title>
-<body><a href="privacygate-confirm.html?redirectUri=%2Fnieuws">Akkoord</a>"#;
-
-    /// The same gate with the panel never drawn — the usual case here, since the panel is drawn by
-    /// a script this engine does not run. The callback survives as the argument the gate's own
-    /// script was handed, whole and percent-encoded.
-    const SCRIPTED: &str = r#"<!doctype html><title>Privacygate</title>
-<body><script>var r = decodeURIComponent('%2Fprivacygate-confirm%3FredirectUri%3D%2Fnieuws%2F255744');</script>"#;
-
-    /// A gate standing in front of nothing it can hand back: no panel's link and no script's
-    /// callback, so there is no address to ask for.
-    const BARE: &str = "<!doctype html><title>Privacygate</title><body><p>een moment</p>";
-
-    /// What the gate was standing in front of all along.
-    const BEHIND: &str = "<!doctype html><title>the page behind the gate</title><p>read me</p>";
-
-    /// A site behind the DPG Media gate is named by the host that runs it, and the list is a
-    /// property of this engine rather than of any one page — which is what lets the check run before
-    /// a single byte of the gate arrives, and lets a site nobody listed keep the gate it asked for.
-    #[test]
-    fn a_gate_is_recognised_by_the_host_that_runs_it() {
-        const GATE: &str = "the DPG Media privacy gate";
-        for host in [
-            "https://myprivacy.dpgmedia.net/privacygate",
-            "https://myprivacy.dpgmedia.nl/privacygate",
-            "https://myprivacy.dpgmedia.com/privacygate",
-        ] {
-            assert_eq!(gate_of(host), Some(GATE), "{host} is a gate");
-        }
-        // The publisher is not the platform: a page on the site itself is never a gate, whoever it
-        // belongs to, and an address that is not one is left exactly as it was handed over.
-        assert_eq!(gate_of("https://www.tweakers.net/nieuws"), None);
-        assert_eq!(gate_of("https://example.com/privacygate"), None);
-        assert_eq!(gate_of("not a url at all"), None);
-        assert_eq!(gate_of(""), None);
-        // A host that only looks like the gate is not the gate: the whole host has to be the one
-        // named, not a label of it. A site parked one label further out, or wearing the gate's name
-        // as a userinfo in front of an `@`, would otherwise have its own callback walked through by
-        // an engine that meant to serve the platform — and the page it landed on would be the
-        // attacker's choosing rather than the site's.
-        assert_eq!(gate_of("https://myprivacy.dpgmedia.nl.evil.test/"), None);
-        assert_eq!(
-            gate_of("https://myprivacy.dpgmedia.nl.attacker.test/x"),
-            None
-        );
-        assert_eq!(gate_of("https://notmyprivacy.dpgmedia.nl/"), None);
-        assert_eq!(gate_of("https://myprivacy.dpgmedia.nl@evil.test/"), None);
-        // A host is case-insensitive, so a gate spelled in any case is still the gate.
-        assert_eq!(
-            gate_of("https://MYPRIVACY.dpgmedia.NL/privacygate"),
-            Some(GATE)
-        );
-    }
-
-    /// The address inside the first `decodeURIComponent('…')`, decoded — the form a gate uses when the
-    /// panel never got drawn and the callback only exists as an argument to a script that will not run.
-    #[test]
-    fn a_callback_handed_to_a_script_is_read_out_of_it() {
-        assert_eq!(
-            encoded_call(
-                "location='/privacygate-confirm?redirectUri=' + decodeURIComponent('%2Fnieuws');"
-            ),
-            Some("/nieuws".into())
-        );
-        assert_eq!(encoded_call("nothing here"), None);
-        // A call with nothing to decode still yields the empty address rather than a guess.
-        assert_eq!(encoded_call("decodeURIComponent('')"), Some(String::new()));
-    }
-
-    /// `%2F` back to `/`, which is all a percent-encoded address needs to come back. Bytes that are
-    /// not an escape are copied through as they stand, so a document that wrote one literally still
-    /// gets the address it meant.
-    #[test]
-    fn a_percent_encoded_address_is_read_back_as_the_address_it_was() {
-        assert_eq!(percent_decode("%2F"), "/");
-        assert_eq!(percent_decode("%2Fnieuws%2F255744"), "/nieuws/255744");
-        assert_eq!(percent_decode("%3A%2F%2F"), "://");
-        assert_eq!(percent_decode("plain"), "plain");
-        assert_eq!(percent_decode("%zz"), "%zz");
-        assert_eq!(percent_decode("trailing%"), "trailing%");
-        assert_eq!(percent_decode(""), "");
-    }
 
     /// A page written to a directory of its own, and handed back canonical — on macOS the temp
     /// directory is a symlink, and a gate's callback is resolved against the address it was
@@ -1070,49 +881,48 @@ mod tests {
             .expect("the fixture loads")
     }
 
-    /// The link the panel drew, resolved the way a click would resolve it. A gate that got as far as
-    /// drawing its panel leaves the callback as an `href`, and that is the address handed back.
+    /// A gate whose panel never got drawn — the usual case, since the panel is drawn by a script this
+    /// engine does not run. Read here out of a tab the engine actually loaded rather than straight
+    /// from the parser: the form has to survive the pipeline that got it here, encoding and all.
     #[test]
-    fn a_gate_that_drew_its_panel_hands_back_the_link_it_made() {
-        let dir = workspace(&[("gate.html", PANEL)]);
-        let tab = opened(&dir, "gate.html");
-        let found = callback_to(&tab).expect("the panel's link is the callback");
-        assert!(
-            found.ends_with("/privacygate-confirm.html?redirectUri=%2Fnieuws"),
-            "resolved against the gate rather than read raw: {found}"
-        );
-    }
-
-    /// The callback a script was handed, which is the form that survives a panel that never got
-    /// drawn — the usual case, and the one the link alone cannot answer for.
-    #[test]
-    fn a_gate_whose_panel_never_got_drawn_hands_its_callback_to_a_script() {
+    fn a_gate_read_out_of_the_page_the_engine_actually_loaded() {
+        const SCRIPTED: &str = r#"<!doctype html><title>Privacygate</title>
+<body><script>var r = decodeURIComponent('%2Fprivacygate-confirm%3FredirectUri%3D%2Fnieuws%2F255744');</script>"#;
         let dir = workspace(&[("gate.html", SCRIPTED)]);
         let tab = opened(&dir, "gate.html");
+        let page = tab.engine.page();
         assert_eq!(
-            callback_to(&tab).as_deref(),
+            frits_gates::callback_to(&page.doc, &page.url).as_deref(),
             Some("/privacygate-confirm?redirectUri=/nieuws/255744"),
             "decoded out of the call the script was handed"
         );
     }
 
-    /// A gate with no callback in it cannot be walked through, and the page it is standing in front
-    /// of is the honest answer: the gate is what there is.
-    #[test]
-    fn a_gate_with_no_callback_in_it_is_left_standing() {
-        let dir = workspace(&[("gate.html", BARE)]);
-        let tab = opened(&dir, "gate.html");
-        assert_eq!(callback_to(&tab), None);
-    }
-
     /// The walk itself: the callback is read out of the gate, asked for on the same tab — so the
     /// cookie the gate leaves behind is the one the next page is asked with — and the page behind
     /// the gate is what the tab is standing on afterwards.
+    ///
+    /// The gate's own host is what [`frits_gates::gate_of`] names, and a `file://` fixture is not one,
+    /// so the walk is driven here rather than through [`pass_gates`]; what the shell adds on top is
+    /// the name it prints and the switch that stops it.
     #[test]
     fn asking_for_the_callback_lands_on_the_page_behind_the_gate() {
-        let dir = workspace(&[("gate.html", PANEL), ("privacygate-confirm.html", BEHIND)]);
+        let dir = workspace(&[(
+            "gate.html",
+            r#"<!doctype html><title>Privacygate</title>
+<body><a href="privacygate-confirm.html?redirectUri=%2Fnieuws">Akkoord</a>"#,
+        )]);
+        // The page behind the gate, which is where the callback has to land.
+        std::fs::write(
+            dir.join("privacygate-confirm.html"),
+            "<!doctype html><title>the page behind the gate</title><p>read me</p>",
+        )
+        .expect("the page behind the gate is written");
         let mut tab = opened(&dir, "gate.html");
-        let callback = callback_to(&tab).expect("the gate holds a callback");
+        let callback = {
+            let page = tab.engine.page();
+            frits_gates::callback_to(&page.doc, &page.url).expect("the gate holds a callback")
+        };
         tab.sail(&callback, &view())
             .expect("the callback is asked for");
         assert!(
