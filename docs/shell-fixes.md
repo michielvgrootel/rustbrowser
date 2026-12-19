@@ -1,13 +1,32 @@
 # Shell fixes — tab title, cursor, addresses
 
-Four fixes to the GUI shell, found by driving the running app (headless smoke runs plus
-`orb-cdp` DOM inspection against it). **None of them are in the tree right now**: the shell
-crate they lived in (`crates/orb-shell/src/main.rs`, ~3.2k lines) is not in this workspace —
-`crates/frits-chrome/src/main.rs` is a `fn main() {}` stub, and there is no `docs/`, `fixtures/`
-or `.git`. This file is the record so the work can be re-applied wherever the shell lives.
+Four fixes to a GUI shell, found by driving the running app (headless smoke runs plus
+`orb-cdp` DOM inspection against it). **The shell they were found in is not this one.** They
+belong to `crates/orb-shell/src/main.rs` (~3.2k lines), a window built on `orb_window` and
+`wry` — a crate this repository has never contained. The four are recorded below so the work
+can be re-applied wherever that shell lives.
+
+The shell that *does* live here is a different program: `crates/frits-chrome/src/main.rs`,
+1566 lines of AppKit driving one window and one tab, with no devtools and no cursor of its own.
+None of the four transfers to it:
+
+1. **Tab title** — there is no tab label, and nothing to overwrite. The window title is the
+   document's own title and nothing else: `sync_chrome` rewrites it from `page_info()` on every
+   paint, and the address lives somewhere else entirely — the subtitle and the address bar.
+   `NavEvent::Title` is matched in `pump` and discarded, keeping only `dirty`, because the title
+   reaches the window on the next paint instead. A page that names itself nothing reads
+   `(no title)` while its address stays on show.
+2. **Pointer invisible** — the defect was `orb_window` hiding the OS cursor and never restoring
+   it. This shell holds no cursor code at all, so the one-line fix has nothing to attach to.
+3. **Link bubble** — the engine half is applied (below); the shell half is not needed. The
+   event already carries a resolved address and `pump` stores it unchanged, so there is no
+   second resolution left to disagree with a click.
+4. **Devtools Resources column** — there is no devtools. `sync_viewport` says so itself: a
+   window drag is "the only thing that changes a page's viewport in a browser with no
+   devtools".
 
 The engine-side half of item 3 **is** applied and tested here: `Engine::pointer_move` emits a
-resolved address, and `cargo test -p frits-engine` is green (36 tests).
+resolved address, and `cargo test -p frits-engine` is green (146 tests).
 
 Contract the shell can rely on, from `frits_core::engine::NavEvent`:
 
@@ -241,6 +260,9 @@ rows — which are real: `curl` against the same address answers `404` for `cris
 
 ## Re-verifying all four
 
+These commands drive `orb-shell`, not the binary in this workspace — the switches below belong
+to that shell and none of them exist here.
+
 The headless switch in the shell's `on_tick` (`ORB_SMOKE_TICKS` ticks, then
 `cx.app_control().exit(0)`, with `ORB_SMOKE_URL` loading a page first) makes the whole thing
 scriptable:
@@ -265,6 +287,6 @@ Then, against the DevTools listener it prints (`ws://127.0.0.1:<port>/devtools/p
 * `search "SetCursor"` over `/tmp/orb.log` for the `wry` trace — `SetCursor(IText)` /
   `SetCursor(PointingHand)` reaching the window is how fix 2 was confirmed.
 
-Engine side, unchanged by any of this: `cargo test -p frits-engine` (36 tests) and
+Engine side, unchanged by any of this: `cargo test -p frits-engine` and
 `cargo test --workspace`.
 
