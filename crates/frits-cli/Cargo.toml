@@ -1,0 +1,24 @@
+[package]
+name = "frits-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "frits-cli"
+path = "src/main.rs"
+
+[dependencies]
+frits-core.workspace = true
+frits-engine.workspace = true
+frits-webkit.workspace = true
+frits-paint.workspace = true
+frits-layout.workspace = true
+frits-net.workspace = true
+url.workspace = true
+image.workspace = true
+clap.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+block2.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "frits-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frits-core.workspace = true
+frits-css.workspace = true
+taffy.workspace = true
+cosmic-text.workspace = true
+unicode-linebreak.workspace = true
+image.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+
+# Only for tests: the formatter is only worth testing against a real parsed DOM.
+[dev-dependencies]
+frits-html.workspace = true

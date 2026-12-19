@@ -165,7 +165,7 @@ to the NU, AL, AI, or ID Unicode line breaking classes as typographic letter uni
 (only)" — that is, UAX #14 is the list, and `normal` means "words break according to their customary
 rules". So the algorithm is not reimplemented here: the tree already carried `unicode-linebreak`
 0.1.5, the reference Rust implementation of UAX #14, as a dependency of cosmic-text 0.19, and
-orb-layout now names it directly rather than reaching for it through the shaper. A new `linebreak`
+frits-layout now names it directly rather than reaching for it through the shaper. A new `linebreak`
 module wraps it in one function, `opportunities(word, word_break)`, returning the byte offsets into
 the word at which a line may break. Only `normal` reaches in. `keep-all` returns none, and
 `break-all` and the deprecated `break-word` return none too — §5.1 has `break-all` treat letter
@@ -1318,7 +1318,7 @@ part, a `transform`'s matrix is only ever asked whether it is there, and the sha
 
 `8` left six lengths and one percentage standing, and `border-spacing` was the second of them to be
 taken up — after `outline-offset`, and plainer than most, because it already had a reader at the far
-end of the road: orb-layout's `border_spacing()` reads the pair every time a table is laid out, with
+end of the road: frits-layout's `border_spacing()` reads the pair every time a table is laid out, with
 the table's settled font in hand, while the fold happened at the declaration, where the cascade has
 only a font half written to go by. `border-spacing: 1em` written above `font-size: 30px` parted a
 table's cells by 16px, and the same two declarations in the other order parted them by 30px — a page
@@ -1384,7 +1384,7 @@ term on as it always has, and `initial` empties it to `Length::Zero`.
 
 Three tests, one adapted. `an_outline_offset_keeps_the_length_the_page_wrote_in` pins the shapes at
 the parse — `1ex`, `calc(.1em + 2px)` and `1rem` among them, with `10%`, a bare `1.5`, `auto` and
-`thin` refused — and the same-named test in each of orb-css and orb-paint reads the ring both ways
+`thin` refused — and the same-named test in each of frits-css and frits-paint reads the ring both ways
 round: off a 30px font both orders stand off 60px, and a ring of `medium` stood off by `1em` of a
 10px box rects the border box outset by 13 in either declaration order.
 `an_outline_takes_width_style_and_colour_in_any_order` reads the field as the lengths it is.
@@ -1733,7 +1733,7 @@ it one of twelve, on a page where nothing about the word had changed.
 **Both fields are `Option<Length>` now**, and `font_relative` keeps rather than folds: pixels, a share,
 an `em`, `ex` and `ch`, and a whole `Calc` all travel, while `rem` and the four viewport terms fold
 where they stand, their references being settled before a declaration is. Whoever draws the rule
-measures it — `orb_paint` shapes the letters, holds the box's `font.size` to shape them with, and asks
+measures it — `frits_paint` shapes the letters, holds the box's `font.size` to shape them with, and asks
 [`Length::off_font`] the same question of the thickness and of the stand-off. That is also where an
 `auto` thickness falls back to the metric the font carries, untouched by any of this.
 
@@ -1902,7 +1902,7 @@ which applies a declaration as it comes to it, is the one place that does not kn
 **The distance travels whole.** `VerticalAlign::Length(Length)` is the one distance the property has
 now, `Length(f32)` and `b`'s `Percent(f32)` folded into each other — which is what the section's own
 grouping asks for, and what lets a sum ride along for nothing instead of needing a variant of its own.
-`orb_css::properties` hands the `Length` over with one exclusion: `auto` and the intrinsic keywords a
+`frits_css::properties` hands the `Length` over with one exclusion: `auto` and the intrinsic keywords a
 parsed length can also answer with are no distance, so the declaration is dropped and the initial value
 stands. `a_percentage_of_line_height_is_kept_a_share` pins those refusals beside the two sums kept whole
 — `calc(4px + 50%)` and `calc(50% - 2px)`, the share first and the pixels subtracted both coming out the
@@ -2073,7 +2073,7 @@ below the baseline, and the box has to be sunk to reach it
 standing on a 60px `line-height`). So the value that names a *top* is the one that only ever lifts, and
 the room the line makes for either is the room `line_room` has asked for a raised box since `4`.
 
-The cell's half of §17.5.3 moved out of the cascade and in here. `orb_css::properties` had `text-top` and
+The cell's half of §17.5.3 moved out of the cascade and in here. `frits_css::properties` had `text-top` and
 `text-bottom` arriving already turned into `baseline` — that being the answer §17.5.3 makes a cell give,
 pre-paid in a keyword table that cannot know what kind of box the value lands on: right for the box the
 section is speaking of, and the price of the inline's answer everywhere else. `7` had already called it
@@ -2535,7 +2535,7 @@ the baseline instead." The default arm of the match has been the section's own a
 was written; it says so now, and the four refused keywords and a length are held on the row's one
 baseline by `a_value_a_cell_may_not_use_puts_it_on_the_row_baseline`, the `<percentage>` that same
 sentence refuses joining them with `b`. The keyword table in
-`orb_css::properties` had `text-top` and `text-bottom` arriving at `baseline` because the strut's metrics
+`frits_css::properties` had `text-top` and `text-bottom` arriving at `baseline` because the strut's metrics
 are not here — the right answer for a cell for the wrong reason, and still a line box's own business for
 an inline one.
 [`c`](https://github.com/michielvgrootel/rustbrowser/commit/67fd87a) took the two halves apart: those
@@ -2567,7 +2567,7 @@ height". It also withdraws two of its own promises — how a taller table's extr
 defined, and what a height on a row group means is not defined either — so this entry is half finding
 and half deciding.
 
-**Layout** (`crates/orb-layout/src/flow.rs`). The row's own height is the only one of those three
+**Layout** (`crates/frits-layout/src/flow.rs`). The row's own height is the only one of those three
 figures a row can add before its cells have been read, so `row_floor` resolves it and `tally_rows` folds
 it in ahead of the reaching cells. The ordering is the finding: a cell crossing a row that was promised
 room has to find that room already in the run, or it grows the rows a second time into height that was
@@ -2639,7 +2639,7 @@ columns can go "without forcing a re-layout of the table in order to account for
 change in column constraints". A column is measured as though it stood and laid down as though it
 were gone. That is the split the rows already work to, and it needed no new pass either.
 
-**Layout** (`crates/orb-layout/src/flow.rs`). The column layer takes a visibility beside its width,
+**Layout** (`crates/frits-layout/src/flow.rs`). The column layer takes a visibility beside its width,
 `ColLayer::declare` growing the two together so a column cannot be given the next one's; it is read
 off the `<col>` for the same reason its width is read there — a column generates no box (§17.2) and
 only the cascade has anything to say about one, which is also why the value written on a `<div>`
@@ -2686,7 +2686,7 @@ a gone column of a table stretched wider than its columns ask, and the gap at a 
 ## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/34bf8f8) — A hidden cell takes its border off the list with its colour, and the painter is never asked why
 
 The sentence two entries down, in the `a` entry, improved on what it described. It credited `list.rs`
-with hiding a collapsed cell's border, when that commit's orb-paint half is tests alone and the test
+with hiding a collapsed cell's border, when that commit's frits-paint half is tests alone and the test
 in it compares background fills. The behaviour was right; the reason it is right is somewhere else,
 and the edges had never been measured at all.
 
@@ -2731,7 +2731,7 @@ is `hidden` — on a cell it computes to `hidden`, and outside a table there is 
 Only these four display types are treated as collapsing; `collapsed_is_only_hidden_outside_a_table`
 holds the rest to that.
 
-**Layout** (`crates/orb-layout/src/flow.rs`). `is_collapsed_row` asks the *row*, not the part the
+**Layout** (`crates/frits-layout/src/flow.rs`). `is_collapsed_row` asks the *row*, not the part the
 page wrote the value on, because the value inherits: a row that answers `visible` back inside a
 collapsed `<tbody>` is laid down with the rest, and a group is gone only when every row of it is
 gone (`a_row_that_asks_to_be_seen_is_seen_inside_a_collapsed_group`). A gone row generates no box,
@@ -2765,7 +2765,7 @@ change at all: `paint_box` gives a box its background, borders and shadow only w
 `Visible`, and `collapse` is not, `paint_text` asking the same question of the words. A collapsed
 cell therefore loses its colour and its edges together, which is the half a table cares about — its
 rules are drawn from the cells' own boxes, and a cell that hid its colour but kept its border would
-leave a line down the table where it stood. `crates/orb-paint/src/list.rs` took tests for this and no
+leave a line down the table where it stood. `crates/frits-paint/src/list.rs` took tests for this and no
 behaviour (`a_collapsed_cell_paints_as_a_hidden_one`, which compares fills); the edges are held two
 entries up, in `3`.
 

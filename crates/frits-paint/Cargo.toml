@@ -1,0 +1,17 @@
+[package]
+name = "frits-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frits-core.workspace = true
+frits-layout.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+frits-html.workspace = true
+frits-css.workspace = true

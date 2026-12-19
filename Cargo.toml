@@ -2,17 +2,17 @@
 resolver = "2"
 members = [
     "xtask",
-    "crates/orb-core",
-    "crates/orb-net",
-    "crates/orb-html",
-    "crates/orb-css",
-    "crates/orb-js",
-    "crates/orb-layout",
-    "crates/orb-paint",
-    "crates/orb-engine",
-    "crates/orb-webkit",
-    "crates/orb-chrome",
-    "crates/orb-cli",
+    "crates/frits-core",
+    "crates/frits-net",
+    "crates/frits-html",
+    "crates/frits-css",
+    "crates/frits-js",
+    "crates/frits-layout",
+    "crates/frits-paint",
+    "crates/frits-engine",
+    "crates/frits-webkit",
+    "crates/frits-chrome",
+    "crates/frits-cli",
 ]
 
 [workspace.package]
@@ -20,20 +20,20 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-authors = ["Orb"]
-repository = "https://github.com/orb-browser/orb"
+authors = ["Frits"]
+repository = "https://github.com/frits-browser/frits"
 
 [workspace.dependencies]
-# --- Orb modules (the engine itself, one crate per pipeline stage) ---
-orb-core = { path = "crates/orb-core", version = "0.1.0" }
-orb-net = { path = "crates/orb-net", version = "0.1.0" }
-orb-html = { path = "crates/orb-html", version = "0.1.0" }
-orb-css = { path = "crates/orb-css", version = "0.1.0" }
-orb-js = { path = "crates/orb-js", version = "0.1.0" }
-orb-layout = { path = "crates/orb-layout", version = "0.1.0" }
-orb-paint = { path = "crates/orb-paint", version = "0.1.0" }
-orb-engine = { path = "crates/orb-engine", version = "0.1.0" }
-orb-webkit = { path = "crates/orb-webkit", version = "0.1.0" }
+# --- Frits modules (the engine itself, one crate per pipeline stage) ---
+frits-core = { path = "crates/frits-core", version = "0.1.0" }
+frits-net = { path = "crates/frits-net", version = "0.1.0" }
+frits-html = { path = "crates/frits-html", version = "0.1.0" }
+frits-css = { path = "crates/frits-css", version = "0.1.0" }
+frits-js = { path = "crates/frits-js", version = "0.1.0" }
+frits-layout = { path = "crates/frits-layout", version = "0.1.0" }
+frits-paint = { path = "crates/frits-paint", version = "0.1.0" }
+frits-engine = { path = "crates/frits-engine", version = "0.1.0" }
+frits-webkit = { path = "crates/frits-webkit", version = "0.1.0" }
 
 # --- support ---
 url = "2"
@@ -68,7 +68,7 @@ taffy = { version = "0.16", default-features = false, features = [
 ] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 # The reference implementation of UAX #14, the Unicode Line Breaking Algorithm. Already in the
-# tree as a dependency of `cosmic-text`; orb-layout names it directly for `word-break: normal`.
+# tree as a dependency of `cosmic-text`; frits-layout names it directly for `word-break: normal`.
 unicode-linebreak = "0.1.5"
 boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
 wgpu = { version = "30", default-features = false, features = ["metal", "wgsl", "vulkan"] }
@@ -77,10 +77,10 @@ clap = { version = "4", features = ["derive"] }
 png = "0.17"
 
 # --- macOS / Objective-C interop ---
-# The class-level features below are only what `orb-chrome`'s window asks for: a window with an
+# The class-level features below are only what `frits-chrome`'s window asks for: a window with an
 # address bar, a layer-backed view to paint into, and the events that drive both. `objc2-app-kit`
 # gates every class behind its own feature, so a workspace that asks for none of them compiles
-# against a Framework with no classes in it — which is what `orb-cli` (no window) wants.
+# against a Framework with no classes in it — which is what `frits-cli` (no window) wants.
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [

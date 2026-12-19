@@ -1,0 +1,10 @@
+[package]
+name = "frits-html"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frits-core.workspace = true
+rustc-hash.workspace = true
+encoding_rs.workspace = true

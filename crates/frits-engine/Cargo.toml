@@ -1,0 +1,20 @@
+[package]
+name = "frits-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+frits-core.workspace = true
+frits-net.workspace = true
+frits-html.workspace = true
+frits-css.workspace = true
+frits-js.workspace = true
+frits-layout.workspace = true
+frits-paint.workspace = true
+url.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+image.workspace = true
+tokio.workspace = true

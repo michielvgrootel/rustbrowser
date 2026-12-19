@@ -1,0 +1,2943 @@
+//! What a page can do from inside the realm, asked through the same channel the engine uses.
+//!
+//! These go over the real thread rather than calling into Boa directly, because the thread *is* the
+//! design: an effect that only arrives when the realm is called in person is worth nothing to the
+//! engine.
+
+use frits_core::engine::{ConsoleLevel, Modifiers};
+use frits_js::{Effect, Element, Event, Outcome, Page, Runtime, NO_NODE};
+
+/// The document the fixture page is made of, written the way the engine writes it: one row per
+/// element, in document order. The node ids are the parser's rather than consecutive, because a
+/// tree full of text nodes leaves holes, and nothing may read an id as an index into this list.
+///
+/// ```html
+/// <html>
+///   <head></head>
+///   <body id="top" class="page">
+///     <h1 id="headline" class="big lead">Hello <em>world</em></h1>
+///     <ul class="list"><li class="item">one</li><li class="item sel">two</li></ul>
+///     <a href="/two.html" rel="next">two</a>
+///   </body>
+/// </html>
+/// ```
+fn document() -> Vec<Element> {
+    vec![
+        Element {
+            node: 1,
+            tag: "html".into(),
+            parent: frits_js::NO_NODE,
+            children: vec![2, 3],
+            ..Default::default()
+        },
+        Element {
+            node: 2,
+            tag: "head".into(),
+            parent: 1,
+            ..Default::default()
+        },
+        Element {
+            node: 3,
+            tag: "body".into(),
+            parent: 1,
+            children: vec![4, 7, 10],
+            id: "top".into(),
+            classes: vec!["page".into()],
+            attrs: vec![("id".into(), "top".into()), ("class".into(), "page".into())],
+            text: "Hello world one two two".into(),
+            ..Default::default()
+        },
+        Element {
+            node: 4,
+            tag: "h1".into(),
+            parent: 3,
+            children: vec![5],
+            id: "headline".into(),
+            classes: vec!["big".into(), "lead".into()],
+            attrs: vec![
+                ("id".into(), "headline".into()),
+                ("class".into(), "big lead".into()),
+            ],
+            text: "Hello world".into(),
+            ..Default::default()
+        },
+        Element {
+            node: 5,
+            tag: "em".into(),
+            parent: 4,
+            text: "world".into(),
+            ..Default::default()
+        },
+        Element {
+            node: 7,
+            tag: "ul".into(),
+            parent: 3,
+            children: vec![8, 9],
+            classes: vec!["list".into()],
+            attrs: vec![("class".into(), "list".into())],
+            text: "onetwo".into(),
+            ..Default::default()
+        },
+        Element {
+            node: 8,
+            tag: "li".into(),
+            parent: 7,
+            classes: vec!["item".into()],
+            attrs: vec![("class".into(), "item".into())],
+            text: "one".into(),
+            ..Default::default()
+        },
+        Element {
+            node: 9,
+            tag: "li".into(),
+            parent: 7,
+            classes: vec!["item".into(), "sel".into()],
+            attrs: vec![("class".into(), "item sel".into())],
+            text: "two".into(),
+            ..Default::default()
+        },
+        Element {
+            node: 10,
+            tag: "a".into(),
+            parent: 3,
+            attrs: vec![
+                ("href".into(), "/two.html".into()),
+                ("rel".into(), "next".into()),
+            ],
+            text: "two".into(),
+            ..Default::default()
+        },
+    ]
+}
+
+/// A page worth answering for: an address with a port, a query and a fragment, cookies already set,
+/// a name, and the document above to read.
+fn page() -> Page {
+    Page {
+        url: "https://example.test:8443/a/b?q=1#frag".to_string(),
+        cookie: "sid=1; theme=dark".to_string(),
+        user_agent: "frits-test/1".to_string(),
+        title: "Example".to_string(),
+        elements: document(),
+    }
+}
+
+/// A realm with a document open in it.
+fn opened() -> Runtime {
+    let mut runtime = Runtime::new();
+    let out = runtime.open(&page());
+    assert_eq!(out.error, None, "opening a realm should not fail");
+    runtime
+}
+
+/// The one effect a script should have produced, or the list it produced instead.
+fn one(outcome: &frits_js::Outcome) -> &Effect {
+    assert_eq!(
+        outcome.effects.len(),
+        1,
+        "expected exactly one effect, got {:?}",
+        outcome.effects
+    );
+    &outcome.effects[0]
+}
+
+/// Fire an armed timer the way the engine does: by running the `source` the `Arm` effect named.
+/// There is no other way in, which is the point — the callback never leaves the realm.
+fn fire(runtime: &mut Runtime, id: u32) -> frits_js::Outcome {
+    runtime.run(&format!("__fritsFire({id})"), &page())
+}
+
+#[test]
+fn console_lines_come_back_as_effects() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "console.log('hello', 1 + 1); console.warn('careful'); console.error('bad');",
+        &page(),
+    );
+    assert_eq!(out.error, None);
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "hello 2".to_string()
+            },
+            Effect::Console {
+                level: ConsoleLevel::Warn,
+                text: "careful".to_string()
+            },
+            Effect::Console {
+                level: ConsoleLevel::Error,
+                text: "bad".to_string()
+            },
+        ],
+        "the level is kept and the arguments joined with a space"
+    );
+}
+
+#[test]
+fn a_script_sees_the_page_it_was_asked_about() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        "[location.href, document.cookie, navigator.userAgent, document.title, document.URL].join('|')",
+        &page(),
+    );
+    assert_eq!(
+        out.value,
+        "https://example.test:8443/a/b?q=1#frag|sid=1; theme=dark|frits-test/1|Example|https://example.test:8443/a/b?q=1#frag"
+    );
+}
+
+#[test]
+fn location_is_read_out_of_the_address_it_was_given() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        "[location.protocol, location.host, location.hostname, location.port, location.pathname, \
+         location.search, location.hash, location.origin].join('|')",
+        &page(),
+    );
+    assert_eq!(
+        out.value,
+        "https:|example.test:8443|example.test|8443|/a/b|?q=1|#frag|https://example.test:8443"
+    );
+}
+
+#[test]
+fn every_way_a_page_leaves_is_a_navigation() {
+    let mut runtime = opened();
+    for (source, expected) in [
+        ("location.href = '/next'", "/next"),
+        ("location.assign('/away')", "/away"),
+        ("location.replace('/instead')", "/instead"),
+        ("location = 'https://other.test/'", "https://other.test/"),
+    ] {
+        let out = runtime.run(source, &page());
+        assert_eq!(
+            out.effects,
+            vec![Effect::Navigate(expected.to_string())],
+            "`{source}` said {out:?}"
+        );
+    }
+    assert_eq!(
+        runtime.run("location.reload()", &page()).effects,
+        vec![Effect::Reload]
+    );
+}
+
+#[test]
+fn rewriting_part_of_the_address_sends_the_whole_thing() {
+    let mut runtime = opened();
+    // The page writes a fragment; what the engine has to resolve is an address, because that is all
+    // a navigation can be.
+    let out = runtime.run("location.hash = '#top'", &page());
+    assert_eq!(
+        out.effects,
+        vec![Effect::Navigate(
+            "https://example.test:8443/a/b?q=1#top".to_string()
+        )]
+    );
+    let out = runtime.run("location.pathname = '/elsewhere'", &page());
+    assert_eq!(
+        out.effects,
+        vec![Effect::Navigate(
+            "https://example.test:8443/elsewhere?q=1#frag".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_cookie_read_is_the_pages_and_a_write_is_an_effect() {
+    let mut runtime = opened();
+    assert_eq!(
+        runtime.evaluate("document.cookie", &page()).value,
+        "sid=1; theme=dark"
+    );
+    let out = runtime.run(
+        "document.cookie = 'consent=yes; path=/; max-age=60'",
+        &page(),
+    );
+    assert_eq!(
+        one(&out),
+        &Effect::Cookie("consent=yes; path=/; max-age=60".to_string())
+    );
+    // Reading it back is the engine's business: the jar has to say yes first, so a *later* call
+    // answers with whatever the host hands in — a realm that remembered on its own would tell a
+    // page about a cookie the jar refused.
+    assert_eq!(
+        runtime.evaluate("document.cookie", &page()).value,
+        "sid=1; theme=dark"
+    );
+}
+
+#[test]
+fn a_cookie_written_is_read_back_by_the_script_that_wrote_it() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "document.cookie = 'consent=yes; path=/'; console.log(document.cookie);",
+        &page(),
+    );
+    // The effect is what the engine hands to the jar; the console line is the realm's own answer,
+    // read on the line after the write. A page that sets a consent flag and reads the jar straight
+    // back is the shape almost every consent banner has, and answering it with the cookies from
+    // before the script started is a page that never sees its own answer.
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Cookie("consent=yes; path=/".to_string()),
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "sid=1; theme=dark; consent=yes".to_string()
+            },
+        ],
+        "the write lands first and the read sees it: {out:?}"
+    );
+
+    // The same name is a replacement rather than a second cookie, which is what a jar is.
+    let out = runtime.run(
+        "document.cookie = 'theme=light'; console.log(document.cookie);",
+        &page(),
+    );
+    assert_eq!(read_back(&out), "sid=1; theme=light");
+
+    // `Max-Age=0` is how a page deletes one, and a page that deletes its session id should not be
+    // told the session id is still there.
+    let out = runtime.run(
+        "document.cookie = 'sid=; max-age=0'; console.log(document.cookie);",
+        &page(),
+    );
+    assert_eq!(read_back(&out), "theme=dark");
+}
+
+/// What a script logged as its own `document.cookie`, which is the only part of the two effects
+/// that is the realm's answer rather than the engine's errand.
+fn read_back(outcome: &frits_js::Outcome) -> String {
+    for effect in &outcome.effects {
+        if let Effect::Console { text, .. } = effect {
+            return text.clone();
+        }
+    }
+    panic!("the script logged nothing: {outcome:?}");
+}
+
+#[test]
+fn a_timer_is_armed_and_fired_by_the_engine() {
+    let mut runtime = opened();
+    let out = runtime.run("var ticks = 0; var id = setTimeout(function () { ticks += 1; console.log('tick ' + ticks); }, 250);", &page());
+    let Effect::Arm {
+        id,
+        delay_ms,
+        every,
+        source,
+    } = one(&out)
+    else {
+        panic!("arming a timer should be the effect, got {out:?}");
+    };
+    assert_eq!(*delay_ms, 250);
+    assert!(!every);
+    assert_eq!(source, &format!("__fritsFire({id})"));
+
+    let fired = fire(&mut runtime, *id);
+    assert_eq!(
+        fired.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "tick 1".to_string()
+        }]
+    );
+    assert!(
+        fire(&mut runtime, *id).effects.is_empty(),
+        "a timeout that has fired does not fire twice"
+    );
+}
+
+#[test]
+fn an_interval_keeps_going_until_the_page_calls_it_off() {
+    let mut runtime = opened();
+    let out = runtime.run("var beats = 0; var id = setInterval(function () { beats += 1; console.log('beat ' + beats); }, 10);", &page());
+    let Effect::Arm { id, every, .. } = one(&out) else {
+        panic!("expected an Arm, got {out:?}")
+    };
+    assert!(every, "setInterval is the one that re-arms");
+    let id = *id;
+
+    assert_eq!(fire(&mut runtime, id).effects.len(), 1);
+    let second = fire(&mut runtime, id);
+    assert_eq!(
+        second.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "beat 2".to_string()
+        }]
+    );
+
+    let out = runtime.run("clearInterval(id)", &page());
+    assert_eq!(one(&out), &Effect::Cancel(id));
+    // The engine would not fire it after the Cancel, but the realm let go of the callback as well
+    // rather than keeping a closure a page has no way to reach any more.
+    assert!(fire(&mut runtime, id).effects.is_empty());
+}
+
+#[test]
+fn a_timer_written_as_source_runs_as_global_code() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var hits = 0; setTimeout('hits += 1; console.log(\"hit \" + hits);', 5);",
+        &page(),
+    );
+    let Effect::Arm { id, delay_ms, .. } = one(&out) else {
+        panic!("expected an Arm, got {out:?}")
+    };
+    assert_eq!(*delay_ms, 5);
+    let fired = fire(&mut runtime, *id);
+    assert_eq!(
+        fired.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "hit 1".to_string()
+        }]
+    );
+}
+
+#[test]
+fn a_broken_script_is_reported_and_the_realm_survives_it() {
+    let mut runtime = opened();
+    let out = runtime.run("this is not javascript", &page());
+    assert!(
+        out.error.is_some(),
+        "a syntax error has to be said out loud"
+    );
+    assert!(out.effects.is_empty());
+    // The next script on the same page runs as if nothing had happened.
+    assert_eq!(runtime.evaluate("1 + 1", &page()).value, "2");
+}
+
+#[test]
+fn a_thrown_value_is_the_pages_own_problem() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "console.log('before'); nothingLikeThis(); console.log('after');",
+        &page(),
+    );
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("nothingLikeThis"),
+        "the error should name what was missing: {error}"
+    );
+    assert_eq!(
+        out.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "before".to_string()
+        }]
+    );
+}
+
+#[test]
+fn effects_before_a_failure_are_not_lost_with_it() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "document.cookie = 'kept=1'; throw new Error('stopped here');",
+        &page(),
+    );
+    assert!(
+        out.effects.contains(&Effect::Cookie("kept=1".to_string())),
+        "the cookie was set before the throw: {out:?}"
+    );
+    assert!(out.error.unwrap_or_default().contains("stopped here"));
+}
+
+#[test]
+fn a_script_can_read_the_document_but_not_write_it() {
+    let mut runtime = opened();
+    // Reading the document is built. Writing it is not, and what is not built is *missing* rather
+    // than stubbed: a `createElement` that returned an object nothing could attach it to would
+    // leave the page believing it had painted something.
+    let out = runtime.evaluate(
+        "[typeof document.createElement, typeof document.body.innerHTML, \
+         typeof document.body.appendChild, typeof document.body.classList.add].join(',')",
+        &page(),
+    );
+    assert_eq!(
+        out.value, "undefined,undefined,undefined,undefined",
+        "no half of a DOM pretends to exist"
+    );
+
+    // Listening is the exception, and the only exception: an element takes a listener because there
+    // is an engine to bring events to it, which is a great deal less than pretending to be a tree a
+    // page could add to.
+    assert_eq!(
+        read(&mut runtime, "typeof document.body.addEventListener"),
+        "function",
+        "a page can hang something on an element, because the engine will knock on it"
+    );
+
+    // The three properties a page would normally write are the other exception: they are there to be
+    // read, so writing one answers with the reason rather than doing nothing at all.
+    let out = runtime.run(
+        "document.getElementById('headline').textContent = 'Goodbye'",
+        &page(),
+    );
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
+    assert_eq!(
+        runtime
+            .evaluate("document.getElementById('headline').textContent", &page())
+            .value,
+        "Hello world",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+#[test]
+fn a_selector_this_engine_cannot_read_is_an_error_not_an_empty_list() {
+    let mut runtime = opened();
+    // Every one of these is a selector that *means* something, in a grammar this engine does not
+    // read. Answering with no matches would tell the page that nothing on it is hovered, adjacent
+    // or first, which is a claim about the page rather than about the engine.
+    for selector in [
+        "a:hover",
+        "ul > li",
+        "li + li",
+        "li ~ li",
+        "li:nth-child(1)",
+        "#headline em(",
+        "",
+    ] {
+        let source = format!("document.querySelectorAll({selector:?})");
+        let out = runtime.evaluate(&source, &page());
+        let error = out.error.unwrap_or_default();
+        assert!(
+            error.contains("this engine cannot read the selector"),
+            "{selector:?} should be refused by name, got: {error}"
+        );
+        assert!(
+            error.contains(selector),
+            "{selector:?} should appear in the message: {error}"
+        );
+    }
+    // What is read is read properly, so a page that stays inside the grammar is never told it
+    // cannot do something it just did.
+    assert_eq!(
+        runtime
+            .evaluate("document.querySelectorAll('ul .item').length", &page())
+            .value,
+        "2"
+    );
+}
+
+#[test]
+fn the_document_is_only_ready_when_the_engine_says_it_is() {
+    let mut runtime = opened();
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "loading"
+    );
+    runtime.run(
+        "document.addEventListener('DOMContentLoaded', function () { console.log('ready ' + document.readyState); }); \
+         window.addEventListener('load', function () { console.log('loaded ' + document.readyState); });",
+        &page(),
+    );
+    let out = runtime.run("__fritsReady()", &page());
+    assert_eq!(
+        out.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "ready interactive".to_string()
+        }],
+        "the scripts having run is DOMContentLoaded and nothing more: the page's images are still \
+         out there, and `load` waits for them"
+    );
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "interactive"
+    );
+    let out = runtime.run("__fritsLoad()", &page());
+    assert_eq!(
+        out.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "loaded complete".to_string()
+        }]
+    );
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "complete"
+    );
+}
+
+#[test]
+fn a_promises_body_runs_before_the_answer_comes_back() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "Promise.resolve().then(function () { console.log('later'); }); console.log('now');",
+        &page(),
+    );
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "now".to_string()
+            },
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "later".to_string()
+            },
+        ],
+        "the microtask queue is drained before the script is answered"
+    );
+}
+
+#[test]
+fn a_title_change_reaches_the_tab() {
+    let mut runtime = opened();
+    assert_eq!(
+        one(&runtime.run("document.title = 'New name'", &page())),
+        &Effect::Title("New name".to_string())
+    );
+}
+
+#[test]
+fn calling_the_host_wrongly_does_not_take_the_realm_down() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "__fritsArm(); __fritsConsole(); __fritsCancel('not a number'); setTimeout(); clearTimeout(); \
+         location.href = undefined; document.cookie = 7; console.log({}, null, undefined);",
+        &page(),
+    );
+    assert!(runtime.is_alive(), "none of that is fatal: {out:?}");
+    assert_eq!(
+        runtime.evaluate("'still here'", &page()).value,
+        "still here"
+    );
+}
+
+#[test]
+fn a_realm_does_not_outlive_the_document_it_was_made_for() {
+    let mut runtime = opened();
+    runtime.run("var secret = 42; console.log('first page');", &page());
+    assert_eq!(runtime.evaluate("typeof secret", &page()).value, "number");
+
+    let mut elsewhere = page();
+    elsewhere.url = "https://other.test/".to_string();
+    runtime.open(&elsewhere);
+    assert_eq!(
+        runtime
+            .evaluate("[typeof secret, location.href].join(' ')", &elsewhere)
+            .value,
+        "undefined https://other.test/"
+    );
+    // The new document's own elements come back with it: the realm that forgot the last page forgot
+    // its table too, and asked for this one again.
+    assert_eq!(
+        runtime
+            .evaluate("document.getElementById('headline').id", &elsewhere)
+            .value,
+        "headline"
+    );
+}
+
+// -- the document ----------------------------------------------------------------------------
+//
+// A script reading the page it was written into. Everything here is answered out of the element
+// table the engine sends with the page — the realm has no tree of its own and no way back into the
+// engine's — so these are the tests that say what that table is good for.
+
+/// Ask the realm about its document and get one joined string back, so that a wrong answer shows
+/// which of the reads is wrong rather than only that one of them is.
+fn read(re: &mut Runtime, source: &str) -> String {
+    let out = re.evaluate(source, &page());
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+#[test]
+fn a_script_reads_what_the_page_was_written_with() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[document.getElementById('headline').tagName,
+                document.getElementById('headline').nodeName,
+                document.getElementById('headline').localName,
+                document.getElementById('headline').className,
+                document.getElementById('headline').id,
+                document.getElementById('headline').textContent,
+                document.body.id,
+                document.getElementsByTagName('li').length,
+                document.getElementsByTagName('LI').length,
+                document.title].join('|')"#
+        ),
+        "H1|H1|h1|big lead|headline|Hello world|top|2|2|Example",
+        "the tag comes back as the DOM writes it and the classes as the page joined them"
+    );
+    // Attributes keep the value the page wrote and the ones that are not special, and are not
+    // case-sensitive about their names, because that is how an HTML document stores them.
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[document.body.querySelector('a').getAttribute('href'),
+                document.body.querySelector('a').getAttribute('HREF'),
+                document.body.querySelector('a').getAttribute('rel'),
+                document.body.querySelector('a').hasAttribute('rel'),
+                document.body.querySelector('a').hasAttribute('title'),
+                document.body.querySelector('a').getAttribute('title') === null,
+                document.getElementById('headline').getAttribute('class'),
+                document.body.classList.contains('page'),
+                document.body.classList.length,
+                String(document.body.classList)].join('|')"#
+        ),
+        "/two.html|/two.html|next|true|false|true|big lead|true|1|page"
+    );
+}
+
+#[test]
+fn a_selector_finds_the_elements_a_page_would_have_found() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[document.querySelectorAll('*').length,
+                document.querySelectorAll('li').length,
+                document.querySelectorAll('ul .item').length,
+                document.querySelectorAll('.list .item.sel').length,
+                document.querySelectorAll('.item.nonexistent').length,
+                document.querySelectorAll('h1 em, a').length,
+                document.querySelectorAll('a[href="/two.html"]').length,
+                document.querySelectorAll('a[href="/three.html"]').length,
+                document.querySelectorAll('a[rel]').length,
+                document.querySelector('#headline').tagName,
+                document.body.querySelector('li').textContent,
+                document.querySelector('li').parentElement.className,
+                document.querySelector('li.sel').closest('body').id,
+                document.querySelector('em').matches('h1.lead em'),
+                document.querySelector('em').matches('ul em')].join('|')"#
+        ),
+        // `*` counts every element of the fixture; a space means anywhere inside, so `ul .item`
+        // reaches the two `<li>`s two levels down; and a descendant selector that runs off the top
+        // of the tree simply does not match.
+        "9|2|2|1|0|2|1|0|1|H1|one|list|top|true|false"
+    );
+    // A query asked of an element searches inside it and not around it: `li` is below `body` and not
+    // below `h1`, and an element is never its own descendant.
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[document.body.querySelectorAll('li').length,
+                document.getElementById('headline').querySelectorAll('li').length,
+                document.getElementById('headline').querySelector('em').textContent,
+                document.body.querySelectorAll('*').length,
+                document.documentElement.tagName].join('|')"#
+        ),
+        "2|0|world|6|HTML"
+    );
+}
+#[test]
+fn one_element_is_one_object_while_its_document_lives() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var h1 = document.getElementById('headline');
+               [h1 === document.getElementById('headline'),
+                h1.parentNode === document.body,
+                h1.parentElement.id,
+                document.documentElement.parentNode === null,
+                document.body.children.length,
+                h1.children.length,
+                h1.firstElementChild.textContent,
+                document.body.lastElementChild.getAttribute('href'),
+                h1.querySelector('li') === null,
+                document.body.contains(h1.firstElementChild),
+                h1.contains(document.querySelector('li')),
+                h1.nodeType,
+                String(h1)].join('|')"#
+        ),
+        // `<html>`'s parent is the document, which is not an element and so has no row: the tree
+        // ends at the top rather than dangling. And `String(h1)` is the realm's own wording — there
+        // is no `HTMLHeadingElement` here for a console to print, and an invented one would be a lie
+        // about what the object is.
+        "true|true|top|true|3|1|world|/two.html|true|true|false|1|[element h1]"
+    );
+    // The tree is the same tree in the next script the document runs, because the realm is the same
+    // realm and the document it was made for has not changed underneath it.
+    runtime.run("var seen = document.querySelector('.item')", &page());
+    assert_eq!(
+        read(&mut runtime, "seen === document.querySelector('.item')"),
+        "true",
+        "an element read twice, even in two scripts, is the one element it was the first time"
+    );
+}
+
+#[test]
+fn a_document_with_nothing_in_it_still_answers() {
+    // `about:blank` has no elements at all, and a page that looks for one is told there is none
+    // rather than being handed an object that answers with nothing.
+    let blank = Page::default();
+    let mut runtime = Runtime::new();
+    runtime.open(&blank);
+    let out = runtime.evaluate(
+        "[document.body === null, document.head === null, document.documentElement === null, \
+         document.getElementById('headline') === null, document.querySelectorAll('*').length, \
+         document.getElementsByTagName('p').length, document.readyState].join('|')",
+        &blank,
+    );
+    assert_eq!(
+        out.error, None,
+        "an empty document is not an error: {out:?}"
+    );
+    assert_eq!(out.value, "true|true|true|true|0|0|loading");
+    // And it stays answerable afterwards: reaching into a missing element is the page's own mistake,
+    // the same as anywhere else, and no more fatal than that.
+    let out = runtime.run("document.body.id = 'nope'", &blank);
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.starts_with("TypeError"),
+        "a missing element fails the script that reached for it: {error}"
+    );
+    assert!(runtime.is_alive(), "and not the realm with it");
+}
+
+// --- Events -----------------------------------------------------------------------------------
+//
+// The engine is the only thing that can make something happen to a document, so these are written the
+// way the engine writes them: an [`Event`] naming the node it landed on, handed over the same channel a
+// script travels on, and an [`Outcome`] back.
+
+/// A press as the engine reports one: the button went down at this point, whoever had the keyboard and
+/// wherever the pointer had been a moment before.
+fn press(re: &mut Runtime, node: u32) -> Outcome {
+    re.dispatch(
+        &Event::MouseDown {
+            target: node,
+            x: 40.0,
+            y: 24.0,
+            button: 0,
+        },
+        &page(),
+    )
+}
+
+/// A release, at that same point, with the button already let go of.
+fn release(re: &mut Runtime, node: u32) -> Outcome {
+    re.dispatch(
+        &Event::MouseUp {
+            target: node,
+            x: 40.0,
+            y: 24.0,
+            button: 0,
+        },
+        &page(),
+    )
+}
+
+/// A click as the engine reports one: a press and a release on the same element, at a point in the
+/// window's own coordinates.
+fn click(re: &mut Runtime, node: u32) -> Outcome {
+    re.dispatch(
+        &Event::Click {
+            target: node,
+            x: 40.0,
+            y: 24.0,
+            button: 0,
+        },
+        &page(),
+    )
+}
+
+/// A key the engine says was pressed while `node` had the keyboard.
+fn key(re: &mut Runtime, node: u32, name: &str) -> Outcome {
+    re.dispatch(
+        &Event::KeyDown {
+            target: node,
+            key: name.to_string(),
+            code: format!("Key{name}"),
+            mods: Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: true,
+                meta: false,
+            },
+        },
+        &page(),
+    )
+}
+
+/// A key the engine says was let go, `node` still holding the keyboard. The modifiers travel as the shell
+/// found them *after* the key came up, which is why this one holds nothing where [`key`] holds `alt`.
+fn let_go(re: &mut Runtime, node: u32, name: &str) -> Outcome {
+    re.dispatch(
+        &Event::KeyUp {
+            target: node,
+            key: name.to_string(),
+            code: format!("Key{name}"),
+            mods: Modifiers::default(),
+        },
+        &page(),
+    )
+}
+
+/// What a run logged, in the order it logged it, with everything else it asked for left out.
+fn said(outcome: &Outcome) -> Vec<String> {
+    outcome
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Console { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_click_travels_from_the_element_it_hit_out_to_the_document() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.getElementById('headline').addEventListener('click', function (e) {\n\
+           heard.push('h1/' + e.currentTarget.id + '/' + e.eventPhase);\n\
+         });\n\
+         document.body.addEventListener('click', function (e) {\n\
+           heard.push('body/' + e.currentTarget.className);\n\
+         });\n\
+         document.addEventListener('click', function (e) {\n\
+           heard.push('document/' + e.target.tagName);\n\
+         });",
+        &page(),
+    );
+    // The pointer landed on the `<em>` inside the heading — nobody listens for a text box's element,
+    // and the elements written around it hear it for it, nearest first and the document last. Each of
+    // them is told it is *passing* rather than arrived at, since the element it hit is elsewhere: the
+    // phase a listener reads is 3, and only a listener on the `<em>` itself would have read 2.
+    let out = click(&mut runtime, 5);
+    assert_eq!(
+        out.error, None,
+        "the dispatch itself should not fail: {out:?}"
+    );
+    assert!(
+        out.effects.is_empty(),
+        "nobody said anything, so nothing came back: {:?}",
+        out.effects
+    );
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "h1/headline/3 | body/page | document/EM"
+    );
+}
+
+#[test]
+fn a_capture_listener_hears_it_before_the_element_it_was_heading_for() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('click', function () { heard.push('document first'); }, true);\n\
+         document.body.addEventListener('click', function (e) {\n\
+           heard.push('body capture/' + e.eventPhase);\n\
+         }, true);\n\
+         document.getElementById('headline').addEventListener('click', function () {\n\
+           heard.push('h1 at last');\n\
+         });",
+        &page(),
+    );
+    click(&mut runtime, 4);
+    // Down first and up afterwards, which is the whole of what `capture` has ever meant — and the
+    // document's own capture listeners first of all, there being nothing outside it to hear before.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document first | body capture/1 | h1 at last"
+    );
+}
+
+#[test]
+fn a_page_that_refuses_what_a_click_was_heading_for_says_so_back() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.querySelector('a').addEventListener('click', function (e) {\n\
+           console.log(e.type + ' on ' + e.target.getAttribute('href') + ' at ' + e.clientX + ',' + e.clientY);\n\
+           e.preventDefault();\n\
+           console.log('refused: ' + e.defaultPrevented);\n\
+         });",
+        &page(),
+    );
+    let out = click(&mut runtime, 10);
+    // One effect per thing the page asked for, and the refusal last of them: every listener had its
+    // turn before the verdict is handed over, and the engine reads it only when the run has come back.
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "click on /two.html at 40,24".to_string()
+            },
+            Effect::Console { level: ConsoleLevel::Log, text: "refused: true".to_string() },
+            Effect::PreventDefault,
+        ],
+        "the page's objection is an effect like any other, and the only one of them an event can make: \
+         {out:?}"
+    );
+}
+
+#[test]
+fn a_page_that_says_nothing_about_a_click_leaves_the_engine_a_free_hand() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('click', function () { console.log('heard'); });",
+        &page(),
+    );
+    let out = click(&mut runtime, 5);
+    assert_eq!(said(&out), vec!["heard".to_string()]);
+    assert!(
+        !out.effects.contains(&Effect::PreventDefault),
+        "a listener that did not refuse left the engine to it: {:?}",
+        out.effects
+    );
+    // A click on an element with nothing written around it is not even worth a reply.
+    let mut quiet = Runtime::new();
+    quiet.open(&page());
+    let out = click(&mut quiet, 4);
+    assert!(out.effects.is_empty() && out.error.is_none(), "{out:?}");
+}
+
+#[test]
+fn an_element_hears_its_own_type_at_its_own_element() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.body.addEventListener('mousedown', function () { heard.push('body mousedown'); });\n\
+         document.querySelector('.sel').addEventListener('click', function () { heard.push('sel'); });",
+        &page(),
+    );
+    // A `mousedown` the engine never reports stays unfired rather than being answered with the nearest
+    // event it does have, and the second `<li>` is not the first one's listener's business.
+    let out = click(&mut runtime, 8);
+    assert_eq!(
+        read(&mut runtime, "heard.length"),
+        "0",
+        "nothing on that path was listening: {out:?}"
+    );
+    click(&mut runtime, 9);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "sel");
+}
+
+#[test]
+fn a_listener_can_be_taken_back_and_another_can_be_asked_for_once() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         window.knock = function () { heard.push('knock'); };\n\
+         document.body.addEventListener('click', window.knock);\n\
+         document.getElementById('headline').addEventListener('click', window.knock, { once: true });",
+        &page(),
+    );
+    click(&mut runtime, 5);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "knock | knock");
+    runtime.run(
+        "document.body.removeEventListener('click', window.knock)",
+        &page(),
+    );
+    // The `once` listener went away with its one knock and the body's was taken back, so a third click
+    // is a click nobody was told about.
+    click(&mut runtime, 5);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "knock | knock");
+}
+
+#[test]
+fn a_handler_that_throws_does_not_silence_the_one_written_behind_it() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('click', function () { throw new Error('the handler broke'); });\n\
+         document.addEventListener('click', function () { console.log('still told'); });",
+        &page(),
+    );
+    let out = click(&mut runtime, 5);
+    let lines = said(&out);
+    assert_eq!(lines.len(), 2, "both handlers had their turn: {lines:?}");
+    assert!(
+        lines[0].contains("the handler broke"),
+        "the page's own error, in the console: {:?}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "still told");
+    assert_eq!(
+        out.error, None,
+        "one handler's throw is not the run's end: {out:?}"
+    );
+    // The realm is still itself afterwards, and the same listener still hears the next click.
+    assert!(runtime.is_alive());
+    assert_eq!(
+        said(&click(&mut runtime, 5)).last().map(String::as_str),
+        Some("still told")
+    );
+}
+
+#[test]
+fn an_object_with_handle_event_is_a_listener_too() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('click', {\n\
+           handleEvent: function (e) { console.log('object on ' + e.currentTarget.id); }\n\
+         });",
+        &page(),
+    );
+    assert_eq!(
+        said(&click(&mut runtime, 5)),
+        vec!["object on top".to_string()]
+    );
+}
+
+#[test]
+fn stop_propagation_keeps_an_event_off_the_elements_above_it() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.querySelector('.item').addEventListener('click', function (e) {\n\
+           heard.push('li'); e.stopPropagation();\n\
+         });\n\
+         document.querySelector('ul').addEventListener('click', function () { heard.push('ul'); });\n\
+         document.addEventListener('click', function () { heard.push('document'); });",
+        &page(),
+    );
+    // The first `<li>` hushes the event on its way out, and neither the list around it nor the document
+    // outside that hears anything of it.
+    click(&mut runtime, 8);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "li");
+    // The stopping belonged to that event and not to the listener: the other `<li>`, which never said
+    // hush, still reaches the list and the document.
+    click(&mut runtime, 9);
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "li | ul | document"
+    );
+}
+
+#[test]
+fn a_stopped_event_still_answers_to_the_listeners_behind_it() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         var item = document.querySelector('.item');\n\
+         item.addEventListener('click', function (e) { heard.push('first'); e.stopPropagation(); });\n\
+         item.addEventListener('click', function () { heard.push('second'); });\n\
+         document.querySelector('ul').addEventListener('click', function () { heard.push('ul'); });",
+        &page(),
+    );
+    // The two stops are not the same stop. `stopPropagation()` keeps the event off the `<ul>` around it
+    // and off the document beyond that; the listener written behind it on this very element is still this
+    // event's to answer, and only `stopImmediatePropagation()` takes that turn away from it. Were it not,
+    // a page that stopped a click would silently hush its own other handlers.
+    click(&mut runtime, 8);
+    assert_eq!(read(&mut runtime, "heard.join(' | ')"), "first | second");
+    // And the stopping belonged to that event alone: clicked again, the same pair answers the same way.
+    click(&mut runtime, 8);
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "first | second | first | second"
+    );
+}
+
+#[test]
+fn a_key_reaches_the_element_that_had_the_keyboard() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.body.addEventListener('keydown', function (e) {\n\
+           console.log(e.type + ' ' + e.key + ' ' + e.code + ' alt=' + e.altKey + ' on ' + e.currentTarget.id);\n\
+         });",
+        &page(),
+    );
+    // The engine names the element that had the keyboard, and the key by name — which is what the shell
+    // was told as well, so a page reading `e.key` reads what the reader pressed.
+    assert_eq!(
+        said(&key(&mut runtime, 3, "Enter")),
+        vec!["keydown Enter KeyEnter alt=true on top".to_string()]
+    );
+    // A key is not a click, and says so: no coordinates were invented for it, because none were sent.
+    assert_eq!(
+        read(&mut runtime, "window.seen = null;\n\
+                            document.body.addEventListener('click', function (e) { window.seen = e; });\n\
+                            document.body.addEventListener('keydown', function (e) { window.seen = e; });\n\
+                            'waited'"),
+        "waited"
+    );
+    key(&mut runtime, 3, "a");
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[typeof seen.clientX, typeof seen.button, seen.key, seen.repeat].join('|')"
+        ),
+        "undefined|undefined|a|false"
+    );
+}
+
+#[test]
+fn a_key_with_nothing_focused_belongs_to_the_document() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('keydown', function (e) {\n\
+           heard.push('phase ' + e.eventPhase + ' window ' + (e.target === window) + ' document ' + (e.target === document));\n\
+         });",
+        &page(),
+    );
+    key(&mut runtime, NO_NODE, "Tab");
+    // The document is the outermost thing here and the target when nothing else was, and this realm has
+    // always kept the window's listeners and the document's in one list — so the target it hands over is
+    // the object both of them were hung on.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "phase 2 window true document false"
+    );
+}
+
+/// A press and a release are each told in their own name, and a click answers to neither of them: a page
+/// written against the pointer rather than against the reader hears all three tellings of one gesture.
+#[test]
+fn a_press_is_a_mousedown_and_a_release_is_a_mouseup() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         ['mousedown', 'mouseup', 'click'].forEach(function (type) {\n\
+           document.addEventListener(type, function (e) {\n\
+             heard.push(e.type + ' on ' + e.target.tagName + ' at ' + e.clientX + ',' + e.clientY);\n\
+           });\n\
+         });",
+        &page(),
+    );
+    press(&mut runtime, 10);
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "mousedown on A at 40,24"
+    );
+    release(&mut runtime, 10);
+    click(&mut runtime, 10);
+    // The click is a third telling rather than the second half of the first: nothing was carried over from
+    // the press, and each of the three came as an event of its own, carrying the point it happened at.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "mousedown on A at 40,24 | mouseup on A at 40,24 | click on A at 40,24"
+    );
+}
+
+/// Which button an event is about and which ones are still held are two facts rather than one, and the
+/// pair of them is what a page dragging something reads: a press leaves its button in the hand, a release
+/// has already let go of it.
+#[test]
+fn a_press_reports_the_button_it_left_held() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('mousedown', function (e) {\n\
+           heard.push('down ' + e.button + '/' + e.buttons + ' key ' + typeof e.key);\n\
+         });\n\
+         document.addEventListener('mouseup', function (e) {\n\
+           heard.push('up ' + e.button + '/' + e.buttons);\n\
+         });",
+        &page(),
+    );
+    runtime.dispatch(
+        &Event::MouseDown {
+            target: 10,
+            x: 40.0,
+            y: 24.0,
+            button: 2,
+        },
+        &page(),
+    );
+    runtime.dispatch(
+        &Event::MouseUp {
+            target: 10,
+            x: 40.0,
+            y: 24.0,
+            button: 2,
+        },
+        &page(),
+    );
+    // The shell's numbering — `2` the right button — becomes the bit a page compares against (`2` again,
+    // left being `1` and middle `4`), and the release reports nothing left held. A pointer's event still
+    // has no `key` invented for it, which is what the third field of the first line is checking.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "down 2/2 key undefined | up 2/0"
+    );
+}
+
+/// The keyboard is told twice about one key, the way the pointer is: the press and the release are separate
+/// tellings in separate names, each carrying the key's own `key` and `code` and the modifiers as they stood
+/// once that key had been dealt with — which is how a page tells the release of a shift key from the release
+/// of a letter typed while holding it.
+#[test]
+fn a_key_is_told_pressed_and_let_go() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         ['keydown', 'keyup'].forEach(function (type) {\n\
+           document.body.addEventListener(type, function (e) {\n\
+             heard.push(e.type + ' ' + e.key + '/' + e.code + ' alt=' + e.altKey\n\
+                        + ' x=' + typeof e.clientX + ' on ' + e.currentTarget.id);\n\
+           });\n\
+         });",
+        &page(),
+    );
+    key(&mut runtime, 3, "Enter");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "keydown Enter/KeyEnter alt=true x=undefined on top"
+    );
+    let_go(&mut runtime, 3, "Enter");
+    // Two tellings rather than one event changing its mind: the release arrived as an event of its own,
+    // named for the release, and carries no coordinates because no pointer was in it.
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "keydown Enter/KeyEnter alt=true x=undefined on top | keyup Enter/KeyEnter alt=false x=undefined on top"
+    );
+}
+
+/// The keyboard changing hands is two tellings rather than one, each told to the element it belongs to and
+/// each naming the other as the element on the far side of the move. Neither of them travels past the
+/// element it is told to — a document delegated to hear them hears nothing, while one listening on the way
+/// in hears everything — and neither can be refused, the ring having moved before either was spoken.
+#[test]
+fn the_keyboard_changing_hands_names_whoever_stands_on_either_side() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('focus', function (e) {\n\
+           heard.push('document saw ' + e.type + ' phase ' + e.eventPhase);\n\
+         }, true);\n\
+         document.addEventListener('blur', function (e) {\n\
+           heard.push('document saw ' + e.type + ' phase ' + e.eventPhase);\n\
+         }, true);\n\
+         document.addEventListener('focus', function (e) { heard.push('delegated ' + e.type); });\n\
+         document.addEventListener('blur', function (e) { heard.push('delegated ' + e.type); });\n\
+         document.getElementById('top').addEventListener('blur', function (e) {\n\
+           e.preventDefault();\n\
+           heard.push('left ' + e.target.id + ' for ' + e.relatedTarget.id + ' bubbles=' + e.bubbles\n\
+                    + ' cancelable=' + e.cancelable + ' prevented=' + e.defaultPrevented\n\
+                    + ' phase ' + e.eventPhase);\n\
+         });\n\
+         document.getElementById('headline').addEventListener('focus', function (e) {\n\
+           heard.push('arrived ' + e.target.id + ' from ' + e.relatedTarget.id + ' key=' + typeof e.key);\n\
+         });\n\
+         document.getElementById('headline').addEventListener('blur', function (e) {\n\
+           heard.push('left ' + e.target.id + ' for ' + (e.relatedTarget === null\n\
+                    ? 'nobody' : e.relatedTarget.id));\n\
+         });",
+        &page(),
+    );
+    // The keyboard passing from `<body id=top>` to the `<h1 id=headline>` inside it, the way the engine
+    // does it: the one that loses it first, and each of the two naming the other.
+    let gone = runtime.dispatch(
+        &Event::Blur {
+            target: 3,
+            related: 4,
+        },
+        &page(),
+    );
+    let come = runtime.dispatch(
+        &Event::Focus {
+            target: 4,
+            related: 3,
+        },
+        &page(),
+    );
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document saw blur phase 1 \
+         | left top for headline bubbles=false cancelable=false prevented=false phase 2 \
+         | document saw focus phase 1 \
+         | arrived headline from top key=undefined",
+        "each side told, nobody above them, and nothing delegated to the document"
+    );
+    // A page cannot refuse either of them, and does not get to pretend it has: the move is not on the
+    // table any more by the time the page hears of it, so `preventDefault()` finds nothing to hold off.
+    assert!(
+        !gone.effects.contains(&Effect::PreventDefault)
+            && !come.effects.contains(&Effect::PreventDefault),
+        "the keyboard moving is not a thing a page can refuse: {gone:?} {come:?}"
+    );
+    // And a keyboard handed back with nothing to take it is told as nobody rather than as the document,
+    // the window or any other element the engine would have to invent to fill the field.
+    runtime.run("heard = []", &page());
+    runtime.dispatch(
+        &Event::Blur {
+            target: 4,
+            related: NO_NODE,
+        },
+        &page(),
+    );
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document saw blur phase 1 | left headline for nobody",
+        "a move to nowhere leaves `relatedTarget` null"
+    );
+}
+
+#[test]
+fn an_event_tells_the_page_what_happened_and_to_which_element() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.seen = null;\n\
+         document.getElementById('headline').addEventListener('click', function (e) { window.seen = e; });",
+        &page(),
+    );
+    click(&mut runtime, 4);
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[seen === window.seen, seen.target === document.getElementById('headline'),
+                seen.currentTarget === seen.target, seen.type, seen.target.tagName,
+                seen.clientX, seen.clientY, seen.button, seen.bubbles, seen.cancelable,
+                seen.isTrusted, seen.defaultPrevented, typeof seen.timeStamp, typeof seen.key].join('|')"#
+        ),
+        // The target is the very element object the page would have fetched for itself — the same one
+        // `getElementById` answers with, because it is the same element — and an event nobody refused
+        // reports itself as not refused rather than leaving the page to remember whether it did.
+        "true|true|true|click|H1|40|24|0|true|true|true|false|number|undefined"
+    );
+    // And the refusal is readable from inside the handler that made it, not only from outside.
+    assert_eq!(
+        said(&{
+            runtime.run(
+                "document.querySelector('ul').addEventListener('click', function (e) {\n\
+                   e.preventDefault(); console.log('inside: ' + e.defaultPrevented);\n\
+                 });",
+                &page(),
+            );
+            click(&mut runtime, 7)
+        }),
+        vec!["inside: true".to_string()]
+    );
+    // An event's moment is its own: read twice it is the same moment, and it is reckoned from the same
+    // start as `performance.now()`, so a page can subtract one from the other and get an age.
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[seen.timeStamp === seen.timeStamp, seen.timeStamp < 1e10].join('|')"
+        ),
+        "true|true"
+    );
+}
+
+#[test]
+fn a_pages_own_event_is_refused_only_when_it_was_written_to_be() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('ping', function (e) {\n\
+           e.preventDefault();\n\
+           heard.push(e.type + ' cancelable=' + e.cancelable + ' prevented=' + e.defaultPrevented);\n\
+         });\n\
+         window.cancelled = dispatchEvent({ type: 'ping', cancelable: true });\n\
+         window.plain = dispatchEvent({ type: 'ping' });\n\
+         window.notype = dispatchEvent({});",
+        &page(),
+    );
+    // Only an event written to be refused can be refused, and `dispatchEvent` says which one was: `false`
+    // for the event whose listener objected, `true` for the one that was never refusing anything — the
+    // same answer a browser gives, which is the only reason a page bothers to look at it.
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[heard[0], heard[1], cancelled, plain, notype].join('|')"
+        ),
+        "ping cancelable=true prevented=true|ping cancelable=false prevented=false|false|true|true"
+    );
+}
+
+#[test]
+fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
+    let mut runtime = opened();
+    runtime.run(
+        "document.addEventListener('DOMContentLoaded', function (e) {\n\
+           e.preventDefault();\n\
+           console.log(e.type + ' cancelable=' + e.cancelable + ' prevented=' + e.defaultPrevented\n\
+                       + ' ready=' + document.readyState + ' target=' + (e.target === window));\n\
+         });\n\
+         window.addEventListener('load', function (e) {\n\
+           console.log(e.type + ' ' + e.eventPhase + ' ready=' + document.readyState);\n\
+         });",
+        &page(),
+    );
+    let out = runtime.run("__fritsReady()", &page());
+    assert_eq!(
+        said(&out),
+        vec![
+            "DOMContentLoaded cancelable=false prevented=false ready=interactive target=true"
+                .to_string()
+        ]
+    );
+    assert!(
+        !out.effects.contains(&Effect::PreventDefault),
+        "a document that has arrived has nothing for a page to refuse: {:?}",
+        out.effects
+    );
+    assert_eq!(
+        said(&runtime.run("__fritsLoad()", &page())),
+        vec!["load 2 ready=complete".to_string()]
+    );
+}
+
+// -- what a field holds -----------------------------------------------------------------------
+//
+// A field is the one part of a page a reader writes into, which makes its words the one part of the
+// document the engine changes underneath a running script. Both halves of that matter to a page: the
+// words have to be readable at all, and readable as they are *now* rather than as they were when the
+// page first looked. A box a reader settles rather than writes into — the checkbox and the two radios
+// below — has the same problem one step narrower: its mark is written into the document too, and is what
+// a page watching the settling has to read back.
+//
+// ```html
+// <input id="q" value="search">
+// <input id="blank">
+// <input id="pw" type="password" value=ab>
+// <textarea id="note">a note</textarea>
+// <p id="plain">not a field</p>
+// <input id="box" type="checkbox" value="on">
+// <input id="s" type="radio" name="size" value="s">
+// <input id="m" type="radio" name="size" value="m">
+// ```
+fn fields() -> Page {
+    Page {
+        elements: vec![
+            Element {
+                node: 1,
+                tag: "html".into(),
+                parent: NO_NODE,
+                children: vec![2],
+                ..Default::default()
+            },
+            Element {
+                node: 2,
+                tag: "body".into(),
+                parent: 1,
+                children: vec![3, 4, 5, 6, 7, 8, 9, 10],
+                text: "searcha note not a field".into(),
+                ..Default::default()
+            },
+            Element {
+                node: 3,
+                tag: "input".into(),
+                parent: 2,
+                id: "q".into(),
+                attrs: vec![("id".into(), "q".into()), ("value".into(), "search".into())],
+                ..Default::default()
+            },
+            Element {
+                node: 4,
+                tag: "input".into(),
+                parent: 2,
+                id: "blank".into(),
+                attrs: vec![("id".into(), "blank".into())],
+                ..Default::default()
+            },
+            Element {
+                node: 5,
+                tag: "input".into(),
+                parent: 2,
+                id: "pw".into(),
+                attrs: vec![
+                    ("id".into(), "pw".into()),
+                    ("type".into(), "password".into()),
+                    ("value".into(), "ab".into()),
+                ],
+                ..Default::default()
+            },
+            Element {
+                node: 6,
+                tag: "textarea".into(),
+                parent: 2,
+                id: "note".into(),
+                attrs: vec![("id".into(), "note".into())],
+                text: "a note".into(),
+                ..Default::default()
+            },
+            Element {
+                node: 7,
+                tag: "p".into(),
+                parent: 2,
+                id: "plain".into(),
+                attrs: vec![("id".into(), "plain".into())],
+                text: "not a field".into(),
+                ..Default::default()
+            },
+            // A box a reader settles rather than writes into: it has words of a sort — the `value` the form
+            // sends — but nowhere among them for a caret to stand.
+            Element {
+                node: 8,
+                tag: "input".into(),
+                parent: 2,
+                id: "box".into(),
+                attrs: vec![
+                    ("id".into(), "box".into()),
+                    ("type".into(), "checkbox".into()),
+                    ("value".into(), "on".into()),
+                ],
+                ..Default::default()
+            },
+            // Two answers to one question, written with the same `name`: the engine keeps the mark on one
+            // of them at a time, which is the shape of a state a page has to read off *two* boxes.
+            Element {
+                node: 9,
+                tag: "input".into(),
+                parent: 2,
+                id: "s".into(),
+                attrs: vec![
+                    ("id".into(), "s".into()),
+                    ("type".into(), "radio".into()),
+                    ("name".into(), "size".into()),
+                    ("value".into(), "s".into()),
+                ],
+                ..Default::default()
+            },
+            Element {
+                node: 10,
+                tag: "input".into(),
+                parent: 2,
+                id: "m".into(),
+                attrs: vec![
+                    ("id".into(), "m".into()),
+                    ("type".into(), "radio".into()),
+                    ("name".into(), "size".into()),
+                    ("value".into(), "m".into()),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..page()
+    }
+}
+
+/// The same document with different words in the one field a reader types into — which is all the engine
+/// does between two tellings, and the reason the realm may not go on answering out of the rows it read
+/// the last time it was asked.
+fn field_holding(words: &str) -> Page {
+    let mut page = fields();
+    for element in page.elements.iter_mut() {
+        if element.node == 3 {
+            element.attrs = vec![
+                ("id".into(), "q".into()),
+                ("value".into(), words.to_string()),
+            ];
+        }
+    }
+    page
+}
+
+/// Ask the realm about its fields and get one joined string back.
+fn read_fields(runtime: &mut Runtime, source: &str) -> String {
+    let out = runtime.evaluate(source, &fields());
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+#[test]
+fn what_a_field_holds_is_read_as_value_and_a_paragraph_has_no_such_thing() {
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    assert_eq!(
+        read_fields(
+            &mut runtime,
+            r#"[document.getElementById('q').value,
+                document.getElementById('blank').value,
+                document.getElementById('pw').value,
+                document.getElementById('note').value].join('|')"#
+        ),
+        "search||ab|a note",
+        "an `<input>` answers with the words of its `value` and a `<textarea>` with the words written \
+         inside it, which is where a reader's typing goes; a field with no words answers empty rather \
+         than null, and a password answers with the characters rather than the marks shown for them"
+    );
+    // On a paragraph there is no such thing. Answering `''` there would tell a page it was looking at an
+    // empty field, which is a claim about the element rather than the truth about it.
+    assert_eq!(
+        read_fields(
+            &mut runtime,
+            "String(document.getElementById('plain').value)"
+        ),
+        "undefined"
+    );
+
+    // Writing one is refused the same way the three read-only properties are: the reader changes a field
+    // with a keyboard, and a script has no channel for it here.
+    let out = runtime.run("document.getElementById('q').value = 'typed'", &fields());
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
+    assert_eq!(
+        read_fields(&mut runtime, "document.getElementById('q').value"),
+        "search",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+/// The same document with the boxes a reader settles wearing their marks — `marks` being the boxes left
+/// wearing the `checked` mark and the rest of them without it, which is exactly the shape of one radio
+/// taking a group's mark off the others written with its name. The mark is written as the engine writes it:
+/// the attribute there, and nothing in it.
+fn boxes_marked(marks: &[u32]) -> Page {
+    const BOXES: [u32; 3] = [8, 9, 10];
+    let mut page = fields();
+    for element in page.elements.iter_mut() {
+        if !BOXES.contains(&element.node) {
+            continue;
+        }
+        element.attrs.retain(|(name, _)| name != "checked");
+        if marks.contains(&element.node) {
+            element.attrs.push(("checked".into(), String::new()));
+        }
+    }
+    page
+}
+
+/// Ask the realm about the boxes it is holding and get one joined string back.
+fn read_boxes(runtime: &mut Runtime, page: &Page, source: &str) -> String {
+    let out = runtime.evaluate(source, page);
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+/// A box keeps its mark in the document rather than in a script's memory, and reading it back is what lets
+/// a page be told about a settling at all. Read the same way the painter, the cascade and the form read it,
+/// with a field and a paragraph answering nothing beside it: `value` and this are the two shapes the one
+/// state a control holds comes to a page in.
+#[test]
+fn what_a_box_stands_settled_at_is_read_as_checked_and_a_field_has_no_such_thing() {
+    let mut runtime = Runtime::new();
+    let marked = boxes_marked(&[8, 10]);
+    runtime.open(&marked);
+    let three_boxes = "[document.getElementById('box').checked,\n\
+                       document.getElementById('m').checked,\n\
+                       document.getElementById('s').checked].join('|')";
+
+    assert_eq!(
+        read_boxes(&mut runtime, &marked, three_boxes),
+        "true|true|false",
+        "a box the page wrote settled answers true and one it did not answers false, and the radio whose \
+         group stands on the other answer of that name is the one left answering false"
+    );
+    let unmarked = boxes_marked(&[]);
+    assert_eq!(
+        read_boxes(&mut runtime, &unmarked, three_boxes),
+        "false|false|false",
+        "and the mark coming off is the answer changing, the document being where the mark lives"
+    );
+
+    // A box is settled or not settled; nothing else has such a state. Answering `false` for a field or a
+    // paragraph would tell a page it was looking at a box with the mark off, which is a claim about the
+    // element rather than the truth about it — the same reason neither answers anything for `value`.
+    assert_eq!(
+        read_boxes(
+            &mut runtime,
+            &marked,
+            "[String(document.getElementById('q').checked), \
+             String(document.getElementById('plain').checked)].join('|')"
+        ),
+        "undefined|undefined",
+        "a field a reader writes into and a paragraph have nothing to settle and answer nothing"
+    );
+
+    // A box is settled by a reader, with a press or the space bar. A script that tries to tick one is
+    // refused out loud, the way writing a field's words is refused, and the refusal holds afterwards.
+    let out = runtime.run("document.getElementById('box').checked = true", &unmarked);
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
+    assert_eq!(
+        read_boxes(
+            &mut runtime,
+            &unmarked,
+            "document.getElementById('box').checked"
+        ),
+        "false",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+/// The engine writes a box's mark into the document and only then tells the page, so a handler written on
+/// either of the tellings a settling has finds the box as the reader left it. A radio group is the case
+/// that shows what the ordering buys: one press moves two boxes, and the page is told once about both.
+#[test]
+fn a_box_the_reader_settles_tells_a_page_the_mark_it_now_wears() {
+    let mut runtime = Runtime::new();
+    let chosen = boxes_marked(&[9]);
+    runtime.open(&chosen);
+    let installed = runtime.run(
+        "window.heard = [];\n\
+         document.getElementById('box').addEventListener('change', function (e) {\n\
+           heard.push(e.type + ' ' + e.target.checked\n\
+                    + ' again ' + document.getElementById('box').checked\n\
+                    + ' bubbles=' + e.bubbles + ' cancelable=' + e.cancelable);\n\
+         });\n\
+         document.getElementById('m').addEventListener('change', function (e) {\n\
+           heard.push('radio ' + e.target.checked\n\
+                    + ' left behind ' + document.getElementById('s').checked);\n\
+         });\n\
+         document.addEventListener('change', function (e) {\n\
+           heard.push('delegated ' + e.target.checked);\n\
+         });",
+        &chosen,
+    );
+    assert_eq!(
+        installed.error, None,
+        "listeners install cleanly: {installed:?}"
+    );
+
+    // The reader ticks the box: the mark was written into the document before the page was told, so both
+    // looks — out of the event and back out of the document — say true.
+    let ticked = boxes_marked(&[8, 9]);
+    runtime.dispatch(&Event::Change { target: 8 }, &ticked);
+    assert_eq!(
+        read_boxes(&mut runtime, &ticked, "window.heard.join(' | ')"),
+        "change true again true bubbles=true cancelable=false | delegated true",
+        "the mark read out of the event is the mark the reader left, and a listener written higher up \
+         reaches the very same answer"
+    );
+
+    // The same box pressed again with the mark taken back off it: the answer follows the document rather
+    // than staying as the first telling left it, which is the half a realm that held its boxes would get
+    // wrong whatever it was told.
+    let empty = boxes_marked(&[9]);
+    runtime.run("window.heard = []", &ticked);
+    runtime.dispatch(&Event::Change { target: 8 }, &empty);
+    assert_eq!(
+        read_boxes(&mut runtime, &empty, "window.heard.join(' | ')"),
+        "change false again false bubbles=true cancelable=false | delegated false",
+        "an unticking is told with an unticked box, `change` being one of the tellings that come with the \
+         document the reader has left behind"
+    );
+
+    // One radio taking the group's mark: one telling, and two boxes whose answers moved with it.
+    let other = boxes_marked(&[10]);
+    runtime.run("window.heard = []", &empty);
+    runtime.dispatch(&Event::Change { target: 10 }, &other);
+    assert_eq!(
+        read_boxes(&mut runtime, &other, "window.heard.join(' | ')"),
+        "radio true left behind false | delegated true",
+        "the box the reader settled answers true and the one of the same name it displaced answers false, \
+         both out of the one telling"
+    );
+}
+
+/// The engine writes a character into the document and only then tells the page, so a handler written
+/// against `input` — which is what a page validating as the reader types, or completing a search box
+/// from, waits for — reads the field to find out what it holds now. Everything the realm keeps of the
+/// document is a copy, and the copy has to go when a telling arrives; the element objects do not, since
+/// a page that held on to one holds on to the same element the engine just wrote into.
+#[test]
+fn a_field_written_between_events_is_read_as_the_words_it_now_holds() {
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    runtime.run(
+        "window.heard = []; var kept = null;\n\
+         document.getElementById('q').addEventListener('input', function (e) {\n\
+           heard.push(e.type + ' ' + e.target.value\n\
+                    + ' again ' + document.getElementById('q').value\n\
+                    + ' kept ' + (kept === e.target)\n\
+                    + ' bubbles=' + e.bubbles + ' cancelable=' + e.cancelable\n\
+                    + ' key=' + typeof e.key + ' x=' + typeof e.clientX + ' phase ' + e.eventPhase);\n\
+           kept = e.target;\n\
+           e.preventDefault();\n\
+         });\n\
+         document.addEventListener('input', function (e) {\n\
+           heard.push('delegated ' + e.target.value + ' phase ' + e.eventPhase);\n\
+         });",
+        &fields(),
+    );
+
+    // Two keystrokes, each written into the document before the page heard of it. The realm read the
+    // first document when it opened — before any typing — so the second line is the one that could only
+    // come from a copy thrown away and asked again.
+    runtime.dispatch(&Event::Input { target: 3 }, &field_holding("s"));
+    assert_eq!(
+        read_fields(&mut runtime, "heard.join(' | ')"),
+        "input s again s kept false bubbles=true cancelable=false key=undefined x=undefined phase 2 \
+         | delegated s phase 3",
+        "the field was read as the words it now holds, by the handler written on the field and by the one \
+         the page hung on the document"
+    );
+    runtime.dispatch(&Event::Input { target: 3 }, &field_holding("sx"));
+    assert_eq!(
+        read_fields(&mut runtime, "heard.join(' | ')"),
+        "input s again s kept false bubbles=true cancelable=false key=undefined x=undefined phase 2 \
+         | delegated s phase 3 \
+         | input sx again sx kept true bubbles=true cancelable=false key=undefined x=undefined phase 2 \
+         | delegated sx phase 3",
+        "again on the second keystroke, and `kept` says the element handed to this handler is the one \
+         object the page was given before any typing"
+    );
+    // A change that has already happened is not a thing a page can hold off, so the refusal above finds
+    // nothing to refuse — which the page can see for itself in `cancelable` being false.
+    let refused = runtime.dispatch(&Event::Input { target: 3 }, &field_holding("sx"));
+    assert!(
+        !refused.effects.contains(&Effect::PreventDefault),
+        "a field that has changed has nothing left to decline: {refused:?}"
+    );
+    // And handing the keyboard back is not an edit: a page listening for `input` is told one time the
+    // field's words change and nothing at all when the keyboard merely leaves the field.
+    runtime.run("heard = []", &fields());
+    let moved = runtime.dispatch(
+        &Event::Blur {
+            target: 3,
+            related: NO_NODE,
+        },
+        &fields(),
+    );
+    assert_eq!(
+        read_fields(&mut runtime, "heard.length"),
+        "0",
+        "`blur` is not `input`, and nothing on the way out of a field counts as writing in it: {moved:?}"
+    );
+}
+
+// -- what a select stands at -------------------------------------------------------------------
+//
+// A `<select>` keeps no words of its own: what it holds is which of its options it stands at, which is a
+// mark on one of its children rather than an attribute of its own. A page reaches for it under the same
+// name it reaches for a field's words, so the realm reads it out of the options — the same answer the
+// cascade paints the mark from, the painter draws, and the form sends. The list it stands in comes with
+// it: `options`, `length`, `selectedIndex`, and `selected` on the one of them it stands at, since a page
+// that offers a choice wants to count the choices and know which one the reader is standing on.
+//
+// ```html
+// <select id="marked"><option id="m-a" value="a">Alpha</option>
+//                     <option id="m-b" value="b" selected>Beta</option>
+//                     <option id="m-c" value="c">Gamma</option></select>
+// <select id="unmarked"><option id="u-a">  First  </option>
+//                       <option id="u-b">Second</option></select>
+// <select id="grouped"><optgroup label="G"><option id="g-a" value="ga">G alpha</option></optgroup>
+//                      <option id="g-b" value="gb" selected>G beta</option></select>
+// <select id="twice"><option id="t-a" value="ta" selected>One</option>
+//                    <option id="t-b" value="tb" selected>Two</option></select>
+// <select id="bare"></select>
+// <p id="nothing">not a control</p>
+// <datalist id="hints"><option id="d-a" value="da" selected>Hint one</option>
+//                      <option id="d-b" value="db">Hint two</option></datalist>
+// ```
+
+/// One `<option>` row: its `id`, its `value` where the page wrote one, its words, and the `selected` mark
+/// where this document leaves the select standing.
+fn option(
+    node: u32,
+    parent: u32,
+    id: &str,
+    value: Option<&str>,
+    words: &str,
+    marked: bool,
+) -> Element {
+    let mut attrs = vec![("id".to_string(), id.to_string())];
+    if let Some(value) = value {
+        attrs.push(("value".to_string(), value.to_string()));
+    }
+    if marked {
+        attrs.push(("selected".to_string(), String::new()));
+    }
+    Element {
+        node,
+        tag: "option".into(),
+        parent,
+        id: id.into(),
+        attrs,
+        text: words.into(),
+        ..Default::default()
+    }
+}
+
+fn selects() -> Page {
+    Page {
+        elements: vec![
+            Element {
+                node: 1,
+                tag: "html".into(),
+                parent: NO_NODE,
+                children: vec![2],
+                ..Default::default()
+            },
+            Element {
+                node: 2,
+                tag: "body".into(),
+                parent: 1,
+                children: vec![3, 8, 12, 16, 19, 20, 21],
+                ..Default::default()
+            },
+            Element {
+                node: 3,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![4, 5, 6],
+                id: "marked".into(),
+                attrs: vec![
+                    ("id".into(), "marked".into()),
+                    ("name".into(), "size".into()),
+                ],
+                text: "AlphaBetaGamma".into(),
+                ..Default::default()
+            },
+            option(4, 3, "m-a", Some("a"), "Alpha", false),
+            option(5, 3, "m-b", Some("b"), "Beta", true),
+            option(6, 3, "m-c", Some("c"), "Gamma", false),
+            // Two options written with nothing but their words, the first indented the way a page written
+            // by hand indents it — the trimming a page sees is the same one the form applies.
+            Element {
+                node: 8,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![9, 10],
+                id: "unmarked".into(),
+                attrs: vec![("id".into(), "unmarked".into())],
+                text: "FirstSecond".into(),
+                ..Default::default()
+            },
+            option(9, 8, "u-a", None, "  First  ", false),
+            option(10, 8, "u-b", None, "Second", false),
+            // The options of an `<optgroup>` are the select's own as much as the ones written beside it.
+            Element {
+                node: 12,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![13, 15],
+                id: "grouped".into(),
+                attrs: vec![("id".into(), "grouped".into())],
+                text: "G alphaG beta".into(),
+                ..Default::default()
+            },
+            Element {
+                node: 13,
+                tag: "optgroup".into(),
+                parent: 12,
+                children: vec![14],
+                attrs: vec![("label".into(), "G".into())],
+                text: "G alpha".into(),
+                ..Default::default()
+            },
+            option(14, 13, "g-a", Some("ga"), "G alpha", false),
+            option(15, 12, "g-b", Some("gb"), "G beta", true),
+            // A page that marked two of them left the engine one answer to pick, and it picks the last.
+            Element {
+                node: 16,
+                tag: "select".into(),
+                parent: 2,
+                children: vec![17, 18],
+                id: "twice".into(),
+                attrs: vec![("id".into(), "twice".into())],
+                text: "OneTwo".into(),
+                ..Default::default()
+            },
+            option(17, 16, "t-a", Some("ta"), "One", true),
+            option(18, 16, "t-b", Some("tb"), "Two", true),
+            Element {
+                node: 19,
+                tag: "select".into(),
+                parent: 2,
+                id: "bare".into(),
+                attrs: vec![("id".into(), "bare".into())],
+                ..Default::default()
+            },
+            Element {
+                node: 20,
+                tag: "p".into(),
+                parent: 2,
+                id: "nothing".into(),
+                attrs: vec![("id".into(), "nothing".into())],
+                text: "not a control".into(),
+                ..Default::default()
+            },
+            // A `<datalist>` is a page's own list of suggestions: its options belong to no `<select>`, so
+            // nothing stands at them and the engine's load-time mark never lands on one. What the page
+            // wrote is the whole of what they say.
+            Element {
+                node: 21,
+                tag: "datalist".into(),
+                parent: 2,
+                children: vec![22, 23],
+                id: "hints".into(),
+                attrs: vec![("id".into(), "hints".into())],
+                text: "Hint oneHint two".into(),
+                ..Default::default()
+            },
+            option(22, 21, "d-a", Some("da"), "Hint one", true),
+            option(23, 21, "d-b", Some("db"), "Hint two", false),
+        ],
+        ..page()
+    }
+}
+
+/// The same document with the reader's mark on one option and off every other — which is all the engine
+/// does between one telling of a choice and the next.
+fn selects_with_mark_on(chosen: u32) -> Page {
+    let mut page = selects();
+    for element in page.elements.iter_mut() {
+        if element.tag != "option" {
+            continue;
+        }
+        element.attrs.retain(|(name, _)| name != "selected");
+        if element.node == chosen {
+            element.attrs.push(("selected".to_string(), String::new()));
+        }
+    }
+    page
+}
+
+/// Ask the realm about its selects and get one joined string back.
+fn read_selects(runtime: &mut Runtime, source: &str) -> String {
+    let out = runtime.evaluate(source, &selects());
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+#[test]
+fn a_select_tells_a_script_the_option_it_stands_at() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('marked').value,
+                document.getElementById('unmarked').value,
+                document.getElementById('grouped').value,
+                document.getElementById('twice').value,
+                document.getElementById('bare').value].join('|')"#
+        ),
+        "b|First|gb|tb|",
+        "a select answers with the `value` of the option it stands at rather than that option's word; \
+         where the page marked none it stands at its first option, whose words it answers with once the \
+         source's indentation is dropped; an option under an `<optgroup>` is one of its own; where the \
+         page marked two it stands at the last of them, which is the answer the form sends; and a select \
+         with no options has no answer, so it answers empty rather than nothing"
+    );
+
+    // On an element that holds no choice there is no such thing, the same answer a paragraph gives.
+    assert_eq!(
+        read_selects(&mut runtime, "String(document.getElementById('nothing').value)"),
+        "undefined",
+        "a select is a control and a paragraph is not; answering `''` on the paragraph would tell a page \
+         it was looking at an empty one"
+    );
+
+    // Choosing from a script is refused out loud, like every other way a page might try to change the
+    // document it is only allowed to read: the reader chooses with a pointer or the keyboard.
+    let out = runtime.run("document.getElementById('marked').value = 'c'", &selects());
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
+    assert_eq!(
+        read_selects(&mut runtime, "document.getElementById('marked').value"),
+        "b",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+#[test]
+fn an_option_answers_with_its_value_and_otherwise_with_its_own_words() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('m-b').value,
+                document.getElementById('u-a').value,
+                document.getElementById('g-a').value].join('|')"#
+        ),
+        "b|First|ga",
+        "a page walking the list of options lays hands on the same words the form will send, whether the \
+         page wrote them as a `value` or as the option's own text"
+    );
+}
+
+/// A choice the reader makes is a change to the document told after it has happened, exactly as a
+/// character written is, and it lands on the same copy of the document the realm read when the page
+/// opened. A select that went on answering with the option the page was written with would tell a page
+/// the reader had chosen nothing.
+#[test]
+fn a_choice_made_between_events_is_read_as_the_choice_it_now_is() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    runtime.run(
+        "document.getElementById('marked').addEventListener('change', function (e) {\n\
+           console.log('stood at ' + e.target.value\n\
+                    + ' read ' + document.getElementById('marked').value\n\
+                    + ' mark moved off ' + !document.getElementById('m-b').hasAttribute('selected')\n\
+                    + ' bubbles=' + e.bubbles + ' cancelable=' + e.cancelable);\n\
+         });",
+        &selects(),
+    );
+
+    // The reader pressed the third option, so by the time the page hears of it the mark is on that one
+    // and off the one it was on.
+    let told = runtime.dispatch(&Event::Change { target: 3 }, &selects_with_mark_on(6));
+    assert_eq!(
+        told.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "stood at c read c mark moved off true bubbles=true cancelable=false".to_string()
+        }],
+        "the handler finds the choice the document holds now, both through the element the event names \
+         and through the one the page looks out again: {told:?}"
+    );
+}
+
+/// The whole list, not only the answer at the end of it. A page that offers its reader a choice wants to
+/// count the choices, walk them, and know which one the reader is standing on; every one of those is the
+/// same one answer the form sends, told as a place rather than as words.
+#[test]
+fn a_select_shows_a_script_the_list_it_stands_in() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('marked').options.length,
+                document.getElementById('grouped').options.length,
+                document.getElementById('bare').options.length,
+                document.getElementById('marked').length,
+                document.getElementById('bare').length].join('|')"#
+        ),
+        "3|2|0|3|0",
+        "a page counts the options as the reader reads them down the list, an `<optgroup>`'s options \
+         among them rather than behind it; `length` is the select's own word for the same count; and a \
+         select with nothing in it counts nothing rather than refusing to answer"
+    );
+
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[document.getElementById('marked').selectedIndex,
+                document.getElementById('unmarked').selectedIndex,
+                document.getElementById('grouped').selectedIndex,
+                document.getElementById('twice').selectedIndex,
+                document.getElementById('bare').selectedIndex].join('|')"#
+        ),
+        "1|0|1|1|-1",
+        "`selectedIndex` is where the select stands in that list: the option the page marked, its first \
+         where the page marked none, the last of two marked, and `-1` where it has no option to stand at"
+    );
+
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"var s = document.getElementById('marked');
+               s.options.map(function (o) { return o.value; }).join(',')
+                 + ' at ' + s.options[s.selectedIndex].textContent
+                 + ' standing=' + s.options[1].selected
+                 + ' other=' + s.options[0].selected
+                 + ' same object=' + (s.options[1] === document.getElementById('m-b'))"#
+        ),
+        "a,b,c at Beta standing=true other=false same object=true",
+        "the list walks and maps like the one `querySelectorAll` hands back, every option answering with \
+         the words the form would send; one of them says it is the one the select stands at and it is the \
+         one `selectedIndex` points at; and an option read out of the list is the object the page already \
+         has, not a twin of it"
+    );
+
+    // A select the page left unmarked stands at its first option and says so the same way whichever way
+    // it is asked — the engine writes that mark into a real document before a page hears anything.
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"var u = document.getElementById('unmarked');
+               u.selectedIndex + ' ' + u.options[0].selected + ' ' + u.options[1].selected"#
+        ),
+        "0 true false",
+        "asking an option and asking its select cannot disagree about where the select stands"
+    );
+
+    // The list belongs to a `<select>` and the mark to an `<option>`; on anything else there is no such
+    // thing, which is the same answer `value` gives a paragraph.
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r#"[String(document.getElementById('nothing').options),
+                String(document.getElementById('nothing').length),
+                String(document.getElementById('nothing').selectedIndex),
+                String(document.getElementById('nothing').selected)].join('|')"#
+        ),
+        "undefined|undefined|undefined|undefined",
+        "a paragraph has no list to stand in and nothing to stand at; answering `0` or `-1` there would \
+         tell a page it was looking at an empty select"
+    );
+
+    // A `<datalist>`'s options belong to no select and nothing stands at them, so each says exactly what
+    // the page wrote it with — the mark as written, and not the first-of-the-list answer a select's
+    // options are given.
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            r"[document.getElementById('d-a').value, document.getElementById('d-a').selected,
+               document.getElementById('d-b').selected].join('|')"
+        ),
+        "da|true|false",
+        "a suggestion nobody stands at still answers with its `value`, and its mark is the one the page \
+         wrote rather than one the engine handed it"
+    );
+
+    // Choosing from a script is refused out loud, like every other way a page might try to move the
+    // document it is only allowed to read: the reader chooses, with a pointer or the keyboard.
+    for (id, write) in [
+        ("marked", "selectedIndex = 2"),
+        ("marked", "options = []"),
+        ("m-b", "selected = true"),
+    ] {
+        let out = runtime.run(
+            &format!("document.getElementById('{id}').{write}"),
+            &selects(),
+        );
+        let error = out.error.unwrap_or_default();
+        assert!(
+            error.contains("cannot change this document"),
+            "`{write}` has to be refused out loud: {error}"
+        );
+    }
+    assert_eq!(
+        read_selects(
+            &mut runtime,
+            "document.getElementById('marked').selectedIndex"
+        ),
+        "1",
+        "and the refusal means it, in this script and in the next"
+    );
+}
+
+/// The list is read out of the document every time it is asked about, so the reader's choice is already in
+/// it by the time the page is told about the choice — the same bargain a typed character keeps with
+/// `input`. A select that went on answering with the list it read when the document opened would tell a
+/// page its reader had chosen nothing.
+#[test]
+fn the_list_a_page_reads_moves_with_the_choice_the_reader_made() {
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    runtime.run(
+        "document.getElementById('marked').addEventListener('change', function (e) {\n\
+           var s = e.target;\n\
+           console.log('at ' + s.selectedIndex + ' of ' + s.options.length\n\
+                    + ' value ' + s.value\n\
+                    + ' standing on ' + s.options[s.selectedIndex].id\n\
+                    + ' left behind ' + !s.options[1].selected);\n\
+         });",
+        &selects(),
+    );
+
+    // The reader pressed the third option, so the mark is on that one and off the one it was on.
+    let told = runtime.dispatch(&Event::Change { target: 3 }, &selects_with_mark_on(6));
+    assert_eq!(
+        told.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "at 2 of 3 value c standing on m-c left behind true".to_string()
+        }],
+        "the place, the answer and the mark all moved before the page heard of the choice, and they moved \
+         together: {told:?}"
+    );
+}
+
+// -- where the reader stands in a field -----------------------------------------------------------
+//
+// A choice is the engine's: a place a reader stands at, an end they measured from, and the one field that
+// has the keyboard they were made in. Up to now a page could read a field's words and no more than that —
+// it could not see which of them the reader meant. The two ends come across as the pair the engine
+// measured, low first, counted in characters of the very words `value` answers, and the fields the engine
+// holds no place in are answered the way the engine answers them: at the end of what they hold, which is
+// where a reader is put the moment they walk into one.
+//
+// ```html
+// <input id="q" value="search">              <input id="blank">
+// <input id="pw" type="password" value=ab>   <input id="box" type="checkbox" value="on">
+// <textarea id="note">a note</textarea>      <p id="plain">not a field</p>
+// ```
+
+/// The fields with the engine holding a reader's place in one of them: the two ends as the engine measured
+/// them, the lower first. That pair is the whole of what crosses the boundary — the realm is not told which
+/// end moved, and has no need of it.
+fn field_with_place(node: u32, ends: [u32; 2]) -> Page {
+    let mut page = fields();
+    for element in page.elements.iter_mut() {
+        if element.node == node {
+            element.selection = Some(ends);
+        }
+    }
+    page
+}
+
+/// A realm that has just been handed this document, asked one question about it. A document arrives whole
+/// rather than in pieces, so what a fresh realm answers is what the engine sent with it — the pairs below
+/// are read once, the way a page's first script reads them.
+fn ask(page: &Page, source: &str) -> String {
+    let mut runtime = Runtime::new();
+    runtime.open(page);
+    let out = runtime.evaluate(source, page);
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    out.value
+}
+
+/// Ask a fresh realm about some fields and get one joined string back, `undefined` and all.
+fn read_places(page: &Page, what: &[&str]) -> String {
+    let each: Vec<String> = what
+        .iter()
+        .map(|one| {
+            let (id, property) = one.split_once('.').expect("a field and what to ask it");
+            format!("String(document.getElementById('{id}').{property})")
+        })
+        .collect();
+    ask(page, &format!("[{}].join('|')", each.join(", ")))
+}
+
+#[test]
+fn a_page_reads_where_the_reader_stands_in_a_field() {
+    // Nobody has written in any of them, so the engine holds no place anywhere and each field is answered
+    // from its own length — the place at the end of its words, choosing nothing.
+    assert_eq!(
+        read_places(
+            &fields(),
+            &[
+                "q.selectionStart",
+                "q.selectionEnd",
+                "blank.selectionStart",
+                "blank.selectionEnd",
+                "pw.selectionStart",
+                "pw.selectionEnd",
+                "note.selectionStart",
+                "note.selectionEnd",
+            ]
+        ),
+        "6|6|0|0|2|2|6|6",
+        "a field the reader has not entered has their place at the end of what it holds, and a field with \
+         no words at all has it at nought"
+    );
+
+    // A place is one number and a choice is two, and the pair the engine sends arrives low end first no
+    // matter which way the reader pulled it — so a page can hand the pair to `slice` and get the words the
+    // reader is pointing at.
+    let chosen = ask(
+        &field_with_place(3, [3, 6]),
+        "var q = document.getElementById('q');\n\
+         var s = q.selectionStart, e = q.selectionEnd;\n\
+         [s, e, q.value.slice(s, e)].join('|')",
+    );
+    assert_eq!(
+        chosen, "3|6|rch",
+        "the words between the two ends are the ones chosen"
+    );
+
+    // The two ends standing on one place is the engine's own way of saying nothing is chosen, and the
+    // engine narrows a choice back to that the moment the reader moves without shift held.
+    let standing = ask(
+        &field_with_place(3, [2, 2]),
+        "var q = document.getElementById('q');\n\
+         [q.selectionStart, q.selectionEnd,\n\
+          q.value.slice(q.selectionStart, q.selectionEnd) === ''].join('|')",
+    );
+    assert_eq!(
+        standing, "2|2|true",
+        "standing somewhere is not choosing anything"
+    );
+
+    // A place is read and not written, like the rest of the document: the reader puts their own, with the
+    // pointer or the keys, and a page that reaches for the writer's side of it is told so out loud.
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    let out = runtime.run("document.getElementById('q').selectionStart = 0", &fields());
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("cannot change this document"),
+        "a write has to be refused out loud: {error}"
+    );
+}
+
+/// …and holding those words into the bargain, which is what a keystroke does: the words change and the
+/// reader's place moves with them, both of them before the page hears a word about it.
+fn field_holding_place(words: &str, ends: [u32; 2]) -> Page {
+    let mut page = field_holding(words);
+    for element in page.elements.iter_mut() {
+        if element.node == 3 {
+            element.selection = Some(ends);
+        }
+    }
+    page
+}
+
+#[test]
+fn the_two_ends_are_counted_out_of_the_verysame_words_a_page_reads() {
+    // Which words a field holds and where among them the reader stands have to be counted out of one
+    // string, or a page slicing the first with the second gets at nothing.
+    assert_eq!(
+        read_places(
+            &field_with_place(6, [2, 5]),
+            &["note.selectionStart", "note.selectionEnd"]
+        ),
+        "2|5",
+        "a `<textarea>`'s words are the text written inside it, and the pair counts among those"
+    );
+    assert_eq!(
+        read_places(&field_with_place(5, [1, 2]), &["pw.selectionStart", "pw.selectionEnd"]),
+        "1|2",
+        "a password is measured in the bullets a reader is shown, which is one to each of the characters a \
+         page reads back as its value — so the two number the words the page can see"
+    );
+
+    // A box is settled rather than written into and a paragraph holds nothing a reader is writing, so
+    // neither has a place among words at all — the same nothing they answer for `value`.
+    assert_eq!(
+        read_places(
+            &field_with_place(8, [0, 2]),
+            &[
+                "box.selectionStart",
+                "box.selectionEnd",
+                "plain.selectionStart"
+            ]
+        ),
+        "undefined|undefined|undefined",
+        "a checkbox has words the form will send and nowhere among them for a reader to stand"
+    );
+
+    // Counted in characters, which is how the engine counts the words it paints, rather than in the pairs
+    // a screen spells one emoji with — those would put the place a step along from where it is drawn.
+    assert_eq!(
+        read_places(
+            &field_holding("a\u{1F600}b"),
+            &["q.selectionStart", "q.selectionEnd"]
+        ),
+        "3|3",
+        "three characters, whichever way the bytes of them are counted"
+    );
+}
+
+/// A field's words and the reader's place in them both change before a page is told about either, so the
+/// copy of the document the realm read when the page opened has to go — including the pair, which is the
+/// newest thing the engine sends and the one a page validating as the reader types waits to hear.
+#[test]
+fn a_page_reads_the_place_the_reader_moved_to_rather_than_the_one_they_left() {
+    let mut runtime = Runtime::new();
+    runtime.open(&fields());
+    runtime.run(
+        "document.getElementById('q').addEventListener('input', function (e) {\n\
+           var t = e.target;\n\
+           console.log('at ' + t.selectionStart + '-' + t.selectionEnd\n\
+                    + ' chose [' + t.value.slice(t.selectionStart, t.selectionEnd) + ']'\n\
+                    + ' again ' + document.getElementById('q').selectionEnd);\n\
+         });",
+        &fields(),
+    );
+
+    let chose = runtime.dispatch(
+        &Event::Input { target: 3 },
+        &field_holding_place("search terms", [0, 3]),
+    );
+    assert_eq!(
+        chose.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "at 0-3 chose [sea] again 3".to_string()
+        }],
+        "the handler written on the field finds the choice already made, both through the event and \
+         through the element it looks the field out again: {chose:?}"
+    );
+
+    let moved = runtime.dispatch(
+        &Event::Input { target: 3 },
+        &field_holding_place("search terms", [7, 10]),
+    );
+    assert_eq!(
+        moved.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "at 7-10 chose [ter] again 10".to_string()
+        }],
+        "and the next telling is read from the document as it is now, not from the one the realm kept \
+         when the page first looked: {moved:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An address a page can hold in its hand: `URL` and `URLSearchParams`
+// ---------------------------------------------------------------------------
+
+/// The addresses every test below reads are asked of a page whose own address is the fixture's — with a
+/// port, a query and a fragment on it, since those are the pieces a page is most often reaching for.
+#[test]
+fn a_page_breaks_an_address_into_its_pieces() {
+    let parts = ask(
+        &page(),
+        "var u = new URL('https://example.test:8443/a/b?q=1#frag');\n\
+         [u.href, u.origin, u.protocol, u.host, u.hostname, u.port,\n\
+          u.pathname, u.search, u.hash].join('|')",
+    );
+    assert_eq!(
+        parts,
+        "https://example.test:8443/a/b?q=1#frag|https://example.test:8443|https:|example.test:8443|\
+         example.test|8443|/a/b|?q=1|#frag",
+        "every piece answers what the address wrote, and `origin` is the three pieces a place is made of"
+    );
+
+    // The object is a string too, which is most of how a page uses one: written into an address, a
+    // link's `href`, or a log.
+    assert_eq!(
+        ask(
+            &page(),
+            "String(new URL('https://example.test/a')) + '|' + new URL('https://example.test/a').toString()"
+        ),
+        "https://example.test/a|https://example.test/a",
+        "`String(u)` and `u.toString()` are the one address"
+    );
+
+    // A port the scheme would use anyway is not part of an address's name for anything, so that a page
+    // comparing the address it was given with the one it built is comparing one address and not two
+    // spellings of it.
+    assert_eq!(
+        ask(
+            &page(),
+            "[new URL('https://example.com:443/x').href, new URL('https://example.com/x').href,\n\
+             new URL('https://example.com:443/x').origin].join('|')"
+        ),
+        "https://example.com/x|https://example.com/x|https://example.com",
+        "https://example.com:443/x and https://example.com/x are one address, named one way"
+    );
+
+    // The scheme and the host are written down lower and the path is left exactly as it was: the first
+    // two are names, and the third is a question to a server, which may well be case-sensitive.
+    assert_eq!(
+        ask(&page(), "new URL('HTTPS://Example.COM/Reviews').href"),
+        "https://example.com/Reviews",
+        "the name is normalised and the path is not"
+    );
+
+    // An address with nothing after the host still has a path — the root — because that is the address a
+    // request is sent to, and the dots a path is written with are walked out of it.
+    assert_eq!(
+        ask(
+            &page(),
+            "[new URL('https://example.com').pathname,\n\
+             new URL('https://example.com/a/../b/./c').pathname,\n\
+             new URL('https://example.com/a/../../b').pathname].join('|')"
+        ),
+        "/|/b/c|/b",
+        "the root is written, and a `..` at the top of a path stays where it was rather than climbing out"
+    );
+
+    // The two ends of an address with credentials on it.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://user:pw@example.com/x');\n\
+             [u.username, u.password, u.host, u.href].join('|')"
+        ),
+        "user|pw|example.com|https://user:pw@example.com/x",
+        "the credentials belong to the address and are read back out of it"
+    );
+
+    // And what is not an address, refused by name rather than answered with an object missing pieces.
+    let mut runtime = Runtime::new();
+    runtime.open(&page());
+    for bad in ["'not an address'", "'https://example.com:99999/'", "''"] {
+        let out = runtime.run(&format!("new URL({bad});"), &page());
+        let error = out.error.unwrap_or_default();
+        assert!(
+            error.contains("invalid URL"),
+            "{bad} is not an address and has to be refused: {error}"
+        );
+    }
+}
+
+/// The relative forms are what a page actually writes, and they are also what a consent gate, a search
+/// box and a `?callbackUrl=` are built out of. Each is read against a base the page names — as it is in
+/// a browser, where the document's own address is *not* the stand-in and a page that forgot to name one
+/// is told so rather than sent off relative to wherever it happens to be.
+#[test]
+fn a_relative_address_is_read_against_the_base_a_page_names() {
+    let joined = ask(
+        &page(),
+        "var b = 'https://example.test:8443/a/b?q=1#frag';\n\
+         [new URL('c/d', b).href, new URL('../up', b).href, new URL('/x?y=1#z', b).href,\n\
+          new URL('?q=2', b).href, new URL('#here', b).href, new URL('//other.test/p', b).href,\n\
+          new URL('', b).href].join('|')",
+    );
+    assert_eq!(
+        joined,
+        "https://example.test:8443/a/c/d|https://example.test:8443/up|\
+         https://example.test:8443/x?y=1#z|https://example.test:8443/a/b?q=2|\
+         https://example.test:8443/a/b?q=1#here|https://other.test/p|\
+         https://example.test:8443/a/b?q=1",
+        "the pieces of the base survive in the order the relative address stops naming its own"
+    );
+
+    // A `URL` is a base just as the string of one is, which is what lets a page build an address out of
+    // another page's address without string surgery.
+    assert_eq!(
+        ask(
+            &page(),
+            "new URL('callback', new URL('https://policies.test/consent/')).href"
+        ),
+        "https://policies.test/consent/callback",
+        "a `URL` stands in for its own string where a base is wanted"
+    );
+
+    // What cannot be resolved is refused: nothing written against an address with no path of its own to
+    // sit in, and nothing relative with no base named at all.
+    let mut runtime = Runtime::new();
+    runtime.open(&page());
+    for (what, why) in [
+        ("new URL('x/y')", "a relative address with no base named"),
+        (
+            "new URL('x', 'about:blank')",
+            "an address with no path of its own is no base",
+        ),
+        (
+            "new URL('x', 'mailto:someone@example.com')",
+            "nor is an address that is one opaque path",
+        ),
+    ] {
+        let out = runtime.run(&format!("{what};"), &page());
+        let error = out.error.unwrap_or_default();
+        assert!(
+            error.contains("invalid URL"),
+            "{why} has to be said out loud, not answered: {error}"
+        );
+    }
+
+    // And the question of a page that is only sniffing for a usable address: the constructor's rule,
+    // answered without the throw.
+    assert_eq!(
+        ask(
+            &page(),
+            "[URL.canParse('https://example.test'), URL.canParse('nope'),\n\
+             URL.canParse('/x', 'https://example.test')].join('|')"
+        ),
+        "true|false|true",
+        "`canParse` answers `false` where the constructor throws"
+    );
+}
+
+/// A page writes one piece of an address and reads the whole of it back. Every piece is read out of the
+/// one table of pieces the address was parsed into, so there is nowhere for an `href` to fall behind the
+/// `pathname` it is made of — and a write that is not a piece of an address changes nothing at all,
+/// rather than leaving a half of one to be navigated to.
+#[test]
+fn a_page_writes_one_piece_of_an_address_and_reads_the_whole() {
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test:8443/a/b?q=1#frag');\n\
+             u.search = 'q=2'; u.hash = 'top'; u.pathname = '/reviews'; u.hostname = 'other.test';\n\
+             u.href"
+        ),
+        "https://other.test:8443/reviews?q=2#top",
+        "the pieces are one address, rewritten piece by piece — and a `hostname` is the host alone, so \
+         the port the address was written with goes with it to the new name"
+    );
+
+    // The two shorthands a page writes most, and the two that are written with or without their marker.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/a');\n\
+             u.search = '?a=1'; u.hash = '#b'; u.port = '9000'; u.href"
+        ),
+        "https://example.test:9000/a?a=1#b",
+        "a `?` or a `#` already written on the front of it is not written twice"
+    );
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test:8443/a?q=1#frag');\n\
+             u.hash = ''; u.search = ''; u.href"
+        ),
+        "https://example.test:8443/a",
+        "and emptying one takes it away rather than leaving the mark of it behind"
+    );
+
+    // A port written as the scheme's own is not a port the address carries, and a piece that is not a
+    // piece — a port of `x`, a host with a space in it, an `href` that is not an address — leaves the
+    // address exactly as it stood.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test:8443/a');\n\
+             u.port = '443';\n\
+             var with_default = u.href;\n\
+             u.port = 'x'; u.hostname = 'two words'; u.href = 'nowhere at all';\n\
+             [with_default, u.href].join('|')"
+        ),
+        "https://example.test/a|https://example.test/a",
+        "a piece that cannot be a piece changes nothing, and the address is not left half-written"
+    );
+
+    // The characters a path or a query cannot hold plain are written out, which is what turns an address
+    // built out of the words of a page into one a request can be sent to.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/a b');\n\
+             u.search = 'q=two words'; u.hash = 'a b'; u.href"
+        ),
+        "https://example.test/a%20b?q=two%20words#a%20b",
+        "a space in an address is written as the three characters that mean it"
+    );
+
+    // An address that is not a hierarchical one keeps its own shape: where the whole remainder is one
+    // opaque path, there is no host for a page to read and nowhere for a piece of one to go.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('mailto:post@example.com');\n\
+             [u.host, u.pathname, u.origin, u.href].join('|')"
+        ),
+        "|post@example.com|null|mailto:post@example.com",
+        "a `mailto:` has no host and no origin, and everything after its scheme is one path"
+    );
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('mailto:post@example.com'); u.pathname = '/nope'; u.href"
+        ),
+        "mailto:post@example.com",
+        "and writing a piece of an address that has no pieces changes nothing at all"
+    );
+}
+
+/// `URLSearchParams` is a query read as pairs rather than as a string, which is how a page gets one
+/// value out of an address and how it writes one back. The codings are the form's own: `+` for a space,
+/// `%XX` for the rest, and a stray `%` left for the character it is rather than a broken escape a page
+/// is punished for in its own address.
+#[test]
+fn a_page_reads_a_query_as_pairs_and_writes_it_back() {
+    let read = ask(
+        &page(),
+        "var q = new URLSearchParams('a=1&a=2&b=hello%20world&c=&nothing&note=100%');\n\
+         [q.get('a'), q.getAll('a').join(','), q.get('b'), q.get('c'), q.get('nothing'),\n\
+          String(q.get('missing')), String(q.has('nothing')), String(q.has('missing')), q.size].join('|')",
+    );
+    assert_eq!(
+        read,
+        "1|1,2|hello world|||null|true|false|6",
+        "the first of a name's values answers `get` and all of them answer `getAll`; a name with nothing \
+         after the `=`, or with no `=` at all, is still a name the page wrote"
+    );
+
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('keep=1&a=1&a=2');\n\
+             q.append('new', 'x y&z'); q.set('a', 'only'); q.delete('a');\n\
+             q.toString()"
+        ),
+        "keep=1&new=x+y%26z",
+        "`set` replaces every pair of that name, `delete` takes them all off, and the query that comes \
+         back out is coded the way a form sends one"
+    );
+
+    // The second argument of the newer `delete` and `has` is a whole pair rather than a name.
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('a=1&b=2&b=3');\n\
+             q.delete('b', 'nope');\n\
+             var untouched = q.toString();\n\
+             q.delete('b', '2');\n\
+             [untouched, q.toString(), String(q.has('a')), String(q.has('a', '2'))].join('|')"
+        ),
+        "a=1&b=2&b=3|a=1&b=3|true|false",
+        "a pair named with a value it does not hold is left where it was"
+    );
+
+    // Sorted by name, and stable within one name: the order a page wrote two values in is the order it
+    // reads them back in.
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('b=1&a=2&b=3&a=4'); q.sort(); q.toString()"
+        ),
+        "a=2&a=4&b=1&b=3",
+        "the sort is by name, and one name's pairs keep the order they were written in"
+    );
+
+    // The ways out of a list of pairs, which is what a page walks when it wants all of them rather than
+    // one, and the shapes a page may hand the constructor.
+    assert_eq!(
+        ask(
+            &page(),
+            "var q = new URLSearchParams('x=1&y=2'), seen = [];\n\
+             q.forEach(function (v, k) { seen.push(k + '=' + v); });\n\
+             [Array.from(q).map(function (p) { return p.join(':'); }).join(','),\n\
+              Array.from(q.keys()).join(','), Array.from(q.values()).join(','), seen.join(',')].join('|')"
+        ),
+        "x:1,y:2|x,y|1,2|x=1,y=2",
+        "a page can walk the pairs, the names, the values, or be handed each pair one at a time"
+    );
+    assert_eq!(
+        ask(
+            &page(),
+            "[new URLSearchParams('?a=1').toString(),\n\
+             new URLSearchParams({ a: 1, b: 'x y' }).toString(),\n\
+             new URLSearchParams([['k', 'v'], ['n', 3]]).toString(),\n\
+             new URLSearchParams(new URL('https://example.test/?a=1')).toString(),\n\
+             new URLSearchParams(new URL('https://example.test/?a=1').searchParams).toString(),\n\
+             new URLSearchParams('').size].join('|')"
+        ),
+        "a=1|a=1&b=x+y|k=v&n=3|a=1|a=1|0",
+        "a query, an object, a list of pairs, an address and another list all make one of these, and \
+         nothing written makes none"
+    );
+}
+
+/// The pairs a `URL` hands out are not a copy of its query. That is the whole reason a page can hold
+/// `url.searchParams` in a variable, set one pair, and navigate to a new `url.href` on the line after —
+/// and the reason a page writing the query itself is heard by the list it was already holding.
+#[test]
+fn an_addresses_pairs_are_its_query_and_not_a_copy_of_it() {
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/p?a=1');\n\
+             u.searchParams.set('b', '2');\n\
+             [u.href, String(u.searchParams === u.searchParams)].join('|')"
+        ),
+        "https://example.test/p?a=1&b=2|true",
+        "one list per address, and setting a pair on it has rewritten the address"
+    );
+
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://example.test/p?a=1'), q = u.searchParams;\n\
+             u.search = '?c=3';\n\
+             [String(q.get('a')), String(q.get('c')), u.href].join('|')"
+        ),
+        "null|3|https://example.test/p?c=3",
+        "and the list a page was already holding reads the address as it is now, the way the document's \
+         rows do, rather than the query as it was when the list was first taken"
+    );
+
+    // The consent gate's own question, which is the reason this object exists in this browser: the
+    // address a page was sent to is broken open for the address it is meant to come back to.
+    assert_eq!(
+        ask(
+            &page(),
+            "var u = new URL('https://policies.test/consent/?callbackUrl=https%3A%2F%2Ftweakers.net%2F&lang=nl');\n\
+             [u.searchParams.get('callbackUrl'), u.searchParams.get('lang')].join('|')"
+        ),
+        "https://tweakers.net/|nl",
+        "a callback address comes back as the address it was written from"
+    );
+
+    // And building an address is nothing to the engine: no request, no navigation, no effect at all. A
+    // page can take every link on its own document to pieces and the tab does not move.
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var u = new URL('https://elsewhere.test/away'), q = new URLSearchParams('a=1');\n\
+         q.set('back', u.href); u.search = q.toString(); u.href;",
+        &page(),
+    );
+    assert_eq!(out.error, None, "the script should not fail: {out:?}");
+    assert!(
+        out.effects.is_empty(),
+        "an address a page is only holding asks the engine for nothing: {out:?}"
+    );
+    assert_eq!(
+        out.value,
+        "https://elsewhere.test/away?a=1&back=https%3A%2F%2Felsewhere.test%2Faway"
+    );
+}
