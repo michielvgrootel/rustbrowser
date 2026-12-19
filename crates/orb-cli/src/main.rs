@@ -976,6 +976,23 @@ mod tests {
         assert_eq!(gate_of("https://example.com/privacygate"), None);
         assert_eq!(gate_of("not a url at all"), None);
         assert_eq!(gate_of(""), None);
+        // A host that only looks like the gate is not the gate: the whole host has to be the one
+        // named, not a label of it. A site parked one label further out, or wearing the gate's name
+        // as a userinfo in front of an `@`, would otherwise have its own callback walked through by
+        // an engine that meant to serve the platform — and the page it landed on would be the
+        // attacker's choosing rather than the site's.
+        assert_eq!(gate_of("https://myprivacy.dpgmedia.nl.evil.test/"), None);
+        assert_eq!(
+            gate_of("https://myprivacy.dpgmedia.nl.attacker.test/x"),
+            None
+        );
+        assert_eq!(gate_of("https://notmyprivacy.dpgmedia.nl/"), None);
+        assert_eq!(gate_of("https://myprivacy.dpgmedia.nl@evil.test/"), None);
+        // A host is case-insensitive, so a gate spelled in any case is still the gate.
+        assert_eq!(
+            gate_of("https://MYPRIVACY.dpgmedia.NL/privacygate"),
+            Some(GATE)
+        );
     }
 
     /// The address inside the first `decodeURIComponent('…')`, decoded — the form a gate uses when the
