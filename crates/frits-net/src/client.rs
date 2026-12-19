@@ -116,7 +116,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            user_agent: "Frits/0.1 (+https://github.com/frits-browser/frits)".to_string(),
+            user_agent: "Frits/0.1 (+https://github.com/michielvgrootel/rustbrowser)".to_string(),
             accept_language: "en-US,en;q=0.9".to_string(),
             timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),

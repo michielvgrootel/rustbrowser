@@ -1,8 +1,8 @@
 # Shell fixes — tab title, cursor, addresses
 
 Four fixes to the GUI shell, found by driving the running app (headless smoke runs plus
-`frits-cdp` DOM inspection against it). **None of them are in the tree right now**: the shell
-crate they lived in (`crates/frits-shell/src/main.rs`, ~3.2k lines) is not in this workspace —
+`orb-cdp` DOM inspection against it). **None of them are in the tree right now**: the shell
+crate they lived in (`crates/orb-shell/src/main.rs`, ~3.2k lines) is not in this workspace —
 `crates/frits-chrome/src/main.rs` is a `fn main() {}` stub, and there is no `docs/`, `fixtures/`
 or `.git`. This file is the record so the work can be re-applied wherever the shell lives.
 
@@ -98,35 +98,35 @@ Verified in the running app: tab label `about:blank`, status row `about:blank`, 
 
 ## 2. Pointer invisible — one line in `main()`
 
-`frits_window` hides the OS cursor itself (`app.rs`: `set_cursor_visible(false)` on every
+`orb_window` hides the OS cursor itself (`app.rs`: `set_cursor_visible(false)` on every
 `CursorEntered`/`CursorMoved`, plus `Window::set_cursor_visible(false)` on `CursorLeft`) and
 nothing ever turns it back on; the shell draws no cursor of its own either. The result was a
 fully invisible pointer over the window — no arrow, and no I-beam over `<input>` either, because
 the caret shape is a *platform* cursor and the platform cursor was hidden.
 
-`crates/frits-shell/src/main.rs`:
+`crates/orb-shell/src/main.rs`:
 
 ```rust
 fn main() {
     init_logging();
     let _guard = log_panics::init();
-    frits_window::run(App, Rect2::new((1280., 800.)));
-    // frits_window hides the OS cursor on every mouse crossing and on `CursorLeft` and never
+    orb_window::run(App, Rect2::new((1280., 800.)));
+    // orb_window hides the OS cursor on every mouse crossing and on `CursorLeft` and never
     // restores it, while this shell draws no cursor of its own. One call per launch is enough:
     // the platform cursor is what shows the caret shape, so it has to stay visible.
-    if let Some(cx) = frits_window::current_app() {
+    if let Some(cx) = orb_window::current_app() {
         cx.show_native_cursor(true);
     }
 }
 ```
 
-`show_native_cursor` lives on `AppContext` (`frits_window/src/api/app.rs`) and only needs
+`show_native_cursor` lives on `AppContext` (`orb_window/src/api/app.rs`) and only needs
 `current_app()`, which `run()` makes available before `initialized()`. The shape over content was
 already right: `ViewEvent::PointerMoved -> TabView::on_pointer_moved` maps
 `CursorShape::Text -> SetCursor(IText)` and `PointingHand -> SetCursor(Pointer)`.
 
 If the pointer still disappears after leaving and re-entering the window, re-assert the call from
-the view's resized/first-draw handler, or patch `frits_window`'s crossing handler to re-apply the
+the view's resized/first-draw handler, or patch `orb_window`'s crossing handler to re-apply the
 app's preference instead of forcing `false`.
 
 Verified against the running app through `wry`'s own trace, which names the widget and the shape
@@ -232,7 +232,7 @@ re-applying:
   remainder verbatim, which overflowed the column on a long path.
 
 Verified against the running app on `examples/tabs/index.html`: the 32 request rows read
-`…/examples/tabs/index.html`, `…/examples/tabs/panels.css`, `frits.css`, `frits.js`, `…/cat.jpg`
+`…/examples/tabs/index.html`, `…/examples/tabs/panels.css`, `orb.css`, `orb.js`, `…/cat.jpg`
 instead of `link` / `img`, and the header's `subresources  29/32` matches the three `pending`
 rows — which are real: `curl` against the same address answers `404` for `crisp-emoji.png` and
 `missing-bookmark-icon.png`.
@@ -241,18 +241,18 @@ rows — which are real: `curl` against the same address answers `404` for `cris
 
 ## Re-verifying all four
 
-The headless switch in the shell's `on_tick` (`FRITS_SMOKE_TICKS` ticks, then
-`cx.app_control().exit(0)`, with `FRITS_SMOKE_URL` loading a page first) makes the whole thing
+The headless switch in the shell's `on_tick` (`ORB_SMOKE_TICKS` ticks, then
+`cx.app_control().exit(0)`, with `ORB_SMOKE_URL` loading a page first) makes the whole thing
 scriptable:
 
 ```sh
 cargo build
-FRITS_SMOKE_URL="file://$PWD/examples/tabs/index.html" FRITS_SMOKE_TICKS=40 \
-  FRITS_WINDOW_HEADLESS=1 FRITS_LOG=trace ./target/debug/frits >/tmp/frits.log 2>&1 &
+ORB_SMOKE_URL="file://$PWD/examples/tabs/index.html" ORB_SMOKE_TICKS=40 \
+  ORB_WINDOW_HEADLESS=1 ORB_LOG=trace ./target/debug/orb >/tmp/orb.log 2>&1 &
 ```
 
 Then, against the DevTools listener it prints (`ws://127.0.0.1:<port>/devtools/page/<n>`), with
-`npx -y frits-cdp@0.10`:
+`npx -y orb-cdp@0.10`:
 
 * `evaluate "document.querySelectorAll('.tab-label')[0].textContent"` → the tab label. Fix 1: an
   `about:blank` tab reads `about:blank`, not `(blank)`.
@@ -262,7 +262,7 @@ Then, against the DevTools listener it prints (`ws://127.0.0.1:<port>/devtools/p
   an address, not `link`.
 * `backendNodeId` of the content view + `dispatchMouseEvent mouseMoved/mousePressed` at the link's
   centre, and `mouseMoved` with no buttons over the form input to check `cursor` values.
-* `search "SetCursor"` over `/tmp/frits.log` for the `wry` trace — `SetCursor(IText)` /
+* `search "SetCursor"` over `/tmp/orb.log` for the `wry` trace — `SetCursor(IText)` /
   `SetCursor(PointingHand)` reaching the window is how fix 2 was confirmed.
 
 Engine side, unchanged by any of this: `cargo test -p frits-engine` (36 tests) and

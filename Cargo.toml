@@ -21,7 +21,7 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 authors = ["Frits"]
-repository = "https://github.com/frits-browser/frits"
+repository = "https://github.com/michielvgrootel/rustbrowser"
 
 [workspace.dependencies]
 # --- Frits modules (the engine itself, one crate per pipeline stage) ---
