@@ -44,7 +44,7 @@ internals, only on the types in `frits-core`.
 | `frits-paint` | Layout tree flattened to a display list, then to pixels |
 | `frits-engine` | The pipeline, wired: owns the page, decides what is dirty |
 | `frits-gates` | The consent gates that stand between, and the way past them |
-| `frits-chrome` | One window, one tab — the native macOS shell (binary: `frits`) |
+| `frits-browser` | One window, one tab — the native macOS shell (binary: `frits`) |
 | `frits-cli` | Drives one tab headlessly and reports what it saw |
 | `frits-webkit` | A stub, reserved for a future backend |
 
@@ -57,7 +57,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The `frits-chrome` window and parts of `frits-cli` link AppKit through `objc2`, so a Linux or
+The `frits-browser` window and parts of `frits-cli` link AppKit through `objc2`, so a Linux or
 Windows build is not supported.
 
 ## Using it
@@ -65,7 +65,7 @@ Windows build is not supported.
 Open a page in a window:
 
 ```sh
-cargo run -p frits-chrome -- https://example.com
+cargo run -p frits-browser -- https://example.com
 ```
 
 Or drive one headlessly and print what happened:

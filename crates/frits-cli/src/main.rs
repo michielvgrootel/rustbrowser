@@ -553,7 +553,7 @@ fn open_past_gates(url: &str, view: &View) -> Result<Tab, String> {
 /// site's cookie arrives without anybody pretending to have clicked anything.
 ///
 /// Which gates there are, and where each leads, is [`frits_gates`]' — the same reading the window in
-/// `frits-chrome` makes, so the two cannot drift into stepping past different things.
+/// `frits-browser` makes, so the two cannot drift into stepping past different things.
 ///
 /// Only the gates it names are stepped past, and only once: a callback that leads to another gate is
 /// reported as the gate it is rather than chased.

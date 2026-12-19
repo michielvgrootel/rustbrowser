@@ -2,7 +2,7 @@
 //!
 //! `frits-engine` (the native pipeline) and `frits-webkit` (Apple's engine behind
 //! `WKWebView`) both implement [`EngineBackend`], so the AppKit shell in
-//! `frits-chrome` never knows which one a tab uses — it can mix them across
+//! `frits-browser` never knows which one a tab uses — it can mix them across
 //! tabs. Everything crossing this seam is plain data, which is also what makes
 //! the engine testable from `frits-cli` without a window.
 

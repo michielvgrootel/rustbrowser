@@ -952,7 +952,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "frits-chrome"
+name = "frits-browser"
 version = "0.1.0"
 dependencies = [
  "block2",

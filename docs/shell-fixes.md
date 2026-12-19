@@ -6,7 +6,7 @@ belong to `crates/orb-shell/src/main.rs` (~3.2k lines), a window built on `orb_w
 `wry` — a crate this repository has never contained. The four are recorded below so the work
 can be re-applied wherever that shell lives.
 
-The shell that *does* live here is a different program: `crates/frits-chrome/src/main.rs`,
+The shell that *does* live here is a different program: `crates/frits-browser/src/main.rs`,
 1566 lines of AppKit driving one window and one tab, with no devtools and no cursor of its own.
 None of the four transfers to it:
 

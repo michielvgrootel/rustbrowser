@@ -1,5 +1,5 @@
 [package]
-name = "frits-chrome"
+name = "frits-browser"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

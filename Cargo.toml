@@ -12,7 +12,7 @@ members = [
     "crates/frits-engine",
     "crates/frits-webkit",
     "crates/frits-gates",
-    "crates/frits-chrome",
+    "crates/frits-browser",
     "crates/frits-cli",
 ]
 
@@ -86,7 +86,7 @@ clap = { version = "4", features = ["derive"] }
 png = "0.17"
 
 # --- macOS / Objective-C interop ---
-# The class-level features below are only what `frits-chrome`'s window asks for: a window with an
+# The class-level features below are only what `frits-browser`'s window asks for: a window with an
 # address bar, a layer-backed view to paint into, and the events that drive both. `objc2-app-kit`
 # gates every class behind its own feature, so a workspace that asks for none of them compiles
 # against a Framework with no classes in it — which is what `frits-cli` (no window) wants.

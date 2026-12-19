@@ -3,7 +3,7 @@
 //! A consent gate is a page that is not the page: it holds the callback the site would have been
 //! handed once a reader has agreed, and the panel that would normally be clicked is drawn by a
 //! script this engine does not run. Both shells want the page behind the gate rather than the gate —
-//! the window in `frits-chrome` and the command line in `frits-cli` — so which gates exist, and where
+//! the window in `frits-browser` and the command line in `frits-cli` — so which gates exist, and where
 //! each of them leads, is written down here once rather than once per shell and drifting apart.
 //!
 //! What is *done* about a gate is each shell's own: the command line asks for the callback and
