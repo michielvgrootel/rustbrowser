@@ -26,7 +26,7 @@ edition = "2021"
 # Note no member crate inherits this field yet, so it is documentation rather than a gate;
 # `rust-version.workspace = true` in a member is what would make cargo enforce it.
 rust-version = "1.91"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 authors = ["Frits"]
 repository = "https://github.com/michielvgrootel/rustbrowser"
 
