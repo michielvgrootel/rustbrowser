@@ -288,11 +288,13 @@ impl Tab {
             // different scale. Either is a new viewport as far as the page is concerned.
             self.sync_viewport();
             if self.dirty {
-                self.paint();
+                self.paint(false);
             }
-            // `--shot` wants the page as it settled, not a frame from halfway there.
+            // `--shot` wants the page as it settled, not a frame from halfway there. Only this
+            // paint may write the file: asking for an address makes the next frame dirty too,
+            // and the frame it paints is an empty document.
             if self.shot.is_some() && !self.engine.has_pending_work() {
-                self.paint();
+                self.paint(true);
                 self.quit = true;
             }
             if !self.window.isVisible() || closes.is_some_and(|t| Instant::now() >= t) {
@@ -678,7 +680,9 @@ impl Tab {
     }
 
     /// Paint the frame into the page view's layer, and the page's own words into the title.
-    fn paint(&mut self) {
+    ///
+    /// `settled` says this is the frame `--shot` asked for, and only it may write the file.
+    fn paint(&mut self, settled: bool) {
         self.dirty = false;
         let (width, height) = self.viewport;
         let scale = self.scale.max(1.0);
@@ -697,10 +701,12 @@ impl Tab {
             }
         };
         let Some(pixels) = frame.pixels else { return };
-        if let Some(path) = self.shot.take() {
-            match write_png(&pixels, &path) {
-                Ok(()) => println!("orb: wrote {}", path.display()),
-                Err(error) => eprintln!("orb: {error}"),
+        if settled {
+            if let Some(path) = self.shot.take() {
+                match write_png(&pixels, &path) {
+                    Ok(()) => println!("orb: wrote {}", path.display()),
+                    Err(error) => eprintln!("orb: {error}"),
+                }
             }
         }
         let size = CGSize::new(width as CGFloat, height as CGFloat);
