@@ -828,15 +828,15 @@
   URLSearchParams.prototype[Symbol.iterator] = function () { return this.entries(); };
   URLSearchParams.prototype.toString = function () { return wrote_query(the_pairs(this)); };
 
-  // --- The document, as far as a script can read it -------------------------------------------
+  // --- The document, as far as a script can reach ---------------------------------------------
   //
   // The engine sends one row per element — tag, `id`, classes, attributes, text, and where the
   // element sits in the tree — in document order, and only when a script asks for an element. The
-  // rows are not the document; they are what the engine has to say about it, which is a great deal
-  // to read and nothing to change. There is no `createElement` here, no `innerHTML`, no attribute
-  // to set, because the document cannot be changed from a script at all: the few properties a page
-  // would normally write answer with the reason rather than quietly doing nothing, which is the
-  // milder of the two ways to leave a page wrong.
+  // rows are not the document; they are what the engine has to say about it. A page changes the
+  // document by naming what it wants changed, and the change goes back to the engine as an effect
+  // rather than being written into these rows, which is what keeps one answer to any question about
+  // what an element holds. There is no `innerHTML` here: that would mean a parser for a fragment,
+  // and a page reaching for one is told so rather than handed something that quietly does nothing.
   //
   // The selector grammar read here is a tag, `#id`, `.class` and `[attr]`/`[attr="value"]` written
   // together as one compound (`a.big#main[href]`), compounds separated by a space to mean
@@ -847,15 +847,37 @@
   var order = null;  // node ids, in document order
   var given = null;  // node id -> the element object already handed out, so that one element read
                      // twice is one object rather than two that happen to agree
+  // What the elements the page has *made* are, keyed by the number the realm invented for them.
+  // An element made and never put anywhere lives here and nowhere else: the engine is told nothing
+  // about it, so it is not in the document, not findable by `getElementById`, and costs the
+  // document nothing at all — which is what a page that builds a list and throws half of it away
+  // deserves, and what one that builds ten thousand elements a second does not deserve to pay for.
+  var made = null;
 
   var read = function () {
     if (rows) return;
     rows = new Map(); order = [];
     if (!given) given = new Map();
+    if (!made) made = new Map();
+    // The elements the page made have become nodes, and the engine says which. The handles the page
+    // holds in its own variables still carry the numbers they were made as, so they are moved onto
+    // the nodes they became — otherwise `el` would go on naming an element the document has never
+    // heard of, and every read of it would answer out of a row that no longer exists.
+    var adopted = __fritsAdopted();
+    for (var i = 0; i < adopted.length; i += 2) {
+      var was = adopted[i], now = adopted[i + 1];
+      var held = given.get(was);
+      if (held) {
+        given.delete(was);
+        given.set(now, held);
+        held.__node = now;
+      }
+      made.delete(was);
+    }
     var list = __fritsDocument();
-    for (var i = 0; i < list.length; i++) {
-      rows.set(list[i].node, list[i]);
-      order.push(list[i].node);
+    for (var j = 0; j < list.length; j++) {
+      rows.set(list[j].node, list[j]);
+      order.push(list[j].node);
     }
   };
   // The rows are the realm's copy of a document the engine owns, and the engine writes into it: a
@@ -871,7 +893,187 @@
   // a telling is not the only thing it does. A dispatch goes through it twice over, which costs nothing:
   // the rows are read again at the first element asked for, out of the same page either way.
   globalThis.__fritsForget = function () { stale(); };
-  var row_of = function (node) { read(); return rows.get(node); };
+  // What an element the page has made answers with, in the same shape the engine's own rows have.
+  // Every getter below reads a row and never learns which of the two tables it came from, which is
+  // the whole reason the made elements are given a row at all rather than a special case per getter.
+  var made_text = function (node) {
+    var m = made.get(node);
+    if (!m) return '';
+    var s = m.text;
+    for (var i = 0; i < m.kids.length; i++) s += made_text(m.kids[i]);
+    return s;
+  };
+  var made_row = function (node, m) {
+    var classes = String(m.attrs['class'] || '').split(/\s+/)
+      .filter(function (c) { return c !== ''; });
+    return {
+      node: node,
+      tag: m.tag,
+      parent: m.parent === undefined ? NO_NODE : m.parent,
+      children: m.kids,
+      id: m.attrs['id'] || '',
+      class: classes,
+      attrs: m.attrs,
+      text: made_text(node),
+      selection: null
+    };
+  };
+  var row_of = function (node) {
+    read();
+    var m = made.get(node);
+    if (m) return made_row(node, m);
+    return rows.get(node);
+  };
+
+  // --- Writing -----------------------------------------------------------------------------------
+  //
+  // Two kinds of node get written to here, and the difference between them is whether the engine has
+  // been told the node exists yet. An element the page has made and put nowhere is a description in
+  // `made`, and writing to it changes the description; an element the document holds is a node, and
+  // writing to it is an effect the engine carries out. Everything below works out which of the two it
+  // is doing, so that a page writing `el.textContent` on the line before it appends `el` and one
+  // writing it on the line after get the same answer — which is the only way a page can be told that
+  // the order it wrote things in means nothing.
+
+  // An element the page has made, becoming a node. This is the one and only moment the engine hears
+  // of one, which is why an element made and never put anywhere costs the document nothing.
+  var build = function (node) {
+    var m = made.get(node);
+    if (!m || m.built) return;
+    m.built = true;
+    __fritsBuild(node, m.kind === 3, m.tag, m.text);
+    for (var name in m.attrs) __fritsMark(node, name, m.attrs[name]);
+  };
+
+  // A write is visible to the script that wrote it.
+  //
+  // The engine is not told anything until the script returns, and the rows it sent are a moment old
+  // by then — so a page reading what it has just written would read what was there before, which is
+  // the one thing nobody means by writing something. Every write below therefore changes the row it
+  // is writing to as well as asking the engine to change the document, and the two agree because
+  // they are the same change made in the two places that have to know about it.
+  //
+  // A node the page has made is not in `rows` at all and answers from its own description instead,
+  // which is why `row_for` hands back nothing for one: there is no row to correct.
+  var row_for = function (node) {
+    read();
+    if (made.has(node)) return null;
+    return rows.get(node) || null;
+  };
+  var note_attr = function (node, name, value) {
+    var r = row_for(node);
+    if (!r) return;
+    r.attrs[name] = value;
+    // The two the row keeps a second copy of, because the cascade reads `class` out of the split
+    // list rather than out of the attribute and a page reading `className` reads that same list.
+    if (name === 'class') {
+      r.class = String(value)
+        .split(/\s+/)
+        .filter(function (c) { return c !== ''; });
+    } else if (name === 'id') {
+      r.id = String(value);
+    }
+  };
+  var forget_attr = function (node, name) {
+    var r = row_for(node);
+    if (!r) return;
+    delete r.attrs[name];
+    if (name === 'class') r.class = [];
+    if (name === 'id') r.id = '';
+  };
+  var note_text = function (node, text) {
+    var r = row_for(node);
+    if (r) r.text = text;
+  };
+
+  var write_text = function (node, text) {
+    var m = made.get(node);
+    if (m && !m.built) {
+      // Writing words over an element empties it, exactly as it does in a DOM: the children go and
+      // one text node takes their place, so `m.kids` goes with them rather than surviving behind.
+      m.text = text;
+      m.kids = [];
+      // The node `childNodes` hands out for these words is the same node every time, so it moves
+      // with them rather than being left holding what was written before.
+      if (m.words) {
+        if (text === '') m.words = undefined;
+        else m.words.textContent = text;
+      }
+      return;
+    }
+    note_text(node, text);
+    __fritsWords(node, text);
+  };
+
+  var write_attr = function (node, name, value) {
+    var m = made.get(node);
+    if (m && !m.built) {
+      m.attrs[name] = value;
+      return;
+    }
+    note_attr(node, name, value);
+    __fritsMark(node, name, value);
+  };
+
+  var write_unattr = function (node, name) {
+    var m = made.get(node);
+    if (m && !m.built) {
+      delete m.attrs[name];
+      return;
+    }
+    forget_attr(node, name);
+    __fritsUnmark(node, name);
+  };
+
+  // Where a parent keeps its children: the description of one the page made, or the row of one the
+  // document holds. One of the two and never both, which is the same bargain `row_for` makes, and
+  // the reason a page can append to an element it has just made and one that has been there all
+  // along with the same call.
+  var kids_of = function (node) {
+    var m = made.get(node);
+    if (m) return m.kids;
+    var r = row_for(node);
+    return r ? r.children : null;
+  };
+
+  // Put a node into a parent. `before` names the sibling it goes in front of, and is undefined for
+  // an append. Both are built first, because a node the engine has never heard of cannot be linked
+  // to one it has.
+  var put = function (parent, child, before) {
+    build(parent);
+    build(child);
+    __fritsPut(parent, child, before);
+    var kids = kids_of(parent);
+    if (kids) {
+      var at = kids.indexOf(child);
+      if (at >= 0) kids.splice(at, 1);
+      var where =
+        before === undefined || before === null ? -1 : kids.indexOf(before);
+      if (where < 0) kids.push(child);
+      else kids.splice(where, 0, child);
+    }
+    var own = made.get(child);
+    if (own) own.parent = parent;
+    var cr = row_for(child);
+    if (cr) cr.parent = parent;
+  };
+
+  // Take a node out. A node the engine was never told of has nothing to take, and saying so is the
+  // whole of it — there is no effect to carry and no child to splice out of a description.
+  var take = function (parent, child) {
+    var m = made.get(child);
+    if (m && !m.built) return;
+    __fritsTake(parent, child);
+    var kids = kids_of(parent);
+    if (kids) {
+      var at = kids.indexOf(child);
+      if (at >= 0) kids.splice(at, 1);
+    }
+    var own = made.get(child);
+    if (own) own.parent = undefined;
+    var cr = row_for(child);
+    if (cr) cr.parent = NO_NODE;
+  };
 
   var cannot = function () {
     throw new Error('a script cannot change this document; there is nothing here to write to');
@@ -1134,18 +1336,24 @@
   // rather than stored, so there is nowhere for the two to disagree; and the ones a page would normally
   // write say what cannot be done instead of doing nothing.
   Object.defineProperties(Element.prototype, {
-    nodeType: { get: function () { return 1; } },
+    nodeType: { get: function () {
+      var m = made.get(this.__node);
+      return m && m.kind ? m.kind : 1;
+    } },
     tagName: { get: function () { var r = row_of(this.__node); return r ? r.tag.toUpperCase() : ''; } },
     nodeName: { get: function () { var r = row_of(this.__node); return r ? r.tag.toUpperCase() : ''; } },
     localName: { get: function () { var r = row_of(this.__node); return r ? r.tag : ''; } },
-    id: { get: function () { var r = row_of(this.__node); return r ? r.id : ''; }, set: cannot },
+    id: {
+      get: function () { var r = row_of(this.__node); return r ? r.id : ''; },
+      set: function (v) { write_attr(this.__node, 'id', text(v)); }
+    },
     className: {
       get: function () { var r = row_of(this.__node); return r ? r.class.join(' ') : ''; },
-      set: cannot
+      set: function (v) { write_attr(this.__node, 'class', text(v)); }
     },
     textContent: {
       get: function () { var r = row_of(this.__node); return r ? r.text : ''; },
-      set: cannot
+      set: function (v) { write_text(this.__node, text(v)); }
     },
     // What a control holds, in the shape a page reaches for in an `input` or `change` handler. Only the
     // things a reader writes into or settles have one: on a paragraph, `value` is not a thing, and
@@ -1226,15 +1434,49 @@
       var r = row_of(this.__node);
       return r && settles(r) ? holds(r.attrs, 'checked') : undefined;
     }, set: cannot },
+    // The class list, now something a page can change rather than only read. Every one of these
+    // writes the whole list back as the `class` attribute rather than keeping a list of its own,
+    // because the attribute is the one place the classes live: the cascade reads it, `className`
+    // answers from it, and a list kept beside it would be a second truth to keep in step with the
+    // first. Reading it afresh each time is what makes `el.classList.add('a'); el.classList.length`
+    // say one rather than nought.
     classList: { get: function () {
-      var r = row_of(this.__node), list = r ? r.class : [];
-      // What the class list can answer and not what it can become: `add` and `remove` are missing
-      // on purpose, and a page that calls one gets `not a function` for its trouble.
+      var self = this;
+      var names = function () {
+        var r = row_of(self.__node);
+        return r ? r.class.slice() : [];
+      };
+      var keep = function (list) { write_attr(self.__node, 'class', list.join(' ')); };
       return {
-        length: list.length,
-        item: function (i) { return list[i]; },
-        contains: function (c) { return list.indexOf(String(c)) >= 0; },
-        toString: function () { return list.join(' '); }
+        get length() { return names().length; },
+        item: function (i) { return names()[i]; },
+        contains: function (c) { return names().indexOf(String(c)) >= 0; },
+        add: function () {
+          var have = names();
+          for (var i = 0; i < arguments.length; i++) {
+            var one = String(arguments[i]);
+            if (one !== '' && have.indexOf(one) < 0) have.push(one);
+          }
+          keep(have);
+        },
+        remove: function () {
+          var have = names();
+          for (var i = 0; i < arguments.length; i++) {
+            var at = have.indexOf(String(arguments[i]));
+            if (at >= 0) have.splice(at, 1);
+          }
+          keep(have);
+        },
+        toggle: function (name, force) {
+          var have = names();
+          var at = have.indexOf(String(name));
+          var on = force === undefined ? at < 0 : !!force;
+          if (on && at < 0) have.push(String(name));
+          if (!on && at >= 0) have.splice(at, 1);
+          keep(have);
+          return on;
+        },
+        toString: function () { return names().join(' '); }
       };
     } },
     children: { get: function () { var r = row_of(this.__node); return some(r ? r.children : []); } },
@@ -1285,6 +1527,97 @@
       node = row.parent;
     }
   };
+  // --- The tree, written ------------------------------------------------------------------------
+  //
+  // These are the four a page builds a document with. Each one takes the node or nodes it was given
+  // and hands them to `put` or `take`, which work out whether the engine has heard of them yet — so
+  // the same call builds an element that has never been anywhere and moves one that has.
+
+  /// An element, or a text node, put in as the last child. The node itself is handed back rather
+  /// than nothing, which is what makes `parent.appendChild(make('li')).textContent = 'x'` a thing
+  /// a page can write.
+  Element.prototype.appendChild = function (child) {
+    var node = child ? child.__node : undefined;
+    if (node === undefined) throw new TypeError('appendChild wants a node of this document');
+    put(this.__node, node, undefined);
+    return child;
+  };
+  /// A node put in front of `before`, which is how a page puts something at the head of a list.
+  Element.prototype.insertBefore = function (child, before) {
+    var node = child ? child.__node : undefined;
+    if (node === undefined) throw new TypeError('insertBefore wants a node of this document');
+    var where = before && before.__node !== undefined ? before.__node : undefined;
+    put(this.__node, node, where);
+    return child;
+  };
+  /// A child taken out. It is handed back rather than dropped, so that a page can put it somewhere
+  /// else — which is what moving a node means here, there being no `move` of its own.
+  Element.prototype.removeChild = function (child) {
+    var node = child ? child.__node : undefined;
+    if (node === undefined) throw new TypeError('removeChild wants a node of this document');
+    take(this.__node, node);
+    return child;
+  };
+  /// One child for another, in the same place. The new node takes the old one's *position* rather
+  /// than going to the end of the list, which is what `replace` has ever meant — a list that grew a
+  /// new entry at the bottom every time something was swapped for it would be a list in the wrong
+  /// order, and a page reading `firstChild` back would be reading the wrong end of it.
+  Element.prototype.replaceChild = function (fresh, old) {
+    var node = fresh ? fresh.__node : undefined;
+    var gone = old ? old.__node : undefined;
+    if (node === undefined || gone === undefined) {
+      throw new TypeError('replaceChild wants two nodes of this document');
+    }
+    // In front of the one being replaced, and then the one being replaced goes: the two together
+    // leave the new node standing exactly where the old one stood.
+    put(this.__node, node, gone);
+    take(this.__node, gone);
+    return old;
+  };
+  /// An attribute, written as the page named it and lowercased the way HTML lowercases them.
+  Element.prototype.setAttribute = function (name, value) {
+    write_attr(this.__node, String(name).toLowerCase(), text(value));
+  };
+  /// An attribute taken away — the only way to say the opposite of a flag, `checked` and `selected`
+  /// meaning *present*.
+  Element.prototype.removeAttribute = function (name) {
+    write_unattr(this.__node, String(name).toLowerCase());
+  };
+  // The children a page walks a whole subtree with, text nodes included — `children` above is the
+  // elements only, which is what a page counting boxes wants and what `childNodes` is not.
+  Object.defineProperties(Element.prototype, {
+    childNodes: { get: function () {
+      var r = row_of(this.__node);
+      if (!r) return [];
+      var out = [];
+      var m = made.get(this.__node);
+      // A made element's own words are one node of the description's rather than a new node per
+      // reading: a page that walked `firstChild` twice would otherwise be handed two nodes that were
+      // never the same node, and `contains` between them would answer false about a node it had just
+      // been given.
+      if (m && m.text !== '') {
+        if (!m.words) {
+          m.words = globalThis.document.createTextNode(m.text);
+          // Standing inside the element whose words they are, which is what makes
+          // `el.contains(el.firstChild)` the answer a DOM gives rather than `false` about a node the
+          // page was just handed.
+          let standing = made.get(m.words.__node);
+          if (standing) standing.parent = this.__node;
+        }
+        out.push(m.words);
+      }
+      for (var i = 0; i < r.children.length; i++) out.push(wrap(r.children[i]));
+      return out;
+    } },
+    firstChild: { get: function () {
+      var list = this.childNodes;
+      return list.length ? list[0] : null;
+    } },
+    lastChild: { get: function () {
+      var list = this.childNodes;
+      return list.length ? list[list.length - 1] : null;
+    } }
+  });
   // Listening — the one thing an element here offers that is not read out of the table the engine sent.
   // A page hangs a function on an element and the engine brings the event to it when something happens.
   // `capture` and `once` are honoured and `passive` is accepted and means nothing; the third argument of
@@ -1300,6 +1633,40 @@
     var r = row_of(this.__node);
     return r ? '[element ' + r.tag + ']' : '[element]';
   };
+  // --- Making ------------------------------------------------------------------------------------
+  //
+  // An element a page makes is a description until something puts it somewhere, and this is where
+  // the description starts. The number comes from the realm rather than from the document, because
+  // the document's own node ids are the engine's to hand out and this side cannot know the next
+  // one; what the element becomes, and when, is settled by `put` the first time anything places it.
+  var make = function (tag, kind) {
+    read();
+    var node = __fritsMake();
+    made.set(node, {
+      tag: tag,
+      kind: kind,
+      text: '',
+      attrs: {},
+      kids: [],
+      parent: undefined,
+      built: false
+    });
+    // Filed as the object this element already is, so that an element read back out of the document
+    // is the same object the page was handed rather than a second one that happens to agree. Without
+    // this, `el === document.querySelector(…)` would be false about an element the page is holding,
+    // and `contains` would answer false about a node it had just been given.
+    var object = new Element(node);
+    given.set(node, object);
+    return object;
+  };
+  // A tag, lowercased and trimmed the way HTML lowercases them, and refused if it is not one. An
+  // empty tag would be an element with no name, which no page means and no engine can place.
+  var tag_of = function (tag) {
+    var named = String(tag).trim().toLowerCase();
+    if (named === '') throw new TypeError('createElement wants a tag name');
+    return named;
+  };
+
   globalThis.document = {
     get cookie() { return __fritsCookie(); },
     set cookie(v) { __fritsSetCookie(text(v)); },
@@ -1320,6 +1687,18 @@
     get documentElement() { read(); return order.length ? wrap(order[0]) : null; },
     get body() { return by_first('body'); },
     get head() { return by_first('head'); },
+    // An element, made and not yet anywhere. Nothing about it reaches the document until something
+    // puts it there, which is what lets a page build a whole subtree and throw most of it away
+    // without the document ever hearing of the parts it did not keep.
+    createElement: function (tag) { return make(tag_of(tag), 1); },
+    // A run of words. `nodeType` is 3 rather than 1, and it has no children of its own — which is
+    // the whole of what a text node is, and the reason `appendChild(document.createTextNode(x))` is
+    // how a page puts words into an element it is building.
+    createTextNode: function (words) {
+      var node = make('', 3);
+      node.textContent = text(words);
+      return node;
+    },
     getElementById: function (id) { return by_id(text(id)); },
     getElementsByTagName: function (name) { return by_tag(text(name).toLowerCase()); },
     getElementsByClassName: function (names) { return by_class(text(names)); },

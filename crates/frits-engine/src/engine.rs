@@ -482,6 +482,20 @@ pub struct Engine {
     /// `event.preventDefault()`, read off the dispatch's effects the moment it comes back and cleared
     /// before the next one. Set and read inside one call; nothing here waits on an event.
     js_prevented: bool,
+    /// The numbers the realm invented for the elements a page has made, to the nodes they became.
+    ///
+    /// A page can make an element before anything has put it anywhere, and until it is put somewhere
+    /// the realm has only a description and a number of its own. This is where that number meets the
+    /// document's: the realm speaks in the numbers it invented, and every effect is answered through
+    /// here, so a script can write to an element it made three lines ago without ever learning what
+    /// the document called it.
+    ///
+    /// Kept for the life of the document rather than cleared after each script, because a page holds
+    /// on to the elements it made and writes to them long after the script that made them returned.
+    js_made: FxHashMap<u32, NodeId>,
+    /// What [`Engine::js_made`] has learned since the realm was last told. Taken, not kept, by
+    /// [`Engine::js_page`] — the answer travels once and then it is told.
+    js_adopted: Vec<(u32, u32)>,
     /// A script that moved the address bar, with the reason it gave. Taken as a navigation at
     /// the end of the pump rather than where it was written: `location.href` in the middle of
     /// installing a document would otherwise be answered by a page not on screen yet.
@@ -590,6 +604,8 @@ impl Engine {
             js_defer: VecDeque::new(),
             js_ready: false,
             js_prevented: false,
+            js_made: FxHashMap::default(),
+            js_adopted: Vec::new(),
             js_nav: None,
             resources: Resources::default(),
             style: StyleCache::new(StyleCache::media_of(viewport, 2.0, false, false)),
@@ -749,6 +765,11 @@ impl Engine {
         self.js_ready = false;
         self.js_open = false;
         self.js_prevented = false;
+        // The elements the old page made belong to it. A number the realm invented says nothing
+        // about the new document, and carrying the old ones across would have the new page's first
+        // script writing into nodes that no longer exist.
+        self.js_made.clear();
+        self.js_adopted.clear();
         self.js_nav = None;
         self.emit(NavEvent::Started);
         self.emit(NavEvent::UrlChanged(url.serialize()));
@@ -2169,13 +2190,16 @@ impl Engine {
     /// itself, and what the jar will let a script see. Read at the moment of the call rather than
     /// kept, because a script that set a cookie on the line before is entitled to read it back —
     /// and it is the jar, not the realm, that decides whether it is there.
-    fn js_page(&self) -> JsPage {
+    fn js_page(&mut self) -> JsPage {
         JsPage {
             url: self.doc_url.clone(),
             cookie: self.document_cookies(),
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
             elements: self.js_elements(),
+            // Taken rather than copied: the realm is told once what the elements it made became,
+            // and telling it twice would have it moving handles it has already moved.
+            adopted: std::mem::take(&mut self.js_adopted),
         }
     }
 
@@ -2284,6 +2308,7 @@ impl Engine {
             // page, rather than in a log nobody reads.
             self.console(ConsoleLevel::Error, format!("uncaught: {error}"));
         }
+        let mut changed = false;
         for effect in &outcome.effects {
             match effect {
                 Effect::Console { level, text } => self.console(*level, text.clone()),
@@ -2346,6 +2371,76 @@ impl Engine {
                         self.timers.cancel(timer);
                     }
                 }
+                Effect::Create { temp, tag, words, text } => {
+                    // An element the page has made is going somewhere, so the document is told what
+                    // it is. Built detached and linked by the effect that follows, because where a
+                    // node goes is the next decision's and folding the two together would be one
+                    // effect answering two questions.
+                    let node = if *words {
+                        self.page.doc.create_text(text.clone())
+                    } else {
+                        let atom = self.page.doc.intern(tag);
+                        let made = self.page.doc.create_element(atom);
+                        // Words written before the element went anywhere go in with it rather than
+                        // arriving as a second effect: a page that writes `el.textContent` and then
+                        // appends `el` has written one element holding those words.
+                        if !text.is_empty() {
+                            let run = self.page.doc.create_text(text.clone());
+                            self.page.doc.append(made, run);
+                        }
+                        made
+                    };
+                    self.js_made.insert(*temp, node);
+                    self.js_adopted.push((*temp, node.0));
+                }
+                Effect::Put { parent, child, before } => {
+                    if let (Some(p), Some(c)) = (self.js_node(*parent), self.js_node(*child)) {
+                        let anchor = before.and_then(|b| self.js_node(b));
+                        if anchor.is_some() {
+                            self.page.doc.insert_before(p, c, anchor);
+                        } else {
+                            self.page.doc.append(p, c);
+                        }
+                        changed = true;
+                    }
+                }
+                Effect::Take { parent: _, child } => {
+                    if let Some(c) = self.js_node(*child) {
+                        // The parent is named but not needed: unlinking a node is a fact about the
+                        // node, and asking who it stood under is a question the tree already answers.
+                        self.page.doc.detach(c);
+                        changed = true;
+                    }
+                }
+                Effect::Text { node, text } => {
+                    if let Some(at) = self.js_node(*node) {
+                        // Every child goes and one run of words takes their place, which is what
+                        // `textContent` means and what makes writing the empty string a way to empty
+                        // an element rather than a way to give it an invisible child.
+                        for child in self.page.doc.children(at) {
+                            self.page.doc.detach(child);
+                        }
+                        if !text.is_empty() {
+                            let run = self.page.doc.create_text(text.clone());
+                            self.page.doc.append(at, run);
+                        }
+                        changed = true;
+                    }
+                }
+                Effect::SetAttr { node, name, value } => {
+                    if let Some(at) = self.js_node(*node) {
+                        let atom = self.page.doc.intern(name);
+                        self.page.doc.set_attr(at, atom, value.clone());
+                        changed = true;
+                    }
+                }
+                Effect::RemoveAttr { node, name } => {
+                    if let Some(at) = self.js_node(*node) {
+                        let atom = self.page.doc.intern(name);
+                        self.page.doc.remove_attr(at, atom);
+                        changed = true;
+                    }
+                }
                 Effect::PreventDefault => {
                     // The page will do what this event was heading for instead of the engine doing it.
                     // Only a dispatch can produce one — there is no default action to refuse at any
@@ -2354,6 +2449,50 @@ impl Engine {
                 }
             }
         }
+        if changed {
+            // The document moved, and everything that reads it rather than paints it is now a moment
+            // behind: the links, the forms, the order `Tab` walks and the boxes a reader settles.
+            // One walk puts them right, and it is one walk for the whole batch rather than one per
+            // effect — a page building a list of a hundred rows changes the document a hundred times
+            // and means it once.
+            self.js_reextract();
+        }
+    }
+
+    /// A node the realm named, as the document knows it.
+    ///
+    /// A number the realm invented is answered from what has been built; anything else is already a
+    /// node id. `None` is a number that names nothing — an element the realm described and the
+    /// document never got round to building, or one that was never a node at all — and every caller
+    /// here treats it as the page asking for something impossible rather than as a fault of the
+    /// engine's: a page writing to an element it made and threw away has made a mistake, and is owed
+    /// the change not happening rather than a tab that stops.
+    fn js_node(&self, node: u32) -> Option<NodeId> {
+        if let Some(made) = self.js_made.get(&node) {
+            return Some(*made);
+        }
+        if node == NO_NODE {
+            return None;
+        }
+        Some(NodeId(node)).filter(|id| self.page.doc.node(*id).is_some())
+    }
+
+    /// What the document looks like to everything that reads it rather than paints it.
+    ///
+    /// Redone after a page changes the tree, because the walk that produced it ran once when the
+    /// document arrived and a page that has since added a link, a field or a checkbox has moved on
+    /// from what that walk found. The scripts are the one thing kept rather than redone: they were
+    /// queued when the document arrived, and running them again would be a page doing its own
+    /// initialisation twice, which no page means by changing a paragraph.
+    fn js_reextract(&mut self) {
+        let mut extracted = extract(&self.page.doc);
+        extracted.scripts.clear();
+        self.page.extracted = extracted;
+        // Style, then boxes, then the list: a new element has no computed style and no box, and the
+        // frame is drawn from the boxes.
+        self.need_style = true;
+        self.need_layout = true;
+        self.need_list = true;
     }
 }
 
@@ -3491,9 +3630,13 @@ const NOTES: &[&str] = &[
      reach whatever has the keyboard, and the keyboard changing hands is told to the element that \
      gave it up and the one that took it. `preventDefault()` holds off the navigation, the settling \
      of a box, the focus change or the focus move that would have followed, though not that last move \
-     once made. What \
-     a script cannot do is write: no `createElement`, no `innerHTML`, no handler written into a tag \
-     as an `onclick`. Nor is everything reported: no `mousemove`; the two tellings of the keyboard \
+     once made. A script can write its own document as well as read it: `createElement` and \
+     `createTextNode`, `appendChild` and `insertBefore` and `removeChild` and `replaceChild`, \
+     `textContent`, `setAttribute` and `removeAttribute`, `className`, `id` and `classList` all reach \
+     the document, and a page that builds a list out of nothing lays it out and paints it exactly as \
+     though it had been written into the page. What is not here is the rest of it: no `innerHTML`, \
+     which would mean a parser for a fragment, and no handler written into a tag as an `onclick`. \
+     Nor is everything reported: no `mousemove`; the two tellings of the keyboard \
      do not bubble, and `focusin`, `focusout` and the window's own focus have no dispatch here.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
      background goes where `background-position` puts it, at the size `background-size` asks \
@@ -7928,22 +8071,98 @@ mod tests {
                 "{lines:?} has no {expected:?}"
             );
         }
-        // `textContent` is a thing a page writes, and this document cannot be written: the page is
-        // told so, on its own console, and the document it painted is the one it was served.
+        // `textContent` is a thing a page writes, and the document takes it: the write is an effect
+        // like any other, the engine carries it out, and the document the next script is handed is
+        // the one the page rewrote rather than the one it was served.
         assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("Error")
-                    && line.contains("cannot change this document")),
-            "the write is refused out loud: {lines:?}"
+            !lines.iter().any(|line| line.starts_with("Error")),
+            "nothing went wrong writing to the document: {lines:?}"
         );
         assert_eq!(
             engine
                 .evaluate("document.getElementById('headline').textContent")
                 .ok()
                 .as_deref(),
-            Some("Hello world"),
-            "and the refusal means it afterwards as well"
+            Some("Rewritten"),
+            "the write reached the document, and a later script reads it back"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A page a script builds is the same page as one written by hand.
+    ///
+    /// Two documents, the same eight rows, and the only difference is that one of them has its rows
+    /// in the bytes and the other has a script that makes them. If a page's writing reaches
+    /// anything more than the realm's own idea of what it wrote, the two have to come out the same
+    /// — the same count of elements, the same boxes, and the same picture — and this is the test
+    /// that says so.
+    #[test]
+    fn a_page_built_by_script_is_indistinguishable_from_one_written_by_hand() {
+        const STYLE: &str = "<style>div { height: 40px; margin: 0; background: rgb(200, 40, 40) }</style>";
+        let mut built = String::from("<title>Same</title>");
+        built.push_str(STYLE);
+        built.push_str(
+            "<script>for (var i = 0; i < 8; i++) { \
+               var row = document.createElement('div'); \
+               row.textContent = 'row ' + i; \
+               document.body.appendChild(row); }</script>",
+        );
+        let mut written = String::from("<title>Same</title>");
+        written.push_str(STYLE);
+        for row in 0..8 {
+            written.push_str(&format!("<div>row {row}</div>"));
+        }
+        let dir = workspace(&[
+            ("built.html", built.as_str()),
+            ("written.html", written.as_str()),
+        ]);
+        let (mut one, _) = open(&address(&dir, "built.html"));
+        let (mut two, _) = open(&address(&dir, "written.html"));
+
+        let a = one.stats();
+        let b = two.stats();
+        assert_eq!(
+            a.elements,
+            b.elements + 1,
+            "the built page carries one element more than the written one, and it is the \
+             `<script>` that had to be in the page to do the building"
+        );
+        assert_eq!(
+            a.layout_boxes, b.layout_boxes,
+            "and as many boxes, which is to say the cascade and the layout took them the same way"
+        );
+        assert_eq!(
+            a.glyphs, b.glyphs,
+            "and the same letters, so the words the script wrote are shaped like the ones the \
+             parser found"
+        );
+
+        let frame_of = |engine: &mut Engine| {
+            engine
+                .snapshot(FrameTarget::Cpu(PixelVec::blank(400, 400, 1.0)))
+                .expect("a frame")
+                .pixels
+                .expect("a CPU buffer")
+                .rgba
+                .clone()
+        };
+        let painted = frame_of(&mut one);
+        assert_eq!(
+            painted,
+            frame_of(&mut two),
+            "and the two pictures are the same picture, pixel for pixel"
+        );
+        // The colour the sheet gives a row, which is nowhere in either page's bytes as a thing the
+        // parser could have found on its own.
+        let rows = painted
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| **p == [200, 40, 40, 255])
+            .count();
+        assert!(
+            rows > 1000,
+            "eight rows of that colour are on the picture rather than merely in the tree: {rows}"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
@@ -8751,17 +8970,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
+    /// A throw ends the script that threw and nothing behind it: the scripts after it are still
+    /// queued, still run, and still get their effects applied.
     #[test]
-    fn a_page_that_reaches_for_what_is_not_built_is_told_so_and_the_next_script_still_runs() {
-        // The document can be read and not written, so there is no `document.createElement` here,
-        // and it says so rather than answering with an object nothing can be attached to: a stub
-        // that reports success leaves a page waiting for an element that will never be painted. What
-        // is worth testing at the engine is that a throw ends the script that threw and not the
-        // document — the scripts after it are still queued, still run, and still get their effects
-        // applied.
+    fn a_page_that_throws_loses_the_script_that_threw_and_nothing_behind_it() {
+        // A selector with a combinator in it is one this engine cannot read, and it throws rather
+        // than answering with the empty list it cannot honestly mean — which makes it the one call
+        // here that a page can get wrong on purpose.
         let page = r#"<title>Two scripts</title>
-             <script>console.log("before"); document.createElement("p"); console.log("never");</script>
-             <script>console.log("second script"); document.title = "The second script got here";</script>"#;
+             <script>console.log("before"); document.querySelector("ul > li"); console.log("never");</script>
+             <script>console.log("second script"); document.title = "The second script got here";</script>
+             <ul><li>one</li></ul>"#;
         let dir = workspace(&[("page.html", page)]);
         let (engine, events) = open(&address(&dir, "page.html"));
         let lines = console_of(&events);

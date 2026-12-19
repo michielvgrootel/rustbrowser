@@ -16,9 +16,14 @@ The engine renders real pages today. `frits-cli caps` reports **13 of 23** capab
 | HTML5 parser, CSS cascade | GPU raster |
 | Flexbox, Grid | Video, MSE, EME / DRM |
 | Text shaping, Images | WebGL, WebGPU, WebAudio |
-| JavaScript, DOM events | WASM |
+| JavaScript, DOM writes, DOM events | WASM |
 | Forms, Cookies, HTTP cache | Service workers |
 | Compressed HTTP, DevTools | Accessibility |
+
+A page can build its own document: `createElement`, `appendChild` and the rest of the tree, plus
+`textContent`, `setAttribute` and `classList`. A page built out of nothing by a script lays out and
+paints exactly as though it had been written into the page — the two come out pixel for pixel the
+same — though there is no `innerHTML`, which would mean a parser for a fragment.
 
 `frits-cli caps` prints the full detail, including what a script *can* and *cannot* reach —
 which is worth reading before drawing conclusions from a blank page.

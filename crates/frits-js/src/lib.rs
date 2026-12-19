@@ -2,12 +2,12 @@
 //!
 //! A page's `<script>` runs here, in a [Boa](boa_engine) realm with the objects a script reaches
 //! for first — `console`, `location`, `URL`, `URLSearchParams`, `document.cookie`, `setTimeout`, and the
-//! document's own elements to read — and nothing else. What is not here answers for itself: a script that
-//! calls `document.createElement` gets a `TypeError` back as a console line rather than a broken page,
-//! because *this page wanted something this engine does not have* is a fact worth reporting, and
-//! silently doing nothing is how a page ends up blank with no explanation anywhere.
+//! document's own elements to read *and write* — and nothing else. What is not here answers for itself:
+//! a script that reaches for `innerHTML` gets `not a function` back as a console line rather than a
+//! broken page, because *this page wanted something this engine does not have* is a fact worth
+//! reporting, and silently doing nothing is how a page ends up blank with no explanation anywhere.
 //!
-//! ## What a script can read of the document
+//! ## What a script can do to the document
 //!
 //! [`Page::elements`] carries the whole document in data — one [`Element`] per element, in document
 //! order, with its tag, `id`, classes, attributes, text and place in the tree — and the prelude
@@ -15,10 +15,11 @@
 //! `textContent` on them. The one part of it that is not the page as written is where the reader stands
 //! among a field's words, [`Element::selection`], which comes and goes with the keyboard — and is the
 //! reason the realm is handed the document afresh with every request rather than reading it once. It is a
-//! snapshot rather than a handle, and that is not a shortcut: a
-//! script has no way to change the tree — no `createElement`, no `innerHTML`, no attribute to set,
-//! no event of its own to dispatch — so a snapshot and a live view have exactly the same things to
-//! read, and the snapshot is the one that can cross a thread.
+//! snapshot rather than a handle, and that is not a shortcut: a script writes to the document by
+//! naming what it wants changed, and the change comes back as an [`Effect`] for the engine to carry
+//! out, so the snapshot is still the one that can cross a thread. What a page writes is visible to
+//! the script that wrote it at once — see [`Page::adopted`] for how an element a page has just made
+//! comes back to it as a node.
 //!
 //! ## What a page hears when something happens
 //!
@@ -104,6 +105,57 @@ pub enum Effect {
     /// engine doing it. Nothing else can say this, and nothing outside the run of a dispatched event
     /// reads it — there is no default action to refuse at any other moment.
     PreventDefault,
+    /// `document.createElement(tag)`: make an element that is not in the document yet.
+    ///
+    /// `temp` is the number the realm invented for it, and it is the engine's to answer for: the
+    /// document hands out node ids of its own, so the realm cannot guess which node this became.
+    /// [`Page::adopted`] is how the answer gets back.
+    ///
+    /// An element made and never put anywhere is never built at all, which is the point — a page
+    /// that makes ten thousand elements and attaches one hundred should not leave ninety-nine
+    /// hundred of them in the document, findable by `getElementById` and invisible to everything
+    /// else. The realm therefore holds what the element was made to be and only speaks of it once
+    /// something is being done with it.
+    Create {
+        temp: u32,
+        /// The tag, lowercased. Meaningless for a text node, which has none.
+        tag: String,
+        /// Whether this is a run of words rather than an element. A text node has no tag and no
+        /// children, and the document keeps the two as different kinds of node — which is why this
+        /// says which it is rather than leaving the engine to guess from an empty tag.
+        words: bool,
+        /// What the node holds: the words of a text node, or what `textContent` was set to before
+        /// an element went anywhere. Empty means nothing was written.
+        text: String,
+    },
+    /// `parent.appendChild(child)`, `insertBefore` and `replaceChild`: put a node into a parent.
+    ///
+    /// `before` is `None` for an append and names the sibling an insert goes in front of. Every
+    /// number here may be one the realm invented on an earlier line of the same script, which the
+    /// engine answers from what it has just built rather than from the document it was handed.
+    Put {
+        parent: u32,
+        child: u32,
+        before: Option<u32>,
+    },
+    /// `parent.removeChild(child)`: take a node out. The subtree goes with it, and the node is not
+    /// freed — this engine has no garbage collector for a document, and a detached subtree that
+    /// nothing can reach is not worth a sweep of every page to find out.
+    Take { parent: u32, child: u32 },
+    /// `el.textContent = …`: every child of `node` goes, and one text node of `text` takes their
+    /// place. Writing the empty string leaves the element with nothing inside it rather than with
+    /// an empty text node, which is what makes `el.textContent = ''` a way to empty an element.
+    Text { node: u32, text: String },
+    /// `el.setAttribute(name, value)`, and the `className` and `id` that are attributes underneath
+    /// all along.
+    SetAttr {
+        node: u32,
+        name: String,
+        value: String,
+    },
+    /// `el.removeAttribute(name)`. The only way to say the opposite of a flag attribute, `checked`
+    /// and `selected` meaning *present*.
+    RemoveAttr { node: u32, name: String },
 }
 
 /// Something the engine knows happened to the page, and which element it happened to.
@@ -350,6 +402,24 @@ pub struct Element {
 /// The parent no element has: the document node, which has no row because it is not an element.
 pub const NO_NODE: u32 = u32::MAX;
 
+/// Where the numbers the realm invents for elements it has made begin, counting *down*.
+///
+/// A page can make an element before anything has put it anywhere, and until it is put somewhere
+/// there is no node for it to be: the document hands out ids of its own and the realm cannot know
+/// the next one. So the realm counts down from just under [`NO_NODE`] instead, and the engine says
+/// which node each of those became on the next page — see [`Page::adopted`].
+///
+/// The two never meet. A document's own ids are indices into its node vector and start at zero, so
+/// telling them apart is a comparison against this bound rather than a question asked of anyone.
+/// A million invented numbers is far more than one script makes, and a document large enough to
+/// reach up here would have long since run out of memory doing it.
+pub const MADE_FROM: u32 = u32::MAX - 1_000_000;
+
+/// Whether `node` is a number the realm invented rather than one the document gave.
+pub fn is_made(node: u32) -> bool {
+    node >= MADE_FROM && node != NO_NODE
+}
+
 /// What the host knows about the page a script is about to run against.
 ///
 /// Passed with every command rather than remembered, so the realm always answers with what the
@@ -368,14 +438,30 @@ pub struct Page {
     /// The tab's name, which is what `document.title` reads.
     pub title: String,
     /// The document's elements, in document order, as [`Element`] describes them. Empty for a tab
-    /// that has no document — `about:blank` has no elements either — and, like everything else
-    /// here, read-only: the realm is told what the document holds, never asked to change it.
+    /// that has no document — `about:blank` has no elements either.
+    ///
+    /// A script changes the document by naming what it wants changed rather than by reaching into
+    /// this table and rewriting it, which is what keeps the table something that can cross a thread
+    /// and keeps one answer to any question about what an element holds.
     ///
     /// The realm walks it once per request — the prelude is told to forget the document it was handed last
     /// time before every script, event and timer — so that a page reading a field mid-event gets the words
     /// and the reader's place as they are now. Nothing in a script can make it a moment out of date, and
     /// the engine may still have moved the document along between two of these.
     pub elements: Vec<Element>,
+    /// What the elements the page made have become, as pairs of the number the realm invented and the
+    /// node id the document gave.
+    ///
+    /// The realm cannot know this itself. A node id comes out of the document's own vector, so the one
+    /// number that says which node `document.createElement` made is a number only the engine has — and
+    /// the engine cannot say it while the script is still running, because the engine is the one waiting
+    /// on the script. So the answer travels the other way, on the next page rather than the one that
+    /// asked for it, and the realm moves the handles it handed out onto the nodes they became.
+    ///
+    /// Without this a page could build a document and then lose it: `el` would still be the number it
+    /// was made as, `el.textContent` would read out of a row that no longer exists, and the element
+    /// the page is holding would be one the document has never heard of.
+    pub adopted: Vec<(u32, u32)>,
 }
 
 /// A script's answer: what it said, what it did, and what it produced.

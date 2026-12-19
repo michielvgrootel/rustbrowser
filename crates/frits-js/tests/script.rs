@@ -119,6 +119,8 @@ fn page() -> Page {
         user_agent: "frits-test/1".to_string(),
         title: "Example".to_string(),
         elements: document(),
+        // Nothing has been made yet, so there is nothing to say what it became.
+        adopted: Vec::new(),
     }
 }
 
@@ -447,47 +449,287 @@ fn effects_before_a_failure_are_not_lost_with_it() {
 }
 
 #[test]
-fn a_script_can_read_the_document_but_not_write_it() {
+fn a_script_can_read_the_document_and_write_it() {
     let mut runtime = opened();
-    // Reading the document is built. Writing it is not, and what is not built is *missing* rather
-    // than stubbed: a `createElement` that returned an object nothing could attach it to would
-    // leave the page believing it had painted something.
+    // The tree can be written to now, and what still cannot be done is *missing* rather than
+    // stubbed: `innerHTML` would mean a parser for a fragment, and a page reaching for one is told
+    // it is not there rather than handed something that answers `null` and leaves the page believing
+    // its markup had landed.
     let out = runtime.evaluate(
         "[typeof document.createElement, typeof document.body.innerHTML, \
          typeof document.body.appendChild, typeof document.body.classList.add].join(',')",
         &page(),
     );
     assert_eq!(
-        out.value, "undefined,undefined,undefined,undefined",
-        "no half of a DOM pretends to exist"
+        out.value, "function,undefined,function,function",
+        "a page can build a tree, and cannot parse one into it"
     );
 
-    // Listening is the exception, and the only exception: an element takes a listener because there
-    // is an engine to bring events to it, which is a great deal less than pretending to be a tree a
-    // page could add to.
     assert_eq!(
         read(&mut runtime, "typeof document.body.addEventListener"),
         "function",
         "a page can hang something on an element, because the engine will knock on it"
     );
 
-    // The three properties a page would normally write are the other exception: they are there to be
-    // read, so writing one answers with the reason rather than doing nothing at all.
+    // Writing to an element the document already holds is one effect naming the node and the words.
     let out = runtime.run(
         "document.getElementById('headline').textContent = 'Goodbye'",
         &page(),
     );
-    let error = out.error.unwrap_or_default();
-    assert!(
-        error.contains("cannot change this document"),
-        "a write has to be refused out loud: {error}"
+    assert_eq!(
+        out.effects,
+        vec![Effect::Text {
+            node: 4,
+            text: "Goodbye".to_string()
+        }],
+        "the write is the engine's to carry out: {out:?}"
     );
+
+    // The script that wrote it reads back what it wrote, in the same script. The engine is not told
+    // anything until the run returns, so a page reading its own write would otherwise be reading the
+    // document as it was a moment before — which is the one thing nobody means by writing something.
+    assert_eq!(
+        read(
+            &mut runtime,
+            "document.getElementById('headline').textContent = 'Again'; \
+             document.getElementById('headline').textContent"
+        ),
+        "Again"
+    );
+
+    // And the next script is answered out of the document the engine handed over, which still says
+    // what the page was written with. The realm did not remember the write on its own account: the
+    // effect is the only thing that left, and a page is told the truth about the document it was
+    // given rather than about one that only exists in a script's imagination.
     assert_eq!(
         runtime
             .evaluate("document.getElementById('headline').textContent", &page())
             .value,
-        "Hello world",
-        "and the refusal means it, in this script and in the next"
+        "Hello world"
+    );
+}
+
+// --- Writing the tree ---------------------------------------------------------------------------
+//
+// A page building a document rather than being given one. An element stays a description in the
+// realm until something puts it anywhere, and what follows is what the engine is told when it does —
+// so these say what a page's `createElement` and `appendChild` cost, and what they cost nothing.
+
+/// The number the realm invents for the first element a page makes in a fresh realm. Counting is
+/// downward from just under [`frits_js::NO_NODE`], so it is a number no document would hand out.
+const FIRST_MADE: u32 = u32::MAX - 1;
+
+#[test]
+fn a_page_can_build_an_element_and_put_it_somewhere() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var el = document.createElement('p'); el.textContent = 'hi'; document.body.appendChild(el);",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Create {
+                temp: FIRST_MADE,
+                tag: "p".to_string(),
+                words: false,
+                text: "hi".to_string(),
+            },
+            Effect::Put {
+                parent: 3,
+                child: FIRST_MADE,
+                before: None,
+            },
+        ],
+        "the words written before the element went anywhere go in with it: {out:?}"
+    );
+}
+
+#[test]
+fn an_element_made_and_never_put_anywhere_costs_the_document_nothing() {
+    let mut runtime = opened();
+    // The whole reason an element is a description until something places it: a page that builds a
+    // list and throws half of it away should not leave the other half in the document, findable by
+    // `getElementById` and painted by nobody.
+    let out = runtime.run(
+        "var a = document.createElement('div'); a.id = 'ghost'; \
+         var b = document.createElement('span'); b.textContent = 'nowhere';",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert!(
+        out.effects.is_empty(),
+        "nothing was placed, so the document was not told about any of it: {out:?}"
+    );
+    // The elements are still there to be read, because the page is holding them.
+    assert_eq!(
+        read(&mut runtime, "var g = document.createElement('div'); \
+             [g.tagName, g.nodeType, g.textContent, g.children.length].join('|')"),
+        "DIV|1||0"
+    );
+}
+
+#[test]
+fn the_class_list_writes_back_the_attribute_it_is_read_from() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var t = document.getElementById('headline'); \
+         t.classList.add('fresh'); t.classList.remove('lead');",
+        &page(),
+    );
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::SetAttr {
+                node: 4,
+                name: "class".to_string(),
+                value: "big lead fresh".to_string(),
+            },
+            Effect::SetAttr {
+                node: 4,
+                name: "class".to_string(),
+                value: "big fresh".to_string(),
+            },
+        ],
+        "the whole list written back each time, the attribute being the one place it lives: {out:?}"
+    );
+    // And the script that wrote it reads back what it wrote, in the same script.
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var t = document.getElementById('headline'); t.classList.add('fresh'); t.className"
+        ),
+        "big lead fresh"
+    );
+}
+
+#[test]
+fn a_child_taken_out_is_told_to_the_engine() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "document.body.removeChild(document.getElementById('headline'))",
+        &page(),
+    );
+    assert_eq!(
+        out.effects,
+        vec![Effect::Take {
+            parent: 3,
+            child: 4
+        }],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_child_replaced_takes_the_place_of_the_one_it_replaces() {
+    let mut runtime = opened();
+    // `replaceChild` is *replace*: the new node stands where the old one stood, and the list keeps
+    // its order. Appending it instead would leave a page reading `firstChild` reading the wrong end
+    // of a list it had only just reordered.
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var list = document.createElement('ul');
+               list.appendChild(document.createElement('li'));
+               list.appendChild(document.createElement('li'));
+               var fresh = document.createElement('li');
+               list.replaceChild(fresh, list.firstChild);
+               [list.children.length, list.firstChild === fresh].join('|')"#
+        ),
+        "2|true"
+    );
+    // And the engine is told: the new node in front of the old one, then the old one gone.
+    let out = runtime.run(
+        "var list = document.querySelector('ul'); \
+         var fresh = document.createElement('li'); \
+         list.replaceChild(fresh, list.firstChild);",
+        &page(),
+    );
+    assert!(
+        out.effects.iter().any(|e| matches!(e, Effect::Take { .. })),
+        "the old child is taken out: {out:?}"
+    );
+    assert!(
+        out.effects.iter().any(|e| matches!(e, Effect::Put { .. })),
+        "and the new one put in: {out:?}"
+    );
+}
+
+#[test]
+fn the_first_child_of_an_element_is_the_same_node_every_time_it_is_asked_for() {
+    let mut runtime = opened();
+    // A made element's words are one text node rather than a new one per reading, so a page that
+    // walks `firstChild` twice is walking the same node twice and `contains` between the two answers
+    // true about a node it was just handed.
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var el = document.createElement('p');
+               el.textContent = 'words';
+               [el.firstChild === el.firstChild,
+                el.contains(el.firstChild),
+                el.firstChild.nodeType].join('|')"#
+        ),
+        "true|true|3"
+    );
+}
+
+#[test]
+fn a_node_put_in_front_of_another_names_the_sibling_it_goes_before() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var i = document.createElement('i'); \
+         document.body.insertBefore(i, document.getElementById('headline'));",
+        &page(),
+    );
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Create {
+                temp: FIRST_MADE,
+                tag: "i".to_string(),
+                words: false,
+                text: String::new(),
+            },
+            Effect::Put {
+                parent: 3,
+                child: FIRST_MADE,
+                before: Some(4),
+            },
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_run_of_words_is_a_node_of_its_own() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var t = document.createTextNode('words'); document.body.appendChild(t);",
+        &page(),
+    );
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Create {
+                temp: FIRST_MADE,
+                tag: String::new(),
+                words: true,
+                text: "words".to_string(),
+            },
+            Effect::Put {
+                parent: 3,
+                child: FIRST_MADE,
+                before: None,
+            },
+        ],
+        "a text node says it is one rather than leaving the engine to guess from an empty tag: \
+         {out:?}"
+    );
+    assert_eq!(
+        read(&mut runtime, "document.createTextNode('x').nodeType"),
+        "3"
     );
 }
 

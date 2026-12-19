@@ -3384,11 +3384,11 @@ fn caps_says_what_this_build_cannot_do() {
         text.contains("HTML5 parser") && text.contains("yes"),
         "{text}"
     );
-    // Scripts genuinely run now, and so does everything a page leans on a script for short of writing
-    // the document: a click reaches the element it landed on, and `preventDefault()` is obeyed. Saying
-    // `no` about either would be a lie; the rows are only honest next to a note that says which half is
-    // missing, which is the document itself — and the mouse and key states a real browser reports around
-    // the two it reports here.
+    // Scripts genuinely run now, and so does everything a page leans on a script for: a click reaches
+    // the element it landed on, `preventDefault()` is obeyed, and a page can build its own document
+    // out of nothing. Saying `no` about any of it would be a lie; the rows are only honest next to a
+    // note that says what is still missing, which is the fragment parser `innerHTML` would need and
+    // the mouse and key states a real browser reports around the two it reports here.
     assert!(
         text.contains("yes  JavaScript"),
         "scripts run, so the report has to say so: {text}"
@@ -3398,8 +3398,12 @@ fn caps_says_what_this_build_cannot_do() {
         "and a page is told when something happens to it: {text}"
     );
     assert!(
-        text.contains("note:") && text.contains("cannot do is write"),
-        "and has to say which part of the DOM a script is missing: {text}"
+        text.contains("note:") && text.contains("can write its own document"),
+        "and has to say that a page can build its own document: {text}"
+    );
+    assert!(
+        text.contains("innerHTML"),
+        "while what is still missing is named rather than left implied: {text}"
     );
 }
 

@@ -29,18 +29,32 @@ use boa_engine::{
 
 use frits_core::engine::ConsoleLevel;
 
-use crate::{Effect, Event, Outcome, Page, Request};
+use crate::{Effect, Event, Outcome, Page, Request, MADE_FROM, NO_NODE};
 
 /// What the engine is asked for when the page has no realm to run in.
 const NO_PAGE: &str = "there is no page open in the script engine";
 
-/// The engine's answer for the page the realm is running, kept inside the realm so it cannot
-/// outlive the document it describes.
-#[derive(Debug, Default)]
+/// The first number the realm will invent for an element a page has made. Counting is downward from
+/// here, and [`crate::MADE_FROM`] is where it stops.
+const MADE_NEXT: u32 = NO_NODE - 1;
+
+/// The realm's own state.
+///
+/// A `RefCell` rather than a plain field because Boa hands a native function only a shared borrow of
+/// the context. Each of these calls borrows for the length of one line and never across a call back
+/// into JavaScript, which is what keeps the borrow from ever being contested.
+#[derive(Debug)]
 struct Host {
     page: Page,
     /// What the script has asked for since the last answer was taken.
     effects: Vec<Effect>,
+    /// The number the next element the page makes will be invented as.
+    ///
+    /// Counted down from [`MADE_NEXT`], and never into the document's own ids: those are indices into
+    /// a vector the document owns and start at zero, so a number handed out here cannot collide with
+    /// one handed out there. A million of them is more than one script makes, and the count stops
+    /// rather than wrapping into [`NO_NODE`], which would be a parent no element has.
+    made: u32,
 }
 
 /// Take the realm's loop: one request, one answer, until asked to stop.
@@ -93,6 +107,14 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsArm", 3, arm_native),
     ("__fritsCancel", 1, cancel_native),
     ("__fritsDocument", 0, document_native),
+    ("__fritsMake", 0, make_native),
+    ("__fritsBuild", 4, build_native),
+    ("__fritsPut", 3, put_native),
+    ("__fritsTake", 2, take_native),
+    ("__fritsWords", 2, words_native),
+    ("__fritsMark", 3, mark_native),
+    ("__fritsUnmark", 2, unmark_native),
+    ("__fritsAdopted", 0, adopted_native),
 ];
 
 /// What one of those looks like, before it is wrapped in a `NativeFunction`.
@@ -104,6 +126,7 @@ fn new_realm(page: &Page) -> Context {
     context.insert_data(RefCell::new(Host {
         page: page.clone(),
         effects: Vec::new(),
+        made: MADE_NEXT,
     }));
     for &(name, length, body) in NATIVES {
         if context
@@ -652,15 +675,137 @@ fn document_native(
     Ok(rows.into())
 }
 
+/// `document.createElement(tag)` — a number, and nothing else.
+///
+/// The element is not made here. A node id comes out of the document's own vector, and the engine is
+/// the one holding it, so all this realm can do is invent a number of its own and say later what the
+/// element was to be. Counting is downward from [`MADE_NEXT`] and stops at [`MADE_FROM`], which is
+/// far enough from the document's own ids that the two can never be confused for one another.
+fn make_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let Some(host) = host(context) else {
+        return Ok(JsValue::from(MADE_NEXT));
+    };
+    let id = host.borrow_mut().made;
+    // Stopped rather than wrapped: running past the bottom would hand out [`NO_NODE`], which is the
+    // parent no element has, and a page that has made a million elements has other problems.
+    host.borrow_mut().made = id.saturating_sub(1).max(MADE_FROM);
+    Ok(JsValue::from(id))
+}
+
+/// An element the page has made is going somewhere, so the document is told what it is.
+///
+/// This is the moment an element stops being a description and becomes a node — which is why an
+/// element made and never put anywhere never reaches the document at all, and costs it nothing.
+fn build_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let temp = ordinal(args, 0);
+    let words = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
+    let tag = arg(args, 2, context).trim().to_ascii_lowercase();
+    let text = arg(args, 3, context);
+    push(context, Effect::Create { temp, tag, words, text });
+    Ok(JsValue::undefined())
+}
+
+/// `parent.appendChild(child)`, and `insertBefore` with a sibling to go in front of.
+///
+/// `before` is `undefined` for an append, which is the ordinary case and the one worth not making a
+/// caller spell out. Every number may be one this realm invented on an earlier line of the same
+/// script; the engine answers those from what it has just built.
+fn put_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let parent = ordinal(args, 0);
+    let child = ordinal(args, 1);
+    let before = match args.get(2) {
+        Some(value) if !value.is_undefined() && !value.is_null() => Some(ordinal(args, 2)),
+        _ => None,
+    };
+    push(context, Effect::Put { parent, child, before });
+    Ok(JsValue::undefined())
+}
+
+/// `parent.removeChild(child)`.
+fn take_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let parent = ordinal(args, 0);
+    let child = ordinal(args, 1);
+    push(context, Effect::Take { parent, child });
+    Ok(JsValue::undefined())
+}
+
+/// `el.textContent = …`.
+fn words_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let text = arg(args, 1, context);
+    push(context, Effect::Text { node, text });
+    Ok(JsValue::undefined())
+}
+
+/// `el.setAttribute(name, value)`, and `className` and `id`, which are attributes underneath.
+///
+/// The name is lowercased here rather than in the prelude, because an HTML document lowercases
+/// attribute names and a page asking for `HREF` is not asking for a different attribute.
+fn mark_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let name = arg(args, 1, context).to_ascii_lowercase();
+    let value = arg(args, 2, context);
+    push(context, Effect::SetAttr { node, name, value });
+    Ok(JsValue::undefined())
+}
+
+/// `el.removeAttribute(name)`.
+fn unmark_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let name = arg(args, 1, context).to_ascii_lowercase();
+    push(context, Effect::RemoveAttr { node, name });
+    Ok(JsValue::undefined())
+}
+
+/// What the elements the page made have become, as a flat list of pairs: the number this realm
+/// invented, then the node the document gave it.
+///
+/// This is the answer to a question the realm cannot ask while a script is running, because the
+/// engine is the one waiting on the script. It arrives on the next page rather than the one that
+/// asked for it, and the prelude moves the handles it handed out onto the nodes they became.
+fn adopted_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let out = JsArray::new(context)?;
+    for (temp, real) in &page.adopted {
+        out.push(JsValue::from(*temp), context)?;
+        out.push(JsValue::from(*real), context)?;
+    }
+    Ok(out.into())
+}
+
 /// The window, as far as a page is concerned — kept in a file of its own so that it is written, and
 /// read, as the JavaScript it is.
 ///
-/// What is *not* in it matters as much as what is. There is no `document.createElement`, no
-/// `innerHTML`, no attribute a page may set and nothing that writes to the tree: a page that reaches
-/// for one of those gets `document.createElement is not a function`, which is the truth, rather than
-/// a stub that answers `null` and leaves the page believing its elements are merely missing. The one
-/// thing built to say so out loud is a selector this engine cannot read, which throws rather than
-/// returning the empty list it cannot honestly mean.
+/// What is *not* in it matters as much as what is. There is no `innerHTML` and no attribute a page
+/// may set by name alone: a page that reaches for one of those gets `not a function`, which is the
+/// truth, rather than a stub that answers `null` and leaves the page believing its markup had
+/// landed. What *is* here is the tree a page can build — `createElement`, `appendChild` and the rest
+/// — and the one thing built to say so out loud is a selector this engine cannot read, which throws
+/// rather than returning the empty list it cannot honestly mean.
 ///
 /// Reading the document and listening for what happens to it are two different things, and only the
 /// first of them is a snapshot: elements take listeners and the engine hands events to them. What a
