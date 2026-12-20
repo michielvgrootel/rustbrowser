@@ -833,6 +833,13 @@ fn feature(cond: &str, ctx: &MediaCtx) -> bool {
     if inner.starts_with('(') {
         return media_matches(inner, ctx);
     }
+    // Level-4 range syntax: `(width >= 1160px)`, `(width < 500px)`,
+    // `(100px <= width <= 200px)`. The colon form below is the level-3 spelling
+    // of the same comparison; a comparison operator in feature position is the
+    // level-4 one, and pages written for current browsers use it throughout.
+    if let Some(applies) = range_query(inner, ctx) {
+        return applies;
+    }
     let Some(at) = first_top_level(inner, b':') else {
         return bare_feature(inner, ctx);
     };
@@ -842,6 +849,56 @@ fn feature(cond: &str, ctx: &MediaCtx) -> bool {
         return false;
     }
     eval_feature(&name, want, ctx)
+}
+
+/// The four comparison operators a level-4 range is written with.
+const RANGE_OPS: [&str; 4] = [">=", "<=", ">", "<"];
+
+fn is_range_op(tok: &str) -> bool {
+    RANGE_OPS.contains(&tok)
+}
+
+/// Media Queries Level 4 range syntax: `<feature> <op> <value>` and the two-sided
+/// `<value> <op> <feature> <op> <value>`. `None` when the inside is not one, so
+/// anything else — the colon form, a bare feature — keeps its own path.
+fn range_query(inner: &str, ctx: &MediaCtx) -> Option<bool> {
+    let toks: Vec<&str> = inner.split_whitespace().collect();
+    match toks.as_slice() {
+        [name, op, value] if is_range_op(op) => {
+            let have = feature_value(name, ctx)?;
+            let want = px(value)?;
+            Some(compare(op, have, want))
+        }
+        [lo, op, name, op2, value] if is_range_op(op) && is_range_op(op2) => {
+            let low = px(lo)?;
+            let have = feature_value(name, ctx)?;
+            let high = px(value)?;
+            // The left comparison reads value-first (`100px <= width`), the right
+            // feature-first (`width <= 200px`).
+            Some(compare(op, low, have) && compare(op2, have, high))
+        }
+        _ => None,
+    }
+}
+
+fn compare(op: &str, have: f32, want: f32) -> bool {
+    match op {
+        ">=" => have >= want,
+        "<=" => have <= want,
+        ">" => have > want,
+        _ => have < want,
+    }
+}
+
+/// The value a bare feature name stands for inside a range. The `min-`/`max-`
+/// spellings are level-3 names and belong to the colon form; a range writes the
+/// feature bare.
+fn feature_value(name: &str, ctx: &MediaCtx) -> Option<f32> {
+    match name.to_ascii_lowercase().as_str() {
+        "width" | "device-width" => Some(ctx.width),
+        "height" | "device-height" => Some(ctx.height),
+        _ => None,
+    }
 }
 
 fn bare_feature(name: &str, ctx: &MediaCtx) -> bool {
@@ -1213,6 +1270,46 @@ mod tests {
             !media_matches("garbage (", &big),
             "an unbalanced query does not apply"
         );
+    }
+
+    #[test]
+    fn range_syntax_media_queries() {
+        let mid = MediaCtx {
+            width: 1280.0,
+            height: 800.0,
+            ..MediaCtx::default()
+        };
+        // One-sided ranges, the spelling current browsers use throughout.
+        assert!(media_matches("(width >= 1160px)", &mid));
+        assert!(media_matches("(width >= 1280px)", &mid));
+        assert!(!media_matches("(width > 1280px)", &mid));
+        assert!(!media_matches("(width >= 1540px)", &mid));
+        assert!(media_matches("(width < 1540px)", &mid));
+        assert!(!media_matches("(width <= 1000px)", &mid));
+        assert!(media_matches("(height >= 800px)", &mid));
+        assert!(!media_matches("(height > 800px)", &mid));
+        // Two-sided ranges.
+        let narrow = MediaCtx {
+            width: 150.0,
+            ..MediaCtx::default()
+        };
+        let wide = MediaCtx {
+            width: 250.0,
+            ..MediaCtx::default()
+        };
+        assert!(media_matches("(100px <= width <= 200px)", &narrow));
+        assert!(!media_matches("(100px <= width <= 200px)", &wide));
+        // Ranges compose with the rest of a query, and group like the colon form.
+        assert!(media_matches(
+            "(width >= 1000px) and (width < 1500px)",
+            &mid
+        ));
+        assert!(media_matches("((width >= 1160px))", &mid));
+        // The level-3 spelling of the same comparison still answers.
+        assert!(media_matches("(min-width: 1160px)", &mid));
+        assert!(!media_matches("(min-width: 1540px)", &mid));
+        // A range over a feature this engine has no value for does not apply.
+        assert!(!media_matches("(aspect-ratio >= 1/1)", &mid));
     }
 
     #[test]
