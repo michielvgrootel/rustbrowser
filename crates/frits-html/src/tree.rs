@@ -268,6 +268,16 @@ const TABLE_ROW_CONTEXT: &[&str] = &["html", "tr", "tbody", "tfoot", "thead", "t
 /// HTML elements that end foreign content.
 const FOREIGN_INTEGRATION: &[&str] = &["title", "desc", "foreignobject"];
 
+/// HTML start tags that end foreign content: in the foreign-content insertion
+/// mode these pop the subtree they landed in before being inserted as HTML,
+/// which is what keeps a `<div>` after an icon out of the icon.
+const FOREIGN_BREAKOUT: &[&str] = &[
+    "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em",
+    "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing",
+    "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike",
+    "sub", "sup", "table", "tt", "u", "ul", "var",
+];
+
 /// The tree builder. Owns the tokenizer, the document and the state that makes
 /// mis-nested markup come out the way a browser's does.
 pub struct Parser<'a> {
@@ -659,7 +669,7 @@ impl<'a> Parser<'a> {
                 self.pop();
                 return;
             }
-            if self.is_boundary(node, Scope::Regular) {
+            if self.is_html_boundary(node, Scope::Regular) {
                 break;
             }
         }
@@ -681,19 +691,29 @@ impl<'a> Parser<'a> {
 
     /// Whether `id` stops a search for an ancestor of a given scope.
     fn is_boundary(&self, id: NodeId, scope: Scope) -> bool {
+        self.is_html_boundary(id, scope)
+            || (self.in_foreign()
+                && self
+                    .doc
+                    .tag_of(id)
+                    .is_some_and(|a| !FOREIGN_INTEGRATION.contains(&self.doc.atom(a))))
+    }
+
+    /// The scope list alone, without the foreign clause. End tags need this one:
+    /// inside a foreign subtree they must walk through it to reach the element
+    /// they close, and `</svg>` under an open `<path>` is the everyday case —
+    /// treating the foreign nodes as barriers there leaves the icon open and
+    /// buries everything after it inside.
+    fn is_html_boundary(&self, id: NodeId, scope: Scope) -> bool {
         let list: &[&str] = match scope {
             Scope::Regular => REGULAR_SCOPE,
             Scope::ListItem => LIST_ITEM_SCOPE,
             Scope::Button => BUTTON_SCOPE,
             Scope::Table => TABLE_SCOPE,
         };
-        let foreign = self.in_foreign();
-        self.doc.tag_of(id).is_some_and(|a| {
-            let t = self.doc.atom(a);
-            // Foreign elements other than the integration points are barriers:
-            // a `<b>` cannot reach out of an `<svg>` subtree.
-            list.contains(&t) || (foreign && !FOREIGN_INTEGRATION.contains(&t))
-        })
+        self.doc
+            .tag_of(id)
+            .is_some_and(|a| list.contains(&self.doc.atom(a)))
     }
 
     fn has_in_scope(&self, tag: &str, scope: Scope) -> bool {
@@ -1216,6 +1236,13 @@ impl<'a> Parser<'a> {
     // ---- start tags ----------------------------------------------------
 
     fn on_start(&mut self, name: &str, attrs: &[Attribute], self_closing: bool) {
+        if self.in_foreign() && FOREIGN_BREAKOUT.contains(&name) {
+            // §13.2.6.5: a breakout-list start tag ends foreign content — the
+            // subtree it landed in closes before the tag is inserted as HTML.
+            while self.in_foreign() {
+                self.pop();
+            }
+        }
         match self.mode {
             Mode::Initial | Mode::BeforeHtml => {
                 // An `<html>` start tag *is* the document element: it is created
@@ -2421,6 +2448,30 @@ mod tests {
         // No doctype in the source means no doctype node, but the structure is
         // still implied, exactly as `documentElement` implies it.
         assert_eq!(whole(""), "<html><head></head><body></body></html>");
+    }
+
+    #[test]
+    fn end_tags_pop_through_an_unclosed_foreign_element() {
+        // A `<path>` written without its slash stays open — foreign content does
+        // not self-close — and `</svg>` has to reach past it, or everything after
+        // the icon ends up inside the icon. A `<figure>` is not on the breakout
+        // list, so only the end-tag walk can save this one.
+        let s = body("<svg><path d=\"x\"><text>1</text></svg><figure id=\"f\">t</figure>");
+        assert!(
+            s.contains("</svg><figure id=\"f\">t</figure>"),
+            "the figure belongs beside the svg, got {s}"
+        );
+    }
+
+    #[test]
+    fn html_start_tags_end_foreign_content() {
+        // §13.2.6.5: a breakout-list start tag pops the foreign subtree it landed
+        // in instead of becoming part of it.
+        let s = body("<svg><path d=\"x\"></svg><div id=\"d\">t</div>");
+        assert!(
+            s.contains("</svg><div id=\"d\">t</div>"),
+            "the div belongs beside the svg, got {s}"
+        );
     }
 
     #[test]
