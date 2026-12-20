@@ -7,7 +7,7 @@ belong to `crates/orb-shell/src/main.rs` (~3.2k lines), a window built on `orb_w
 can be re-applied wherever that shell lives.
 
 The shell that *does* live here is a different program: `crates/frits-browser/src/main.rs`,
-1566 lines of AppKit driving one window and one tab, with no devtools and no cursor of its own.
+2676 lines of AppKit driving one window and several tabs, with no devtools and no cursor of its own.
 None of the four transfers to it:
 
 1. **Tab title** — there is no tab label, and nothing to overwrite. The window title is the
