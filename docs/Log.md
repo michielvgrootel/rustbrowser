@@ -3,22 +3,22 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-forty-one newest entries kept the letter their address carried when they were written while their
+forty-four newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The newest entry needs no such story either: it opens
-with `2`, the second plain `2` the file now carries, and thirteen of the letters these fifty
-headings open with are used more than once. The file's six plain `8`s, its four plain `3`s, its four
-plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five plain `a`s, its `0`
-pair, its `2` pair, its `e` pair and its `d` pair are the plainest kind of duplicate, every heading
-over an address that really does start with the letter it was filed under, where the seventh `8` and
-the fifth `c` are
+carries the letter the new address starts with. The two newest entries need no such story either: they
+open with `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these fifty-four headings open with are used more than once. The file's seven plain `8`s, its four
+plain `3`s, its five plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five
+plain `a`s, its `0` pair, its `2` pair, its three `e`s and its `d` pair are the plainest kind of
+duplicate, every heading over an address that really does start with the letter it was filed under,
+where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The forty-one newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The forty-four newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e` and `8`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -46,7 +46,7 @@ where the line ended, and the line that broke between the CJK ideographs, `keep-
 run whole, and the empty container that was handed to the delegate as its own item, and the pages that
 stand between that were stepped past — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty-four newest were written that way from the start. Nothing
+own message, while the thirty-seven newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -56,6 +56,35 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8a8887354552b71bf4b147dfebd25663cd38623f) — An unclosed SVG no longer swallows the rest of the page
+
+A capture of tweakers.net kept its editorial feed in the DOM and out of the box tree: the feed's
+cards were parsed as children of an SVG `<path>` element, the cascade never styled them, and the tree
+builder skipped their subtree whole. The path had been left open — foreign content does not
+self-close — and every end tag after it, `</svg>` included, walked the stack of open elements and gave
+up at the foreign barrier, leaving the icon open over everything that followed.
+
+End tags inside foreign content now walk through the foreign subtree to reach the element they close,
+and a start tag on the breakout list (`div`, `p`, `table` and kin) pops the foreign subtree before it
+is inserted as HTML. The feed parses where the page wrote it, and a box-tree dump of the capture
+walks 2231 boxes with the feed's cards in their named rows. The width is still missing after that:
+the page grid sizes its tracks from custom properties the engine resolves per element, and on this
+page they collapse to nothing, so the cards carry height in the right rows and no width. That gap is
+recorded here rather than fixed, because it is a sizing story and not a tree story.
+
+## [`e`](https://github.com/michielvgrootel/rustbrowser/commit/e6704505063294b07cb6530ed70121e443f69ace) — A media query written as a range no longer silently fails
+
+Tweakers' sheets spell their breakpoints `(width >= 1160px)`, the Media Queries Level 4 range form,
+and the engine read every one of them as unparseable: the feature parser looked for the level-3
+colon, found none, and answered "does not apply" for the blocks that turn the frontpage's named-area
+grid on. Every responsive block in every sheet written in the range form was dead at every width.
+
+`feature()` now recognises the range form — one-sided and two-sided, with the four comparison
+operators — and evaluates it against the width and height the viewport carries. The colon form and
+the bare features keep their old paths, and a range over a feature the engine has no value for still
+does not apply. With both of these commits in place the capture's feed reaches the box tree with its
+structure and its height intact.
 
 ## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/4579e333d1107ce7d7fe7ee9e7573b51a6884f81) — A stray character in a selector no longer stops the sheet
 
@@ -76,6 +105,14 @@ The loop now notices the turn that consumed nothing and drops the selector, the 
 starts with one reads the same as the one without. A second mark is an ordinary character and mars
 its selector like any other. The page that started it loads end to end — 83 requests, 3847 nodes,
 2127 rules, 174 boxes — and the suite carries one regression test per layer.
+
+## [`c`](https://github.com/michielvgrootel/rustbrowser/commit/c08efda54bdf8096abab54eb3dbb27e69e15f1e6) — A script can now write the document it runs in
+
+A page that built its markup from a script saw none of it: the realm handed scripts a document that
+refused late writes, so `document.write` and the consent managers, ad frames and older pages that lean
+on it wrote into a void. The document now carries the writer the script holds — writes append to the
+live tree, the parser state follows them, and a page assembled from script lays out and paints the way
+a browser paints it.
 
 ## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/227be93c9284dd544065ff1a5a2c8ab4d6471b3c) — The pages that stand between were stepped past, and `--stop-at-gates` was added to leave them
 
