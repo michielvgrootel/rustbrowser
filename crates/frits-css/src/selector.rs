@@ -340,6 +340,7 @@ impl SelParser {
             self.ws();
         }
         loop {
+            let before = self.i;
             let comp = self.compound()?;
             parts.push(comp);
             self.ws();
@@ -357,6 +358,13 @@ impl SelParser {
                     }
                     None => combs.push(Combinator::Descendant),
                 },
+            }
+            if self.i == before {
+                // Nothing was consumed this turn: the character in the way (`!`,
+                // a stray BOM, …) is one no compound can read and no combinator
+                // accepts, so the loop would start over at the same position and
+                // spin forever. The selector is malformed; the caller drops it.
+                return None;
             }
         }
         if parts.is_empty() || parts.iter().all(|c| c.simples.is_empty()) {
@@ -1394,5 +1402,25 @@ mod tests {
         assert_eq!(Nth::parse("3").unwrap(), Nth { a: 0, b: 3 });
         assert_eq!(Nth::parse("-n+3").unwrap(), Nth { a: -1, b: 3 });
         assert_eq!(Nth::parse("even").unwrap(), Nth { a: 2, b: 0 });
+    }
+
+    #[test]
+    fn a_character_no_compound_can_consume_drops_the_selector_instead_of_hanging() {
+        // Each of these used to spin forever: the compound consumed nothing, the
+        // next character was neither a combinator nor a terminator, and the loop
+        // started over at the same position. One stray character must cost its
+        // selector, not the sheet — let alone the page. The BOM is the real-world
+        // case: a stylesheet saved with one opens with it.
+        for bad in ["!b", "a!b", "a@b", "a%b", "a\"b", "\u{feff}.a", "\u{ad}x"] {
+            assert!(Selector::parse(bad).is_none(), "{bad:?} must be dropped");
+            assert!(
+                Selector::parse_list(bad).is_empty(),
+                "{bad:?} must be dropped from the list"
+            );
+        }
+        // The guard changes nothing for selectors that do terminate.
+        assert!(Selector::parse("a b").is_some());
+        assert!(Selector::parse("a > .c::before").is_some());
+        assert_eq!(Selector::parse_list("a, !b, c").len(), 2);
     }
 }

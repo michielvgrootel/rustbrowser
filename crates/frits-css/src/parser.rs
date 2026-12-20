@@ -340,6 +340,10 @@ fn find_comment_end(s: &[u8], from: usize) -> Option<usize> {
 /// Drop every comment, leaving a space (and the newlines) where it was, so that
 /// line numbers survive and `/* ; */` cannot end a declaration.
 fn strip_comments(src: &str) -> String {
+    // A leading byte-order mark is not part of the sheet: browsers drop it before
+    // tokenising, and as a character it would open the first selector with
+    // something no selector can begin with.
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let b = src.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1062,6 +1066,23 @@ mod tests {
             }
         }
         panic!("no style rule in {rules:?}");
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_not_part_of_the_sheet() {
+        // Real stylesheets arrive with a BOM in front — Windows editors and some
+        // CDNs save one — and it must not become the first character of the first
+        // selector.
+        let s = Stylesheet::parse("\u{feff}p { color: red }");
+        assert_eq!(s.rules.len(), 1);
+        let r = style_of(&s.rules);
+        assert_eq!(r.declarations.len(), 1);
+        assert_eq!(r.declarations[0].name, "color");
+        // Only the very first mark is dropped; a second one is an ordinary
+        // character, and the selector it mars is dropped with the rest of the
+        // rule — the sheet survives.
+        let s = Stylesheet::parse("\u{feff}\u{feff}p { color: red }");
+        assert!(s.rules.is_empty());
     }
 
     #[test]
