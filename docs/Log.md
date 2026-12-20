@@ -57,6 +57,26 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/4579e333d1107ce7d7fe7ee9e7573b51a6884f81) — A stray character in a selector no longer stops the sheet
+
+A page captured from tweakers.net rendered blank, and the window hung on it. Timings taken stage by
+stage — read, parse, sheets, restyle, box tree, layout — put the hang in the sheets, and the sheet
+that hung was the framework layout sheet, which opens with a UTF-8 byte-order mark: the kind a
+Windows editor or a CDN leaves in front of a file, and the kind a browser drops before tokenising.
+
+The mark was the trigger and not the disease. A BOM is one character no compound can consume: not an
+identifier start, not whitespace, not a combinator. The selector loop found an empty compound, found
+no combinator to join it with, consumed nothing, and started the turn over at the same position —
+forever. Any character a compound cannot read does the same — `a!b`, `a@b`, a soft hyphen — and one
+stray character in one selector stopped the whole sheet, and one sheet stopped the page, which is the
+opposite of what the parser promises at the top of its file: a page with one typo must still render.
+
+The loop now notices the turn that consumed nothing and drops the selector, the way it already drops
+`.` or `b >`, and a leading mark is dropped before tokenising, as browsers drop it, so a sheet that
+starts with one reads the same as the one without. A second mark is an ordinary character and mars
+its selector like any other. The page that started it loads end to end — 83 requests, 3847 nodes,
+2127 rules, 174 boxes — and the suite carries one regression test per layer.
+
 ## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/227be93c9284dd544065ff1a5a2c8ab4d6471b3c) — The pages that stand between were stepped past, and `--stop-at-gates` was added to leave them
 
 A consent gate is a page that is not the page. The thing worth reading is behind it, and what the gate
