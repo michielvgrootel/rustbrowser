@@ -10,12 +10,12 @@ The shell that *does* live here is a different program: `crates/frits-browser/sr
 2676 lines of AppKit driving one window and several tabs, with no devtools and no cursor of its own.
 None of the four transfers to it:
 
-1. **Tab title** — there is no tab label, and nothing to overwrite. The window title is the
-   document's own title and nothing else: `sync_chrome` rewrites it from `page_info()` on every
-   paint, and the address lives somewhere else entirely — the subtitle and the address bar.
-   `NavEvent::Title` is matched in `pump` and discarded, keeping only `dirty`, because the title
-   reaches the window on the next paint instead. A page that names itself nothing reads
-   `(no title)` while its address stays on show.
+1. **Tab title** — the strip's labels are the pages' own: `NavEvent::Title` stores the title on
+   the tab it came from, and `label` falls back to the address for a tab that has not named
+   itself yet. The window title is still the document's own title and nothing else:
+   `sync_chrome` rewrites it from `page_info()` on every paint, reading `(no title)` while the
+   page names itself nothing, and the address lives somewhere else entirely — the address bar,
+   or under the pointer while a link is lit.
 2. **Pointer invisible** — the defect was `orb_window` hiding the OS cursor and never restoring
    it. This shell holds no cursor code at all, so the one-line fix has nothing to attach to.
 3. **Link bubble** — the engine half is applied (below); the shell half is not needed. The
