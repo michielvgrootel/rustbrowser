@@ -125,7 +125,10 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
             if let Some(tag) = doc.tag_of(node) {
                 let cls = class.and_then(|c| doc.attr(node, c)).unwrap_or("");
                 let tag_str = doc.atom(tag);
-                if cls.contains("ankeiler") || cls.contains("editorial") || cls.contains("fp-grid")
+                if cls.contains("ankeiler")
+                    || cls.contains("editorial")
+                    || cls.contains("fp-grid")
+                    || cls.contains("page-grid")
                 {
                     let parent = n.parent;
                     let ptag = doc
@@ -135,10 +138,16 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
                     let pcls = class.and_then(|c| doc.attr(parent, c)).unwrap_or("");
                     let computed = doc.computed.get(node.0 as usize).cloned();
                     match computed {
-                        Some(Some(style)) => out.push_str(&format!(
-                            "{tag_str}.{cls} display={:?} row={:?} col={:?} <in {ptag}.{pcls}>\n",
-                            style.display, style.grid_row_start, style.grid_column_start
-                        )),
+                        Some(Some(style)) => {
+                            out.push_str(&format!(
+                                "{tag_str}.{cls} display={:?} row={:?} col={:?} cols={:?} rows={:?} <in {ptag}.{pcls}>\n",
+                                style.display,
+                                style.grid_row_start,
+                                style.grid_column_start,
+                                style.grid_template_columns,
+                                style.grid_template_rows
+                            ))
+                        }
                         Some(None) => {
                             out.push_str(&format!("{tag_str}.{cls} UNSTYLED <in {ptag}.{pcls}>\n"))
                         }

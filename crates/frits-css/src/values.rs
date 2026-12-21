@@ -410,7 +410,18 @@ pub fn parse_calc(inner: &str) -> Option<Calc> {
         c: inner.chars().collect(),
         i: 0,
     };
-    p.expr()
+    let c = p.expr()?;
+    // A prefix that leaves characters behind is no `calc()`: a product whose
+    // right-hand side the parser could not take whole used to end the sum
+    // here and hand the remainder on unread, which is how `calc((2 - 1) *
+    // 1rem + …)` came out as `1px`. Trailing characters are a refusal now,
+    // so a shape this parser cannot hold fails at the declaration rather
+    // than as a quiet wrong figure.
+    p.ws();
+    if p.i < p.c.len() {
+        return None;
+    }
+    Some(c)
 }
 
 struct CalcParser {
@@ -456,14 +467,30 @@ impl CalcParser {
             let div = self.peek() == Some('/');
             self.i += 1;
             self.ws();
-            let n = self.number()?;
-            if div {
-                if n == 0.0 {
+            if self.bare_number_ahead() {
+                // §13.2: one side of a product is a `<number>`, and here it is
+                // the right one — a scale on everything the left carries.
+                let n = self.number()?;
+                if div {
+                    if n == 0.0 {
+                        return None;
+                    }
+                    lhs = lhs.scaled(1.0 / n);
+                } else {
+                    lhs = lhs.scaled(n);
+                }
+            } else {
+                // The number is the left side then: §13.2 admits `<number> *
+                // <length-percentage>` and nothing that multiplies a length by
+                // a length, so the right side is taken whole and scaled by the
+                // figure the left carries. A quotient over a non-number is no
+                // quotient at all and is refused.
+                if div {
                     return None;
                 }
-                lhs = lhs.scaled(1.0 / n);
-            } else {
-                lhs = lhs.scaled(n);
+                let rhs = self.factor()?;
+                let n = number_only(&lhs)?;
+                lhs = rhs.scaled(n);
             }
         }
         Some(lhs)
@@ -477,6 +504,8 @@ impl CalcParser {
             self.ws();
             if self.peek() == Some(')') {
                 self.i += 1;
+            } else {
+                return None;
             }
             return Some(inner);
         }
@@ -506,6 +535,42 @@ impl CalcParser {
             .collect::<String>()
             .parse::<f32>()
             .ok()
+    }
+
+    /// Is a bare `<number>` the next token — digits ended by something that is
+    /// no unit letter? `2` and `2px` differ here by what follows the digits:
+    /// the unit belongs to the token, and a token wearing a unit is a length,
+    /// not the number §13.2 asks a product for.
+    fn bare_number_ahead(&self) -> bool {
+        let mut i = self.i;
+        while i < self.c.len()
+            && (self.c[i].is_ascii_digit() || matches!(self.c[i], '.' | '-' | '+'))
+        {
+            i += 1;
+        }
+        if i == self.i {
+            return false;
+        }
+        !matches!(self.c.get(i), Some(ch) if ch.is_alphabetic() || *ch == '%')
+    }
+}
+
+/// The scalar a product's number side carries: a figure with no unit kind
+/// beside it. A bare number and a pixel length are one figure in this engine's
+/// fold, so `2` and `2px` are indistinguishable here and a product reads its
+/// scalar from whichever side carries no other unit.
+fn number_only(c: &Calc) -> Option<f32> {
+    if c.percent == 0.0
+        && c.em == 0.0
+        && c.rem == 0.0
+        && c.vw == 0.0
+        && c.vh == 0.0
+        && c.vmin == 0.0
+        && c.vmax == 0.0
+    {
+        Some(c.px)
+    } else {
+        None
     }
 }
 
@@ -776,6 +841,47 @@ mod tests {
         );
         assert_eq!(parse_length("min(10px, 20px)"), Some(Length::Px(10.0)));
         assert_eq!(parse_length("max(10px, 20px)"), Some(Length::Px(20.0)));
+    }
+
+    #[test]
+    fn calc_products_take_their_operators_whole() {
+        let vp = LengthRef {
+            rem_px: 16.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_length_at("calc((2 - 1) * 1rem + (2 * 344px))", &vp),
+            Some(Length::Px(704.0)),
+            "the shape tweakers' page grid sizes its content column with: a parenthesised \
+             number times a length, plus a number times a length — the right-hand side of \
+             each product taken whole, or the sum ends at the first unit it cannot scale"
+        );
+        assert_eq!(
+            parse_length_at("calc(1rem * 2 + 8px)", &vp),
+            Some(Length::Px(40.0)),
+            "the number on the right scales the length on the left"
+        );
+        assert_eq!(
+            parse_length_at("calc(2 * 50%)", &vp),
+            Some(Length::Percent(1.0)),
+            "a percentage is a product's length side too"
+        );
+        assert_eq!(
+            parse_length("calc(10px / 2px)"),
+            None,
+            "a length over a length is no quotient, §13.2"
+        );
+        assert_eq!(
+            parse_length("calc(1px 2px)"),
+            None,
+            "a sum that leaves characters behind is no calc: the prefix it stopped at is \
+             how a wrong figure used to reach the box tree"
+        );
+        assert_eq!(
+            parse_length("calc((1px + 2px)"),
+            None,
+            "an unclosed parenthesis is no factor"
+        );
     }
 
     #[test]
