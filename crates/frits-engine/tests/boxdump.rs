@@ -45,8 +45,7 @@ fn walk(
 
 #[test]
 fn dump_boxes() {
-    let url =
-        std::env::var("TW_FILE").unwrap_or_else(|_| "file:///tmp/tw-c-b2.html".to_string());
+    let url = std::env::var("TW_FILE").unwrap_or_else(|_| "file:///tmp/tw-c-b2.html".to_string());
     // A diagnostic for a capture that lives in /tmp, not a suite test: on a machine
     // without it there is nothing to dump and nothing to fail.
     if url.starts_with("file://") {
@@ -92,7 +91,10 @@ fn dump_boxes() {
     let mut out = String::new();
     let mut seen = 0usize;
     walk(&tree.root, doc, class, 0, &mut out, &mut seen);
-    println!("boxes walked: {seen}, scroll extent: {:?}", tree.scroll_extent);
+    println!(
+        "boxes walked: {seen}, scroll extent: {:?}",
+        tree.scroll_extent
+    );
     println!("{out}");
 
     // The cascade is right and the box tree is wrong, so compare the two trees the
@@ -101,7 +103,10 @@ fn dump_boxes() {
     let mut flow_ankeiler = 0usize;
     for node in &flow.arena {
         if let Some(id) = node.node {
-            if doc.tag_of(id).is_some_and(|t| doc.atom(t) == "twk-ankeiler") {
+            if doc
+                .tag_of(id)
+                .is_some_and(|t| doc.atom(t) == "twk-ankeiler")
+            {
                 flow_ankeiler += 1;
             }
         }
