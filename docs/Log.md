@@ -3,22 +3,22 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-forty-four newest entries kept the letter their address carried when they were written while their
+forty-five newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The two newest entries need no such story either: they
-open with `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these fifty-four headings open with are used more than once. The file's seven plain `8`s, its four
+carries the letter the new address starts with. The three newest entries need no such story either: they
+open with `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these fifty-five headings open with are used more than once. The file's seven plain `8`s, its four
 plain `3`s, its five plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five
-plain `a`s, its `0` pair, its `2` pair, its three `e`s and its `d` pair are the plainest kind of
+plain `a`s, its `0` pair, its `2` pair, its three `e`s, its three `4`s and its `d` pair are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
 where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The forty-four newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e` and `8`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The forty-five newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -46,7 +46,7 @@ where the line ended, and the line that broke between the CJK ideographs, `keep-
 run whole, and the empty container that was handed to the delegate as its own item, and the pages that
 stand between that were stepped past — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty-seven newest were written that way from the start. Nothing
+own message, while the thirty-eight newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -56,6 +56,23 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/40233b5839bf604f28233023372c9cfc28f04e13) — A calc() product takes its operators whole
+
+Tweakers' page grid sizes the page's content column with a calc() over two products of a
+parenthesised number and a length, and the calc parser read only bare numbers as the
+right-hand side of `*` and `/`: it took the `1` of `1rem`, stopped at the `r`, ended the
+sum there and handed the remainder on unread, so the content column sized at 1px and the
+feed's cards at nothing beside it. The zero-width grid the earlier entries recorded as a
+sizing gap was this — a parser leaving its reading unfinished — and the box dump, which
+now answers the computed track lists beside the boxes, showed the collapse from the other
+side.
+
+The right-hand side of a product is taken whole now: a bare number on one side scales the
+other's figure, a length or percentage takes the number the left side carries and is scaled
+by it, and a quotient over a non-number is refused. A sum that leaves characters behind, or
+a parenthesis it cannot close, fails at the declaration instead of arriving as a quiet
+wrong figure; the content column sizes to its calc and the feed's cards beside it.
 
 ## [`8`](https://github.com/michielvgrootel/rustbrowser/commit/8a8887354552b71bf4b147dfebd25663cd38623f) — An unclosed SVG no longer swallows the rest of the page
 
