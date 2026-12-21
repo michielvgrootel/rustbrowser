@@ -32,8 +32,13 @@ fn walk(
         .as_ref()
         .map(|s| format!("{:?}", s.display))
         .unwrap_or_else(|| "-".to_string());
+    let basis = box_
+        .style
+        .as_ref()
+        .map(|s| format!("{:?}", s.flex_basis))
+        .unwrap_or_else(|| "-".to_string());
     out.push_str(&format!(
-        "{:indent$}{tag}.{cls} {:?} display={display}\n",
+        "{:indent$}{tag}.{cls} {:?} display={display} basis={basis}\n",
         "",
         box_.rect,
         indent = depth * 2
@@ -134,6 +139,8 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
                     || cls.contains("editorial")
                     || cls.contains("fp-grid")
                     || cls.contains("page-grid")
+                    || cls.contains("plain")
+                    || cls.contains("site-logo")
                 {
                     let parent = n.parent;
                     let ptag = doc
@@ -145,12 +152,13 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
                     match computed {
                         Some(Some(style)) => {
                             out.push_str(&format!(
-                                "{tag_str}.{cls} display={:?} row={:?} col={:?} cols={:?} rows={:?} <in {ptag}.{pcls}>\n",
+                                "{tag_str}.{cls} display={:?} row={:?} col={:?} cols={:?} rows={:?} basis={:?} <in {ptag}.{pcls}>\n",
                                 style.display,
                                 style.grid_row_start,
                                 style.grid_column_start,
                                 style.grid_template_columns,
-                                style.grid_template_rows
+                                style.grid_template_rows,
+                                style.flex_basis
                             ))
                         }
                         Some(None) => {
