@@ -564,8 +564,11 @@ fn an_element_made_and_never_put_anywhere_costs_the_document_nothing() {
     );
     // The elements are still there to be read, because the page is holding them.
     assert_eq!(
-        read(&mut runtime, "var g = document.createElement('div'); \
-             [g.tagName, g.nodeType, g.textContent, g.children.length].join('|')"),
+        read(
+            &mut runtime,
+            "var g = document.createElement('div'); \
+             [g.tagName, g.nodeType, g.textContent, g.children.length].join('|')"
+        ),
         "DIV|1||0"
     );
 }

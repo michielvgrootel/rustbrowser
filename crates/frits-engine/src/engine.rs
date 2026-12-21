@@ -2371,7 +2371,12 @@ impl Engine {
                         self.timers.cancel(timer);
                     }
                 }
-                Effect::Create { temp, tag, words, text } => {
+                Effect::Create {
+                    temp,
+                    tag,
+                    words,
+                    text,
+                } => {
                     // An element the page has made is going somewhere, so the document is told what
                     // it is. Built detached and linked by the effect that follows, because where a
                     // node goes is the next decision's and folding the two together would be one
@@ -2393,7 +2398,11 @@ impl Engine {
                     self.js_made.insert(*temp, node);
                     self.js_adopted.push((*temp, node.0));
                 }
-                Effect::Put { parent, child, before } => {
+                Effect::Put {
+                    parent,
+                    child,
+                    before,
+                } => {
                     if let (Some(p), Some(c)) = (self.js_node(*parent), self.js_node(*child)) {
                         let anchor = before.and_then(|b| self.js_node(b));
                         if anchor.is_some() {
@@ -8098,7 +8107,8 @@ mod tests {
     /// that says so.
     #[test]
     fn a_page_built_by_script_is_indistinguishable_from_one_written_by_hand() {
-        const STYLE: &str = "<style>div { height: 40px; margin: 0; background: rgb(200, 40, 40) }</style>";
+        const STYLE: &str =
+            "<style>div { height: 40px; margin: 0; background: rgb(200, 40, 40) }</style>";
         let mut built = String::from("<title>Same</title>");
         built.push_str(STYLE);
         built.push_str(

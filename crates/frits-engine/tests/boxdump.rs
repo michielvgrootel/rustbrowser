@@ -142,7 +142,7 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
                     || cls.contains("plain")
                     || cls.contains("site-logo")
                     || cls.contains("category-browser")
-                || cls.contains("tf")
+                    || cls.contains("tf")
                 {
                     let parent = n.parent;
                     let ptag = doc

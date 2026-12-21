@@ -696,16 +696,20 @@ fn make_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<Js
 ///
 /// This is the moment an element stops being a description and becomes a node — which is why an
 /// element made and never put anywhere never reaches the document at all, and costs it nothing.
-fn build_native(
-    _t: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
+fn build_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let temp = ordinal(args, 0);
     let words = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
     let tag = arg(args, 2, context).trim().to_ascii_lowercase();
     let text = arg(args, 3, context);
-    push(context, Effect::Create { temp, tag, words, text });
+    push(
+        context,
+        Effect::Create {
+            temp,
+            tag,
+            words,
+            text,
+        },
+    );
     Ok(JsValue::undefined())
 }
 
@@ -714,18 +718,21 @@ fn build_native(
 /// `before` is `undefined` for an append, which is the ordinary case and the one worth not making a
 /// caller spell out. Every number may be one this realm invented on an earlier line of the same
 /// script; the engine answers those from what it has just built.
-fn put_native(
-    _t: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
+fn put_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let parent = ordinal(args, 0);
     let child = ordinal(args, 1);
     let before = match args.get(2) {
         Some(value) if !value.is_undefined() && !value.is_null() => Some(ordinal(args, 2)),
         _ => None,
     };
-    push(context, Effect::Put { parent, child, before });
+    push(
+        context,
+        Effect::Put {
+            parent,
+            child,
+            before,
+        },
+    );
     Ok(JsValue::undefined())
 }
 
@@ -738,11 +745,7 @@ fn take_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
 }
 
 /// `el.textContent = …`.
-fn words_native(
-    _t: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
+fn words_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let node = ordinal(args, 0);
     let text = arg(args, 1, context);
     push(context, Effect::Text { node, text });
@@ -753,11 +756,7 @@ fn words_native(
 ///
 /// The name is lowercased here rather than in the prelude, because an HTML document lowercases
 /// attribute names and a page asking for `HREF` is not asking for a different attribute.
-fn mark_native(
-    _t: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
+fn mark_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let node = ordinal(args, 0);
     let name = arg(args, 1, context).to_ascii_lowercase();
     let value = arg(args, 2, context);
@@ -783,11 +782,7 @@ fn unmark_native(
 /// This is the answer to a question the realm cannot ask while a script is running, because the
 /// engine is the one waiting on the script. It arrives on the next page rather than the one that
 /// asked for it, and the prelude moves the handles it handed out onto the nodes they became.
-fn adopted_native(
-    _t: &JsValue,
-    _a: &[JsValue],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
+fn adopted_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let page = page_of(context);
     let out = JsArray::new(context)?;
     for (temp, real) in &page.adopted {
