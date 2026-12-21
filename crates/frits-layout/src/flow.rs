@@ -1363,8 +1363,18 @@ impl Flow<'_> {
                 Some(w) => w,
                 None => match input.available_space.width {
                     AvailableSpace::Definite(w) => w,
-                    AvailableSpace::MaxContent => self.content_widths(text, item, child_cb.w).1,
-                    AvailableSpace::MinContent => self.content_widths(text, item, child_cb.w).0,
+                    // An intrinsic query asks the item's content for its size, and a
+                    // content measured against a definite width answers with that
+                    // width's percentages — a `width: 100%` grandchild would report
+                    // the container's whole width as the item's min-content and
+                    // clamp the item past its basis (§Flexbox §7.1). The measure is
+                    // of an indefinite containing block, and the engine's marker for
+                    // one is a zero available width: `Length::resolve` reads a zero
+                    // containing width as indefinite and lets the percentage fall
+                    // back to `auto`, the way the delegate's own contribution rules
+                    // (css-sizing §5.3) read it.
+                    AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1,
+                    AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0,
                 },
             };
             let placed = self.block_box(
@@ -15485,6 +15495,75 @@ mod tests {
         assert_eq!(
             b.rect.x, 50.0,
             "packed after `#a` as a flex row packs, not at a 200px track"
+        );
+    }
+
+    #[test]
+    fn a_flex_item_takes_its_basis_as_its_main_size() {
+        // §Flexbox §7.1 / §8.3: the basis is the item's main size before any free
+        // space is distributed, so with `grow: 0` a basis wider than the content
+        // keeps that width, and the content's own figure does not reach the box.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a>text</div><div id=b></div></div>",
+            "#c{display:flex;width:400px}#a{flex-basis:100px;height:20px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect.w, 100.0,
+            "the basis, not the content, is the main size"
+        );
+    }
+
+    #[test]
+    fn a_flex_container_of_auto_width_still_hands_its_items_their_basis() {
+        // The menu bar's width answers to its fixed bar, not to a declaration: an
+        // auto-width flex container measures its content, and the measure must
+        // read the same basis the final line layout does.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a>text</div><div id=b></div></div>",
+            "#c{display:flex}#a{flex-basis:100px;height:20px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect.w, 100.0,
+            "the basis, not the content, is the main size"
+        );
+    }
+
+    #[test]
+    fn a_custom_element_flex_container_hands_its_items_their_basis() {
+        // The capture's menu bar wears its flex on a custom element; the item's
+        // basis must reach the delegate whichever tag the container carries.
+        let (doc, root, _) = layout(
+            "<twk-site-menu id=c><div id=a>text</div><div id=b></div></twk-site-menu>",
+            "#c{display:flex;width:400px}#a{flex-basis:100px;height:20px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect.w, 100.0,
+            "the basis, not the content, is the main size"
+        );
+    }
+
+    #[test]
+    fn a_percentage_inside_a_flex_item_does_not_grow_it_past_its_basis() {
+        // §css-sizing §5.3: a percentage inside an intrinsic measurement reads as
+        // `auto`, so a `width: 100%` grandchild contributes its content, not the
+        // container's width, and the item's basis survives as the flex algorithm
+        // settled it. Before this the item's min-content answer carried the
+        // container's whole width and clamped the item past the basis.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div></div></div><div id=b></div></div>",
+            "#c{display:flex;width:400px}#a{flex-basis:100px;height:20px}#a div{width:100%;height:10px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect.w, 100.0,
+            "the basis survives the percentage's claim on the container"
         );
     }
 
