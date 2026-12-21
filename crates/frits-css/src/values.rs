@@ -509,6 +509,19 @@ impl CalcParser {
             }
             return Some(inner);
         }
+        // A term may open with its own sign: `calc(-1 * 2px)` opens with the
+        // figure a product scales, and the scan below stops at `+`/`-` because
+        // elsewhere those are the operators `expr` reads. Here the sign is
+        // unary, so it joins the token once; a sign with no figure after it
+        // is still no term.
+        let sign = match self.peek() {
+            Some('+') | Some('-') => {
+                let ch = self.c[self.i];
+                self.i += 1;
+                ch
+            }
+            _ => '\0',
+        };
         let start = self.i;
         while self.i < self.c.len()
             && !self.c[self.i].is_whitespace()
@@ -519,7 +532,11 @@ impl CalcParser {
         if self.i == start {
             return None;
         }
-        let tok: String = self.c[start..self.i].iter().collect();
+        let mut tok = String::new();
+        if sign != '\0' {
+            tok.push(sign);
+        }
+        tok.extend(self.c[start..self.i].iter());
         parse_term(&tok)
     }
 
@@ -790,6 +807,26 @@ mod tests {
         assert_eq!(parse_length("1in"), Some(Length::Px(96.0)));
         assert_eq!(parse_length("-4px"), Some(Length::Px(-4.0)));
         assert_eq!(parse_length("solid"), None);
+    }
+
+    #[test]
+    fn a_product_may_open_with_its_sign() {
+        assert_eq!(
+            parse_length("calc(-1 * 48px)"),
+            Some(Length::Px(-48.0)),
+            "the shape `translateY(calc(-1 * var(…)))` wears: the figure comes first and the \
+             product scales it, so the sign belongs to the term"
+        );
+        assert_eq!(
+            parse_length("calc(-1 * 2px + 5px)"),
+            Some(Length::Px(3.0)),
+            "the negated product is a term of the sum like any other"
+        );
+        assert_eq!(
+            parse_length("calc(-)"),
+            None,
+            "a sign with no figure after it is no term"
+        );
     }
 
     #[test]
