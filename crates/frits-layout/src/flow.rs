@@ -1565,10 +1565,13 @@ impl Flow<'_> {
     /// box from its static position by the inset *alone*: the margins are already
     /// inside that static position, so they take no further part in the shift.
     /// With both opposing insets set the near one wins (LTR); with only the far
-    /// one the box moves the other way. `auto` insets mean no shift.
+    /// one the box moves the other way. `auto` insets mean no shift. A box that
+    /// is not positioned at all — `static` — is shifted by nothing: §9.4.3 gives
+    /// its insets no office, and a sheet that wears them beside `position: static`
+    /// (as the capture's searchbar wears `top` over its static class) is not moved.
     fn relative_offsets(&self, id: usize, cb: CB) -> (f32, f32) {
         let st = &self.tree.node(id).style;
-        if matches!(st.position, Position::Absolute | Position::Fixed) {
+        if !matches!(st.position, Position::Relative | Position::Sticky) {
             return (0.0, 0.0);
         }
         let ctx = self.ctx(st, cb);
@@ -7205,6 +7208,24 @@ mod tests {
         assert_eq!((a.rect.y, c.rect.y), (0.0, 20.0));
         // `#b` moved, and `#c` never noticed.
         assert_eq!((b.rect.x, b.rect.y), (30.0, 60.0));
+    }
+
+    #[test]
+    fn a_static_box_ignores_its_insets() {
+        let (doc, root, _) = layout(
+            "<div id=a></div><div id=b></div><div id=c></div>",
+            "#a,#b,#c{height:10px}#b{position:static;top:50px;left:30px}",
+            400.0,
+        );
+        let (a, b, c) = (
+            by_id(&root, &doc, "a"),
+            by_id(&root, &doc, "b"),
+            by_id(&root, &doc, "c"),
+        );
+        // §9.4.3 gives the insets to a relatively positioned box alone: a static
+        // one keeps its flow place, and the insets it wears are not applied.
+        assert_eq!((a.rect.y, b.rect.y, c.rect.y), (0.0, 10.0, 20.0));
+        assert_eq!((b.rect.x, b.rect.y), (0.0, 10.0));
     }
 
     #[test]
