@@ -522,6 +522,10 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         // ---- flex / grid ----
         "flex-direction" => style.flex_direction = src.flex_direction,
         "flex-wrap" => style.flex_wrap = src.flex_wrap,
+        "flex-flow" => {
+            style.flex_direction = src.flex_direction;
+            style.flex_wrap = src.flex_wrap;
+        }
         "flex" => {
             style.flex_grow = src.flex_grow;
             style.flex_shrink = src.flex_shrink;
@@ -729,6 +733,7 @@ const KNOWN: &[&str] = &[
     "object-position",
     "flex-direction",
     "flex-wrap",
+    "flex-flow",
     "flex-grow",
     "flex-shrink",
     "flex-basis",
@@ -3329,6 +3334,53 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             _ => false,
         },
+        // §10.3.1: the shorthand takes its direction and its wrap in either order,
+        // each of them once and either of them alone. A component it cannot read
+        // refuses the declaration whole, so the two settle into locals before any
+        // of them reaches the style.
+        "flex-flow" => {
+            let mut dir: Option<FlexDirection> = None;
+            let mut wrap: Option<bool> = None;
+            let mut parts = 0usize;
+            for part in t.split_whitespace() {
+                let dir_kw = FLEX_DIRECTION
+                    .iter()
+                    .find(|(k, _)| *k == part)
+                    .map(|(_, d)| *d);
+                match (dir_kw, part) {
+                    (Some(d), _) => {
+                        if dir.is_some() {
+                            return Some(false);
+                        }
+                        dir = Some(d);
+                    }
+                    (None, "nowrap") => {
+                        if wrap.is_some() {
+                            return Some(false);
+                        }
+                        wrap = Some(false);
+                    }
+                    (None, "wrap" | "wrap-reverse") => {
+                        if wrap.is_some() {
+                            return Some(false);
+                        }
+                        wrap = Some(true);
+                    }
+                    (None, _) => return Some(false),
+                }
+                parts += 1;
+            }
+            if parts == 0 {
+                return Some(false);
+            }
+            if let Some(d) = dir {
+                style.flex_direction = d;
+            }
+            if let Some(w) = wrap {
+                style.flex_wrap = w;
+            }
+            true
+        }
         "flex" => return Some(flex_shorthand(style, t, ctx)),
         "flex-grow" | "flex-shrink" => match values::parse_float(t) {
             Some(n) if n >= 0.0 => {
@@ -4542,6 +4594,49 @@ mod tests {
             "a keyword the table does not know is an ignored declaration"
         );
         assert_eq!(style.text_wrap, TextWrap::Wrap);
+    }
+
+    /// The `flex-flow` shorthand reads its direction and its wrap in either
+    /// order, each of them once; a component it cannot read refuses the
+    /// declaration whole.
+    #[test]
+    fn flex_flow_reads_its_two_components() {
+        let column = applied_from(&ComputedStyle::default(), &["flex-flow: column"]);
+        assert_eq!(column.flex_direction, FlexDirection::Column);
+        assert!(!column.flex_wrap, "a lone direction leaves the wrap alone");
+        let wrap_first = applied_from(&ComputedStyle::default(), &["flex-flow: wrap column"]);
+        assert_eq!(
+            wrap_first.flex_direction,
+            FlexDirection::Column,
+            "the order of the two components is free"
+        );
+        assert!(wrap_first.flex_wrap);
+        let row_wrap = applied_from(&ComputedStyle::default(), &["flex-flow: row wrap"]);
+        assert_eq!(row_wrap.flex_direction, FlexDirection::Row);
+        assert!(row_wrap.flex_wrap);
+        let over_longhand = applied_from(
+            &ComputedStyle::default(),
+            &["flex-direction: column", "flex-flow: row wrap"],
+        );
+        assert_eq!(
+            over_longhand.flex_direction,
+            FlexDirection::Row,
+            "the shorthand later in the sheet answers for the longhand before it"
+        );
+        assert!(over_longhand.flex_wrap);
+        let mut style = ComputedStyle::default();
+        let mut ctx = ValueCtx::default();
+        let decls = parse_declarations("flex-flow: sideways");
+        assert!(
+            !apply(&mut style, &ComputedStyle::default(), &decls[0], &mut ctx),
+            "a component the shorthand cannot read refuses the declaration whole"
+        );
+        assert_eq!(
+            style.flex_direction,
+            FlexDirection::Row,
+            "the refusal leaves the style as it was"
+        );
+        assert!(!style.flex_wrap);
     }
 
     /// Apply declarations the way the cascade does: the element's own font size
