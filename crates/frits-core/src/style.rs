@@ -113,6 +113,16 @@ pub enum TextAlign {
     End,
 }
 
+/// `text-wrap`: the only keyword that refuses the breaker is `nowrap` — the run
+/// stays on one line whatever the room says. `wrap` and the balancing keywords
+/// the draft adds all leave the breaker free, so they fold to the same variant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TextWrap {
+    #[default]
+    Wrap,
+    Nowrap,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WhiteSpace {
     #[default]
@@ -1792,6 +1802,8 @@ pub struct ComputedStyle {
     pub font: FontSpec,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    /// `text-wrap`: `nowrap` keeps this box's text on a single line.
+    pub text_wrap: TextWrap,
     /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.4).
     pub overflow_wrap: OverflowWrap,
     /// `word-break`: whether lines may break between any two characters within a word
@@ -2009,6 +2021,7 @@ impl Default for ComputedStyle {
             font: FontSpec::default(),
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
+            text_wrap: TextWrap::Wrap,
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
             // §6.3.1's initial value: the soft hyphen is honoured, the dictionary is not.

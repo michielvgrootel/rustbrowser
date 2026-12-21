@@ -80,8 +80,8 @@ use frits_core::layout::{BoxKind, CollapsedBorders, LayoutBox, LineBox};
 use frits_core::paint::ImageBits;
 use frits_core::style::{
     BorderCollapse, BorderStyle, Clear, ComputedStyle, Display, Float as CssFloat, FontSpec,
-    Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign, VerticalAlign, Visibility,
-    WhiteSpace, WordBreak,
+    Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign, TextWrap, VerticalAlign,
+    Visibility, WhiteSpace, WordBreak,
 };
 use frits_core::Color;
 use rustc_hash::FxHashMap;
@@ -2378,7 +2378,9 @@ impl Flow<'_> {
             Length::Percent(p) => p * indent_ref,
             l => l.off_font(st.font.size),
         };
-        let wraps = st.white_space.wraps();
+        // `white-space: nowrap` is one refusal of the breaker; `text-wrap: nowrap`
+        // is the other, and either leaves the run a single line however narrow the box.
+        let wraps = st.white_space.wraps() && st.text_wrap == TextWrap::Wrap;
         // `overflow-wrap`: whether a word too wide for its line may be cut, and at what point.
         let breaks = st.overflow_wrap;
         // `word-break`: whether lines may break between any two characters whatever the word
@@ -3411,7 +3413,13 @@ impl Flow<'_> {
             let anywhere = st.white_space.wraps()
                 && (st.overflow_wrap == OverflowWrap::Anywhere
                     || matches!(st.word_break, WordBreak::BreakAll | WordBreak::BreakWord));
-            let min = text.min_content_width(raw, &st.font, anywhere, st.hyphens, st.word_break);
+            // A run that is not allowed to break offers no cut at all — not between
+            // words either — so its min-content width is its max-content width.
+            let min = if st.text_wrap == TextWrap::Nowrap {
+                full
+            } else {
+                text.min_content_width(raw, &st.font, anywhere, st.hyphens, st.word_break)
+            };
             return (min.min(full), full);
         }
         let cb = CB {
@@ -7297,6 +7305,21 @@ mod tests {
         // Each word fragment also carries the line it landed on, so the pass
         // counts more line boxes than the block has.
         assert!(stats.line_boxes >= d.lines.len());
+    }
+
+    /// §CSS-TEXT-4: `text-wrap: nowrap` is the breaker's second refusal — the
+    /// first being `white-space: nowrap` — so a narrow box holds the run on one
+    /// line and lets it overflow, rather than breaking it at a word gap.
+    #[test]
+    fn nowrap_leaves_the_run_on_one_line() {
+        let (doc, root, _) = layout(
+            "<div id=d>one two three four five</div>",
+            "#d{width:60px;line-height:20px;text-wrap:nowrap}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(d.lines.len(), 1, "nowrap leaves the breaker no second line");
+        assert_eq!(d.rect.h, 20.0, "the one line is the whole box");
     }
 
     /// §CSS21 §10.8 keeps a `<number>` line-height the number it is, so every box it reaches

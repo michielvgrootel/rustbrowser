@@ -17,8 +17,9 @@ use frits_core::style::{
     FlexDirection, Float, FontStyle, GridArea, GridAutoFlow, GridLine, GridRepeatFill, GridSizing,
     GridTemplate, GridTemplateAreas, GridTrack, Hyphens, Intrinsic, Length, LineHeight, ObjectFit,
     ObjectPosition, Overflow, OverflowWrap, Pin, Position, PositionAxis, Radii, RepeatAxis,
-    ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, VerticalAlign,
-    Visibility, WhiteSpace, Widths, WordBreak, DECO_OVERLINE, DECO_THROUGH, DECO_UNDERLINE,
+    ResolveCtx, Sides, SkipInk, TableLayout, TextAlign, TextShadow, TextTransform, TextWrap,
+    VerticalAlign, Visibility, WhiteSpace, Widths, WordBreak, DECO_OVERLINE, DECO_THROUGH,
+    DECO_UNDERLINE,
 };
 use std::sync::Arc;
 
@@ -2571,6 +2572,11 @@ const WHITE_SPACE: &[(&str, WhiteSpace)] = &[
     ("break-spaces", WhiteSpace::BreakSpaces),
 ];
 
+/// `text-wrap`'s keywords. A keyword this table does not know is a declaration
+/// to be ignored, which lands the box on the initial value the balancing
+/// keywords would fold to anyway, so only the two that matter are here.
+const TEXT_WRAP: &[(&str, TextWrap)] = &[("wrap", TextWrap::Wrap), ("nowrap", TextWrap::Nowrap)];
+
 /// `overflow-wrap`'s keywords. `break-all` is `word-break`'s value (§CSS-TEXT-3 §5.1), where the
 /// breaker honours it; written here it is refused rather than taken for its neighbours.
 const OVERFLOW_WRAP: &[(&str, OverflowWrap)] = &[
@@ -2728,6 +2734,7 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "font" => return Some(font_shorthand(style, v, ctx)),
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
+        "text-wrap" => kw_into(t, TEXT_WRAP, |w| style.text_wrap = w),
         "overflow-wrap" | "word-wrap" => kw_into(t, OVERFLOW_WRAP, |w| style.overflow_wrap = w),
         "word-break" => kw_into(t, WORD_BREAK, |w| style.word_break = w),
         "hyphens" => kw_into(t, HYPHENS, |h| style.hyphens = h),
@@ -4517,6 +4524,25 @@ fn flex_shorthand(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
 mod tests {
     use super::*;
     use crate::parser::parse_declarations;
+
+    /// §CSS-TEXT-4: `text-wrap` has one keyword that refuses the breaker; a
+    /// keyword it does not know is an ignored declaration, which lands the box
+    /// on the same initial value the balancing keywords would fold to.
+    #[test]
+    fn text_wrap_reads_its_refusal() {
+        let nowrap = applied_from(&ComputedStyle::default(), &["text-wrap: nowrap"]);
+        assert_eq!(nowrap.text_wrap, TextWrap::Nowrap);
+        let wrap = applied_from(&ComputedStyle::default(), &["text-wrap: wrap"]);
+        assert_eq!(wrap.text_wrap, TextWrap::Wrap);
+        let mut style = ComputedStyle::default();
+        let mut ctx = ValueCtx::default();
+        let decls = parse_declarations("text-wrap: balance");
+        assert!(
+            !apply(&mut style, &ComputedStyle::default(), &decls[0], &mut ctx),
+            "a keyword the table does not know is an ignored declaration"
+        );
+        assert_eq!(style.text_wrap, TextWrap::Wrap);
+    }
 
     /// Apply declarations the way the cascade does: the element's own font size
     /// and current colour carry over from one declaration to the next.
