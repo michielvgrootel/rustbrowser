@@ -3,22 +3,22 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-forty-five newest entries kept the letter their address carried when they were written while their
+forty-seven newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The three newest entries need no such story either: they
-open with `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these fifty-five headings open with are used more than once. The file's seven plain `8`s, its four
+carries the letter the new address starts with. The five newest entries need no such story either: they
+open with `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these fifty-seven headings open with are used more than once. The file's seven plain `8`s, its five
 plain `3`s, its five plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five
-plain `a`s, its `0` pair, its `2` pair, its three `e`s, its three `4`s and its `d` pair are the plainest kind of
+plain `a`s, its `0` triple, its `2` pair, its three `e`s, its three `4`s and its `d` pair are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
 where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The forty-five newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8` and `4`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The forty-seven newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3` and `0`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -46,7 +46,7 @@ where the line ended, and the line that broke between the CJK ideographs, `keep-
 run whole, and the empty container that was handed to the delegate as its own item, and the pages that
 stand between that were stepped past — keep the past tense. Fourteen of the commits
 behind them were reworded into the past tense after they had been written, each heading following its
-own message, while the thirty-eight newest were written that way from the start. Nothing
+own message, while the forty newest were written that way from the start. Nothing
 below `4` changes tense. Nothing the rewording moved changed either: every
 commit it touched carries the tree it carried before, and the commit that moved this file's links to the new
 addresses records how that was checked. The one commit moved since — its message reworded before it was
@@ -56,6 +56,37 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`0`](https://github.com/michielvgrootel/rustbrowser/commit/01d4bb67dccbdeed412099ced561541f6e492b6c) — The logical insets and sizes read along the writing mode
+
+The capture's sheets write their insets and sizes in logical names — `padding-inline` fifty-seven
+times, `padding-block` forty-six, `margin-inline` forty and `margin-block` twenty-five, with
+`inline-size` and `block-size` and their min- and max- forms beside them — and the cascade knew no
+such names, so every declaration wearing one was refused and the padding it asked for never
+arrived: the menu bar's links stood shoulder to shoulder in one word, and the boxes that asked for
+a logical inset stood at their content.
+
+The family is answered now the way the physical sides are: one value to two, mirrored start-first
+and end-first, `auto` on the sides that take it and `none` read as `auto` on the max- forms; in
+the engine's one writing mode, horizontal-tb left-to-right, the inline pair is left-right and the
+block pair top-bottom. The links stand apart in the bar and the boxes that asked for a logical
+inset wear it.
+
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3df12f864562c5926a5056d1482c35d1d287d06c) — A flex item is measured against no width
+
+The menu bar came back as an empty maroon band after the calc fix: the logo item wore the
+container's whole width and pushed the navigation links past the right edge, out of sight. The
+item carries `flex-basis: 9.75rem` and holds a `width: 100%` icon inside it, and the delegate asked
+the item's content for its size against the container's own width: the percentage answered with
+the container's figure, the item's min-content became the whole row, and the automatic minimum
+clamped the item past its basis while the links shrank to nothing beside it.
+
+An intrinsic measurement is of an indefinite containing block, and the engine's marker for one is
+a zero available width: `Length::resolve` reads a zero containing width as indefinite and lets the
+percentage fall back to `auto`, the way css-sizing reads a percentage in a contribution. The
+measure now asks with no width of its own, the logo keeps its basis, the links stand in the bar,
+and four tests pin the basis, the auto-width container, the custom element and the percentage
+that started this.
 
 ## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/40233b5839bf604f28233023372c9cfc28f04e13) — A calc() product takes its operators whole
 
