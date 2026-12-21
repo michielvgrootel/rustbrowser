@@ -141,6 +141,8 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
                     || cls.contains("page-grid")
                     || cls.contains("plain")
                     || cls.contains("site-logo")
+                    || cls.contains("category-browser")
+                || cls.contains("tf")
                 {
                     let parent = n.parent;
                     let ptag = doc
@@ -152,8 +154,10 @@ fn dom_walk(doc: &Document, id: NodeId, class: &Option<Atom>, out: &mut String) 
                     match computed {
                         Some(Some(style)) => {
                             out.push_str(&format!(
-                                "{tag_str}.{cls} display={:?} row={:?} col={:?} cols={:?} rows={:?} basis={:?} <in {ptag}.{pcls}>\n",
+                                "{tag_str}.{cls} display={:?} width={:?} transform={:?} row={:?} col={:?} cols={:?} rows={:?} basis={:?} <in {ptag}.{pcls}>\n",
                                 style.display,
+                                style.width,
+                                style.transform,
                                 style.grid_row_start,
                                 style.grid_column_start,
                                 style.grid_template_columns,
