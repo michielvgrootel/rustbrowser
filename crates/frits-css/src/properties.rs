@@ -288,6 +288,18 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "display" => style.display = src.display,
         "position" => style.position = src.position,
         "inset" => style.inset = src.inset,
+        "inset-inline" => {
+            style.inset.left = src.inset.left;
+            style.inset.right = src.inset.right;
+        }
+        "inset-inline-start" => style.inset.left = src.inset.left,
+        "inset-inline-end" => style.inset.right = src.inset.right,
+        "inset-block" => {
+            style.inset.top = src.inset.top;
+            style.inset.bottom = src.inset.bottom;
+        }
+        "inset-block-start" => style.inset.top = src.inset.top,
+        "inset-block-end" => style.inset.bottom = src.inset.bottom,
         "top" => style.inset.top = src.inset.top,
         "right" => style.inset.right = src.inset.right,
         "bottom" => style.inset.bottom = src.inset.bottom,
@@ -311,14 +323,44 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "min-width" => style.min_width = src.min_width,
         "min-height" => style.min_height = src.min_height,
         "max-width" => style.max_width = src.max_width,
+        "inline-size" => style.width = src.width,
+        "block-size" => style.height = src.height,
+        "min-inline-size" => style.min_width = src.min_width,
+        "max-inline-size" => style.max_width = src.max_width,
+        "min-block-size" => style.min_height = src.min_height,
+        "max-block-size" => style.max_height = src.max_height,
         "max-height" => style.max_height = src.max_height,
         "aspect-ratio" => style.aspect_ratio = src.aspect_ratio,
         "margin" => style.margin = src.margin,
+        "margin-inline" => {
+            style.margin.left = src.margin.left;
+            style.margin.right = src.margin.right;
+        }
+        "margin-inline-start" => style.margin.left = src.margin.left,
+        "margin-inline-end" => style.margin.right = src.margin.right,
+        "margin-block" => {
+            style.margin.top = src.margin.top;
+            style.margin.bottom = src.margin.bottom;
+        }
+        "margin-block-start" => style.margin.top = src.margin.top,
+        "margin-block-end" => style.margin.bottom = src.margin.bottom,
         "margin-top" => style.margin.top = src.margin.top,
         "margin-right" => style.margin.right = src.margin.right,
         "margin-bottom" => style.margin.bottom = src.margin.bottom,
         "margin-left" => style.margin.left = src.margin.left,
         "padding" => style.padding = src.padding,
+        "padding-inline" => {
+            style.padding.left = src.padding.left;
+            style.padding.right = src.padding.right;
+        }
+        "padding-inline-start" => style.padding.left = src.padding.left,
+        "padding-inline-end" => style.padding.right = src.padding.right,
+        "padding-block" => {
+            style.padding.top = src.padding.top;
+            style.padding.bottom = src.padding.bottom;
+        }
+        "padding-block-start" => style.padding.top = src.padding.top,
+        "padding-block-end" => style.padding.bottom = src.padding.bottom,
         "padding-top" => style.padding.top = src.padding.top,
         "padding-right" => style.padding.right = src.padding.right,
         "padding-bottom" => style.padding.bottom = src.padding.bottom,
@@ -588,6 +630,30 @@ const KNOWN: &[&str] = &[
     "min-width",
     "min-height",
     "max-width",
+    "inline-size",
+    "block-size",
+    "min-inline-size",
+    "max-inline-size",
+    "min-block-size",
+    "max-block-size",
+    "padding-inline",
+    "padding-inline-start",
+    "padding-inline-end",
+    "padding-block",
+    "padding-block-start",
+    "padding-block-end",
+    "margin-inline",
+    "margin-inline-start",
+    "margin-inline-end",
+    "margin-block",
+    "margin-block-start",
+    "margin-block-end",
+    "inset-inline",
+    "inset-inline-start",
+    "inset-inline-end",
+    "inset-block",
+    "inset-block-start",
+    "inset-block-end",
     "max-height",
     "aspect-ratio",
     "margin-top",
@@ -732,6 +798,28 @@ fn sides(ctx: &ValueCtx, t: &str, allow_auto: bool) -> Option<Sides> {
         vals.push(l);
     }
     Some(Sides::from_1_4(&vals))
+}
+
+/// `padding-inline: 1rem 2rem` — one to two lengths mirrored onto the pair of
+/// sides the writing mode reads along its inline axis, start first and end
+/// second. The engine wears a single writing mode, horizontal-tb left-to-right,
+/// so the inline pair is left-right and the block pair top-bottom; a lone value
+/// answers for both, the way every other box shorthand mirrors one.
+fn inline_pair(ctx: &ValueCtx, t: &str, allow_auto: bool) -> Option<[Length; 2]> {
+    let parts = values::split_ws(t);
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for p in parts {
+        let l = ctx.len(p)?;
+        if !allow_auto && matches!(l, Length::Auto) {
+            return None;
+        }
+        vals.push(l);
+    }
+    let second = vals.get(1).copied().unwrap_or(vals[0]);
+    Some([vals[0], second])
 }
 
 /// `border-width: thin 2px` — one to four `<line-width>`s (a length or `thin`/`medium`/`thick`),
@@ -908,6 +996,26 @@ fn set_box(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -
         "right" => len_into(ctx, t, |l| style.inset.right = l),
         "bottom" => len_into(ctx, t, |l| style.inset.bottom = l),
         "left" => len_into(ctx, t, |l| style.inset.left = l),
+        "inset-inline" => match inline_pair(ctx, t, true) {
+            Some([start, end]) => {
+                style.inset.left = start;
+                style.inset.right = end;
+                true
+            }
+            None => false,
+        },
+        "inset-inline-start" => len_into(ctx, t, |l| style.inset.left = l),
+        "inset-inline-end" => len_into(ctx, t, |l| style.inset.right = l),
+        "inset-block" => match inline_pair(ctx, t, true) {
+            Some([start, end]) => {
+                style.inset.top = start;
+                style.inset.bottom = end;
+                true
+            }
+            None => false,
+        },
+        "inset-block-start" => len_into(ctx, t, |l| style.inset.top = l),
+        "inset-block-end" => len_into(ctx, t, |l| style.inset.bottom = l),
         "z-index" => match t {
             "auto" => {
                 style.z_index = None;
@@ -967,6 +1075,14 @@ fn set_box(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -
         // this engine stores as `auto`.
         "max-width" => len_into(ctx, kw_or(t, "none", "auto"), |l| style.max_width = l),
         "max-height" => len_into(ctx, kw_or(t, "none", "auto"), |l| style.max_height = l),
+        // §6.6's logical sizes: the inline axis answers for the width and the
+        // block axis for the height, in the one writing mode the engine wears.
+        "inline-size" => len_into(ctx, t, |l| style.width = l),
+        "block-size" => len_into(ctx, t, |l| style.height = l),
+        "min-inline-size" => len_into(ctx, t, |l| style.min_width = l),
+        "max-inline-size" => len_into(ctx, kw_or(t, "none", "auto"), |l| style.max_width = l),
+        "min-block-size" => len_into(ctx, t, |l| style.min_height = l),
+        "max-block-size" => len_into(ctx, kw_or(t, "none", "auto"), |l| style.max_height = l),
         "aspect-ratio" => {
             if t == "auto" {
                 style.aspect_ratio = None;
@@ -992,6 +1108,26 @@ fn set_box(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -
         "margin-right" => len_into(ctx, t, |l| style.margin.right = l),
         "margin-bottom" => len_into(ctx, t, |l| style.margin.bottom = l),
         "margin-left" => len_into(ctx, t, |l| style.margin.left = l),
+        "margin-inline" => match inline_pair(ctx, t, true) {
+            Some([start, end]) => {
+                style.margin.left = start;
+                style.margin.right = end;
+                true
+            }
+            None => false,
+        },
+        "margin-inline-start" => len_into(ctx, t, |l| style.margin.left = l),
+        "margin-inline-end" => len_into(ctx, t, |l| style.margin.right = l),
+        "margin-block" => match inline_pair(ctx, t, true) {
+            Some([start, end]) => {
+                style.margin.top = start;
+                style.margin.bottom = end;
+                true
+            }
+            None => false,
+        },
+        "margin-block-start" => len_into(ctx, t, |l| style.margin.top = l),
+        "margin-block-end" => len_into(ctx, t, |l| style.margin.bottom = l),
         // Padding takes no `auto` and no intrinsic keyword.
         "padding" => match sides(ctx, t, false) {
             Some(new) => {
@@ -1004,6 +1140,30 @@ fn set_box(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -
         "padding-right" => len_fixed_into(ctx, t, |l| style.padding.right = l),
         "padding-bottom" => len_fixed_into(ctx, t, |l| style.padding.bottom = l),
         "padding-left" => len_fixed_into(ctx, t, |l| style.padding.left = l),
+        // §6.6's logical insets: this engine wears one writing mode, horizontal-tb
+        // left-to-right, so the inline pair is left-right and the block pair
+        // top-bottom, and these are the physical sides wearing a name that reads
+        // along the writing mode instead of around the box.
+        "padding-inline" => match inline_pair(ctx, t, false) {
+            Some([start, end]) => {
+                style.padding.left = start;
+                style.padding.right = end;
+                true
+            }
+            None => false,
+        },
+        "padding-inline-start" => len_fixed_into(ctx, t, |l| style.padding.left = l),
+        "padding-inline-end" => len_fixed_into(ctx, t, |l| style.padding.right = l),
+        "padding-block" => match inline_pair(ctx, t, false) {
+            Some([start, end]) => {
+                style.padding.top = start;
+                style.padding.bottom = end;
+                true
+            }
+            None => false,
+        },
+        "padding-block-start" => len_fixed_into(ctx, t, |l| style.padding.top = l),
+        "padding-block-end" => len_fixed_into(ctx, t, |l| style.padding.bottom = l),
         _ => return None,
     })
 }
@@ -4588,6 +4748,60 @@ mod tests {
 
         assert!(!verdict("inset: 1px 2px 3px 4px 5px"));
         assert!(!verdict("inset: nowhere"));
+    }
+
+    #[test]
+    fn logical_insets_read_along_the_writing_mode() {
+        // §6.6's logical properties wear the writing mode's axes as names: in a
+        // horizontal-tb left-to-right mode the inline pair is left-right and the
+        // block pair top-bottom, and a lone value answers for both ends.
+        let s = applied(&["padding-inline: 1rem 2rem"]);
+        assert_eq!(s.padding.left, Length::Rem(1.0));
+        assert_eq!(s.padding.right, Length::Rem(2.0));
+        assert_eq!(
+            s.padding.top,
+            Length::Zero,
+            "the block axes keep their initial"
+        );
+
+        let s = applied(&["padding-inline: 3rem"]);
+        assert_eq!(s.padding.left, Length::Rem(3.0));
+        assert_eq!(
+            s.padding.right,
+            Length::Rem(3.0),
+            "a lone value answers for both"
+        );
+
+        let s = applied(&["padding-inline-start: 1rem", "padding-block-end: 2rem"]);
+        assert_eq!(s.padding.left, Length::Rem(1.0));
+        assert_eq!(s.padding.bottom, Length::Rem(2.0));
+
+        let s = applied(&["margin-inline: auto 0", "inset-inline: 4px 8px"]);
+        assert!(
+            s.margin.left.is_auto(),
+            "a margin takes auto on either axis"
+        );
+        assert_eq!(s.margin.right, Length::Zero);
+        assert_eq!(s.inset.left, Length::Px(4.0));
+        assert_eq!(s.inset.right, Length::Px(8.0));
+
+        let s = applied(&[
+            "inline-size: 100%",
+            "block-size: 20px",
+            "min-inline-size: max-content",
+        ]);
+        assert_eq!(s.width, Length::Percent(1.0));
+        assert_eq!(s.height, Length::Px(20.0));
+        assert_eq!(s.min_width, Length::Intrinsic(Intrinsic::MaxContent));
+
+        for bad in [
+            "padding-inline: auto",
+            "padding-inline: 1px 2px 3px",
+            "margin-inline: nowhere",
+            "inline-size: 2",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
+        }
     }
 
     #[test]
