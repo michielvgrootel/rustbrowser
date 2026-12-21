@@ -3,22 +3,22 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-forty-seven newest entries kept the letter their address carried when they were written while their
+forty-nine newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The five newest entries need no such story either: they
-open with `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these fifty-seven headings open with are used more than once. The file's seven plain `8`s, its five
+carries the letter the new address starts with. The seven newest entries need no such story either: they
+open with `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these fifty-nine headings open with are used more than once. The file's seven plain `8`s, its six
 plain `3`s, its five plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five
-plain `a`s, its `0` triple, its `2` pair, its three `e`s, its three `4`s and its `d` pair are the plainest kind of
+plain `a`s, its `0` triple, its `2` pair, its three `e`s, its four `4`s and its `d` pair are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
 where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The forty-seven newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3` and `0`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The forty-nine newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4` and `3`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -56,6 +56,31 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`4`](https://github.com/michielvgrootel/rustbrowser/commit/42f358b3b9719d6aeaaf72ec6711bbf4cfdbd955) — A calc() term may open with its own sign
+
+The capture's sheets slide the maroon menu bar away with `translateY(calc(-1 * var(--site-menu-wrapper-height)))`,
+and the same shape stands over the searchbar and the sticky nav; the calc parser read a product's
+sides whole, but a term's token scan stopped at `+` and `-` because elsewhere those are the
+operators a sum reads, so a term opening with its own sign — `-1` — was no term at all, the sum it
+opened was refused, and with it the declaration: the bar stayed under the header it was told to
+leave, and the sidebar pane that was to slide out of sight never moved at all.
+
+The sign now joins the token once where a term opens with it, and a sign with no figure after it is
+still no term; `-1 * 48px` folds to `-48px`, the matrix carries `-48` into the paint, and a render
+with the class on and off differs by the bar alone.
+
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3ad063ea7a2c10a722e9591fe6e1d1239bc74bc8) — text-wrap: nowrap keeps the run on one line
+
+The sheet wears `text-wrap: nowrap` over a button's label, and the engine knew no such property:
+the declaration was refused as an unknown name, and a narrow box broke its run at a word gap — the
+label stood on two lines and was taller than the button wearing it.
+
+The property is answered now in the keyword that matters: `nowrap` is the breaker's second refusal
+after `white-space: nowrap`, and a run that may not break offers no cut at all — not between words
+either — so its min-content width is its max-content width and the box holds the one line and lets
+it overflow. What the capture's own label still does with the system font standing in for the
+site's webfont is a matter of glyph widths, not of this property.
 
 ## [`0`](https://github.com/michielvgrootel/rustbrowser/commit/01d4bb67dccbdeed412099ced561541f6e492b6c) — The logical insets and sizes read along the writing mode
 
