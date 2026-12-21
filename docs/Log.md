@@ -3,22 +3,22 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fifty newest entries kept the letter their address carried when they were written while their
+fifty-one newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The eight newest entries need no such story either: they
-open with `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these sixty headings open with are used more than once. The file's seven plain `8`s, its six
-plain `3`s, its five plain `c`s, its five plain `5`s, its three plain `f`s, its four `b`s, its five
+carries the letter the new address starts with. The nine newest entries need no such story either: they
+open with `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these sixty-one headings open with are used more than once. The file's seven plain `8`s, its six
+plain `3`s, its five plain `c`s, its five plain `5`s, its four plain `f`s, its four `b`s, its five
 plain `a`s, its `0` triple, its `2` pair, its three `e`s, its four `4`s and its `d` triple are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
 where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The fifty newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3` and `d`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The fifty-one newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d` and `f`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -56,6 +56,21 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/f6c7ef0db15492cac44f942d08ae1bbc2f10b20d) — A flex-flow shorthand is read in either order
+
+The census of the capture's eleven sheets — every property name they declare, set against the
+names the door table answers — left one live gap on the layout side: the shorthand. The front
+page's community block is told its flow with `flex-flow: row wrap` from 1504px and 1848px up,
+and the door table had no arm for the name at all, so the declaration was refused in silence and
+the block kept the `flex-direction: column` the 720px rule gave it — a column where the sheet
+asks for a wrapping row, at the two widths that ask.
+
+The shorthand now reads its two components in either order, each of them once and either of them
+alone, and a component it cannot read refuses the declaration whole, settling into locals before
+any of them reaches the style. The capture at 1280px wears the column rule and does not move:
+its tree dumps line for line the geometry it had before, the shorthand having work to do only at
+the widths the capture is not rendered at.
 
 ## [`d`](https://github.com/michielvgrootel/rustbrowser/commit/df0446c7ef08610d84ce67eed132e0f41da9880c) — A static box is shifted by no inset
 
