@@ -57,6 +57,23 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`5`](https://github.com/michielvgrootel/rustbrowser/commit/5965003044c55bee37f7891f48a4791c97378e40) — Preserve inline flex and grid outer display
+
+`inline-flex` and `inline-grid` were computed as `flex` and `grid`, erasing
+the inline outer display. The boxes therefore filled their containing block
+and left the line instead of riding on it as atomic inline-level boxes.
+
+The style now keeps distinct inline variants. Tree construction, Taffy
+translation, subgrid handling and paint ordering read the inner flex/grid
+algorithm independently of that outer display. Intrinsic measurement uses a
+measurement-only delegate pass so block-level items contribute to the inline
+container's min-content and max-content widths rather than being stacked as
+ordinary blocks.
+
+Parser and layout regressions cover both displays, block-level items, line
+continuation, delegated placement, padding/border accounting, and empty grids
+with explicit tracks. The hermetic workspace suite and rustfmt are clean.
+
 ## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/a0ad211144c368df9a0ea97c689ad0067296b417) — Adopted zero percentages keep their intrinsic pass
 
 A subgrid adopting a parent track with a zero percentage could cap itself to
