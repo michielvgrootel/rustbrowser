@@ -15610,6 +15610,64 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_centres_its_items_in_both_axes_by_the_place_items_it_wears() {
+        // §Align §7.3: `place-items` writes `align-items` and `justify-items` in
+        // one declaration, so the item is centred in its area on both axes at
+        // once — the block-axis half putting it 40px down the 100px row, and the
+        // inline-axis half 70px into the 200px column.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:200px 200px;grid-template-rows:100px;place-items:center}#a{width:60px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect, Rect::new(70.0, 40.0, 60.0, 20.0));
+    }
+
+    #[test]
+    fn a_grid_item_takes_the_place_the_place_self_gives_it_in_each_axis() {
+        // §Align §6.3: the block-axis component is read first, so
+        // `place-self: center end` centres the item down its 100px row and puts
+        // it at the end of its 200px column — 40px down and 140px in. Read the
+        // two components the other way round it would have been the other way
+        // about, which is what makes this a test of the order and not only of
+        // the two slots.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:200px 200px;grid-template-rows:100px}#a{width:60px;height:20px;place-self:center end}#b{width:60px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(140.0, 40.0, 60.0, 20.0));
+        assert_eq!(
+            b.rect.x, 200.0,
+            "the neighbour that wears no word keeps its area's own start"
+        );
+    }
+
+    #[test]
+    fn a_grid_packs_its_tracks_and_its_columns_by_the_place_content_it_wears() {
+        // §Align §5.2 with §Grid §10.5: on a grid the two components answer for
+        // the two axes of the tracks themselves and not for the items inside
+        // them. `center` packs the two 20px rows to the middle of the 100px
+        // container, and `space-between` parts the two 100px columns to the
+        // edges of the container's width. The two items sit on the diagonal so
+        // that each axis has something of its own to show: read the components
+        // the other way round and `a` would be parting sideways while `b` was
+        // being packed down.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:100px 100px;grid-template-rows:20px 20px;height:100px;place-content:center space-between}#a{width:60px;height:20px}#b{width:60px;height:20px;grid-column-start:2;grid-row-start:2}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 30.0, 60.0, 20.0));
+        assert_eq!(b.rect, Rect::new(300.0, 50.0, 60.0, 20.0));
+    }
+
+    #[test]
     fn a_flex_container_ignores_a_grid_template() {
         // §Grid §7.2: the template is a grid container's. A flex container that
         // carries one is laid out by §Flexbox, and the tracks must not reach into

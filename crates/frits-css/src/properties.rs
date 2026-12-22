@@ -544,6 +544,23 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "align-content" => style.align_content = src.align_content,
         "justify-items" => style.justify_items = src.justify_items,
         "justify-self" => style.justify_self = src.justify_self,
+        // §Align §5.2, §6.3 and §7.3: each shorthand speaks for two slots, so
+        // `revert` written under the name a page gave the shorthand has to
+        // answer for both of them together. None of the three is in `KNOWN` —
+        // the six slots they write are, and `all:` reaches them through those
+        // alone, the rule the list is kept by.
+        "place-content" => {
+            style.align_content = src.align_content;
+            style.justify_content = src.justify_content;
+        }
+        "place-items" => {
+            style.align_items = src.align_items;
+            style.justify_items = src.justify_items;
+        }
+        "place-self" => {
+            style.align_self = src.align_self;
+            style.justify_self = src.justify_self;
+        }
         "gap" => style.gap = src.gap,
         "row-gap" => style.gap.0 = src.gap.0,
         "column-gap" => style.gap.1 = src.gap.1,
@@ -3417,6 +3434,48 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "align-items" => kw_into(t, ALIGN, |a| style.align_items = a),
         "align-content" => kw_into(t, ALIGN, |a| style.align_content = a),
         "align-self" => kw_into(t, ALIGN, |a| style.align_self = a),
+        // §Align §5.2, §6.3 and §7.3: each shorthand reads the block-axis
+        // component first and the inline-axis one second, and a component
+        // written once is written for both axes. Neither half may be left half
+        // applied — a component the engine cannot read refuses the declaration
+        // whole, the way `flex-flow` does — and since both slots are always
+        // written together there is no longhand here for the shorthand to
+        // reset. The three names are not in `KNOWN` for the same reason `flex`,
+        // `gap` and `grid-template` are not: the six slots they write are.
+        "place-content" | "place-items" | "place-self" => {
+            let mut parts = t.split_whitespace();
+            let first = match parts.next().and_then(|p| values::kw(p, ALIGN)) {
+                Some(a) => a,
+                None => return Some(false),
+            };
+            let second = match parts.next() {
+                Some(p) => match values::kw(p, ALIGN) {
+                    Some(a) => a,
+                    None => return Some(false),
+                },
+                // A component written once is written for both axes, so the
+                // second falls back to the first and not to the initial value.
+                None => first,
+            };
+            if parts.next().is_some() {
+                return Some(false);
+            }
+            match name {
+                "place-content" => {
+                    style.align_content = first;
+                    style.justify_content = second;
+                }
+                "place-items" => {
+                    style.align_items = first;
+                    style.justify_items = second;
+                }
+                _ => {
+                    style.align_self = first;
+                    style.justify_self = second;
+                }
+            }
+            true
+        }
         "gap" => {
             let parts = values::split_ws(t);
             let row = gap_value(ctx, parts[0])?;
@@ -8037,6 +8096,52 @@ mod tests {
             Align::Baseline
         );
         assert_eq!(applied(&["justify-self: start"]).justify_self, Align::Start);
+    }
+
+    /// §Align §5.2, §6.3 and §7.3: the three shorthands each read a block-axis
+    /// component and an inline-axis one, in that order, and a component written
+    /// once is written for both axes.
+    #[test]
+    fn the_three_place_shorthands_read_their_two_components() {
+        let content = applied(&["place-content: center space-between"]);
+        assert_eq!(content.align_content, Align::Center);
+        assert_eq!(content.justify_content, Align::SpaceBetween);
+        // The order is the spec's and not the alphabet's, so these two are two
+        // different declarations and not one of them written twice.
+        let turned = applied(&["place-content: space-between center"]);
+        assert_eq!(turned.align_content, Align::SpaceBetween);
+        assert_eq!(turned.justify_content, Align::Center);
+
+        let items = applied(&["place-items: end"]);
+        assert_eq!(items.align_items, Align::End);
+        assert_eq!(
+            items.justify_items,
+            Align::End,
+            "a component written once is written for both axes"
+        );
+
+        let selfs = applied(&["place-self: auto center"]);
+        assert_eq!(selfs.align_self, Align::Auto);
+        assert_eq!(selfs.justify_self, Align::Center);
+
+        // A component the engine cannot read refuses the declaration whole, the
+        // way `flex-flow` does, so no half of a shorthand reaches the style.
+        assert!(!verdict("place-content: center sideways"));
+        assert!(!verdict("place-items: sideways"));
+        assert!(!verdict("place-self: center center center"));
+        let mut style = applied(&["align-content: end", "justify-content: start"]);
+        let mut ctx = ValueCtx::default();
+        let decls = parse_declarations("place-content: center sideways");
+        assert!(
+            !apply(&mut style, &ComputedStyle::default(), &decls[0], &mut ctx),
+            "a component the shorthand cannot read refuses the declaration whole"
+        );
+        assert_eq!(style.align_content, Align::End);
+        assert_eq!(
+            style.justify_content,
+            Align::Start,
+            "the refusal moved neither slot"
+        );
     }
 
     /// §Grid §7.2: a template is a list of tracks, and each is kept in the shape the

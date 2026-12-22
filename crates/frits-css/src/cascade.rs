@@ -943,8 +943,8 @@ mod tests {
     use super::*;
     use frits_core::color::Color;
     use frits_core::style::{
-        BorderCollapse, ComputedStyle, Display, Length, LineHeight, TextAlign, VerticalAlign,
-        WhiteSpace,
+        Align, BorderCollapse, ComputedStyle, Display, Length, LineHeight, TextAlign,
+        VerticalAlign, WhiteSpace,
     };
 
     /// Parse `html`, style it with `sheets` in the order given, hand back the
@@ -1733,6 +1733,32 @@ mod tests {
             )],
         );
         assert_eq!(of(&doc, "p").color, ComputedStyle::default().color);
+
+        // A shorthand reverts by the name the page wrote it under, and answers
+        // for both slots it speaks for at once (§Align §5.2). The author level
+        // parts the columns and packs the tracks to the end, and the `revert`
+        // steps the pair back to the UA sheet together — not one half of it.
+        let sheets = vec![
+            (
+                "p { place-content: center space-between }",
+                Origin::UserAgent,
+            ),
+            (
+                "p { place-content: end start; place-content: revert }",
+                Origin::Author,
+            ),
+        ];
+        let p = of(&styled("<p>x</p>", &sheets), "p");
+        assert_eq!(
+            p.align_content,
+            Align::Center,
+            "the UA sheet's tracks, packed to the middle"
+        );
+        assert_eq!(
+            p.justify_content,
+            Align::SpaceBetween,
+            "and the UA sheet's columns, parted to the edges"
+        );
     }
 
     /// A [`CustomVars`] built by hand, for the substitution rules themselves.
