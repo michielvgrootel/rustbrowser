@@ -451,7 +451,7 @@ fn resolve_adopted_track(track: &GridTrack, ctx: &ResolveCtx) -> GridTrack {
         ),
         GridTrack::FitContent(limit) => GridTrack::FitContent(match limit {
             Length::Auto | Length::Intrinsic(_) => *limit,
-            _ => match limit.resolve(ctx) {
+            _ => match resolve_adopted_length(*limit, ctx) {
                 Some(value) => Length::Px(value),
                 None => Length::Px(f32::INFINITY),
             },
@@ -466,13 +466,26 @@ fn resolve_adopted_track(track: &GridTrack, ctx: &ResolveCtx) -> GridTrack {
     }
 }
 
+/// Resolve a length adopted from a parent grid. A track percentage is `auto`
+/// while its own axis is indefinite, even when its coefficient is zero: generic
+/// `Length::resolve` folds `0%` to zero for properties where zero is always
+/// definite, but Taffy's grid track resolver keeps it indefinite.
+fn resolve_adopted_length(length: Length, ctx: &ResolveCtx) -> Option<f32> {
+    if let Length::Percent(0.0) = length {
+        if ctx.containing_w <= 0.0 && ctx.containing_h.is_none() {
+            return None;
+        }
+    }
+    length.resolve(ctx)
+}
+
 fn resolve_adopted_sizing(sizing: GridSizing, ctx: &ResolveCtx) -> GridSizing {
     match sizing {
         GridSizing::Fr(_) => sizing,
         GridSizing::Length(length @ (Length::Auto | Length::Intrinsic(_))) => {
             GridSizing::Length(length)
         }
-        GridSizing::Length(length) => match length.resolve(ctx) {
+        GridSizing::Length(length) => match resolve_adopted_length(length, ctx) {
             Some(value) => GridSizing::Length(Length::Px(value)),
             None => GridSizing::Length(Length::Auto),
         },

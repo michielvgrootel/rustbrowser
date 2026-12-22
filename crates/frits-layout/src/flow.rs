@@ -16367,6 +16367,44 @@ mod tests {
     }
 
     #[test]
+    fn zero_percentage_fit_content_subgrid_defers_its_intrinsic_cap() {
+        // A zero percentage is still a percentage for grid track sizing. While
+        // the parent's block size depends on its tracks it is treated as auto,
+        // so the 100px content gives the parent its intrinsic height first;
+        // only the final layout applies the zero-pixel ceiling.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a><div id=content></div></div></div></div>",
+            "#c{display:grid;width:200px;grid-template-columns:100px;grid-template-rows:fit-content(0%)}#s{display:grid;grid-row:1;grid-template-rows:subgrid;overflow:hidden}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 0.0);
+        assert_eq!(by_id(&root, &doc, "s").rect.h, 0.0);
+        assert_eq!(
+            by_id(&root, &doc, "c").rect.h,
+            100.0,
+            "the intrinsic pass must not cap the adopted track to zero"
+        );
+    }
+
+    #[test]
+    fn zero_percentage_adopted_track_defers_its_intrinsic_cap() {
+        // The same intrinsic-then-layout rule applies to an ordinary adopted
+        // percentage track, not only to fit-content()'s limit.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a><div id=content></div></div></div></div>",
+            "#c{display:grid;width:200px;grid-template-columns:100px;grid-template-rows:0%}#s{display:grid;grid-row:1;grid-template-rows:subgrid;overflow:hidden}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 0.0);
+        assert_eq!(by_id(&root, &doc, "s").rect.h, 0.0);
+        assert_eq!(
+            by_id(&root, &doc, "c").rect.h,
+            100.0,
+            "the ordinary percentage must also remain auto during the intrinsic pass"
+        );
+    }
+
+    #[test]
     fn a_subgrid_adopts_the_tracks_it_spans() {
         // §Grid §9: the subgrid's tracks are the parent's tracks over the span
         // it covers — "its track sizes are governed by the parent grid" — so
