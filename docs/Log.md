@@ -3,13 +3,13 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fifty-three newest entries kept the letter their address carried when they were written while their
+fifty-four newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The eleven newest entries need no such story either: they
-open with `7`, `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these sixty-three headings open with are used more than once. The file's seven plain `8`s, its six
+carries the letter the new address starts with. The twelve newest entries need no such story either: they
+open with `3`, `7`, `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these sixty-four headings open with are used more than once. The file's seven plain `8`s, its seven
 plain `3`s, its five plain `c`s, its five plain `5`s, its four plain `f`s, its four `b`s, its five
 plain `a`s, its `0` triple, its `2` pair, its three `e`s, its four `4`s and its `d` triple are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
@@ -17,8 +17,8 @@ where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The fifty-three newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f`, `6` and `7`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The fifty-four newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f`, `6`, `7` and `3`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -57,6 +57,30 @@ This log begins with the `visibility: collapse` work; everything before it is on
 
 ---
 
+## [`3`](https://github.com/michielvgrootel/rustbrowser/commit/3a292bdc0e96a1a807896239a61a81f263b906a0) — Grid auto track lists reach the delegate
+
+`grid-auto-rows` and `grid-auto-columns` were absent from the computed style's
+property tables. A declaration naming either was therefore refused, and the
+delegate's implicit-track fields stayed at their empty initial lists: an
+implicit row or column could be auto-sized, but the list the grid wrote never
+reached it.
+
+Each property now has its own `Vec<GridTrack>` in the computed style. The empty
+list is the initial `auto`; a written list keeps its track terms and cycles when
+more implicit tracks are needed. The parser accepts lengths, percentages,
+shares, intrinsic keywords and `minmax()` floors, while refusing template-only
+syntax such as line names, repetitions, `none` and `subgrid`, as well as negative
+breadths and flexible `minmax()` floors. Both properties participate in the
+usual CSS-wide and `all:` copy paths, including `revert`, but ordinary
+inheritance does not carry them to descendants.
+
+The adapter translates the two lists separately into Taffy's `grid_auto_rows`
+and `grid_auto_columns`, and does so only for a grid container. A flex container
+that carries either declaration therefore keeps its flex layout. Tests cover
+parsing and cascade behavior, implicit-track sizing and cycling on both axes,
+column auto-flow, invalid track lists, and the flex-container boundary; the
+workspace suite and rustfmt are clean.
+
 ## [`7`](https://github.com/michielvgrootel/rustbrowser/commit/791fd845a5db9d681b913ad8e2c3736ad262f913) — Three place shorthands read the block axis first
 
 The three shorthands §Align writes over the six properties the entry below gave slots of their own
@@ -90,9 +114,7 @@ cascade's `revert` test had to be rewritten before it would bite at all: the cas
 declaration in cascade order before it reaches a `revert`, so a `revert` with nothing above it to
 undo copies a value the style was already holding and passes with or without the arms. The author
 level has to declare `place-content` first, and only then does the missing arm show as the
-author's own `end` standing where the UA sheet's `center` should have come back. `grid-auto-rows`
-and `grid-auto-columns` are the next gap: the delegate has fields for them and the engine has no
-road to either.
+author's own `end` standing where the UA sheet's `center` should have come back.
 
 ## [`6`](https://github.com/michielvgrootel/rustbrowser/commit/6fed89bcb13e7fc99e1bd1e432f5b4f478b20eb5) — Three alignment properties write the slots of their own
 
