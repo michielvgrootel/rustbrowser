@@ -3,13 +3,13 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fifty-one newest entries kept the letter their address carried when they were written while their
+fifty-two newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The nine newest entries need no such story either: they
-open with `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these sixty-one headings open with are used more than once. The file's seven plain `8`s, its six
+carries the letter the new address starts with. The ten newest entries need no such story either: they
+open with `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these sixty-two headings open with are used more than once. The file's seven plain `8`s, its six
 plain `3`s, its five plain `c`s, its five plain `5`s, its four plain `f`s, its four `b`s, its five
 plain `a`s, its `0` triple, its `2` pair, its three `e`s, its four `4`s and its `d` triple are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
@@ -17,8 +17,8 @@ where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The fifty-one newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d` and `f`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The fifty-two newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f` and `6`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -56,6 +56,34 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`6`](https://github.com/michielvgrootel/rustbrowser/commit/6fed89bcb13e7fc99e1bd1e432f5b4f478b20eb5) — Three alignment properties write the slots of their own
+
+The door table answered for `justify-items`, `justify-self` and `align-content`, and answered for
+the wrong properties while doing it: the first two wrote `justify_content`, the container's
+distribution of its leftover space, and the third wrote `align_items`, the item's own place across
+the line. A grid that asked to pack its tracks to the middle was asked instead to centre its
+items, and one that asked to centre its items was asked to pack its tracks — two asks that are not
+the same ask, and neither of them the one that arrived. None of the three was in the table `all:`
+walks or the one `revert` copies out of either, so a page that wrote one had no way to take it
+back.
+
+Each now writes a slot of its own, and each slot opens on the value §Align gives it: `normal` for
+`align-content`, which the keyword table has always folded to `stretch` and which both of those
+containers resolve to anyway, and the two words that say nothing — `legacy` for `justify-items`,
+`auto` for `justify-self` — which travel on as the `normal` and the `None` the delegate was already
+handed, so that a page writing none of the three is laid out as it was laid out before. The
+container's `align-content` and `justify-items`, and the item's `justify-self`, are the three the
+delegate now carries to taffy; an item that is itself a block container is not told of the first,
+and a container the flow walk does not delegate never reaches the field at all.
+
+Five tests, and with them the proof that they are about the bug and not about the new fields: put
+the three old arms back and all five fail while the rest of the suite stands. A grid packing its
+tracks by the `align-content` it wears (§Grid §10.5), the same container spreading them with
+`space-between` (§Align §4.3), one item standing where its own `justify-self` puts it while its
+neighbour does not move (§Grid §10.3), `justify-items` parting the items from the edges of the
+tracks they stand in (§Grid §10.3), and a wrapping flex container packing its lines (§Flexbox
+§8.4). The three `place-*` shorthands are still unanswered, and are the next gap to take.
 
 ## [`f`](https://github.com/michielvgrootel/rustbrowser/commit/f6c7ef0db15492cac44f942d08ae1bbc2f10b20d) — A flex-flow shorthand is read in either order
 
