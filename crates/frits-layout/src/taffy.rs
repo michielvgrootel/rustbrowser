@@ -747,4 +747,51 @@ mod tests {
             "the inline axis has a definite reference in this context"
         );
     }
+
+    #[test]
+    fn adopted_zero_percentages_stay_indefinite_on_both_axes() {
+        for (columns, ctx) in [
+            (
+                true,
+                ResolveCtx {
+                    containing_w: 0.0,
+                    containing_h: Some(200.0),
+                    ..ResolveCtx::default()
+                },
+            ),
+            (
+                false,
+                ResolveCtx {
+                    containing_w: 200.0,
+                    containing_h: None,
+                    ..ResolveCtx::default()
+                },
+            ),
+        ] {
+            let adopted = tracks_adopted(
+                &[
+                    GridTrack::One(GridSizing::Length(Length::Percent(0.0))),
+                    GridTrack::FitContent(Length::Percent(0.0)),
+                ],
+                &ctx,
+                columns,
+            );
+            let GridTemplateComponent::Single(ordinary) = &adopted[0] else {
+                panic!("the ordinary adopted track was not a single sizing function");
+            };
+            assert!(
+                ordinary.max.is_auto(),
+                "an indefinite axis must treat 0% as auto, not as a zero-pixel ceiling"
+            );
+            let GridTemplateComponent::Single(fit) = &adopted[1] else {
+                panic!("the fit-content adopted track was not a single sizing function");
+            };
+            assert!(fit.max.is_fit_content());
+            assert_eq!(
+                fit.max.fit_content_limit(None, |_, _| 0.0),
+                Some(f32::INFINITY),
+                "the fit-content limit must remain uncapped during the intrinsic pass"
+            );
+        }
+    }
 }
