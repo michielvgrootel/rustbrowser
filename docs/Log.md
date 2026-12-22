@@ -3,13 +3,13 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fifty-two newest entries kept the letter their address carried when they were written while their
+fifty-three newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The ten newest entries need no such story either: they
-open with `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these sixty-two headings open with are used more than once. The file's seven plain `8`s, its six
+carries the letter the new address starts with. The eleven newest entries need no such story either: they
+open with `7`, `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these sixty-three headings open with are used more than once. The file's seven plain `8`s, its six
 plain `3`s, its five plain `c`s, its five plain `5`s, its four plain `f`s, its four `b`s, its five
 plain `a`s, its `0` triple, its `2` pair, its three `e`s, its four `4`s and its `d` triple are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
@@ -17,8 +17,8 @@ where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The fifty-two newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f` and `6`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The fifty-three newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f`, `6` and `7`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -56,6 +56,43 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`7`](https://github.com/michielvgrootel/rustbrowser/commit/791fd845a5db9d681b913ad8e2c3736ad262f913) — Three place shorthands read the block axis first
+
+The three shorthands §Align writes over the six properties the entry below gave slots of their own
+were not answered at all. `place-content`, `place-items` and `place-self` were names the door table
+had never heard of, so the declaration was dropped in silence and the box was laid out on whatever
+its longhands happened to open on: a page that wrote `place-items: center` to centre the items of
+its grid got them left where they had always stood. What the three write is no seventh set of slots
+but a second road to the same six, and the road is the one a page travels — a shorthand is how §5.2,
+§6.3 and §7.3 invite a page to say both axes in one declaration.
+
+Each now reads the block-axis component first and the inline-axis one second, which is the order
+those sections give and not the alphabet's: `place-content` writes `align-content` and then
+`justify-content`, `place-items` the two `items`, and `place-self` the two `self`s. A component
+written once is written for both, so the second falls back to the first and not to the initial
+value, and a component the engine cannot read refuses the declaration whole, the way `flex-flow`
+does, so that neither half of a shorthand is ever left half applied. Because both slots are always
+written together there is no longhand here for a shorthand to reset, which is also why the three
+names are not in the table `all:` walks: the six slots they write are, and `all:` reaches them
+through those alone, the rule `flex`, `gap` and `grid-template` already follow. The table `revert`
+copies out of is a different question, and there the three are named, a page reverting by the name
+it wrote them under.
+
+Four tests, and the proof that they are about the gap and not about the plumbing: make the shorthand
+refuse every declaration and all four fail while the rest of the suite stands — one grid centring
+its items on both axes at once (§Align §7.3), one item taking the place its own `place-self` gives
+it in each axis while its neighbour does not move (§Align §6.3), one grid packing its tracks to the
+middle and parting its columns to the edges (§Align §5.2 with §Grid §10.5), and the parser reading
+the two components in order and refusing the declaration whole when it cannot read one. Removing
+only the three `copy` arms is the smaller proof, and it is the one worth writing down, because the
+cascade's `revert` test had to be rewritten before it would bite at all: the cascade applies every
+declaration in cascade order before it reaches a `revert`, so a `revert` with nothing above it to
+undo copies a value the style was already holding and passes with or without the arms. The author
+level has to declare `place-content` first, and only then does the missing arm show as the
+author's own `end` standing where the UA sheet's `center` should have come back. `grid-auto-rows`
+and `grid-auto-columns` are the next gap: the delegate has fields for them and the engine has no
+road to either.
 
 ## [`6`](https://github.com/michielvgrootel/rustbrowser/commit/6fed89bcb13e7fc99e1bd1e432f5b4f478b20eb5) — Three alignment properties write the slots of their own
 
