@@ -3,22 +3,22 @@
 One entry per commit that changed how the engine behaves, newest first. The letter in brackets is the
 first character of the commit's address and the words after the dash are that commit's subject, so an
 entry can be found from `git log` as easily as from here. A rewording moves an address, and six of the
-fifty-five newest entries kept the letter their address carried when they were written while their
+fifty-six newest entries kept the letter their address carried when they were written while their
 links moved on to the new one — so it is the link that says which commit an entry is, and why two of
 them can show `8` at once. A duplicate letter does not take a rewording of fourteen commits to arrive, either:
 one commit below was reworded for accuracy before it was pushed, its address moved, and its entry
-carries the letter the new address starts with. The thirteen newest entries need no such story either: they
-open with `2`, `3`, `7`, `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
-these sixty-five headings open with are used more than once. The file's seven plain `8`s, its seven
-plain `3`s, its five plain `c`s, its five plain `5`s, its four plain `f`s, its four `b`s, its five
+carries the letter the new address starts with. The fourteen newest entries need no such story either: they
+open with `a`, `2`, `3`, `7`, `6`, `f`, `d`, `4`, `3`, `0`, `3`, `4`, `e` and `8`, plain letters whose addresses still start with them, and thirteen of the letters
+these sixty-six headings open with are used more than once. The file's seven plain `8`s, its seven
+plain `3`s, its five plain `c`s, its five plain `5`s, its four plain `f`s, its four `b`s, its six
 plain `a`s, its `0` triple, its `2` triple, its three `e`s, its four `4`s and its `d` triple are the plainest kind of
 duplicate, every heading over an address that really does start with the letter it was filed under,
 where the eighth `8` and the sixth `c` are
 letters addresses have moved away from — which is the difference this paragraph was written to
 point out.
 
-One part of that promise needs saying out loud. The fifty-five newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
-`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f`, `6`, `7`, `3` and `2`, the `vertical-align` work, the `calc` term it left behind,
+One part of that promise needs saying out loud. The fifty-six newest entries — `2`, `8`, `0`, `8`, `a`, `e`, `a`, `f`, `0`, `a`, `5`, `4`, `c`, `9`, `8`, `5`, `5`, `e`, `b`, `b`, `a`, `c`, `f`, `3`, `f`, `8`, `d`, `b`, `8`, `3`, `5`, `c`,
+`1`, `8`, `a`, `b`, `c`, `2`, `5`, `8`, `4`, `c`, `e`, `8`, `4`, `3`, `0`, `4`, `3`, `d`, `f`, `6`, `7`, `3`, `2` and `a`, the `vertical-align` work, the `calc` term it left behind,
 the three readers that were left folding, the three shapes of one property, the tracking that turned out to
 be a fourth of those readers, the indent that was being measured before the block wearing it had a font to
 measure with, the shadow whose three distances were weighed by the words that copy it, the box
@@ -56,6 +56,20 @@ unchanged and only its message differing.
 This log begins with the `visibility: collapse` work; everything before it is only in `git log`.
 
 ---
+
+## [`a`](https://github.com/michielvgrootel/rustbrowser/commit/a0ad211144c368df9a0ea97c689ad0067296b417) — Adopted zero percentages keep their intrinsic pass
+
+A subgrid adopting a parent track with a zero percentage could cap itself to
+zero during the intrinsic pass. Generic length resolution treats `0%` as a
+definite zero, but grid track percentages are `auto` while their own axis is
+indefinite, even when their coefficient is zero.
+
+Adopted track conversion now preserves that indefinite state for both
+`fit-content(0%)` limits and ordinary percentage tracks. Once the parent grid's
+resulting size is known, the final layout applies the zero ceiling normally.
+
+Two regressions cover the intrinsic height and final zero-sized subgrid and
+item; the complete workspace suite and rustfmt are clean.
 
 ## [`2`](https://github.com/michielvgrootel/rustbrowser/commit/22ffa16000b719eef1b858254cb47a8b5497a264) — Grid fit-content tracks reach the delegate
 
