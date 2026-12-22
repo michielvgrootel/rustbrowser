@@ -16,6 +16,10 @@ pub enum Display {
     InlineBlock,
     Flex,
     Grid,
+    /// Inline outer display with a flex inner display.
+    InlineFlex,
+    /// Inline outer display with a grid inner display.
+    InlineGrid,
     ListItem,
     Table,
     /// `table-row-group` — the body of a table: the rows between its head and its foot.
@@ -61,8 +65,37 @@ impl Display {
     pub fn is_inline(&self) -> bool {
         matches!(
             self,
-            Display::Inline | Display::InlineBlock | Display::ListItem
+            Display::Inline
+                | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
+                | Display::ListItem
         )
+    }
+    /// The outer display is inline-level, excluding `list-item`'s special marker box.
+    pub fn is_inline_level(&self) -> bool {
+        matches!(
+            self,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+        )
+    }
+    /// Atomic inline-level boxes establish their own formatting context.
+    pub fn is_atomic_inline(&self) -> bool {
+        matches!(
+            self,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+        )
+    }
+    /// Whether the inner layout algorithm is flex or grid, regardless of the outer display.
+    pub fn is_flex_or_grid(&self) -> bool {
+        matches!(
+            self,
+            Display::Flex | Display::Grid | Display::InlineFlex | Display::InlineGrid
+        )
+    }
+    /// Whether the inner layout algorithm is grid, regardless of the outer display.
+    pub fn is_grid(&self) -> bool {
+        matches!(self, Display::Grid | Display::InlineGrid)
     }
 }
 
@@ -2321,6 +2354,8 @@ impl ComputedStyle {
                 // row would never learn the height the float asked for.
                 | Display::TableCell
                 | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
         ) || self.float != Float::None
             || self.position.is_out_of_flow()
             || self.overflow_x != Overflow::Visible

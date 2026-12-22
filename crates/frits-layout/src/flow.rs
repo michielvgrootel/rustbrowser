@@ -301,6 +301,7 @@ struct Pending {
 /// The containing block travels down the recursion in arguments rather than in a
 /// stack, so the state here is only what resolving a length needs: the document
 /// (for `<br>`), the box tree, the viewport and the root font-size.
+#[derive(Clone)]
 struct Flow<'a> {
     doc: &'a Document,
     tree: &'a BoxTree,
@@ -499,6 +500,15 @@ fn painted_borders(st: &ComputedStyle) -> Edges {
         bottom: keep(b.bottom, st.border_styles[2]),
         left: keep(b.left, st.border_styles[3]),
     }
+}
+
+/// Whether a grid has an explicit or adopted track list that must exist even
+/// when it has no items. Taffy otherwise treats a childless grid root as a leaf.
+fn grid_has_explicit_tracks(st: &ComputedStyle, resolved: Option<&subgrid::Resolved>) -> bool {
+    resolved.is_some_and(|r| r.columns.is_some() || r.rows.is_some())
+        || matches!(&st.grid_template_columns, GridTemplate::Standalone(tracks) if !tracks.is_empty())
+        || matches!(&st.grid_template_rows, GridTemplate::Standalone(tracks) if !tracks.is_empty())
+        || st.grid_template_areas.is_some()
 }
 
 impl Flow<'_> {
@@ -1210,6 +1220,127 @@ impl Flow<'_> {
             height: placed.rect.h,
         })
     }
+    /// Measure a delegated container's content width without placing its items in
+    /// the real layout tree. Taffy performs the flex/grid intrinsic sizing; the
+    /// existing item measurement callback supplies each leaf's contribution. The
+    /// returned pair is the content-box min-content and max-content width.
+    fn measure_delegated_content_widths(
+        &mut self,
+        text: &mut TextMeasurer,
+        id: usize,
+        avail: f32,
+    ) -> Option<(f32, f32)> {
+        let st = self.tree.node(id).style.clone();
+        let cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: avail,
+            h: None,
+        };
+        let ctx = self.ctx(&st, cb);
+        let padding = self.used_padding(id, &st, cb);
+        let border = self.used_borders(id, &st);
+        let h_extra = border.horizontal() + padding.horizontal();
+        let child_cb = CB {
+            x: 0.0,
+            y: 0.0,
+            w: (avail - h_extra).max(0.0),
+            h: None,
+        };
+
+        // The delegate receives the same in-flow item collection as the real
+        // pass: positioned children and collapsible whitespace are not items.
+        let children = self.tree.node(id).children.clone();
+        let mut items = Vec::new();
+        for cid in children {
+            let kid = self.tree.node(cid);
+            if !kid.out_of_flow && !self.tree.collapsible_space(cid) {
+                items.push(cid);
+            }
+        }
+        items.sort_by_key(|&cid| self.tree.node(cid).style.order);
+        let empty_grid = items.is_empty()
+            && st.display == Display::InlineGrid
+            && grid_has_explicit_tracks(&st, self.subgrids.get(&id));
+        if items.is_empty() && !empty_grid {
+            return Some((0.0, 0.0));
+        }
+
+        let parent_resolved = self.subgrids.get(&id).cloned();
+        let parent_is_grid = st.display.is_grid();
+        let mut tree = TaffyTree::<usize>::new();
+        tree.disable_rounding();
+        let mut nodes = Vec::with_capacity(items.len());
+        for cid in items.iter().copied() {
+            let node = self.tree.node(cid);
+            let cst = node.style.clone();
+            let cctx = self.ctx(&cst, child_cb);
+            let style = taffy::item_style(
+                &cst,
+                &cctx,
+                self.used_padding(cid, &cst, child_cb),
+                self.used_borders(cid, &cst),
+                self.aspect_ratio(cid),
+                node.replaced,
+                self.is_table(cid),
+            );
+            if parent_is_grid && cst.display.is_grid() {
+                if let Some(resolved) = subgrid::resolve(&st, parent_resolved.as_ref(), &cst, ctx) {
+                    self.subgrids.insert(cid, resolved);
+                }
+            }
+            nodes.push(tree.new_leaf_with_context(style, cid).ok()?);
+        }
+        if empty_grid {
+            // Give Taffy one context-free, zero-sized child so its grid algorithm
+            // runs. The measure callback answers that sentinel with zero; it is
+            // not part of the real item or placement collections.
+            nodes.push(tree.new_leaf(::taffy::Style::default()).ok()?);
+        }
+
+        let mut root_style = taffy::container_style(&st, &ctx, padding, border);
+        // A subgrid being measured already has its parent's answer in the probe.
+        // Wear those adopted tracks just as the real delegate pass does.
+        if let Some(resolved) = self.subgrids.get(&id) {
+            if let Some(axis) = &resolved.columns {
+                root_style.grid_template_columns =
+                    taffy::tracks_adopted(&axis.tracks, &axis.ctx, true);
+                root_style.grid_template_column_names = axis.names.clone();
+            }
+            if let Some(axis) = &resolved.rows {
+                root_style.grid_template_rows =
+                    taffy::tracks_adopted(&axis.tracks, &axis.ctx, false);
+                root_style.grid_template_row_names = axis.names.clone();
+            }
+            if let Some(gap) = resolved.gap.0 {
+                root_style.gap.height = LengthPercentage::length(gap);
+            }
+            if let Some(gap) = resolved.gap.1 {
+                root_style.gap.width = LengthPercentage::length(gap);
+            }
+        }
+        let root = tree.new_with_children(root_style, &nodes).ok()?;
+        let mut measure = |input: LayoutInput,
+                           _node: TNodeId,
+                           ctx: Option<&mut usize>,
+                           _style: &::taffy::Style|
+         -> LayoutOutput { self.measure_delegate_item(text, input, ctx) };
+        let mut widths = [0.0, 0.0];
+        for (i, space) in [AvailableSpace::MaxContent, AvailableSpace::MinContent]
+            .into_iter()
+            .enumerate()
+        {
+            let available = TSize {
+                width: space,
+                height: AvailableSpace::MaxContent,
+            };
+            tree.compute_layout_with_measure(root, available, &mut measure)
+                .ok()?;
+            let layout = tree.layout(root).ok()?;
+            widths[i] = (layout.size.width - h_extra).max(0.0);
+        }
+        Some((widths[0], widths[1]))
+    }
 
     /// §Flexbox / §CSS Grid Layout — place the children of a `display: flex |
     /// grid` box with the delegated algorithm, then lay each item's own box out
@@ -1287,7 +1418,7 @@ impl Flow<'_> {
         // not the sheet's. A grid container places its items from the sheet's
         // template the way it always has.
         let parent_resolved = self.subgrids.get(&container).cloned();
-        let parent_is_grid = st.display == Display::Grid;
+        let parent_is_grid = st.display.is_grid();
 
         // One delegate tree per container: the node context is the box id, so
         // the measure callback can name the item it is being asked about. The
@@ -1318,7 +1449,7 @@ impl Flow<'_> {
             // for the subgrid's own walk to read when it lays the box out. An
             // item that is not a grid container, or a container whose axes wear
             // no keyword, answers for none of this.
-            if parent_is_grid && cst.display == Display::Grid {
+            if parent_is_grid && cst.display.is_grid() {
                 if let Some(resolved) = subgrid::resolve(st, parent_resolved.as_ref(), cst, ctx) {
                     self.subgrids.insert(cid, resolved);
                 }
@@ -1331,6 +1462,9 @@ impl Flow<'_> {
                 }
             }
         }
+        let empty_grid = items.is_empty()
+            && st.display == Display::InlineGrid
+            && grid_has_explicit_tracks(st, self.subgrids.get(&container));
         // A container with nothing in it has nothing to hand the delegate, and the hand-off would
         // be a trap: a root fed no children is a *leaf* to the delegate, and a leaf is measured.
         // The measure function is then asked a question with no context behind it — the container
@@ -1339,7 +1473,7 @@ impl Flow<'_> {
         // again for ever. The empty answer is the right one in its own terms too: §Flexbox §4
         // makes the items the container's content, so with no items there is no content height.
         // The out-of-flow children are still owed the place the block path would have given them.
-        if items.is_empty() {
+        if items.is_empty() && !empty_grid {
             for &id in &oof {
                 pending.push(Pending {
                     id,
@@ -1362,6 +1496,14 @@ impl Flow<'_> {
                 max_bottom: (child_cb.y + empty_h).max(child_cb.y),
                 max_right: child_cb.x + child_cb.w,
             };
+        }
+        if empty_grid {
+            // See the measurement probe above: a sentinel makes Taffy run the
+            // grid algorithm without adding a real item to place afterwards.
+            match tree.new_leaf(::taffy::Style::default()) {
+                Ok(id) => nodes.push(id),
+                Err(_) => solved = false,
+            }
         }
         let root = if solved {
             let mut root_style = taffy::container_style(st, &ctx, padding, border);
@@ -1452,9 +1594,9 @@ impl Flow<'_> {
             taffy::has_deferred_fit_content_calc(list, &ctx, columns)
                 || taffy::has_deferred_fit_content_calc(auto, &ctx, columns)
         };
-        let deferred_columns = st.display == Display::Grid
+        let deferred_columns = st.display.is_grid()
             && deferred_axis(&st.grid_template_columns, &st.grid_auto_columns, true);
-        let deferred_rows = st.display == Display::Grid
+        let deferred_rows = st.display.is_grid()
             && deferred_axis(&st.grid_template_rows, &st.grid_auto_rows, false);
 
         // The delegate's available space is the container's border box: it
@@ -1485,7 +1627,7 @@ impl Flow<'_> {
         // Taffy may already have resolved an ordinary percentage internally.
         // Publish the resulting auto-axis size to direct subgrid children even
         // when no mixed-calc second pass is needed.
-        if st.display == Display::Grid {
+        if st.display.is_grid() {
             if let Ok(layout) = tree.layout(root) {
                 let size = layout.size;
                 let mut child_ctx = ctx;
@@ -1893,7 +2035,7 @@ enum Atom {
     /// A forced break: `<br>`, or a newline the `white-space` value keeps.
     Break,
     /// A box that behaves like a glyph but has its own formatting context:
-    /// `inline-block` or a replaced element.
+    /// `inline-block`, `inline-flex`, `inline-grid`, or a replaced element.
     Atomic { owner: usize, chain: Vec<usize> },
     /// A float written inside inline content. §9.7 blockifies it wherever it
     /// appears, so it does not ride the line: the block container that owns this
@@ -3664,6 +3806,21 @@ impl Flow<'_> {
                 (grid.min_width() + deco + gap).max(0.0),
                 (grid.max_width() + deco + gap).max(0.0),
             );
+        }
+        if matches!(
+            node.style.display,
+            Display::InlineFlex | Display::InlineGrid
+        ) {
+            // An inline flex or grid container's children do not stack like ordinary
+            // block content. Ask the delegate for its intrinsic contribution instead
+            // of measuring those children as a vertical stack. The probe owns any
+            // subgrid answers it writes, so the real layout walk is untouched.
+            if let Some(widths) = (*self)
+                .clone()
+                .measure_delegated_content_widths(text, id, avail)
+            {
+                return widths;
+            }
         }
         let (mut block_min, mut block_max) = (0.0f32, 0.0f32);
         let (mut inline_min, mut inline_max) = (0.0f32, 0.0f32);
@@ -9937,6 +10094,88 @@ mod tests {
         );
         assert!(i.rect.w < 60.0, "{:?}", i.rect);
         assert_eq!(line_owner(d).expect("line boxes").lines.len(), 1);
+    }
+
+    #[test]
+    fn inline_flex_is_an_atomic_inline_flex_container() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=i><div id=a></div><div id=b></div></span>cd</div>",
+            "#d{width:400px;line-height:20px}#i{display:inline-flex}\
+             #a,#b{width:30px;height:40px}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let i = by_id(&root, &doc, "i");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!((i.rect.w, i.rect.h), (60.0, 40.0), "{i:?}");
+        assert!(
+            (b.rect.x - a.rect.x - 30.0).abs() < 0.01,
+            "the flex row was not delegated"
+        );
+        assert_eq!(d.lines.len(), 1, "lines: {:?}", d.lines);
+        let mut run = Vec::new();
+        texts(d, &mut run);
+        assert_eq!(run.len(), 2, "fragments: {run:?}");
+        assert!(
+            run[1].x >= i.rect.right(),
+            "the following text left the line"
+        );
+    }
+
+    #[test]
+    fn inline_grid_is_an_atomic_inline_grid_container() {
+        let (doc, root, _) = layout(
+            "<div id=d>ab<span id=i><div id=a></div><div id=b></div></span>cd</div>",
+            "#d{width:400px;line-height:20px}#i{display:inline-grid;\
+             grid-template-columns:30px 30px;grid-template-rows:40px}\
+             #a,#b{width:30px;height:40px}",
+            400.0,
+        );
+        let d = by_id(&root, &doc, "d");
+        let i = by_id(&root, &doc, "i");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!((i.rect.w, i.rect.h), (60.0, 40.0), "{i:?}");
+        assert!(
+            (b.rect.x - a.rect.x - 30.0).abs() < 0.01,
+            "the grid tracks were not delegated"
+        );
+        assert_eq!(d.lines.len(), 1, "lines: {:?}", d.lines);
+        let mut run = Vec::new();
+        texts(d, &mut run);
+        assert_eq!(run.len(), 2, "fragments: {run:?}");
+        assert!(
+            run[1].x >= i.rect.right(),
+            "the following text left the line"
+        );
+    }
+
+    #[test]
+    fn inline_flex_intrinsic_size_includes_its_frame_once() {
+        let (doc, root, _) = layout(
+            "<div id=d><span id=i><div id=a></div></span></div>",
+            "#d{width:400px}#i{display:inline-flex;padding:10px;border:2px solid}\
+             #a{width:30px;height:40px}",
+            400.0,
+        );
+        let i = by_id(&root, &doc, "i");
+        assert_eq!(
+            (i.rect.w, i.rect.h),
+            (54.0, 64.0),
+            "padding and border belong to the intrinsic border box once: {i:?}"
+        );
+    }
+
+    #[test]
+    fn empty_inline_grid_keeps_its_explicit_tracks() {
+        let (doc, root, _) = layout(
+            "<div id=d><span id=i></span></div>",
+            "#d{width:400px}#i{display:inline-grid;grid-template-columns:30px 30px;grid-template-rows:40px}",
+            400.0,
+        );
+        let i = by_id(&root, &doc, "i");
+        assert_eq!((i.rect.w, i.rect.h), (60.0, 40.0), "{i:?}");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::color::Color;
 use crate::dom::NodeId;
 use crate::geometry::{Pt, Rect, Sz};
 use crate::paint::ImageBits;
-use crate::style::{BorderStyle, ComputedStyle, Display, Float, ObjectPosition, Position};
+use crate::style::{BorderStyle, ComputedStyle, Float, ObjectPosition, Position};
 use std::sync::Arc;
 
 /// What kind of box a node became after layout.
@@ -252,7 +252,7 @@ impl LayoutBox {
         // and nothing from outside can be ordered between an item and its content.
         let flex_item = parent
             .and_then(|p| p.style.as_ref())
-            .is_some_and(|p| matches!(p.display, Display::Flex | Display::Grid));
+            .is_some_and(|p| p.display.is_flex_or_grid());
         if flex_item {
             return PaintKey {
                 order: style.order,
@@ -304,7 +304,7 @@ impl LayoutBox {
         }
         // Replaced and delegated boxes follow their `display`; `list-item` counts
         // as a block here, which `Display::is_inline` would get wrong.
-        if matches!(style.display, Display::Inline | Display::InlineBlock) {
+        if style.display.is_inline_level() {
             return PaintKey {
                 order: 0,
                 step: STEP_INLINE,

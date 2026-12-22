@@ -933,9 +933,9 @@ const DISPLAY: &[(&str, Display)] = &[
     ("inline-block", Display::InlineBlock),
     ("flow-root", Display::FlowRoot),
     ("flex", Display::Flex),
-    ("inline-flex", Display::Flex),
+    ("inline-flex", Display::InlineFlex),
     ("grid", Display::Grid),
-    ("inline-grid", Display::Grid),
+    ("inline-grid", Display::InlineGrid),
     ("contents", Display::Contents),
     // `list-item` and the table family each generate their own box kind.
     ("list-item", Display::ListItem),
@@ -4978,6 +4978,14 @@ mod tests {
     fn longhands_shorthands_and_refusals() {
         let s = applied(&["display: flex", "margin: 1px 2%", "width: calc(100% - 2em)"]);
         assert_eq!(s.display, Display::Flex);
+        assert_eq!(
+            applied(&["display: inline-flex"]).display,
+            Display::InlineFlex
+        );
+        assert_eq!(
+            applied(&["display: inline-grid"]).display,
+            Display::InlineGrid
+        );
         assert_eq!(s.margin.top, Length::Px(1.0));
         assert_eq!(
             s.margin.left,

@@ -19,9 +19,9 @@
 
 use frits_core::geometry::Edges;
 use frits_core::style::{
-    Align, BoxSizing, ComputedStyle, Display, FlexDirection, GridAutoFlow, GridLine,
-    GridRepeatFill, GridSizing, GridTemplate, GridTemplateAreas, GridTrack, Intrinsic, Length,
-    Overflow, ResolveCtx, Sides,
+    Align, BoxSizing, ComputedStyle, FlexDirection, GridAutoFlow, GridLine, GridRepeatFill,
+    GridSizing, GridTemplate, GridTemplateAreas, GridTrack, Intrinsic, Length, Overflow,
+    ResolveCtx, Sides,
 };
 use taffy::style_helpers::{line as tline, span as tspan};
 use taffy::{
@@ -45,7 +45,7 @@ pub(crate) fn container_style(
     border: Edges,
 ) -> TStyle {
     TStyle {
-        display: if st.display == Display::Grid {
+        display: if st.display.is_grid() {
             TDisplay::Grid
         } else {
             TDisplay::Flex
@@ -123,12 +123,12 @@ pub(crate) fn container_style(
         // §Grid §7.2: the template is only the grid's business. A flex container
         // that happens to carry one gets none handed over, exactly as the
         // delegate would ignore it.
-        grid_template_columns: if st.display == Display::Grid {
+        grid_template_columns: if st.display.is_grid() {
             standalone(&st.grid_template_columns, ctx, true)
         } else {
             Vec::new()
         },
-        grid_template_rows: if st.display == Display::Grid {
+        grid_template_rows: if st.display.is_grid() {
             standalone(&st.grid_template_rows, ctx, false)
         } else {
             Vec::new()
@@ -136,12 +136,12 @@ pub(crate) fn container_style(
         // §Grid §7.5: implicit tracks have their own lists. An empty list is
         // the initial `auto`, and the delegate cycles a non-empty list when it
         // creates more tracks than the sheet named. Flex never reads either.
-        grid_auto_rows: if st.display == Display::Grid {
+        grid_auto_rows: if st.display.is_grid() {
             auto_tracks(&st.grid_auto_rows, ctx, false)
         } else {
             Vec::new()
         },
-        grid_auto_columns: if st.display == Display::Grid {
+        grid_auto_columns: if st.display.is_grid() {
             auto_tracks(&st.grid_auto_columns, ctx, true)
         } else {
             Vec::new()
@@ -149,7 +149,7 @@ pub(crate) fn container_style(
         // §Grid §7.7: the flow direction is the grid's business alone, as the
         // template is — a flex container that carries one gets the initial value
         // handed over, exactly as the delegate would ignore it.
-        grid_auto_flow: if st.display == Display::Grid {
+        grid_auto_flow: if st.display.is_grid() {
             tauto_flow(st.grid_auto_flow)
         } else {
             TGridAutoFlow::Row
@@ -158,12 +158,12 @@ pub(crate) fn container_style(
         // set per grid line, for the delegate to resolve placements against —
         // and a flex container that carries them gets none handed over, exactly
         // as it gets no tracks.
-        grid_template_column_names: if st.display == Display::Grid {
+        grid_template_column_names: if st.display.is_grid() {
             st.grid_template_column_names.clone()
         } else {
             Vec::new()
         },
-        grid_template_row_names: if st.display == Display::Grid {
+        grid_template_row_names: if st.display.is_grid() {
             st.grid_template_row_names.clone()
         } else {
             Vec::new()
@@ -171,7 +171,7 @@ pub(crate) fn container_style(
         // §Grid §7.3: the named areas are the grid's business alone, as the
         // template and its names are — a flex container that carries one gets
         // none handed over, exactly as it gets no tracks.
-        grid_template_areas: if st.display == Display::Grid {
+        grid_template_areas: if st.display.is_grid() {
             st.grid_template_areas.as_ref().map(template_areas)
         } else {
             None

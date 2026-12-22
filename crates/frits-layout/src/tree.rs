@@ -19,9 +19,9 @@
 //!   wrapped in an anonymous *cell* instead of an anonymous block
 //!   ([`BoxTree::wrap_cells`]): a formatter that reads cells out of a row has nowhere
 //!   else to put a word written between them.
-//! * Atomic inlines (`inline-block`, replaced elements) keep their subtree: they
-//!   take part in the parent's inline context as one unbreakable item and lay
-//!   their own children out internally.
+//! * Atomic inlines (`inline-block`, `inline-flex`, `inline-grid`, replaced
+//!   elements) keep their subtree: they take part in the parent's inline context
+//!   as one unbreakable item and lay their own children out internally.
 //! * Out-of-flow boxes (`absolute`/`fixed`) stay in the tree, flagged so the
 //!   flow skips them and the positioned pass picks them up. Painting and
 //!   hit-testing keep document order either way.
@@ -337,9 +337,9 @@ impl BoxTree {
         let col_span = if crosses { col_span(doc, node) } else { 1 };
         let row_span = if crosses { row_span(doc, node) } else { 1 };
         // `Display::is_inline` counts `list-item` as inline, which it is not;
-        // inline-level here means exactly the two inline outer displays.
-        let inline_level = matches!(style.display, Display::Inline | Display::InlineBlock);
-        let delegated = matches!(style.display, Display::Flex | Display::Grid);
+        // inline-level here means exactly the inline outer displays.
+        let inline_level = style.display.is_inline_level();
+        let delegated = style.display.is_flex_or_grid();
         // §9.4.1 and §9.7 blockify a float and an out-of-flow box: its `inline`
         // display computes to `block` and it roots a block formatting context of
         // its own. `inline_level` deliberately keeps answering a different
@@ -377,8 +377,7 @@ impl BoxTree {
             // `display` said: §9.4.1/§9.7 give it a context of its own, and that
             // context is what makes its height wrap its own floats.
             bfc_root: blockified
-                || ((style.display == Display::InlineBlock || !inline_level)
-                    && style.establishes_bfc()),
+                || ((style.display.is_atomic_inline() || !inline_level) && style.establishes_bfc()),
             delegated,
             children: Vec::new(),
         });
@@ -399,7 +398,7 @@ impl BoxTree {
         // A plain inline's children join the parent's inline context directly.
         // Everything else — block containers and atomic inlines alike — is its own
         // block container, and so is allowed anonymous boxes.
-        let delegated = style.display == Display::Flex || style.display == Display::Grid;
+        let delegated = style.display.is_flex_or_grid();
         self.arena[idx].children = if style.display == Display::Inline {
             kids
         } else if style.display == Display::TableRow {
