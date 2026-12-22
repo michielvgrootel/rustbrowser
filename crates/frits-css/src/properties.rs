@@ -4240,8 +4240,23 @@ fn grid_ident(t: &str) -> Option<String> {
     }
 }
 
-/// One term of a track list: a single sizing, or `minmax(a, b)`.
+/// One term of a track list: a single sizing, `minmax(a, b)`, or
+/// `fit-content(<length-percentage>)`.
 fn grid_track(ctx: &ValueCtx, part: &str) -> Option<GridTrack> {
+    if let Some(inner) = values::strip_func(part, "fit-content") {
+        let args = split_top_level_commas(inner);
+        if args.len() != 1 {
+            return None;
+        }
+        let limit = ctx.len(args[0])?;
+        // §Grid §7.2's fit-content() takes one non-negative
+        // `<length-percentage>`, not auto, an intrinsic keyword, or a share.
+        if matches!(limit, Length::Auto | Length::Intrinsic(_)) || !nonnegative_track_length(limit)
+        {
+            return None;
+        }
+        return Some(GridTrack::FitContent(limit));
+    }
     if let Some(inner) = values::strip_func(part, "minmax") {
         let args = split_top_level_commas(inner);
         if args.len() != 2 {
@@ -4398,6 +4413,7 @@ fn is_fixed_track(t: &GridTrack) -> bool {
         GridTrack::MinMax(a, b) => {
             is_fixed_breadth(a) || (is_inflexible_breadth(a) && is_fixed_breadth(b))
         }
+        GridTrack::FitContent(_) => false,
         GridTrack::AutoRepeat { tracks, .. } => tracks.iter().all(is_fixed_track),
     }
 }
@@ -8409,6 +8425,68 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: 0fr"), "a share of nothing");
+    }
+
+    /// §Grid §7.2's `fit-content()` is a whole track size with a limit, not
+    /// another `<track-breadth>`. It therefore works in explicit and implicit
+    /// lists and in a counted repetition, but not as a `minmax()` argument or
+    /// an auto-repetition's fixed size.
+    #[test]
+    fn grid_fit_content_tracks_keep_their_limit() {
+        let rows = applied(&[
+            "grid-auto-rows: fit-content(20px) FIT-CONTENT(50%) fit-content(calc(10px + 20%))",
+        ]);
+        assert_eq!(
+            rows.grid_auto_rows,
+            vec![
+                GridTrack::FitContent(Length::Px(20.0)),
+                GridTrack::FitContent(Length::Percent(0.5)),
+                GridTrack::FitContent(Length::Calc {
+                    px: 10.0,
+                    em: 0.0,
+                    percent: 0.2,
+                }),
+            ]
+        );
+
+        let cols = applied(&[
+            "grid-template-columns: fit-content(40px) repeat(2, fit-content(50%))",
+            "grid-auto-columns: fit-content(30px)",
+        ]);
+        match cols.grid_template_columns {
+            GridTemplate::Standalone(list) => assert_eq!(
+                list,
+                vec![
+                    GridTrack::FitContent(Length::Px(40.0)),
+                    GridTrack::FitContent(Length::Percent(0.5)),
+                    GridTrack::FitContent(Length::Percent(0.5)),
+                ]
+            ),
+            other => panic!("the columns wore no track list: {other:?}"),
+        }
+        assert_eq!(
+            cols.grid_auto_columns,
+            vec![GridTrack::FitContent(Length::Px(30.0))]
+        );
+
+        for bad in [
+            "grid-auto-rows: fit-content",
+            "grid-auto-rows: fit-content()",
+            "grid-auto-rows: fit-content(auto)",
+            "grid-auto-rows: fit-content(min-content)",
+            "grid-auto-rows: fit-content(1fr)",
+            "grid-auto-rows: fit-content(-10px)",
+            "grid-auto-rows: fit-content(10px, 20px)",
+            "grid-auto-rows: minmax(auto, fit-content(10px))",
+            "grid-auto-columns: minmax(fit-content(10px), 20px)",
+            "grid-template-columns: repeat(auto-fill, fit-content(10px))",
+            "grid-template-columns: fit-content(10px) repeat(auto-fill, 20px)",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused whole");
+        }
+        assert!(verdict(
+            "grid-template-columns: repeat(2, fit-content(10px))"
+        ));
     }
 
     /// §Grid §7.5: implicit tracks keep a `<track-size>+` list on each axis.

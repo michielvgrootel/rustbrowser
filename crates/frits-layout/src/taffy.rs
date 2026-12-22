@@ -124,12 +124,12 @@ pub(crate) fn container_style(
         // that happens to carry one gets none handed over, exactly as the
         // delegate would ignore it.
         grid_template_columns: if st.display == Display::Grid {
-            standalone(&st.grid_template_columns, ctx)
+            standalone(&st.grid_template_columns, ctx, true)
         } else {
             Vec::new()
         },
         grid_template_rows: if st.display == Display::Grid {
-            standalone(&st.grid_template_rows, ctx)
+            standalone(&st.grid_template_rows, ctx, false)
         } else {
             Vec::new()
         },
@@ -137,12 +137,12 @@ pub(crate) fn container_style(
         // the initial `auto`, and the delegate cycles a non-empty list when it
         // creates more tracks than the sheet named. Flex never reads either.
         grid_auto_rows: if st.display == Display::Grid {
-            auto_tracks(&st.grid_auto_rows, ctx)
+            auto_tracks(&st.grid_auto_rows, ctx, false)
         } else {
             Vec::new()
         },
         grid_auto_columns: if st.display == Display::Grid {
-            auto_tracks(&st.grid_auto_columns, ctx)
+            auto_tracks(&st.grid_auto_columns, ctx, true)
         } else {
             Vec::new()
         },
@@ -414,10 +414,68 @@ fn toverflow(o: Overflow) -> TOverflow {
 /// scope, and a keyword that reaches the delegate untouched is §7.2's own
 /// answer for a grid with no parent to answer to: the initial value, `none`,
 /// and the grid lays out as a standalone one.
-fn standalone(t: &GridTemplate, ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
+fn standalone(
+    t: &GridTemplate,
+    ctx: &ResolveCtx,
+    columns: bool,
+) -> Vec<GridTemplateComponent<String>> {
     match t {
-        GridTemplate::Standalone(list) => tracks(list, ctx),
+        GridTemplate::Standalone(list) => tracks(list, ctx, columns),
         GridTemplate::Subgrid(_) => Vec::new(),
+    }
+}
+
+/// Translate tracks adopted by a subgrid against the parent grid's context.
+/// percentages must not be left for the child delegate to resolve against the
+/// subgrid's own box. During an indefinite intrinsic pass an ordinary
+/// percentage behaves as `auto`, while a fit-content limit stays uncapped.
+pub(crate) fn tracks_adopted(
+    list: &[GridTrack],
+    ctx: &ResolveCtx,
+    columns: bool,
+) -> Vec<GridTemplateComponent<String>> {
+    let axis_ctx = fit_content_axis_ctx(ctx, columns);
+    let resolved: Vec<GridTrack> = list
+        .iter()
+        .map(|track| resolve_adopted_track(track, &axis_ctx))
+        .collect();
+    tracks(&resolved, &axis_ctx, columns)
+}
+
+fn resolve_adopted_track(track: &GridTrack, ctx: &ResolveCtx) -> GridTrack {
+    match track {
+        GridTrack::One(sizing) => GridTrack::One(resolve_adopted_sizing(*sizing, ctx)),
+        GridTrack::MinMax(a, b) => GridTrack::MinMax(
+            resolve_adopted_sizing(*a, ctx),
+            resolve_adopted_sizing(*b, ctx),
+        ),
+        GridTrack::FitContent(limit) => GridTrack::FitContent(match limit {
+            Length::Auto | Length::Intrinsic(_) => *limit,
+            _ => match limit.resolve(ctx) {
+                Some(value) => Length::Px(value),
+                None => Length::Px(f32::INFINITY),
+            },
+        }),
+        GridTrack::AutoRepeat { fill, tracks } => GridTrack::AutoRepeat {
+            fill: *fill,
+            tracks: tracks
+                .iter()
+                .map(|track| resolve_adopted_track(track, ctx))
+                .collect(),
+        },
+    }
+}
+
+fn resolve_adopted_sizing(sizing: GridSizing, ctx: &ResolveCtx) -> GridSizing {
+    match sizing {
+        GridSizing::Fr(_) => sizing,
+        GridSizing::Length(length @ (Length::Auto | Length::Intrinsic(_))) => {
+            GridSizing::Length(length)
+        }
+        GridSizing::Length(length) => match length.resolve(ctx) {
+            Some(value) => GridSizing::Length(Length::Px(value)),
+            None => GridSizing::Length(Length::Auto),
+        },
     }
 }
 
@@ -425,7 +483,7 @@ fn standalone(t: &GridTemplate, ctx: &ResolveCtx) -> Vec<GridTemplateComponent<S
 /// the delegate cycles through when it creates implicit tracks. The parser never
 /// admits a repetition here; an `AutoRepeat` that arrives through a hand-built
 /// style falls back to `auto`, as a nested repetition does in `track_component`.
-fn auto_tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<TrackSizingFunction> {
+fn auto_tracks(list: &[GridTrack], ctx: &ResolveCtx, columns: bool) -> Vec<TrackSizingFunction> {
     list.iter()
         .map(|t| match t {
             GridTrack::One(s) => TrackSizingFunction {
@@ -436,6 +494,7 @@ fn auto_tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<TrackSizingFunction>
                 min: min_sizing(*a, ctx),
                 max: max_sizing(*b, ctx),
             },
+            GridTrack::FitContent(limit) => fit_content_track(*limit, ctx, columns),
             GridTrack::AutoRepeat { .. } => TrackSizingFunction {
                 min: MinTrackSizingFunction::auto(),
                 max: MaxTrackSizingFunction::auto(),
@@ -454,9 +513,16 @@ fn auto_tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<TrackSizingFunction>
 ///
 /// The flow walk reads this for a subgrid's adopted tracks too — the tracks it
 /// hands the delegate are the parent's own, term for term, and they translate
-/// by the same road as any other list's.
-pub(crate) fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateComponent<String>> {
-    list.iter().map(|t| track_component(t, ctx)).collect()
+/// by the same road as any other list's. `columns` selects the inline-axis
+/// reference used by a fit-content() calc limit.
+pub(crate) fn tracks(
+    list: &[GridTrack],
+    ctx: &ResolveCtx,
+    columns: bool,
+) -> Vec<GridTemplateComponent<String>> {
+    list.iter()
+        .map(|t| track_component(t, ctx, columns))
+        .collect()
 }
 
 /// One term of the list, into the delegate's vocabulary.
@@ -468,7 +534,11 @@ pub(crate) fn tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<GridTemplateCo
 /// placement. The repetition's lines wear no names, the parser having given it
 /// none, and its inner tracks — the fixed sizes §7.2.3.1 asks for, never
 /// another repetition — are sized as any other term's.
-fn track_component(t: &GridTrack, ctx: &ResolveCtx) -> GridTemplateComponent<String> {
+fn track_component(
+    t: &GridTrack,
+    ctx: &ResolveCtx,
+    columns: bool,
+) -> GridTemplateComponent<String> {
     match t {
         GridTrack::One(s) => GridTemplateComponent::Single(TrackSizingFunction {
             min: min_sizing(*s, ctx),
@@ -478,6 +548,9 @@ fn track_component(t: &GridTrack, ctx: &ResolveCtx) -> GridTemplateComponent<Str
             min: min_sizing(*a, ctx),
             max: max_sizing(*b, ctx),
         }),
+        GridTrack::FitContent(limit) => {
+            GridTemplateComponent::Single(fit_content_track(*limit, ctx, columns))
+        }
         GridTrack::AutoRepeat { fill, tracks } => {
             GridTemplateComponent::Repeat(GridTemplateRepetition {
                 count: match fill {
@@ -495,6 +568,7 @@ fn track_component(t: &GridTrack, ctx: &ResolveCtx) -> GridTemplateComponent<Str
                             min: min_sizing(*a, ctx),
                             max: max_sizing(*b, ctx),
                         },
+                        GridTrack::FitContent(limit) => fit_content_track(*limit, ctx, columns),
                         // §7.2.3.1: an auto-repetition's inner list is
                         // `<fixed-size>` tracks, never another repetition —
                         // the parser has refused the shape that would nest
@@ -509,6 +583,74 @@ fn track_component(t: &GridTrack, ctx: &ResolveCtx) -> GridTemplateComponent<Str
                 line_names: Vec::new(),
             })
         }
+    }
+}
+
+/// The percentage reference for one grid axis. The other axis must not become
+/// a fallback reference: row percentages use the block size and column
+/// percentages the inline size.
+fn fit_content_axis_ctx(ctx: &ResolveCtx, columns: bool) -> ResolveCtx {
+    if columns {
+        ResolveCtx {
+            containing_w: ctx.containing_w,
+            containing_h: None,
+            ..*ctx
+        }
+    } else {
+        ResolveCtx {
+            containing_w: 0.0,
+            containing_h: ctx.containing_h,
+            ..*ctx
+        }
+    }
+}
+
+/// Whether a mixed `calc()` fit-content limit still needs the grid's resulting
+/// size. A percentage-only calc is already represented by Taffy's deferred
+/// percentage variant; a mixed calc has no such representation in the stock
+/// tree, so the flow walk resolves it in a second pass.
+pub(crate) fn has_deferred_fit_content_calc(
+    list: &[GridTrack],
+    ctx: &ResolveCtx,
+    columns: bool,
+) -> bool {
+    list.iter().any(|track| match track {
+        GridTrack::FitContent(limit @ Length::Calc { .. }) => {
+            let mixed = matches!(
+                limit,
+                Length::Calc { px, em, percent } if *percent != 0.0 && (*px != 0.0 || *em != 0.0)
+            );
+            mixed && limit.resolve(&fit_content_axis_ctx(ctx, columns)).is_none()
+        }
+        GridTrack::AutoRepeat { tracks, .. } => has_deferred_fit_content_calc(tracks, ctx, columns),
+        _ => false,
+    })
+}
+
+/// `fit-content(limit)` is a whole track size: its minimum is automatic and
+/// its maximum is the content-sized ceiling capped by `limit`. A percentage
+/// stays a percentage so Taffy resolves it against the grid's inner size on
+/// the track's own axis.
+fn fit_content_track(limit: Length, ctx: &ResolveCtx, columns: bool) -> TrackSizingFunction {
+    let axis_ctx = fit_content_axis_ctx(ctx, columns);
+    let max = match limit {
+        Length::Percent(p) => MaxTrackSizingFunction::fit_content_percent(p),
+        Length::Calc { px, em, percent } if percent != 0.0 && px == 0.0 && em == 0.0 => {
+            MaxTrackSizingFunction::fit_content_percent(percent)
+        }
+        Length::Auto | Length::Intrinsic(_) => MaxTrackSizingFunction::auto(),
+        other => match other.resolve(&axis_ctx) {
+            Some(value) => MaxTrackSizingFunction::fit_content_px(value),
+            // An indefinite percentage makes a mixed calc indefinite. Keep
+            // fit-content's intrinsic contribution semantics with an uncapped
+            // ceiling; the flow walk resolves the limit after learning the
+            // grid's resulting content-box size. Never invent a zero ceiling.
+            None => MaxTrackSizingFunction::fit_content_px(f32::INFINITY),
+        },
+    };
+    TrackSizingFunction {
+        min: MinTrackSizingFunction::auto(),
+        max,
     }
 }
 
@@ -551,5 +693,45 @@ fn max_sizing(s: GridSizing, ctx: &ResolveCtx) -> MaxTrackSizingFunction {
             Length::Intrinsic(Intrinsic::FitContent) => MaxTrackSizingFunction::auto(),
             other => MaxTrackSizingFunction::length(other.resolve(ctx).unwrap_or(0.0)),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indefinite_fit_content_calc_stays_uncapped_for_the_intrinsic_pass() {
+        let ctx = ResolveCtx {
+            containing_w: 200.0,
+            containing_h: None,
+            font_size: 16.0,
+            ..ResolveCtx::default()
+        };
+        let limit = Length::Calc {
+            px: 25.0,
+            em: 0.0,
+            percent: 0.25,
+        };
+        let track = fit_content_track(limit, &ctx, false);
+        assert!(track.max.is_fit_content());
+        assert_eq!(
+            track.max.fit_content_limit(None, |_, _| 0.0),
+            Some(f32::INFINITY),
+            "an unresolved percentage must not become a zero-pixel ceiling"
+        );
+        assert!(has_deferred_fit_content_calc(
+            std::slice::from_ref(&GridTrack::FitContent(limit)),
+            &ctx,
+            false
+        ));
+        assert!(
+            !has_deferred_fit_content_calc(
+                std::slice::from_ref(&GridTrack::FitContent(limit)),
+                &ctx,
+                true
+            ),
+            "the inline axis has a definite reference in this context"
+        );
     }
 }

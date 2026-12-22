@@ -80,8 +80,8 @@ use frits_core::layout::{BoxKind, CollapsedBorders, LayoutBox, LineBox};
 use frits_core::paint::ImageBits;
 use frits_core::style::{
     BorderCollapse, BorderStyle, Clear, ComputedStyle, Display, Float as CssFloat, FontSpec,
-    Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign, TextWrap, VerticalAlign,
-    Visibility, WhiteSpace, WordBreak,
+    GridTemplate, GridTrack, Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign,
+    TextWrap, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use frits_core::Color;
 use rustc_hash::FxHashMap;
@@ -1119,6 +1119,98 @@ impl Flow<'_> {
 }
 
 impl Flow<'_> {
+    /// Give direct subgrid children the resulting context of this grid. Each
+    /// axis is updated independently so a subgrid with one standalone axis
+    /// does not lose the other axis's parent reference.
+    fn update_subgrid_contexts(
+        &mut self,
+        items: &[usize],
+        ctx: ResolveCtx,
+        columns: bool,
+        rows: bool,
+    ) {
+        if !columns && !rows {
+            return;
+        }
+        for &cid in items {
+            if let Some(resolved) = self.subgrids.get_mut(&cid) {
+                if columns {
+                    if let Some(axis) = &mut resolved.columns {
+                        axis.ctx = ctx;
+                    }
+                }
+                if rows {
+                    if let Some(axis) = &mut resolved.rows {
+                        axis.ctx = ctx;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Measure one leaf for the delegate. The closure in `flex_children` is
+    /// recreated between the intrinsic and deferred-resolution passes so this
+    /// method can also update subgrid contexts between those passes.
+    fn measure_delegate_item(
+        &mut self,
+        text: &mut TextMeasurer,
+        input: LayoutInput,
+        ctx: Option<&mut usize>,
+    ) -> LayoutOutput {
+        // Every item above arrived as a leaf with its own context, so a question with nothing
+        // behind it can only be the container coming back as one of its own items. Answering
+        // that by laying the container out again would re-enter this closure for ever, so a
+        // contextless question is answered with nothing rather than with a box that cannot be
+        // measured here.
+        let Some(item) = ctx.map(|c| *c) else {
+            return LayoutOutput::from_outer_size(TSize {
+                width: 0.0,
+                height: 0.0,
+            });
+        };
+        // A known dimension is the item's own `width`/`height`, already
+        // settled; what is left is the space the delegate offers, and an
+        // intrinsic request asks the item's content for its size.
+        let cw = match input.known_dimensions.width {
+            Some(w) => w,
+            None => match input.available_space.width {
+                AvailableSpace::Definite(w) => w,
+                // An intrinsic query asks the item's content for its size, and a
+                // content measured against a definite width answers with that
+                // width's percentages — a `width: 100%` grandchild would report
+                // the container's whole width as the item's min-content and
+                // clamp the item past its basis (§Flexbox §7.1). The measure is
+                // of an indefinite containing block, and the engine's marker for
+                // one is a zero available width: `Length::resolve` reads a zero
+                // containing width as indefinite and lets the percentage fall
+                // back to `auto`, the way the delegate's own contribution rules
+                // (css-sizing §5.3) read it.
+                AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1,
+                AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0,
+            },
+        };
+        let placed = self.block_box(
+            text,
+            item,
+            CB {
+                x: 0.0,
+                y: 0.0,
+                w: cw,
+                h: None,
+            },
+            (Some(cw), None),
+            0.0,
+            &mut Floats::default(),
+            &mut Vec::new(),
+        );
+        // `Size::new` only exists on `Size<Option<f32>>`, so the plain
+        // size is spelled out as a literal to avoid that trap.
+        LayoutOutput::from_outer_size(TSize {
+            width: placed.rect.w,
+            height: placed.rect.h,
+        })
+    }
+
     /// §Flexbox / §CSS Grid Layout — place the children of a `display: flex |
     /// grid` box with the delegated algorithm, then lay each item's own box out
     /// where the delegate put it.
@@ -1227,7 +1319,7 @@ impl Flow<'_> {
             // item that is not a grid container, or a container whose axes wear
             // no keyword, answers for none of this.
             if parent_is_grid && cst.display == Display::Grid {
-                if let Some(resolved) = subgrid::resolve(st, parent_resolved.as_ref(), cst) {
+                if let Some(resolved) = subgrid::resolve(st, parent_resolved.as_ref(), cst, ctx) {
                     self.subgrids.insert(cid, resolved);
                 }
             }
@@ -1305,11 +1397,13 @@ impl Flow<'_> {
             // left unanswered keeps the style's own, `none` and all.
             if let Some(r) = self.subgrids.get(&container) {
                 if let Some(axis) = &r.columns {
-                    root_style.grid_template_columns = taffy::tracks(&axis.tracks, &ctx);
+                    root_style.grid_template_columns =
+                        taffy::tracks_adopted(&axis.tracks, &axis.ctx, true);
                     root_style.grid_template_column_names = axis.names.clone();
                 }
                 if let Some(axis) = &r.rows {
-                    root_style.grid_template_rows = taffy::tracks(&axis.tracks, &ctx);
+                    root_style.grid_template_rows =
+                        taffy::tracks_adopted(&axis.tracks, &axis.ctx, false);
                     root_style.grid_template_row_names = axis.names.clone();
                 }
                 if let Some(g) = r.gap.0 {
@@ -1330,79 +1424,164 @@ impl Flow<'_> {
             // The delegate could not even be fed: stack the items as blocks.
             return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
         };
+        let mut root_style = match tree.style(root) {
+            Ok(style) => style.clone(),
+            Err(_) => {
+                return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
+            }
+        };
+        // Keep the adopted tracks beside the walk as well as in the delegate
+        // style. A mixed calc in an adopted track needs the same second pass
+        // as one in the subgrid's own template.
+        let adopted_columns = self
+            .subgrids
+            .get(&container)
+            .and_then(|r| r.columns.as_ref())
+            .map(|axis| (axis.tracks.clone(), axis.ctx));
+        let adopted_rows = self
+            .subgrids
+            .get(&container)
+            .and_then(|r| r.rows.as_ref())
+            .map(|axis| (axis.tracks.clone(), axis.ctx));
+        let deferred_axis = |template: &GridTemplate, auto: &[GridTrack], columns: bool| {
+            let GridTemplate::Standalone(list) = template else {
+                // An adopted axis is resolved by its parent, which alone knows
+                // the resulting size that governs those percentages.
+                return false;
+            };
+            taffy::has_deferred_fit_content_calc(list, &ctx, columns)
+                || taffy::has_deferred_fit_content_calc(auto, &ctx, columns)
+        };
+        let deferred_columns = st.display == Display::Grid
+            && deferred_axis(&st.grid_template_columns, &st.grid_auto_columns, true);
+        let deferred_rows = st.display == Display::Grid
+            && deferred_axis(&st.grid_template_rows, &st.grid_auto_rows, false);
+
         // The delegate's available space is the container's border box: it
         // takes the padding and the borders off itself. An auto height asks
         // for exactly the room the items need.
-        let available = TSize {
+        let mut available = TSize {
             width: AvailableSpace::Definite((child_cb.w + h_extra).max(0.0)),
             height: match child_cb.h {
                 Some(h) => AvailableSpace::Definite((h + v_extra).max(0.0)),
                 None => AvailableSpace::MaxContent,
             },
         };
-        let measure = |input: LayoutInput,
-                       _node: TNodeId,
-                       ctx: Option<&mut usize>,
-                       _style: &::taffy::Style|
-         -> LayoutOutput {
-            // Every item above arrived as a leaf with its own context, so a question with nothing
-            // behind it can only be the container coming back as one of its own items. Answering
-            // that by laying the container out again would re-enter this closure for ever, so a
-            // contextless question is answered with nothing rather than with a box that cannot be
-            // measured here.
-            let Some(item) = ctx.map(|c| *c) else {
-                return LayoutOutput::from_outer_size(TSize {
-                    width: 0.0,
-                    height: 0.0,
-                });
-            };
-            // A known dimension is the item's own `width`/`height`, already
-            // settled; what is left is the space the delegate offers, and an
-            // intrinsic request asks the item's content for its size.
-            let cw = match input.known_dimensions.width {
-                Some(w) => w,
-                None => match input.available_space.width {
-                    AvailableSpace::Definite(w) => w,
-                    // An intrinsic query asks the item's content for its size, and a
-                    // content measured against a definite width answers with that
-                    // width's percentages — a `width: 100%` grandchild would report
-                    // the container's whole width as the item's min-content and
-                    // clamp the item past its basis (§Flexbox §7.1). The measure is
-                    // of an indefinite containing block, and the engine's marker for
-                    // one is a zero available width: `Length::resolve` reads a zero
-                    // containing width as indefinite and lets the percentage fall
-                    // back to `auto`, the way the delegate's own contribution rules
-                    // (css-sizing §5.3) read it.
-                    AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1,
-                    AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0,
-                },
-            };
-            let placed = self.block_box(
-                text,
-                item,
-                CB {
-                    x: 0.0,
-                    y: 0.0,
-                    w: cw,
-                    h: None,
-                },
-                (Some(cw), None),
-                0.0,
-                &mut Floats::default(),
-                &mut Vec::new(),
-            );
-            // `Size::new` only exists on `Size<Option<f32>>`, so the plain
-            // size is spelled out as a literal to avoid that trap.
-            LayoutOutput::from_outer_size(TSize {
-                width: placed.rect.w,
-                height: placed.rect.h,
-            })
-        };
+        let mut measure = |input: LayoutInput,
+                           _node: TNodeId,
+                           ctx: Option<&mut usize>,
+                           _style: &::taffy::Style|
+         -> LayoutOutput { self.measure_delegate_item(text, input, ctx) };
         if tree
-            .compute_layout_with_measure(root, available, measure)
+            .compute_layout_with_measure(root, available.clone(), &mut measure)
             .is_err()
         {
             return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
+        }
+        // Release the first closure's borrow of the flow before propagating
+        // the resulting context to direct subgrid children.
+        drop(measure);
+
+        // Taffy may already have resolved an ordinary percentage internally.
+        // Publish the resulting auto-axis size to direct subgrid children even
+        // when no mixed-calc second pass is needed.
+        if st.display == Display::Grid {
+            if let Ok(layout) = tree.layout(root) {
+                let size = layout.size;
+                let mut child_ctx = ctx;
+                let mut columns = false;
+                let mut rows = false;
+                if ctx.containing_w <= 0.0 {
+                    child_ctx.containing_w = (size.width - h_extra).max(0.0);
+                    columns = true;
+                }
+                if child_cb.h.is_none() {
+                    child_ctx.containing_h = Some((size.height - v_extra).max(0.0));
+                    rows = true;
+                }
+                self.update_subgrid_contexts(&items, child_ctx, columns, rows);
+            }
+        }
+
+        // A mixed calc with an indefinite percentage cannot be represented by
+        // the stock TaffyTree's zero-returning calc resolver. The first pass
+        // therefore used an uncapped fit-content ceiling. Now that the grid's
+        // intrinsic outer size is known, resolve just those track fields and
+        // run the delegate once more with the resulting size definite. This is
+        // the same intrinsic-then-layout rule Taffy applies to percentages.
+        if deferred_columns || deferred_rows {
+            let first_size = match tree.layout(root) {
+                Ok(layout) => layout.size,
+                Err(_) => {
+                    return self
+                        .block_children(text, container, child_cb, child_cb.w, floats, pending);
+                }
+            };
+            let mut resolved_ctx = ctx;
+            if deferred_columns && ctx.containing_w <= 0.0 {
+                resolved_ctx.containing_w = (first_size.width - h_extra).max(0.0);
+            }
+            if deferred_rows && child_cb.h.is_none() {
+                resolved_ctx.containing_h = Some((first_size.height - v_extra).max(0.0));
+            }
+
+            // Only the track lists depend on the newly known axis size. Keep
+            // the container's other properties on their original context.
+            let resolved_style = taffy::container_style(st, &resolved_ctx, padding, border);
+            root_style.grid_template_columns = resolved_style.grid_template_columns;
+            root_style.grid_template_rows = resolved_style.grid_template_rows;
+            root_style.grid_auto_columns = resolved_style.grid_auto_columns;
+            root_style.grid_auto_rows = resolved_style.grid_auto_rows;
+            if let Some((tracks, track_ctx)) = adopted_columns {
+                root_style.grid_template_columns = taffy::tracks_adopted(&tracks, &track_ctx, true);
+            }
+            if let Some((tracks, track_ctx)) = adopted_rows {
+                root_style.grid_template_rows = taffy::tracks_adopted(&tracks, &track_ctx, false);
+            }
+
+            // Direct subgrid children inherit this grid's resulting context.
+            // Nested subgrids pick it up when their parent is resolved again.
+            self.update_subgrid_contexts(&items, resolved_ctx, deferred_columns, deferred_rows);
+
+            // Taffy gets a definite inner size from the root style, not just
+            // from available space. Preserve the intrinsic outer size while
+            // applying the cap to the tracks inside it.
+            let border_box = st.box_sizing == frits_core::style::BoxSizing::BorderBox;
+            if deferred_columns && ctx.containing_w <= 0.0 {
+                root_style.size.width = Dimension::length(if border_box {
+                    first_size.width
+                } else {
+                    (first_size.width - h_extra).max(0.0)
+                });
+            }
+            if deferred_rows && child_cb.h.is_none() {
+                root_style.size.height = Dimension::length(if border_box {
+                    first_size.height
+                } else {
+                    (first_size.height - v_extra).max(0.0)
+                });
+            }
+            if tree.set_style(root, root_style).is_err() {
+                return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
+            }
+            if deferred_columns {
+                available.width = AvailableSpace::Definite(first_size.width);
+            }
+            if deferred_rows {
+                available.height = AvailableSpace::Definite(first_size.height);
+            }
+            let mut measure =
+                |input: LayoutInput,
+                 _node: TNodeId,
+                 ctx: Option<&mut usize>,
+                 _style: &::taffy::Style|
+                 -> LayoutOutput { self.measure_delegate_item(text, input, ctx) };
+            if tree
+                .compute_layout_with_measure(root, available, &mut measure)
+                .is_err()
+            {
+                return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
+            }
         }
 
         // Read the whole tree out before placing a single item, so a failure
@@ -15540,6 +15719,103 @@ mod tests {
     }
 
     #[test]
+    fn fit_content_tracks_cap_content_on_both_axes() {
+        // An overflow-hidden item has no content-based automatic minimum to
+        // push the track past the limit. Its child still measures 100px, so
+        // the 50px fit-content ceiling is observable on the item's own box.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;height:200px;grid-template-columns:50px;grid-auto-rows:fit-content(50px)}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect.h, 50.0, "the implicit row is capped");
+
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;height:200px;grid-template-rows:20px;grid-auto-flow:column;grid-auto-columns:fit-content(50px)}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect.w, 50.0, "the implicit column is capped");
+    }
+
+    #[test]
+    fn fit_content_limits_use_the_track_axis() {
+        // The explicit template takes the same fit-content conversion as an
+        // implicit list. A quarter of the 200px inline size is 50px.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;height:300px;grid-template-columns:fit-content(25%)}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.w, 50.0);
+
+        // A row percentage uses the 300px block size, not the 200px inline
+        // size; the child's 100px max-content contribution is above the cap.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;height:300px;grid-template-columns:50px;grid-auto-rows:fit-content(25%)}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 75.0);
+
+        // A mixed calc is resolved against the same axis reference. The row
+        // limit is 25px + 25% of 300px = 100px, not 75px from the width.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;height:300px;grid-template-columns:50px;grid-template-rows:fit-content(calc(25px + 25%))}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 100.0);
+
+        // The inline-axis counterpart is 25px + 25% of 200px = 75px.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;height:300px;grid-template-columns:fit-content(calc(25px + 25%))}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.w, 75.0);
+    }
+
+    #[test]
+    fn indefinite_fit_content_calc_resolves_after_the_intrinsic_pass() {
+        // With no declared height, the 100px content first gives the grid its
+        // intrinsic 100px content size (130px with its decorations). The
+        // resulting 25% reference is therefore 25px, and the mixed limit is
+        // 25px + 25px = 50px. The container keeps its intrinsic outer size
+        // while the item is laid out at 50px.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;padding:10px;border:5px solid;grid-template-columns:50px;grid-template-rows:fit-content(calc(25px + 25%))}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 50.0);
+        assert_eq!(by_id(&root, &doc, "c").rect.h, 130.0);
+
+        // The implicit-list conversion takes the same second pass: 25px + 25%
+        // of the intrinsic 100px row is 50px here too.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;grid-template-columns:50px;grid-auto-rows:fit-content(calc(25px + 25%))}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 50.0);
+        assert_eq!(by_id(&root, &doc, "c").rect.h, 100.0);
+
+        // A counted repetition is expanded into the same track list. Two 100px
+        // intrinsic rows make the reference 50px, so each limit is 75px.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=content></div></div><div id=b><div id=content></div></div></div>",
+            "#c{display:grid;width:200px;grid-template-columns:50px;grid-template-rows:repeat(2,fit-content(calc(25px + 25%)))}#a,#b{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 75.0);
+        assert_eq!(by_id(&root, &doc, "b").rect.h, 75.0);
+        assert_eq!(by_id(&root, &doc, "c").rect.h, 200.0);
+    }
+
+    #[test]
     fn a_grid_parting_its_tracks_leaves_the_gap_between_them() {
         // §Grid §10.1: `gap` parts the tracks rather than the items, so the space
         // belongs to the grid and each item keeps the width of its own track.
@@ -16051,6 +16327,43 @@ mod tests {
             b.rect.h, 50.0,
             "the third repetition, counted from the height"
         );
+    }
+
+    #[test]
+    fn fit_content_subgrid_uses_the_parent_axis_reference() {
+        // The parent's 300px block size makes its fit-content limit 75px. The
+        // subgrid spans that 75px row; it must not resolve the parent's 25%
+        // against its own 75px height and shrink the track to 18.75px.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a><div id=content></div></div></div></div>",
+            "#c{display:grid;width:200px;height:300px;grid-template-columns:100px;grid-template-rows:fit-content(25%)}#s{display:grid;grid-row:1;grid-template-rows:subgrid;overflow:hidden}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "s").rect.h, 75.0);
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 75.0);
+
+        // With an auto-height parent, the intrinsic 100px content first makes
+        // the reference 100px. The mixed limit is therefore 50px in both the
+        // parent and the adopted track.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a><div id=content></div></div></div></div>",
+            "#c{display:grid;width:200px;grid-template-columns:100px;grid-template-rows:fit-content(calc(25px + 25%))}#s{display:grid;grid-row:1;grid-template-rows:subgrid;overflow:hidden}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "s").rect.h, 50.0);
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 50.0);
+        assert_eq!(by_id(&root, &doc, "c").rect.h, 100.0);
+
+        // Ordinary percentages use the same parent context after Taffy's own
+        // intrinsic percentage pass: 25% of 100px is a 25px adopted row.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=s><div id=a><div id=content></div></div></div></div>",
+            "#c{display:grid;width:200px;grid-template-columns:100px;grid-template-rows:fit-content(25%)}#s{display:grid;grid-row:1;grid-template-rows:subgrid;overflow:hidden}#a{overflow:hidden}#content{width:100px;height:100px}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "s").rect.h, 25.0);
+        assert_eq!(by_id(&root, &doc, "a").rect.h, 25.0);
+        assert_eq!(by_id(&root, &doc, "c").rect.h, 100.0);
     }
 
     #[test]

@@ -36,7 +36,7 @@
 //! subgrid's content sizes the parent's tracks as the one item it is, not as
 //! the §9 hypothetical items the section's track sizing reads.
 
-use frits_core::style::{ComputedStyle, GridLine, GridTemplate, GridTrack};
+use frits_core::style::{ComputedStyle, GridLine, GridTemplate, GridTrack, ResolveCtx};
 
 /// One axis's adopted share: the parent's tracks over the span, and the names
 /// the subgrid's lines wear — one set per line, the subgrid's own
@@ -48,6 +48,9 @@ pub(crate) struct Axis {
     /// One name set per subgrid line — the span plus one of them, the trailing
     /// one the line after the last track, as a named template's are.
     pub names: Vec<Vec<String>>,
+    /// The parent grid's resolution context. Adopted percentages belong to the
+    /// parent's resulting axis size, not to the subgrid's own box.
+    pub ctx: ResolveCtx,
 }
 
 /// What one item's subgrid resolves to: each axis the parent could answer for,
@@ -74,6 +77,7 @@ pub(crate) fn resolve(
     parent: &ComputedStyle,
     parent_resolved: Option<&Resolved>,
     item: &ComputedStyle,
+    parent_ctx: ResolveCtx,
 ) -> Option<Resolved> {
     let col_local = match &item.grid_template_columns {
         GridTemplate::Subgrid(local) => Some(local.as_slice()),
@@ -101,6 +105,7 @@ pub(crate) fn resolve(
             local,
             &item.grid_column_start,
             &item.grid_column_end,
+            parent_ctx,
         )
     });
     let rows = row_local.and_then(|local| {
@@ -111,6 +116,7 @@ pub(crate) fn resolve(
             local,
             &item.grid_row_start,
             &item.grid_row_end,
+            parent_ctx,
         )
     });
     if columns.is_none() && rows.is_none() {
@@ -138,8 +144,9 @@ fn axis(
     local: &[Vec<String>],
     start: &GridLine,
     end: &GridLine,
+    parent_ctx: ResolveCtx,
 ) -> Option<Axis> {
-    let (tracks, names) = parent_axis(parent, parent_resolved, columns)?;
+    let (tracks, names, ctx) = parent_axis(parent, parent_resolved, columns, parent_ctx)?;
     let n = tracks.len();
     if n == 0 {
         // No explicit tracks to span — the parent's axis is `none`, or a grid
@@ -239,6 +246,7 @@ fn axis(
     Some(Axis {
         tracks: tracks[start_idx..start_idx + span].to_vec(),
         names: out,
+        ctx,
     })
 }
 
@@ -252,14 +260,15 @@ fn parent_axis<'a>(
     parent: &'a ComputedStyle,
     parent_resolved: Option<&'a Resolved>,
     columns: bool,
-) -> Option<(&'a [GridTrack], &'a [Vec<String>])> {
+    parent_ctx: ResolveCtx,
+) -> Option<(&'a [GridTrack], &'a [Vec<String>], ResolveCtx)> {
     if let Some(r) = parent_resolved {
         let axis = if columns {
             r.columns.as_ref()?
         } else {
             r.rows.as_ref()?
         };
-        return Some((axis.tracks.as_slice(), axis.names.as_slice()));
+        return Some((axis.tracks.as_slice(), axis.names.as_slice(), axis.ctx));
     }
     let template = if columns {
         &parent.grid_template_columns
@@ -279,7 +288,7 @@ fn parent_axis<'a>(
             } else {
                 parent.grid_template_row_names.as_slice()
             };
-            Some((list.as_slice(), names))
+            Some((list.as_slice(), names, parent_ctx))
         }
         GridTemplate::Subgrid(_) => None,
     }

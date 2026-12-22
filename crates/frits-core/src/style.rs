@@ -386,6 +386,11 @@ pub enum GridTrack {
     One(GridSizing),
     /// `minmax(a, b)`: a floor and a ceiling, each a length or a share.
     MinMax(GridSizing, GridSizing),
+    /// `fit-content(<length-percentage>)`: an automatic minimum and a
+    /// content-sized ceiling capped by the limit. This is a whole
+    /// `<track-size>`, not a `<track-breadth>`, so it cannot be a `minmax()`
+    /// argument or one of an auto-repeat's fixed sizes.
+    FitContent(Length),
     /// `repeat(auto-fill, ...)` / `repeat(auto-fit, ...)` — §Grid §7.2.3.2's
     /// repetition, kept unexpanded: the count is the container's own, settled
     /// when the grid sizes its tracks, so nothing here can count the repetition
