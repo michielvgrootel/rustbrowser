@@ -133,6 +133,19 @@ pub(crate) fn container_style(
         } else {
             Vec::new()
         },
+        // §Grid §7.5: implicit tracks have their own lists. An empty list is
+        // the initial `auto`, and the delegate cycles a non-empty list when it
+        // creates more tracks than the sheet named. Flex never reads either.
+        grid_auto_rows: if st.display == Display::Grid {
+            auto_tracks(&st.grid_auto_rows, ctx)
+        } else {
+            Vec::new()
+        },
+        grid_auto_columns: if st.display == Display::Grid {
+            auto_tracks(&st.grid_auto_columns, ctx)
+        } else {
+            Vec::new()
+        },
         // §Grid §7.7: the flow direction is the grid's business alone, as the
         // template is — a flex container that carries one gets the initial value
         // handed over, exactly as the delegate would ignore it.
@@ -406,6 +419,29 @@ fn standalone(t: &GridTemplate, ctx: &ResolveCtx) -> Vec<GridTemplateComponent<S
         GridTemplate::Standalone(list) => tracks(list, ctx),
         GridTemplate::Subgrid(_) => Vec::new(),
     }
+}
+
+/// §Grid §7.5: one implicit track list, translated into the sizing functions
+/// the delegate cycles through when it creates implicit tracks. The parser never
+/// admits a repetition here; an `AutoRepeat` that arrives through a hand-built
+/// style falls back to `auto`, as a nested repetition does in `track_component`.
+fn auto_tracks(list: &[GridTrack], ctx: &ResolveCtx) -> Vec<TrackSizingFunction> {
+    list.iter()
+        .map(|t| match t {
+            GridTrack::One(s) => TrackSizingFunction {
+                min: min_sizing(*s, ctx),
+                max: max_sizing(*s, ctx),
+            },
+            GridTrack::MinMax(a, b) => TrackSizingFunction {
+                min: min_sizing(*a, ctx),
+                max: max_sizing(*b, ctx),
+            },
+            GridTrack::AutoRepeat { .. } => TrackSizingFunction {
+                min: MinTrackSizingFunction::auto(),
+                max: MaxTrackSizingFunction::auto(),
+            },
+        })
+        .collect()
 }
 
 /// §Grid §7.2: one track list, translated into the min/max pair the delegate sizes

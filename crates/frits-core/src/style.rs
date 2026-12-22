@@ -1942,6 +1942,14 @@ pub struct ComputedStyle {
     pub grid_column_start: GridLine,
     /// `grid-column-end`, and the same reading as [`grid_row_start`](Self::grid_row_start).
     pub grid_column_end: GridLine,
+    /// `grid-auto-rows` (§Grid §7.5): the sizes of implicit rows, kept as the
+    /// track terms the sheet wrote. The empty list is the initial value, `auto`;
+    /// a non-empty list cycles through the implicit rows in order. Read by the
+    /// delegate for a grid container alone.
+    pub grid_auto_rows: Vec<GridTrack>,
+    /// `grid-auto-columns`, and the same reading as
+    /// [`grid_auto_rows`](Self::grid_auto_rows), for implicit columns.
+    pub grid_auto_columns: Vec<GridTrack>,
     /// `grid-auto-flow` (§Grid §7.7), the container's side of auto-placement:
     /// the axis auto-placed items flow along. Read by the delegate for a grid
     /// container alone.
@@ -2091,6 +2099,10 @@ impl Default for ComputedStyle {
             grid_row_end: GridLine::Auto,
             grid_column_start: GridLine::Auto,
             grid_column_end: GridLine::Auto,
+            // §Grid §7.5: an empty auto-track list is the initial `auto`, the
+            // same fallback the delegate uses when no list was written.
+            grid_auto_rows: Vec::new(),
+            grid_auto_columns: Vec::new(),
             grid_auto_flow: GridAutoFlow::Row,
         }
     }

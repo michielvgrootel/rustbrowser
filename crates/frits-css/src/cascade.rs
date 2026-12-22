@@ -943,8 +943,8 @@ mod tests {
     use super::*;
     use frits_core::color::Color;
     use frits_core::style::{
-        Align, BorderCollapse, ComputedStyle, Display, Length, LineHeight, TextAlign,
-        VerticalAlign, WhiteSpace,
+        Align, BorderCollapse, ComputedStyle, Display, GridSizing, GridTrack, Length, LineHeight,
+        TextAlign, VerticalAlign, WhiteSpace,
     };
 
     /// Parse `html`, style it with `sheets` in the order given, hand back the
@@ -1758,6 +1758,29 @@ mod tests {
             p.justify_content,
             Align::SpaceBetween,
             "and the UA sheet's columns, parted to the edges"
+        );
+    }
+
+    #[test]
+    fn grid_auto_tracks_revert_by_their_own_names() {
+        let sheets = vec![
+            (
+                "p { grid-auto-rows: 20px; grid-auto-columns: 30px }",
+                Origin::UserAgent,
+            ),
+            (
+                "p { grid-auto-rows: 40px; grid-auto-columns: 50px; grid-auto-rows: revert; grid-auto-columns: revert }",
+                Origin::Author,
+            ),
+        ];
+        let p = of(&styled("<p>x</p>", &sheets), "p");
+        assert_eq!(
+            p.grid_auto_rows,
+            vec![GridTrack::One(GridSizing::Length(Length::Px(20.0)))]
+        );
+        assert_eq!(
+            p.grid_auto_columns,
+            vec![GridTrack::One(GridSizing::Length(Length::Px(30.0)))]
         );
     }
 

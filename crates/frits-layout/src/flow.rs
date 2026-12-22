@@ -15504,6 +15504,42 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_rows_size_and_cycle_the_implicit_rows() {
+        // §Grid §7.5: the third item needs a row beyond the two in the list, so
+        // the list cycles and the third row is 20px rather than auto-sized.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div><div id=d></div></div>",
+            "#c{display:grid;grid-template-columns:60px;grid-auto-rows:20px 40px}",
+            400.0,
+        );
+        let c = by_id(&root, &doc, "c");
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 20.0));
+        assert_eq!(b.rect, Rect::new(0.0, 20.0, 60.0, 40.0));
+        assert_eq!(d.rect, Rect::new(0.0, 60.0, 60.0, 20.0));
+        assert_eq!(c.rect.h, 80.0);
+    }
+
+    #[test]
+    fn grid_auto_columns_size_and_cycle_the_implicit_columns() {
+        // With column flow and one explicit row, each item opens another
+        // implicit column. The third column cycles back to the list's 30px.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div><div id=d></div></div>",
+            "#c{display:grid;grid-template-rows:20px;grid-auto-flow:column;grid-auto-columns:30px 50px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        let d = by_id(&root, &doc, "d");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 30.0, 20.0));
+        assert_eq!(b.rect, Rect::new(30.0, 0.0, 50.0, 20.0));
+        assert_eq!(d.rect, Rect::new(80.0, 0.0, 30.0, 20.0));
+    }
+
+    #[test]
     fn a_grid_parting_its_tracks_leaves_the_gap_between_them() {
         // §Grid §10.1: `gap` parts the tracks rather than the items, so the space
         // belongs to the grid and each item keeps the width of its own track.
@@ -15685,6 +15721,21 @@ mod tests {
             b.rect.x, 50.0,
             "packed after `#a` as a flex row packs, not at a 200px track"
         );
+    }
+
+    #[test]
+    fn a_flex_container_ignores_grid_auto_tracks() {
+        // §Grid §7.5's properties are the grid container's alone. Carrying them
+        // on a flex row must not turn its items into implicit grid tracks.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;grid-auto-columns:200px;grid-auto-rows:100px}#a{width:50px;height:20px}#b{width:70px;height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(b.rect, Rect::new(50.0, 0.0, 70.0, 30.0));
     }
 
     #[test]

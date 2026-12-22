@@ -594,6 +594,8 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "grid-row-end" => style.grid_row_end = src.grid_row_end.clone(),
         "grid-column-start" => style.grid_column_start = src.grid_column_start.clone(),
         "grid-column-end" => style.grid_column_end = src.grid_column_end.clone(),
+        "grid-auto-rows" => style.grid_auto_rows = src.grid_auto_rows.clone(),
+        "grid-auto-columns" => style.grid_auto_columns = src.grid_auto_columns.clone(),
         "grid-auto-flow" => style.grid_auto_flow = src.grid_auto_flow,
         "grid-row" => {
             style.grid_row_start = src.grid_row_start.clone();
@@ -776,6 +778,8 @@ const KNOWN: &[&str] = &[
     "grid-row-end",
     "grid-column-start",
     "grid-column-end",
+    "grid-auto-rows",
+    "grid-auto-columns",
     "grid-auto-flow",
 ];
 
@@ -3520,6 +3524,22 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
+        // §Grid §7.5: implicit tracks take a `<track-size>+` list of their own,
+        // not the explicit template's `none`, line names, repetitions or subgrid.
+        "grid-auto-rows" => match grid_auto_tracks(ctx, t) {
+            Some(list) => {
+                style.grid_auto_rows = list;
+                true
+            }
+            None => false,
+        },
+        "grid-auto-columns" => match grid_auto_tracks(ctx, t) {
+            Some(list) => {
+                style.grid_auto_columns = list;
+                true
+            }
+            None => false,
+        },
         // §Grid §7.3: `none` is the word for a template with no named areas;
         // any other value is the template strings, and the strings' case is
         // the area names' case — which is why the strings are read from the
@@ -3602,6 +3622,30 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         },
         _ => return None,
     })
+}
+
+/// `grid-auto-rows` / `grid-auto-columns`' `<track-size>+` list (§Grid §7.5).
+/// Unlike an explicit template, the value has no `none`, line names, `repeat()`
+/// or `subgrid`: every term is one implicit track's size, and the delegate
+/// cycles through the list when more implicit tracks are needed. A `minmax()`
+/// floor must be inflexible — a share there is not the grammar's `<track-size>`.
+fn grid_auto_tracks(ctx: &ValueCtx, t: &str) -> Option<Vec<GridTrack>> {
+    let parts: Vec<&str> = split_track_parts(t)
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut tracks = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.starts_with('[') || values::strip_func(part, "repeat").is_some() {
+            return None;
+        }
+        let track = grid_track(ctx, part)?;
+        tracks.push(track);
+    }
+    Some(tracks)
 }
 
 /// A `grid-template-columns` / `grid-template-rows` list (§Grid §7.2), with
@@ -4205,6 +4249,11 @@ fn grid_track(ctx: &ValueCtx, part: &str) -> Option<GridTrack> {
         }
         let min = grid_sizing(ctx, args[0])?;
         let max = grid_sizing(ctx, args[1])?;
+        // `<track-size>`'s minmax floor is an `<inflexible-breadth>`, not a
+        // flexible share or the function-only `fit-content()` form.
+        if !is_inflexible_breadth(&min) {
+            return None;
+        }
         return Some(GridTrack::MinMax(min, max));
     }
     Some(GridTrack::One(grid_sizing(ctx, part)?))
@@ -4369,7 +4418,45 @@ fn grid_sizing(ctx: &ValueCtx, t: &str) -> Option<GridSizing> {
             None
         };
     }
-    ctx.len(&lower).map(GridSizing::Length)
+    let length = ctx.len(&lower)?;
+    // `<length-percentage [0,∞]>` admits no negative breadth. A calc with
+    // mixed references can be checked by the delegate; an unambiguously
+    // negative one is refused here. Bare `fit-content` is not a track breadth:
+    // only the function form with its limit argument belongs to the grammar.
+    if matches!(length, Length::Intrinsic(Intrinsic::FitContent))
+        || !nonnegative_track_length(length)
+    {
+        return None;
+    }
+    Some(GridSizing::Length(length))
+}
+
+/// Whether a parsed length can be a non-negative track breadth. The numeric
+/// components of a calc are kept separately because their references differ;
+/// reject only when every component is non-positive and at least one is negative.
+fn nonnegative_track_length(length: Length) -> bool {
+    match length {
+        Length::Px(v)
+        | Length::Percent(v)
+        | Length::Em(v)
+        | Length::Rem(v)
+        | Length::Ex(v)
+        | Length::Ch(v)
+        | Length::Vw(v)
+        | Length::Vh(v)
+        | Length::Vmin(v)
+        | Length::Vmax(v) => v.is_finite() && v >= 0.0,
+        Length::Calc { px, em, percent } => {
+            px.is_finite()
+                && em.is_finite()
+                && percent.is_finite()
+                && !(px <= 0.0
+                    && em <= 0.0
+                    && percent <= 0.0
+                    && (px < 0.0 || em < 0.0 || percent < 0.0))
+        }
+        Length::Auto | Length::Intrinsic(_) | Length::Zero => true,
+    }
 }
 
 /// One side of a placement shorthand (§Grid §8.4): a `<grid-line>`, and the
@@ -8322,6 +8409,69 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: 0fr"), "a share of nothing");
+    }
+
+    /// §Grid §7.5: implicit tracks keep a `<track-size>+` list on each axis.
+    /// The empty list is the initial `auto`; `initial` and `all: initial` put
+    /// that sentinel back, and template-only syntax is not an auto-track list.
+    #[test]
+    fn grid_auto_tracks_keep_their_list_on_each_axis() {
+        let d = ComputedStyle::default();
+        assert!(d.grid_auto_rows.is_empty());
+        assert!(d.grid_auto_columns.is_empty());
+
+        let rows = applied(&["grid-auto-rows: 20px 1fr minmax(10px, 2fr) 50% auto"]);
+        assert_eq!(
+            rows.grid_auto_rows,
+            vec![
+                GridTrack::One(GridSizing::Length(Length::Px(20.0))),
+                GridTrack::One(GridSizing::Fr(1.0)),
+                GridTrack::MinMax(GridSizing::Length(Length::Px(10.0)), GridSizing::Fr(2.0),),
+                GridTrack::One(GridSizing::Length(Length::Percent(0.5))),
+                GridTrack::One(GridSizing::Length(Length::Auto)),
+            ]
+        );
+        let columns = applied(&["grid-auto-columns: 30px min-content max-content 2em"]);
+        assert_eq!(
+            columns.grid_auto_columns,
+            vec![
+                GridTrack::One(GridSizing::Length(Length::Px(30.0))),
+                GridTrack::One(GridSizing::Length(
+                    Length::Intrinsic(Intrinsic::MinContent,)
+                )),
+                GridTrack::One(GridSizing::Length(
+                    Length::Intrinsic(Intrinsic::MaxContent,)
+                )),
+                GridTrack::One(GridSizing::Length(Length::Em(2.0))),
+            ]
+        );
+
+        let reset = applied(&["grid-auto-rows: 20px", "grid-auto-rows: initial"]);
+        assert!(reset.grid_auto_rows.is_empty());
+        let reset = applied(&[
+            "grid-auto-rows: 20px",
+            "grid-auto-columns: 30px",
+            "all: initial",
+        ]);
+        assert!(reset.grid_auto_rows.is_empty());
+        assert!(reset.grid_auto_columns.is_empty());
+
+        for bad in [
+            "grid-auto-rows: none",
+            "grid-auto-rows: repeat(2, 20px)",
+            "grid-auto-rows: [row] 20px",
+            "grid-auto-rows: subgrid",
+            "grid-auto-rows: -1fr",
+            "grid-auto-rows: -20px",
+            "grid-auto-rows: fit-content",
+            "grid-auto-rows: minmax(1fr, 100px)",
+            "grid-auto-columns: -10%",
+            "grid-auto-columns: 30px sideways",
+            "grid-auto-columns: minmax(30px)",
+            "grid-auto-columns: minmax(fit-content, 100px)",
+        ] {
+            assert!(!verdict(bad), "`{bad}` must be refused whole");
+        }
     }
 
     /// §Grid §7.2.3.2: the fill keywords travel as the repetition they are —
