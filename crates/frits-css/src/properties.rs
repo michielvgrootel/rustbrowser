@@ -537,6 +537,13 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
         "justify-content" => style.justify_content = src.justify_content,
         "align-items" => style.align_items = src.align_items,
         "align-self" => style.align_self = src.align_self,
+        // Not inherited (§Grid §10.3, §Grid §10.5, §Flexbox §8.4), but copied
+        // like every other known property: `revert` and `all: revert` replay the
+        // lower origins through this table, and a property missing from it is a
+        // property that cannot be reverted.
+        "align-content" => style.align_content = src.align_content,
+        "justify-items" => style.justify_items = src.justify_items,
+        "justify-self" => style.justify_self = src.justify_self,
         "gap" => style.gap = src.gap,
         "row-gap" => style.gap.0 = src.gap.0,
         "column-gap" => style.gap.1 = src.gap.1,
@@ -740,6 +747,9 @@ const KNOWN: &[&str] = &[
     "justify-content",
     "align-items",
     "align-self",
+    "align-content",
+    "justify-items",
+    "justify-self",
     "row-gap",
     "column-gap",
     "grid-template-columns",
@@ -3395,9 +3405,17 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         },
         "flex-basis" => len_into(ctx, t, |l| style.flex_basis = l),
         "justify-content" => kw_into(t, ALIGN, |a| style.justify_content = a),
-        "justify-items" | "justify-self" => kw_into(t, ALIGN, |a| style.justify_content = a),
+        // §Grid §10.3 and §Grid §10.5, with §Flexbox §8.4 for the lines: six
+        // properties and six slots. Three of them were sharing — `justify-items`
+        // and `justify-self` wrote `justify_content`, the container's distribution
+        // of its leftover space, and `align-content` wrote `align_items`, the
+        // item's own place across the line — so a grid that asked to pack its
+        // tracks to the middle was asked instead to centre its items, and one
+        // that asked to centre its items was asked to pack its tracks.
+        "justify-items" => kw_into(t, ALIGN, |a| style.justify_items = a),
+        "justify-self" => kw_into(t, ALIGN, |a| style.justify_self = a),
         "align-items" => kw_into(t, ALIGN, |a| style.align_items = a),
-        "align-content" => kw_into(t, ALIGN, |a| style.align_items = a),
+        "align-content" => kw_into(t, ALIGN, |a| style.align_content = a),
         "align-self" => kw_into(t, ALIGN, |a| style.align_self = a),
         "gap" => {
             let parts = values::split_ws(t);
@@ -7987,6 +8005,38 @@ mod tests {
             Align::SpaceBetween
         );
         assert_eq!(applied(&["align-self: end"]).align_self, Align::End);
+        // §Grid §10.3, §Grid §10.5 and §Flexbox §8.4: six properties, six slots.
+        // Three of them were sharing — `justify-items` and `justify-self` wrote
+        // `justify_content`, the container's distribution of its leftover space,
+        // and `align-content` wrote `align_items`, the item's own place across
+        // the line — so a grid that asked to pack its tracks to the middle was
+        // asked instead to centre its items, and one that asked to centre its
+        // items was asked to pack its tracks.
+        let six = applied(&[
+            "justify-content: space-between",
+            "justify-items: end",
+            "justify-self: center",
+            "align-items: end",
+            "align-content: center",
+            "align-self: end",
+        ]);
+        assert_eq!(six.justify_content, Align::SpaceBetween);
+        assert_eq!(six.justify_items, Align::End);
+        assert_eq!(six.justify_self, Align::Center);
+        assert_eq!(six.align_items, Align::End);
+        assert_eq!(six.align_content, Align::Center);
+        assert_eq!(six.align_self, Align::End);
+        // The three write slots nothing else writes, and the words they accept
+        // are the same six the rest of the family takes.
+        assert_eq!(
+            applied(&["align-content: space-evenly"]).align_content,
+            Align::SpaceEvenly
+        );
+        assert_eq!(
+            applied(&["justify-items: baseline"]).justify_items,
+            Align::Baseline
+        );
+        assert_eq!(applied(&["justify-self: start"]).justify_self, Align::Start);
     }
 
     /// §Grid §7.2: a template is a list of tracks, and each is kept in the shape the

@@ -1877,6 +1877,23 @@ pub struct ComputedStyle {
     pub justify_content: Align,
     pub align_items: Align,
     pub align_self: Align,
+    /// `align-content` (§Grid §10.5, §Flexbox §8.4) — where the grid's tracks,
+    /// or the flex container's lines, stand on the axis they are packed across.
+    /// The initial value is `normal`, which the parser's keyword table gives the
+    /// same `stretch` it gives the word everywhere else, and which both of those
+    /// containers resolve it to anyway.
+    pub align_content: Align,
+    /// `justify-items` (§Grid §10.3) — the inline-axis alignment a grid item
+    /// takes when it writes no [`justify_self`](Self::justify_self) of its own.
+    /// The initial value is `legacy`, a word this engine's [`Align`] carries no
+    /// name for and which behaves as `normal`; [`Align::Auto`] stands in for it
+    /// here, being the word that says nothing of its own.
+    pub justify_items: Align,
+    /// `justify-self` (§Grid §10.3) — one grid item's own inline-axis alignment
+    /// inside its grid area. `auto` defers to
+    /// [`justify_items`](Self::justify_items), the way [`align_self`](Self::align_self)
+    /// defers to [`align_items`](Self::align_items).
+    pub justify_self: Align,
     /// (row gap, column gap). `None` is `normal` — the initial value, which on
     /// an ordinary grid is the zero gap it was before it had a name, and on a
     /// subgrid the parent grid's own gutters (§Grid §9), which only the grid
@@ -2045,6 +2062,16 @@ impl Default for ComputedStyle {
             justify_content: Align::Start,
             align_items: Align::Stretch,
             align_self: Align::Auto,
+            // §Grid §10.5 / §Flexbox §8.4: `normal` behaves as `stretch` on a
+            // flex or grid container, which is the word the parser gives it.
+            align_content: Align::Stretch,
+            // §Grid §10.3: `legacy` behaves as `normal`, and `Auto` is the word
+            // that carries no alignment of its own — the delegate's `normal`,
+            // which is also what leaves a replaced item to size itself as
+            // `start` rather than stretch across the area it was given.
+            justify_items: Align::Auto,
+            // §Grid §10.3: `auto` defers to the container's `justify-items`.
+            justify_self: Align::Auto,
             // §Grid §9: `normal` is the initial value, and on a subgrid it is
             // the parent grid's gutters — a figure no declaration has a road
             // to, so it travels as `None` until the grid can answer for it.

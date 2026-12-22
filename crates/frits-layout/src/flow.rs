@@ -15523,6 +15523,93 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_packs_its_tracks_by_the_align_content_it_wears() {
+        // §Grid §10.5: `align-content` answers for the tracks, not for the items
+        // inside them. A 20px row in a container 100px tall leaves 80px to divide,
+        // and `center` puts half of it above the track — the item rides the track
+        // down with it, and is no more centred in the container than the track is.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-rows:20px;height:100px;align-content:center}#a{width:60px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(a.rect, Rect::new(0.0, 40.0, 60.0, 20.0));
+    }
+
+    #[test]
+    fn a_grid_spreading_its_tracks_leaves_the_space_between_them() {
+        // §Align §4.3 with §Grid §10.5: `space-between` distributes the leftover
+        // space rather than taking a position for anything. The first track keeps
+        // the edge it was already at, and the whole of the 50px that is left goes
+        // between the two rows.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-rows:20px 30px;height:100px;align-content:space-between}#a{width:60px;height:20px}#b{width:60px;height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 0.0, 60.0, 20.0));
+        assert_eq!(b.rect, Rect::new(0.0, 70.0, 60.0, 30.0));
+    }
+
+    #[test]
+    fn a_grid_item_takes_the_place_its_own_justify_self_gives_it() {
+        // §Grid §10.3: `justify-self` is the item's own word and answers for the
+        // item alone. A 60px item in a 200px area stands at 70px, and where the
+        // areas are — and where the item beside it stands — is not this item's to
+        // move.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:200px 200px}#a{width:60px;height:20px;justify-self:center}#b{width:60px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(70.0, 0.0, 60.0, 20.0));
+        assert_eq!(
+            b.rect.x, 200.0,
+            "the neighbour that wears no word keeps its area's own start"
+        );
+    }
+
+    #[test]
+    fn a_grid_parts_its_items_from_the_edges_of_its_tracks_by_justify_items() {
+        // §Grid §10.3: `justify-items` is the container's word for the items that
+        // write no `justify-self` of their own. Each stands at the end of *its
+        // own* track — 60px into the first, 170px into the second — and the tracks
+        // themselves do not move to make room.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:grid;grid-template-columns:100px 100px;justify-items:end}#a{width:40px;height:20px}#b{width:30px;height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(60.0, 0.0, 40.0, 20.0));
+        assert_eq!(b.rect, Rect::new(170.0, 0.0, 30.0, 20.0));
+    }
+
+    #[test]
+    fn a_wrapping_flex_container_packs_its_lines_by_its_align_content() {
+        // §Flexbox §8.4 with §Grid §10.5: on a flex container `align-content`
+        // answers for the lines, and only when there is more than one of them. Two
+        // lines of 20px and 30px in a container 100px tall leave 50px, and
+        // `center` puts half of it above the first — the lines keep their own
+        // heights, which `stretch` would have spent on them instead.
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div><div id=b></div></div>",
+            "#c{display:flex;flex-wrap:wrap;width:400px;height:100px;align-content:center}#a{width:400px;height:20px}#b{width:400px;height:30px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let b = by_id(&root, &doc, "b");
+        assert_eq!(a.rect, Rect::new(0.0, 25.0, 400.0, 20.0));
+        assert_eq!(b.rect, Rect::new(0.0, 45.0, 400.0, 30.0));
+    }
+
+    #[test]
     fn a_flex_container_ignores_a_grid_template() {
         // §Grid §7.2: the template is a grid container's. A flex container that
         // carries one is laid out by §Flexbox, and the tracks must not reach into

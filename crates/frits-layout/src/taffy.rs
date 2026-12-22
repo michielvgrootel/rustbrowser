@@ -81,6 +81,35 @@ pub(crate) fn container_style(
             Align::Baseline => AlignItems::BASELINE,
             _ => AlignItems::NORMAL,
         },
+        // §Grid §10.5 / §Flexbox §8.4: the axis the tracks or the lines are
+        // packed across, which is the container's own business and not any item's.
+        // The engine's `stretch` is the `normal` both of those containers resolve
+        // the initial value to, so a container that writes nothing hands over the
+        // word it has always had.
+        align_content: match st.align_content {
+            Align::Stretch => AlignContent::STRETCH,
+            Align::Start => AlignContent::FLEX_START,
+            Align::Center => AlignContent::CENTER,
+            Align::End => AlignContent::FLEX_END,
+            Align::SpaceBetween => AlignContent::SPACE_BETWEEN,
+            Align::SpaceAround => AlignContent::SPACE_AROUND,
+            Align::SpaceEvenly => AlignContent::SPACE_EVENLY,
+            // `baseline` and `auto` have no meaning on this axis.
+            _ => AlignContent::NORMAL,
+        },
+        // §Grid §10.3: the inline-axis alignment a grid item takes when it writes
+        // no `justify-self` of its own. A flex container never reads it — §Flexbox
+        // §8.3 has nothing to hand it on the main axis — so it travels for the
+        // grid alone, and the engine's `Auto`, standing in for `legacy`, is the
+        // delegate's `normal` that lets a replaced item size itself as `start`.
+        justify_items: match st.justify_items {
+            Align::Stretch => AlignItems::STRETCH,
+            Align::Start => AlignItems::FLEX_START,
+            Align::Center => AlignItems::CENTER,
+            Align::End => AlignItems::FLEX_END,
+            Align::Baseline => AlignItems::BASELINE,
+            _ => AlignItems::NORMAL,
+        },
         // §Flexbox §7.1 / §Grid §10.1: the gap the parser settled into pixels,
         // row first and column second, as the computed style stores it.
         // `normal` is the zero gap here — §Grid §9's reading of the word on a
@@ -209,6 +238,20 @@ pub(crate) fn item_style(
             Align::Baseline => Some(AlignItems::BASELINE),
             Align::Auto | Align::Stretch | Align::SpaceBetween | Align::SpaceAround => None,
             Align::SpaceEvenly => None,
+        },
+        // §Grid §10.3: the item's own inline-axis alignment inside its grid area.
+        // `auto` defers to the container's `justify-items` — the delegate's
+        // `None` is exactly that deferral — and the spacing keywords have no
+        // meaning on this axis and defer like `auto` does. A flex container never
+        // reads the word, so an item of one that wears it is ignored there the
+        // way its grid placement is.
+        justify_self: match st.justify_self {
+            Align::Start => Some(AlignItems::FLEX_START),
+            Align::Center => Some(AlignItems::CENTER),
+            Align::End => Some(AlignItems::FLEX_END),
+            Align::Baseline => Some(AlignItems::BASELINE),
+            Align::Stretch => Some(AlignItems::STRETCH),
+            Align::Auto | Align::SpaceBetween | Align::SpaceAround | Align::SpaceEvenly => None,
         },
         flex_grow: st.flex_grow,
         flex_shrink: st.flex_shrink,
