@@ -56,6 +56,21 @@
   var t0 = Date.now();
   globalThis.performance = { now: function () { return Date.now() - t0; }, timeOrigin: t0 };
 
+  // Boa has Error, but not the DOMException constructor that browser bundles use for feature
+  // detection. Keep the constructor and its prototype real: core-js reads both before it decides
+  // whether it needs to install its own polyfill.
+  if (typeof globalThis.DOMException === 'undefined') {
+    var DOMException = function (message, name) {
+      if (!(this instanceof DOMException)) return new DOMException(message, name);
+      this.name = name === undefined ? 'Error' : String(name);
+      this.message = message === undefined ? '' : String(message);
+      this.code = 0;
+    };
+    DOMException.prototype = Object.create(Error.prototype);
+    DOMException.prototype.constructor = DOMException;
+    globalThis.DOMException = DOMException;
+  }
+
   // --- What the page hears when something happens ----------------------------------------------
   //
   // The engine is the only thing that knows a pointer was released or a key pressed, so it is the only
@@ -1503,6 +1518,7 @@
       return {
         get length() { return names().length; },
         item: function (i) { return names()[i]; },
+        values: function () { return names()[Symbol.iterator](); },
         contains: function (c) { return names().indexOf(String(c)) >= 0; },
         add: function () {
           var have = names();

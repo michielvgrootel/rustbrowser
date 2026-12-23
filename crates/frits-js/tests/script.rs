@@ -658,6 +658,39 @@ fn the_class_list_writes_back_the_attribute_it_is_read_from() {
 }
 
 #[test]
+fn dom_exception_is_a_constructible_error() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var e = new DOMException('bad state', 'InvalidStateError'); \
+             [typeof DOMException, e instanceof Error, e.name, e.message, e.code, \
+              DOMException.prototype.constructor === DOMException].join('|')"
+        ),
+        "function|true|InvalidStateError|bad state|0|true"
+    );
+}
+
+#[test]
+fn dom_token_list_values_are_iterable() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[...document.getElementById('headline').classList.values()].join('|')"
+        ),
+        "big|lead"
+    );
+    assert_eq!(
+        read(
+            &mut runtime,
+            "Array.from(document.getElementById('headline').classList.values()).length"
+        ),
+        "2"
+    );
+}
+
+#[test]
 fn a_child_taken_out_is_told_to_the_engine() {
     let mut runtime = opened();
     let out = runtime.run(
