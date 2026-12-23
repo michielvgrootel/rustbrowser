@@ -296,6 +296,11 @@ struct Pending {
     static_pt: Pt,
 }
 
+/// Stop delegating nested measurement and placement after this many containers.
+/// The direct block fallback avoids recursively measuring and placing atomic
+/// inline descendants, which would otherwise repeat the same subtree forever.
+const MAX_DELEGATE_DEPTH: usize = 8;
+
 /// One layout pass over one box tree.
 ///
 /// The containing block travels down the recursion in arguments rather than in a
@@ -335,6 +340,14 @@ struct Flow<'a> {
     /// the walk places items and leaves with the pass, nothing caching across
     /// passes.
     subgrids: FxHashMap<usize, subgrid::Resolved>,
+    /// Delegate measurements are pure once the item, its width, and the
+    /// fallback depth are known: `block_box` gets a fresh containing block and
+    /// no solved height. Subgrid updates clear this cache because they can
+    /// change a nested item's size.
+    measure_cache: FxHashMap<(usize, u32, usize), TSize<f32>>,
+    /// Nested delegated containers, bounded so a deep inline grid cannot
+    /// recursively probe itself for ever during either measurement or placement.
+    delegate_depth: usize,
 }
 
 /// Lay out the styled document, in layer coordinates.
@@ -387,6 +400,8 @@ pub fn layout_flow_with_images(
         attr_src: doc.lookup("src"),
         collapse: FxHashMap::default(),
         subgrids: FxHashMap::default(),
+        measure_cache: FxHashMap::default(),
+        delegate_depth: 0,
     };
     // Every collapsing table of the page has its lines fought over before any box of it is
     // measured, since the width a cell's own border leaves it is a question about the table
@@ -750,16 +765,22 @@ impl Flow<'_> {
                 i += 1;
                 continue;
             }
-            if !node.is_block_level() {
+            let deep_fallback = self.delegate_depth >= MAX_DELEGATE_DEPTH;
+            let deep_inline = deep_fallback && node.inline_level && !node.is_text();
+            if !node.is_block_level() && !deep_inline {
                 // Inline-level content: take the whole run and format it as one
                 // anonymous block, whether or not the box tree pre-wrapped it.
                 let mut end = i;
                 while end < kids.len() {
                     let k = self.tree.node(kids[end]);
+                    let deep_inline = deep_fallback && k.inline_level && !k.is_text();
                     // An out-of-flow box takes no part in the line and, unlike a
                     // float or a block sibling, does not end it either: the line it
                     // was written into goes on as though it were not there (§9.4).
-                    if !k.out_of_flow && (k.floats || k.is_block_level()) {
+                    // At the delegate limit, element boxes use the direct block
+                    // path instead: atomizing one would measure and then lay out
+                    // the same subtree again, recursively.
+                    if !k.out_of_flow && (k.floats || k.is_block_level() || deep_inline) {
                         break;
                     }
                     end += 1;
@@ -802,7 +823,14 @@ impl Flow<'_> {
             } else {
                 cursor += collapse(prev_margin, top);
             }
-            let placed = self.block_box(text, id, cb, UNSOLVED, cursor, floats, pending);
+            let solved = if deep_inline {
+                // Do not recursively shrink-to-fit a deep inline element: its
+                // descendants are laid out directly below, with this width.
+                (Some(cb.w), None)
+            } else {
+                UNSOLVED
+            };
+            let placed = self.block_box(text, id, cb, solved, cursor, floats, pending);
             cursor = placed.rect.bottom();
             max_bottom = max_bottom.max(placed.max_bottom);
             max_right = max_right.max(placed.max_right);
@@ -1142,6 +1170,9 @@ impl Flow<'_> {
         if !columns && !rows {
             return;
         }
+        if !self.subgrids.is_empty() {
+            self.measure_cache.clear();
+        }
         for &cid in items {
             if let Some(resolved) = self.subgrids.get_mut(&cid) {
                 if columns {
@@ -1199,6 +1230,10 @@ impl Flow<'_> {
                 AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0,
             },
         };
+        let key = (item, cw.to_bits(), self.delegate_depth);
+        if let Some(size) = self.measure_cache.get(&key) {
+            return LayoutOutput::from_outer_size(*size);
+        }
         let placed = self.block_box(
             text,
             item,
@@ -1213,12 +1248,14 @@ impl Flow<'_> {
             &mut Floats::default(),
             &mut Vec::new(),
         );
-        // `Size::new` only exists on `Size<Option<f32>>`, so the plain
-        // size is spelled out as a literal to avoid that trap.
-        LayoutOutput::from_outer_size(TSize {
+        let size = TSize {
             width: placed.rect.w,
             height: placed.rect.h,
-        })
+        };
+        self.measure_cache.insert(key, size);
+        // `Size::new` only exists on `Size<Option<f32>>`, so the plain
+        // size is spelled out as a literal to avoid that trap.
+        LayoutOutput::from_outer_size(size)
     }
     /// Measure a delegated container's content width without placing its items in
     /// the real layout tree. Taffy performs the flex/grid intrinsic sizing; the
@@ -1286,6 +1323,7 @@ impl Flow<'_> {
             );
             if parent_is_grid && cst.display.is_grid() {
                 if let Some(resolved) = subgrid::resolve(&st, parent_resolved.as_ref(), &cst, ctx) {
+                    self.measure_cache.clear();
                     self.subgrids.insert(cid, resolved);
                 }
             }
@@ -1374,6 +1412,25 @@ impl Flow<'_> {
         floats: &mut Floats,
         pending: &mut Vec<Pending>,
     ) -> Run {
+        let depth = self.delegate_depth;
+        self.delegate_depth = depth + 1;
+        let run = if depth >= MAX_DELEGATE_DEPTH {
+            self.block_children(text, container, child_cb, child_cb.w, floats, pending)
+        } else {
+            self.flex_children_inner(text, container, child_cb, floats, pending)
+        };
+        self.delegate_depth = depth;
+        run
+    }
+
+    fn flex_children_inner(
+        &mut self,
+        text: &mut TextMeasurer,
+        container: usize,
+        child_cb: CB,
+        floats: &mut Floats,
+        pending: &mut Vec<Pending>,
+    ) -> Run {
         // The arena is read through the reference itself rather than through
         // `self`: the subgrid answers written into `self.subgrids` below are a
         // mutable borrow of the walk, and these borrows must not hold one.
@@ -1451,6 +1508,7 @@ impl Flow<'_> {
             // no keyword, answers for none of this.
             if parent_is_grid && cst.display.is_grid() {
                 if let Some(resolved) = subgrid::resolve(st, parent_resolved.as_ref(), cst, ctx) {
+                    self.measure_cache.clear();
                     self.subgrids.insert(cid, resolved);
                 }
             }
@@ -3807,18 +3865,19 @@ impl Flow<'_> {
                 (grid.max_width() + deco + gap).max(0.0),
             );
         }
-        if matches!(
-            node.style.display,
-            Display::InlineFlex | Display::InlineGrid
-        ) {
+        if self.delegate_depth < MAX_DELEGATE_DEPTH
+            && matches!(
+                node.style.display,
+                Display::InlineFlex | Display::InlineGrid
+            )
+        {
             // An inline flex or grid container's children do not stack like ordinary
             // block content. Ask the delegate for its intrinsic contribution instead
             // of measuring those children as a vertical stack. The probe owns any
             // subgrid answers it writes, so the real layout walk is untouched.
-            if let Some(widths) = (*self)
-                .clone()
-                .measure_delegated_content_widths(text, id, avail)
-            {
+            let mut probe = (*self).clone();
+            probe.delegate_depth += 1;
+            if let Some(widths) = probe.measure_delegated_content_widths(text, id, avail) {
                 return widths;
             }
         }
@@ -10176,6 +10235,46 @@ mod tests {
         );
         let i = by_id(&root, &doc, "i");
         assert_eq!((i.rect.w, i.rect.h), (60.0, 40.0), "{i:?}");
+    }
+
+    #[test]
+    fn deep_inline_delegates_preserve_content_without_recurse_for_ever() {
+        for display in ["inline-flex", "inline-grid"] {
+            for wrapped in [false, true] {
+                let mut html = String::from("<div id=outer>outer");
+                for _ in 0..24 {
+                    if wrapped {
+                        html.push_str("<span><div>");
+                    } else {
+                        html.push_str("<div>");
+                    }
+                }
+                html.push_str("inner");
+                if wrapped {
+                    html.push_str(&"</div></span>".repeat(24));
+                    html.push_str("</div>");
+                } else {
+                    html.push_str(&"</div>".repeat(25));
+                }
+                let tracks = if display.ends_with("grid") {
+                    "grid-template-columns:1fr;"
+                } else {
+                    ""
+                };
+                let css = format!("div{{display:{display};{tracks}}}");
+                let (doc, root, _) = layout(&html, &css, 400.0);
+                let outer = by_id(&root, &doc, "outer");
+                assert!(
+                    outer.rect.w.is_finite() && outer.rect.h.is_finite(),
+                    "{display}, wrapped={wrapped}: {outer:?}"
+                );
+                let shown = shown(&root, &doc, "outer");
+                assert!(
+                    shown.contains("outer") && shown.contains("inner"),
+                    "{display}, wrapped={wrapped}: lost content: {shown:?}"
+                );
+            }
+        }
     }
 
     #[test]
