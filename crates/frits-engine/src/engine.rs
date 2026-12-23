@@ -9281,6 +9281,56 @@ mod tests {
     }
 
     #[test]
+    fn a_webpack_style_script_loader_completes_and_removes_its_element() {
+        let page = r#"<title>Webpack dynamic</title><script>
+            var callbacks = [];
+            var s = document.createElement('script');
+            s.src = 'webpack-chunk.js';
+            callbacks.push(function (event) {
+                console.log('chunk callback:' + event.type);
+            });
+            var finish = function (original, event) {
+                s.onerror = s.onload = null;
+                clearTimeout(timer);
+                var waiting = callbacks;
+                callbacks = [];
+                waiting.forEach(function (callback) { callback(event); });
+                s.remove();
+                if (original) return original(event);
+            };
+            var timer = setTimeout(function () {
+                finish(0, {type: 'timeout'});
+            }, 12000);
+            s.onerror = finish.bind(0, s.onerror);
+            s.onload = finish.bind(0, s.onload);
+            document.head.append(s);
+        </script>"#;
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            (
+                "webpack-chunk.js",
+                b"console.log('webpack chunk ran');".as_slice(),
+            ),
+        ]);
+        let (mut engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            console_of(&events),
+            ["Log: webpack chunk ran", "Log: chunk callback:load"],
+            "the bound loader callback runs after the chunk and cleans up its element"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('script').length")
+                .ok()
+                .as_deref(),
+            Some("1"),
+            "only the original inline script remains"
+        );
+        assert_eq!(engine.page.state, LoadState::Complete);
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
     fn a_failed_dynamic_script_tells_its_element_and_still_finishes_the_page() {
         let page = r#"<title>Dynamic error</title><script>
             var s = document.createElement('script');
