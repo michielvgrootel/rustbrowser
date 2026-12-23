@@ -349,7 +349,11 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
         // words and the tick are not in the row: both were written into the document before this was
         // sent, and a page reads them off the element, which is the only place they can still be found
         // when the listener is one the page hung on the document.
-        Event::Input { .. } | Event::Change { .. } | Event::Submit { .. } => {}
+        Event::Input { .. }
+        | Event::Change { .. }
+        | Event::Submit { .. }
+        | Event::ScriptLoad { .. }
+        | Event::ScriptError { .. } => {}
     }
     row.build().into()
 }
@@ -783,9 +787,13 @@ fn unmark_native(
 /// engine is the one waiting on the script. It arrives on the next page rather than the one that
 /// asked for it, and the prelude moves the handles it handed out onto the nodes they became.
 fn adopted_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    let page = page_of(context);
+    // Only the pairs are needed here. In particular, do not clone the whole element snapshot on
+    // every request just to move a newly made node's listeners to its real id.
+    let adopted = host(context)
+        .map(|host| host.borrow().page.adopted.clone())
+        .unwrap_or_default();
     let out = JsArray::new(context)?;
-    for (temp, real) in &page.adopted {
+    for (temp, real) in &adopted {
         out.push(JsValue::from(*temp), context)?;
         out.push(JsValue::from(*real), context)?;
     }

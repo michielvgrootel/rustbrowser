@@ -292,6 +292,11 @@ pub enum Event {
         /// standing inside it.
         target: u32,
     },
+    /// An external script finished loading and running. The target is the script element, not the
+    /// window's document-level `load` event.
+    ScriptLoad { target: u32 },
+    /// An external script could not be fetched or decoded. The target is the script element.
+    ScriptError { target: u32 },
 }
 
 impl Event {
@@ -309,6 +314,8 @@ impl Event {
             Event::Input { .. } => "input",
             Event::Change { .. } => "change",
             Event::Submit { .. } => "submit",
+            Event::ScriptLoad { .. } => "load",
+            Event::ScriptError { .. } => "error",
         }
     }
 
@@ -324,7 +331,9 @@ impl Event {
             | Event::Focus { target, .. }
             | Event::Input { target, .. }
             | Event::Change { target, .. }
-            | Event::Submit { target, .. } => *target,
+            | Event::Submit { target, .. }
+            | Event::ScriptLoad { target, .. }
+            | Event::ScriptError { target, .. } => *target,
         }
     }
 
@@ -335,7 +344,13 @@ impl Event {
     /// listening in the capture phase hears everything. The pair that *does* travel, `focusin` and
     /// `focusout`, is not dispatched here; capture is what a delegated page has to work with.
     pub fn bubbles(&self) -> bool {
-        !matches!(self, Event::Blur { .. } | Event::Focus { .. })
+        !matches!(
+            self,
+            Event::Blur { .. }
+                | Event::Focus { .. }
+                | Event::ScriptLoad { .. }
+                | Event::ScriptError { .. }
+        )
     }
 
     /// Whether a page can hold off what this event was heading for by refusing it.
@@ -350,7 +365,12 @@ impl Event {
     pub fn cancelable(&self) -> bool {
         !matches!(
             self,
-            Event::Blur { .. } | Event::Focus { .. } | Event::Input { .. } | Event::Change { .. }
+            Event::Blur { .. }
+                | Event::Focus { .. }
+                | Event::Input { .. }
+                | Event::Change { .. }
+                | Event::ScriptLoad { .. }
+                | Event::ScriptError { .. }
         )
     }
 }

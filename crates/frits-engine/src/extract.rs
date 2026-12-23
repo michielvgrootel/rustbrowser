@@ -100,6 +100,14 @@ pub enum Loading {
     Deferred,
 }
 
+/// A script together with the element it came from. This is crate-private metadata for the engine's
+/// insertion tracking and reply routing; the public [`Script`] shape stays as it was.
+#[derive(Debug)]
+pub(crate) struct LocatedScript {
+    pub node: NodeId,
+    pub script: Script,
+}
+
 impl Script {
     /// When this script is the engine's to run.
     pub fn loading(&self) -> Loading {
@@ -242,7 +250,17 @@ impl Names {
 
 /// Walk the document. Cheap enough to run on every parse, and run nowhere else.
 pub fn extract(doc: &Document) -> Extracted {
+    let (mut out, scripts) = extract_with_scripts(doc);
+    out.scripts = scripts.into_iter().map(|located| located.script).collect();
+    out
+}
+
+/// The same walk, with script element identities kept separately for the engine. The public
+/// [`Extracted::scripts`] view is filled by [`extract`]; the engine uses this view to avoid
+/// mistaking a parser script for a newly inserted one on a later DOM walk.
+pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScript>) {
     let mut out = Extracted::default();
+    let mut scripts = Vec::new();
     let n = Names::new(doc);
 
     for id in doc.descendants(NodeId::ROOT) {
@@ -291,15 +309,21 @@ pub fn extract(doc: &Document) -> Extracted {
                 _ => Loading::Blocking,
             };
             if let Some(src) = src {
-                out.scripts.push(Script::External {
-                    src: src.to_string(),
-                    typ,
-                    loading,
+                scripts.push(LocatedScript {
+                    node: id,
+                    script: Script::External {
+                        src: src.to_string(),
+                        typ,
+                        loading,
+                    },
                 });
             } else {
                 let text = doc.text_content(id);
                 if !text.trim().is_empty() {
-                    out.scripts.push(Script::Inline { text, typ, loading });
+                    scripts.push(LocatedScript {
+                        node: id,
+                        script: Script::Inline { text, typ, loading },
+                    });
                 }
             }
         } else if is(n.link) {
@@ -350,7 +374,7 @@ pub fn extract(doc: &Document) -> Extracted {
             out.settles.push(id);
         }
     }
-    out
+    (out, scripts)
 }
 
 /// A document with the parts a walk looks for, and the noise it must ignore.

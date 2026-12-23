@@ -59,7 +59,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use frits_core::color::Color;
 use frits_core::dom::{Document, NodeId, NodeKind};
@@ -83,7 +83,7 @@ use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{Client, Destination, Request, Url};
 use frits_paint::{display_list_with_glyphs, render_scaled};
 
-use crate::extract::{extract, Css, Extracted, Loading, Script};
+use crate::extract::{extract_with_scripts, Css, Extracted, Loading, LocatedScript, Script};
 use crate::form;
 use crate::history::{Entry, History};
 use crate::input::{box_of, hit_test, move_focus, FocusDirection, Hit};
@@ -236,6 +236,8 @@ struct Job {
     client: Client,
     request: Request,
     what: What,
+    /// The script element this request belongs to, when it is a script fetch.
+    node: Option<NodeId>,
     /// The navigation that wanted it.
     gen: u64,
     /// The URL as asked for. Sheets and images are stored under this rather than under
@@ -249,6 +251,8 @@ struct Job {
 struct Done {
     gen: u64,
     what: What,
+    /// The script element this reply belongs to, when it is a script reply.
+    node: Option<NodeId>,
     url: String,
     /// Where the bytes actually came from, which for a document is the address a
     /// redirect moved the tab to.
@@ -342,6 +346,7 @@ fn run_job(job: Job) -> Done {
         client,
         request,
         what,
+        node,
         gen,
         url,
         ..
@@ -351,6 +356,7 @@ fn run_job(job: Job) -> Done {
     let mut done = Done {
         gen,
         what,
+        node,
         url,
         fetched: asked,
         ms: 0.0,
@@ -474,6 +480,13 @@ pub struct Engine {
     /// them once the document's own scripts have all run — still before `DOMContentLoaded`, which
     /// is the whole reason a page marks a script `defer` instead of `async`.
     js_defer: VecDeque<JsScript>,
+    /// Script elements already handed to the queue. A later DOM walk sees the parser's scripts
+    /// again; node identity, rather than URL or text, is what keeps those from running twice.
+    js_seen_scripts: FxHashSet<NodeId>,
+    /// Whether the script queues are already being pumped. DOM writes from a script queue more
+    /// work for the outer pump instead of recursively running it in the middle of its effects.
+    js_pumping: bool,
+    js_script_dirty: bool,
     /// Whether `DOMContentLoaded` has been said for this document — where the document has got to,
     /// rather than what a realm has been told. Said once, from the moment the two queues the page
     /// waits for have both run dry, which may be several pumps after the document arrived.
@@ -630,6 +643,9 @@ impl Engine {
             js_scripts: VecDeque::new(),
             js_async: VecDeque::new(),
             js_defer: VecDeque::new(),
+            js_seen_scripts: FxHashSet::default(),
+            js_pumping: false,
+            js_script_dirty: false,
             js_ready: false,
             js_prevented: false,
             js_made: FxHashMap::default(),
@@ -790,6 +806,9 @@ impl Engine {
         self.js_scripts.clear();
         self.js_async.clear();
         self.js_defer.clear();
+        self.js_seen_scripts.clear();
+        self.js_pumping = false;
+        self.js_script_dirty = false;
         self.js_ready = false;
         self.js_open = false;
         self.js_prevented = false;
@@ -806,6 +825,15 @@ impl Engine {
 
     /// Queue one exchange, starting it immediately when there is room.
     fn request(&mut self, url: Url, what: What, gen: u64) {
+        self.request_node(url, what, gen, None);
+    }
+
+    /// Queue a script fetch tied to the element that will receive its load or error event.
+    fn request_script(&mut self, url: Url, node: NodeId) {
+        self.request_node(url, What::Script, self.page.generation, Some(node));
+    }
+
+    fn request_node(&mut self, url: Url, what: What, gen: u64, node: Option<NodeId>) {
         let dest = match what {
             What::Document => Destination::Document,
             What::Sheet => Destination::Stylesheet,
@@ -819,6 +847,7 @@ impl Engine {
             self.fetch.deliver(Done {
                 gen,
                 what,
+                node,
                 url: key,
                 fetched: url,
                 ms: 0.0,
@@ -845,6 +874,7 @@ impl Engine {
             client: self.client.clone(),
             request,
             what,
+            node,
             gen,
             url: key,
             to: self.fetch.tx.clone(),
@@ -1583,7 +1613,7 @@ impl Engine {
         // is said once, here, before anything reads the document, rather than three ways over by the
         // painter, the form and a page that asks. See [`form::mark_default_options`].
         form::mark_default_options(&mut doc);
-        let extracted = extract(&doc);
+        let (extracted, scripts) = extract_with_scripts(&doc);
         let parse_ms = elapsed_ms(parsed);
 
         // Everything the old page was goes here, in four assignments — and with the document go
@@ -1652,7 +1682,7 @@ impl Engine {
         // finished with them before the function returns, and says `DOMContentLoaded` from
         // here; one with a `<script src>` on the wire leaves the queue waiting, and the ready
         // event waits with it.
-        self.queue_scripts();
+        self.queue_scripts(scripts);
         // Those headers were for this fetch. The next page gets its cache back.
         self.no_cache = false;
         self.need_style = true;
@@ -1905,7 +1935,11 @@ struct JsScript {
     /// The address a `<script src>` was asked for, which is how its reply finds its place in the
     /// queue again. Empty for an inline script, whose text arrived with the document.
     key: String,
-    /// The body, once there is one. `None` means the reply has not come in yet.
+    /// The element this script came from, used both to match replies and to target its events.
+    node: Option<NodeId>,
+    /// Whether this is an external script. Inline scripts do not get element load/error events.
+    external: bool,
+    /// The body, once there is one. `None` means the reply has not come in yet, or that it failed.
     text: Option<String>,
     /// Whether a reply is still owed. A script that comes back as a 404 is still an answer, and
     /// has to be treated as one: a page whose ad script is missing otherwise waits for a reply
@@ -1929,12 +1963,24 @@ impl Engine {
     /// finished document in hand rather than a parser at the point where the tag appears. That is
     /// also the whole gift `async` and `defer` have to give an engine like this one: nothing about
     /// *when the bytes are asked for* changes, only whose turn it is to run.
-    fn queue_scripts(&mut self) {
+    fn queue_scripts(&mut self, scripts: Vec<LocatedScript>) {
+        // A later walk sees these elements again. Remember their identities before any script can
+        // change the tree, so only a genuinely new insertion is queued by `js_reextract`.
+        for located in &scripts {
+            self.js_seen_scripts.insert(located.node);
+        }
+        self.queue_extracted_scripts(scripts);
+        self.pump_scripts();
+    }
+
+    /// Put a batch of extracted scripts into the appropriate queues. This is used both for the
+    /// document that arrived and for scripts found by a later DOM walk; the caller decides when
+    /// the queues are pumped, so a batch of DOM effects is never interrupted halfway through.
+    fn queue_extracted_scripts(&mut self, scripts: Vec<LocatedScript>) {
         let mut modules = 0usize;
-        // The list is taken rather than borrowed, because running a script can set a cookie,
-        // rename the tab or ask for another page, and all of those want `&mut self`.
-        let scripts = std::mem::take(&mut self.page.extracted.scripts);
-        for script in scripts {
+        for located in scripts {
+            let node = located.node;
+            let script = located.script;
             if !script.is_javascript() {
                 // Something that sits inside a `<script>` without being one — a block of JSON, an
                 // import map — is not this engine's to run. A module is a different case and is
@@ -1953,28 +1999,43 @@ impl Engine {
             let entry = match script {
                 Script::Inline { text, .. } => JsScript {
                     key: String::new(),
+                    node: Some(node),
+                    external: false,
                     text: Some(text),
                     expected: false,
                 },
-                Script::External { src, .. } => {
-                    let Some(url) = self.resolve(&src) else {
-                        self.console(ConsoleLevel::Error, format!("script has no address: {src}"));
-                        continue;
-                    };
-                    // The serialized address is what a reply comes back speaking, so it is what
-                    // this entry has to be recognised by.
-                    let key = url.serialize();
-                    // Part of the page's household of requests now: the meter counts it and
-                    // `complete` waits for it, so a page with a script still on the wire is not
-                    // finished with. `async` asks for the bytes early, not for fewer of them.
-                    self.page.sub_expected += 1;
-                    self.request(url, What::Script, self.page.generation);
-                    JsScript {
-                        key,
-                        text: None,
-                        expected: true,
+                Script::External { src, .. } => match self.resolve(&src) {
+                    Some(url) => {
+                        // The serialized address is what a reply comes back speaking, so it is what
+                        // this entry has to be recognised by. The node is carried separately because
+                        // two elements may legitimately name the same address.
+                        let key = url.serialize();
+                        // Part of the page's household of requests now: the meter counts it and
+                        // `complete` waits for it, so a page with a script still on the wire is not
+                        // finished with. `async` asks for the bytes early, not for fewer of them.
+                        self.page.sub_expected += 1;
+                        self.request_script(url, node);
+                        JsScript {
+                            key,
+                            node: Some(node),
+                            external: true,
+                            text: None,
+                            expected: true,
+                        }
                     }
-                }
+                    None => {
+                        self.console(ConsoleLevel::Error, format!("script has no address: {src}"));
+                        // Keep a failed entry so the element still receives its error event and the
+                        // queue does not mistake it for a reply that is still outstanding.
+                        JsScript {
+                            key: src,
+                            node: Some(node),
+                            external: true,
+                            text: None,
+                            expected: false,
+                        }
+                    }
+                },
             };
             match loading {
                 Loading::Blocking => self.js_scripts.push_back(entry),
@@ -1990,48 +2051,49 @@ impl Engine {
                 ),
             );
         }
-        self.pump_scripts();
     }
 
     /// Run what is runnable, in the three orders a page is allowed to ask for. Called from the
     /// document arriving and from every script reply, so the queues empty themselves as their
     /// pieces land.
     fn pump_scripts(&mut self) {
-        // The document's own scripts first and in document order: these are the ones the page waits
-        // for, and nothing written behind one gets to go early.
-        self.run_ordered(Ordered::Document);
-        // Then whatever marked `async` has landed. It goes ahead of the deferred scripts because
-        // these have been waiting for nothing but their own bytes; a real browser races the two and
-        // a page that depends on which wins has already lost, so the only promise made here is that
-        // neither waits on the other.
-        self.run_async();
-        // `defer` is the mark that means *after the document's own scripts, and in the order I
-        // wrote them*, so it cannot begin until the queue above has run dry. Asking for that by
-        // running the queue is not the same question: `run_ordered` stops at a script still owed a
-        // reply rather than emptying the queue, so the queue is non-empty for exactly as long as the
-        // page is still waiting, and the deferred scripts wait with it. Started regardless, a
-        // `<script defer>` whose bytes happened to turn up first would run ahead of a blocking
-        // script written above it — and which of two servers answers first deciding what a page's
-        // initialisation looks like is the one thing `defer` exists to rule out.
-        if self.js_scripts.is_empty() {
-            self.run_ordered(Ordered::Deferred);
+        if self.js_pumping {
+            // A script or event handler just changed the DOM while this pump is running. The outer
+            // loop will pick up the new entries after the current effect batch has been applied.
+            self.js_script_dirty = true;
+            return;
         }
-        // Everything the document wrote — its own and its deferred — has now run, which is the whole
-        // of what `DOMContentLoaded` means here. A script still on the wire that was marked `async`
-        // is not waited for; that is exactly what the mark is for.
-        //
-        // The moment passes whether or not a realm is standing to hear it, because the flag marks
-        // where the *document* has got to, not what the realm has been told: a document whose only
-        // scripts are `async` ones has its ready moment while those scripts are still out, and
-        // holding the announcement back until one lands would hand it an event every browser has
-        // already finished delivering. What such a late realm is still told wrongly is its
-        // `readyState`, which starts at `loading` and is never brought up to date.
-        if !self.js_ready && self.js_scripts.is_empty() && self.js_defer.is_empty() {
-            self.js_ready = true;
-            if self.js_open {
-                self.run_script(READY);
+        self.js_pumping = true;
+        loop {
+            self.js_script_dirty = false;
+            // The document's own scripts first and in document order: these are the ones the page
+            // waits for, and nothing written behind one gets to go early.
+            self.run_ordered(Ordered::Document);
+            // Then whatever marked `async` has landed. It goes ahead of the deferred scripts because
+            // these have been waiting for nothing but their own bytes; a real browser races the two
+            // and a page that depends on which wins has already lost, so neither waits on the other.
+            self.run_async();
+            // `defer` cannot begin until the document queue has run dry. `run_ordered` stops at a
+            // script still owed a reply, which is exactly the state that holds deferred scripts back.
+            if self.js_scripts.is_empty() {
+                self.run_ordered(Ordered::Deferred);
+            }
+            // Everything the document wrote — its own and its deferred — has now run, which is the
+            // whole of what `DOMContentLoaded` means here. An async script still on the wire does not
+            // hold this moment back; that is exactly what the mark is for.
+            if !self.js_ready && self.js_scripts.is_empty() && self.js_defer.is_empty() {
+                self.js_ready = true;
+                if self.js_open {
+                    self.run_script(READY);
+                }
+            }
+            // DOM writes made by any of the scripts above may have queued another batch. Run that
+            // batch before leaving, without recursing into the middle of an effect list.
+            if !self.js_script_dirty {
+                break;
             }
         }
+        self.js_pumping = false;
     }
 
     /// Run from the front of one of the two ordered queues and stop there: nothing behind a script
@@ -2056,15 +2118,18 @@ impl Engine {
                 .ordered(which)
                 .pop_front()
                 .expect("a front was just checked");
-            // A script that never arrived and an empty `<script></script>` both have nothing to
-            // run, and skipping them is not tidiness: running nothing is no reason to build a
-            // realm, and a realm built for a page with nothing in it would then be told about a
-            // `load` event nobody could have listened for.
-            let Some(text) = script.text else { continue };
-            if text.is_empty() {
-                continue;
-            }
-            self.run_script(&text);
+            // An empty body is a successful answer; a missing body with no reply owed is a failed
+            // fetch. In both cases the element gets its event, but only a non-empty body is run.
+            let loaded = match script.text.as_deref() {
+                Some(text) => {
+                    if !text.is_empty() {
+                        self.run_script(text);
+                    }
+                    true
+                }
+                None => false,
+            };
+            self.script_event(&script, loaded);
         }
     }
 
@@ -2074,21 +2139,47 @@ impl Engine {
         if self.js_async.is_empty() {
             return;
         }
-        let mut ready: Vec<String> = Vec::new();
+        let mut ready: Vec<JsScript> = Vec::new();
         let mut pending = VecDeque::new();
         for script in std::mem::take(&mut self.js_async) {
-            match script.text {
-                Some(text) if !text.is_empty() => ready.push(text),
-                Some(_) => {}
-                None => pending.push_back(script),
+            if script.text.is_some() || !script.expected {
+                // A failed reply (`expected == false`, `text == None`) is ready to report an error;
+                // only a reply still owed stays on the wire.
+                ready.push(script);
+            } else {
+                pending.push_back(script);
             }
         }
         // Filed back before one of them runs, rather than after: running a script is where a page
         // can decide to leave, and what is still on the wire belongs to the document being left.
         self.js_async = pending;
-        for text in ready {
-            self.run_script(&text);
+        for script in ready {
+            let loaded = match script.text.as_deref() {
+                Some(text) => {
+                    if !text.is_empty() {
+                        self.run_script(text);
+                    }
+                    true
+                }
+                None => false,
+            };
+            self.script_event(&script, loaded);
         }
+    }
+
+    /// Tell a script element that its external fetch succeeded or failed. The event is sent after
+    /// the body has run, and is deliberately separate from the window's document-level `load`.
+    fn script_event(&mut self, script: &JsScript, loaded: bool) {
+        if !script.external {
+            return;
+        }
+        let Some(node) = script.node else { return };
+        let event = if loaded {
+            JsEvent::ScriptLoad { target: node.0 }
+        } else {
+            JsEvent::ScriptError { target: node.0 }
+        };
+        self.dispatch_event(event);
     }
 
     /// One of the two queues whose scripts keep the order the page wrote them in. Which of them a
@@ -2104,6 +2195,7 @@ impl Engine {
     /// the spot: the script written before it may still be out on the wire.
     fn apply_script(&mut self, done: Done) {
         let key = done.url.clone();
+        let node = done.node;
         // Counted like any other subresource, whatever it came back as: a page is not finished
         // while one of its scripts is still out.
         self.page.requests += 1;
@@ -2128,7 +2220,9 @@ impl Engine {
         // address it was asked for, so it has to be looked for in all of them.
         let mut found = false;
         for queue in [&mut self.js_scripts, &mut self.js_async, &mut self.js_defer] {
-            if let Some(slot) = queue.iter_mut().find(|s| s.expected && s.key == key) {
+            if let Some(slot) = queue.iter_mut().find(|s| {
+                s.expected && s.key == key && (node.is_none() || s.node.is_none() || s.node == node)
+            }) {
                 slot.text = text;
                 slot.expected = false;
                 found = true;
@@ -2491,8 +2585,10 @@ impl Engine {
             // behind: the links, the forms, the order `Tab` walks and the boxes a reader settles.
             // One walk puts them right, and it is one walk for the whole batch rather than one per
             // effect — a page building a list of a hundred rows changes the document a hundred times
-            // and means it once.
+            // and means it once. New script elements are queued by that walk; pumping happens only
+            // after the whole effect batch, so their execution cannot overtake later effects.
             self.js_reextract();
+            self.pump_scripts();
         }
     }
 
@@ -2522,9 +2618,21 @@ impl Engine {
     /// queued when the document arrived, and running them again would be a page doing its own
     /// initialisation twice, which no page means by changing a paragraph.
     fn js_reextract(&mut self) {
-        let mut extracted = extract(&self.page.doc);
-        extracted.scripts.clear();
+        let (extracted, scripts) = extract_with_scripts(&self.page.doc);
         self.page.extracted = extracted;
+        // The walk sees every script in the document, including the parser's original ones. Only
+        // an identity not already handed to the queue is new; moving or editing an existing element
+        // must not initialize the page a second time.
+        let mut fresh = Vec::new();
+        for located in scripts {
+            if self.js_seen_scripts.insert(located.node) {
+                fresh.push(located);
+            }
+        }
+        if !fresh.is_empty() {
+            self.js_script_dirty = true;
+            self.queue_extracted_scripts(fresh);
+        }
         // Style, then boxes, then the list: a new element has no computed style and no box, and the
         // frame is drawn from the boxes.
         self.need_style = true;
@@ -3816,7 +3924,11 @@ impl EngineBackend for Engine {
     /// nobody's to interrupt, but every reply they carry belongs to a navigation that no
     /// longer exists and is dropped unread; the jobs still queued are dropped outright.
     fn stop(&mut self) {
-        if self.pending.is_none() && !self.page.state.is_loading() {
+        if self.pending.is_none()
+            && !self.page.state.is_loading()
+            && self.fetch.inflight == 0
+            && self.queued.is_empty()
+        {
             return;
         }
         self.gen += 1;
@@ -9128,6 +9240,132 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
+    #[test]
+    fn a_script_inserted_by_a_page_is_fetched_and_tells_its_element_it_loaded() {
+        let page = r#"<title>Dynamic</title><script>
+            var s = document.createElement('script');
+            s.src = 'dynamic.js';
+            s.onload = function (event) {
+                console.log('loaded:' + event.type + ':' + (event.target === this) + ':' +
+                    this.src + ':' + event.cancelable + ':' + event.bubbles);
+                this.remove();
+            };
+            document.head.append(s);
+            console.log('inserted:' + s.src);
+        </script>"#;
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("dynamic.js", b"console.log('dynamic ran');".as_slice()),
+        ]);
+        let (mut engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            console_of(&events),
+            [
+                "Log: inserted:dynamic.js",
+                "Log: dynamic ran",
+                "Log: loaded:load:true:dynamic.js:false:false",
+            ],
+            "the inserted script runs, then its own load handler hears the result"
+        );
+        assert_eq!(engine.page.requests, 2, "the page and its dynamic script");
+        assert_eq!(engine.page.state, LoadState::Complete);
+        assert_eq!(
+            engine
+                .evaluate("document.getElementsByTagName('script').length")
+                .ok()
+                .as_deref(),
+            Some("1"),
+            "the load handler removed the dynamic element without replaying the original script"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_failed_dynamic_script_tells_its_element_and_still_finishes_the_page() {
+        let page = r#"<title>Dynamic error</title><script>
+            var s = document.createElement('script');
+            s.src = 'missing-dynamic.js';
+            s.onerror = function (event) {
+                console.log('error:' + event.type + ':' + (event.target === this) + ':' +
+                    event.cancelable + ':' + event.bubbles);
+            };
+            document.head.appendChild(s);
+        </script>"#;
+        let dir = workspace(&[("page.html", page.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Log: error:error:true:false:false"),
+            "the script element received its non-bubbling, non-cancelable error: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Error:") && line.contains("missing-dynamic.js")),
+            "the fetch failure is still reported: {lines:?}"
+        );
+        assert_eq!(engine.page.state, LoadState::Complete);
+        assert!(saw(&events, |event| matches!(event, NavEvent::Finished)));
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn an_inline_script_inserted_by_a_page_runs_without_replaying_the_document_scripts() {
+        let page = r#"<title>Inline dynamic</title><script>
+            var s = document.createElement('script');
+            s.textContent = "console.log('inline dynamic ran')";
+            document.head.append(s);
+        </script>"#;
+        let dir = workspace(&[("page.html", page.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        assert_eq!(console_of(&events), ["Log: inline dynamic ran"]);
+        assert_eq!(
+            engine.page.requests, 1,
+            "an inline insertion needs no fetch"
+        );
+        assert_eq!(engine.page.state, LoadState::Complete);
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn duplicate_script_urls_keep_their_own_elements_and_listeners() {
+        let page = r#"<title>Duplicate dynamic</title><script>
+            var make = function (id) {
+                var s = document.createElement('script');
+                s.id = id;
+                s.src = 'same.js';
+                s.addEventListener('load', function () {
+                    console.log('loaded ' + this.id);
+                });
+                document.head.append(s);
+            };
+            make('one');
+            make('two');
+        </script>"#;
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("same.js", b"console.log('same ran');".as_slice()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert_eq!(
+            lines.iter().filter(|line| *line == "Log: same ran").count(),
+            2,
+            "each script element executes the fetched body: {lines:?}"
+        );
+        for expected in ["Log: loaded one", "Log: loaded two"] {
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{lines:?} lacks {expected}"
+            );
+        }
+        assert_eq!(engine.page.requests, 3, "the page and two element requests");
+        assert_eq!(engine.page.state, LoadState::Complete);
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
     /// A script that is not there is a page missing one script, not a page that failed to load:
     /// the reader stays where they are, the console says which script is missing, and the scripts
     /// written behind it still run. A missing reply still has to be *treated* as an answer — a
@@ -9285,11 +9523,15 @@ mod tests {
         let mut engine = Engine::new();
         engine.js_scripts.push_back(JsScript {
             key: "slow.js".into(),
+            node: None,
+            external: true,
             text: None,
             expected: true,
         });
         engine.js_defer.push_back(JsScript {
             key: "ready.js".into(),
+            node: None,
+            external: true,
             text: Some("console.log('deferred');".into()),
             expected: false,
         });

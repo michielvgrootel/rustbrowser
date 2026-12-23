@@ -98,6 +98,9 @@
 
   var listeners = {};           // the window's and the document's, together as they have always been
   var on_element = new Map();   // node id -> the same shape, for the elements the engine points at
+  // `onload` and `onerror` are properties, rather than attributes. Keep the original handler and
+  // the stable listener registered with the dispatcher so replacing one does not duplicate it.
+  var property_handlers = new Map();
   var NO_NODE = 4294967295;     // `frits_js::NO_NODE`: no element at all, so the document is the target
 
   var num = function (v) { return typeof v === 'number' ? v : 0; };
@@ -137,6 +140,27 @@
   };
   var on = function (type, fn, options) { hear(NO_NODE, type, fn, options); };
   var off = function (type, fn) { forget(NO_NODE, type, fn); };
+  var handler_get = function (node, type) {
+    var all = property_handlers.get(node), held = all && all[type];
+    return held ? held.fn : null;
+  };
+  var handler_set = function (node, type, value) {
+    var all = property_handlers.get(node) || {}, old = all[type];
+    if (old) {
+      forget(node, type, old.listener);
+      delete all[type];
+    }
+    if (typeof value === 'function' || (value && typeof value.handleEvent === 'function')) {
+      var listener = function (event) {
+        if (typeof value === 'function') value.call(this, event);
+        else value.handleEvent(event);
+      };
+      all[type] = { fn: value, listener: listener };
+      hear(node, type, listener);
+    }
+    if (Object.keys(all).length) property_handlers.set(node, all);
+    else property_handlers.delete(node);
+  };
   // Whose listeners are running — which is what `currentTarget` answers with — and which way past them
   // the event is travelling, which is what `eventPhase` answers with.
   var upon = NO_NODE, down = false;
@@ -854,15 +878,12 @@
   // deserves, and what one that builds ten thousand elements a second does not deserve to pay for.
   var made = null;
 
-  var read = function () {
-    if (rows) return;
-    rows = new Map(); order = [];
+  // Move every realm-side association when the engine assigns a real node id to a made element.
+  // This is separate from reading the document because a script may insert an element and never
+  // read the DOM again before its load event arrives; the listener must still follow the node.
+  var adopt = function () {
     if (!given) given = new Map();
     if (!made) made = new Map();
-    // The elements the page made have become nodes, and the engine says which. The handles the page
-    // holds in its own variables still carry the numbers they were made as, so they are moved onto
-    // the nodes they became — otherwise `el` would go on naming an element the document has never
-    // heard of, and every read of it would answer out of a row that no longer exists.
     var adopted = __fritsAdopted();
     for (var i = 0; i < adopted.length; i += 2) {
       var was = adopted[i], now = adopted[i + 1];
@@ -872,8 +893,23 @@
         given.set(now, held);
         held.__node = now;
       }
+      var held_listeners = on_element.get(was);
+      if (held_listeners) {
+        on_element.delete(was);
+        on_element.set(now, held_listeners);
+      }
+      var held_handlers = property_handlers.get(was);
+      if (held_handlers) {
+        property_handlers.delete(was);
+        property_handlers.set(now, held_handlers);
+      }
       made.delete(was);
     }
+  };
+  var read = function () {
+    if (rows) return;
+    rows = new Map(); order = [];
+    adopt();
     var list = __fritsDocument();
     for (var j = 0; j < list.length; j++) {
       rows.set(list[j].node, list[j]);
@@ -892,7 +928,7 @@
   // callback, an event — because the engine may have written into the document since the last of them, and
   // a telling is not the only thing it does. A dispatch goes through it twice over, which costs nothing:
   // the rows are read again at the first element asked for, out of the same page either way.
-  globalThis.__fritsForget = function () { stale(); };
+  globalThis.__fritsForget = function () { stale(); adopt(); };
   // What an element the page has made answers with, in the same shape the engine's own rows have.
   // Every getter below reads a row and never learns which of the two tables it came from, which is
   // the whole reason the made elements are given a row at all rather than a special case per getter.
@@ -1351,6 +1387,23 @@
       get: function () { var r = row_of(this.__node); return r ? r.class.join(' ') : ''; },
       set: function (v) { write_attr(this.__node, 'class', text(v)); }
     },
+    // `src` is an attribute reflection, not a separate JavaScript property. In particular, assigning
+    // it before a script is inserted must become the `src` attribute the engine later fetches.
+    src: {
+      get: function () {
+        var r = row_of(this.__node);
+        return r && holds(r.attrs, 'src') ? String(r.attrs.src) : '';
+      },
+      set: function (v) { write_attr(this.__node, 'src', text(v)); }
+    },
+    onload: {
+      get: function () { return handler_get(this.__node, 'load'); },
+      set: function (v) { handler_set(this.__node, 'load', v); }
+    },
+    onerror: {
+      get: function () { return handler_get(this.__node, 'error'); },
+      set: function (v) { handler_set(this.__node, 'error', v); }
+    },
     textContent: {
       get: function () { var r = row_of(this.__node); return r ? r.text : ''; },
       set: function (v) { write_text(this.__node, text(v)); }
@@ -1542,6 +1595,15 @@
     put(this.__node, node, undefined);
     return child;
   };
+  /// The variadic `ParentNode.append` form. Strings become text nodes just as they do in a DOM;
+  /// elements and text nodes go through the same insertion path as `appendChild`.
+  Element.prototype.append = function () {
+    for (var i = 0; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child && child.__node !== undefined) this.appendChild(child);
+      else this.appendChild(globalThis.document.createTextNode(text(child)));
+    }
+  };
   /// A node put in front of `before`, which is how a page puts something at the head of a list.
   Element.prototype.insertBefore = function (child, before) {
     var node = child ? child.__node : undefined;
@@ -1557,6 +1619,13 @@
     if (node === undefined) throw new TypeError('removeChild wants a node of this document');
     take(this.__node, node);
     return child;
+  };
+  /// Remove this element from its parent. A detached element has nothing to take, which makes
+  /// repeated cleanup harmless; webpack's script loader uses this after its load or error event.
+  Element.prototype.remove = function () {
+    var row = row_of(this.__node);
+    if (!row || row.parent === NO_NODE) return;
+    take(row.parent, this.__node);
   };
   /// One child for another, in the same place. The new node takes the old one's *position* rather
   /// than going to the end of the list, which is what `replace` has ever meant — a list that grew a

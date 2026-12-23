@@ -547,6 +547,56 @@ fn a_page_can_build_an_element_and_put_it_somewhere() {
 }
 
 #[test]
+fn append_and_src_reflect_into_the_tree_and_attributes() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var s = document.createElement('script'); s.src = 'dynamic.js';\n\
+         document.head.append(s, 'tail');\n\
+         [s.src, s.getAttribute('src'), document.head.children.length,\n\
+          document.head.children[1].nodeType].join('|');",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "dynamic.js|dynamic.js|2|3");
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SetAttr { node, name, value }
+                if *node == FIRST_MADE && name == "src" && value == "dynamic.js"
+        )),
+        "assigning src writes the attribute, not just a JavaScript property: {:?}",
+        out.effects
+    );
+    assert!(
+        out.effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Put { parent: 2, .. }))
+            .count()
+            == 2,
+        "both the element and the string argument were inserted into head: {:?}",
+        out.effects
+    );
+}
+
+#[test]
+fn remove_detaches_an_element_through_the_same_tree_effect() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var s = document.createElement('script'); document.head.append(s); s.remove();",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Take { parent: 2, child } if *child == FIRST_MADE
+        )),
+        "remove uses the parent and child identity: {:?}",
+        out.effects
+    );
+}
+
+#[test]
 fn an_element_made_and_never_put_anywhere_costs_the_document_nothing() {
     let mut runtime = opened();
     // The whole reason an element is a description until something places it: a page that builds a
