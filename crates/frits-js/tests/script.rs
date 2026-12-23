@@ -671,6 +671,46 @@ fn a_script_can_read_the_document_and_write_it() {
     );
 }
 
+#[test]
+fn anchor_href_resolves_and_rel_reflects_the_attribute() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var a = document.querySelector('a'); [a.href, a.rel].join('|')"
+        ),
+        "https://example.test:8443/two.html|next"
+    );
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var a = document.querySelector('a'); a.href = '../next'; a.rel = 'external'; \
+             [a.href, a.getAttribute('href'), a.rel].join('|')"
+        ),
+        "https://example.test:8443/next|../next|external"
+    );
+}
+
+#[test]
+fn has_child_nodes_includes_text_and_element_children() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[document.body.hasChildNodes(), document.createElement('div').hasChildNodes()].join('|')"
+        ),
+        "true|false"
+    );
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var d = document.createElement('div'); \
+             d.appendChild(document.createTextNode('words')); d.hasChildNodes()"
+        ),
+        "true"
+    );
+}
+
 // --- Writing the tree ---------------------------------------------------------------------------
 //
 // A page building a document rather than being given one. An element stays a description in the

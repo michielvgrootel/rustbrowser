@@ -1414,6 +1414,23 @@
   // What one `<option>` answers with: the `value` the page wrote it, or its own words where the page wrote
   // none, the source's indentation dropped. These are the words the form sends, so a page reading them and
   // a form sending them cannot be told apart.
+  // Named DOM collections keep their numeric entries and also answer name/id lookups. Repeated
+  // names become an array, which is the collection shape form code expects for groups such as
+  // `products[]` rather than silently keeping only the last control.
+  var named_items = function (list) {
+    var groups = new Map();
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      var name = item.getAttribute('name') || item.id;
+      if (!name) continue;
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(item);
+    }
+    groups.forEach(function (items, name) {
+      list[name] = items.length === 1 ? items[0] : items;
+    });
+    return list;
+  };
   var word_of = function (option) {
     return holds(option.attrs, 'value') ? option.attrs.value : String(option.text).trim();
   };
@@ -1539,6 +1556,23 @@
         return r && holds(r.attrs, 'src') ? String(r.attrs.src) : '';
       },
       set: function (v) { write_attr(this.__node, 'src', text(v)); }
+    },
+    href: {
+      get: function () {
+        var r = row_of(this.__node);
+        if (!r || !holds(r.attrs, 'href')) return '';
+        var raw = String(r.attrs.href);
+        try { return new URL(raw, __fritsUrl()).href; }
+        catch (e) { return raw; }
+      },
+      set: function (v) { write_attr(this.__node, 'href', text(v)); }
+    },
+    rel: {
+      get: function () {
+        var r = row_of(this.__node);
+        return r && holds(r.attrs, 'rel') ? String(r.attrs.rel) : '';
+      },
+      set: function (v) { write_attr(this.__node, 'rel', text(v)); }
     },
     onload: {
       get: function () { return handler_get(this.__node, 'load'); },
@@ -1677,6 +1711,11 @@
         toString: function () { return names().join(' '); }
       };
     } },
+    elements: { get: function () {
+      var r = row_of(this.__node);
+      if (!r || r.tag !== 'form') return undefined;
+      return named_items(this.querySelectorAll('input,select,textarea,button,fieldset,object,output'));
+    } },
     children: { get: function () { var r = row_of(this.__node); return some(r ? r.children : []); } },
     firstElementChild: { get: function () {
       var r = row_of(this.__node);
@@ -1797,6 +1836,13 @@
   Element.prototype.removeAttribute = function (name) {
     write_unattr(this.__node, String(name).toLowerCase());
   };
+  Element.prototype.hasChildNodes = function () {
+    var r = row_of(this.__node);
+    if (!r) return false;
+    if (r.children.length > 0 || r.text.length > 0) return true;
+    var m = made.get(this.__node);
+    return !!(m && (m.text.length > 0 || m.kids.length > 0));
+  };
   // The children a page walks a whole subtree with, text nodes included — `children` above is the
   // elements only, which is what a page counting boxes wants and what `childNodes` is not.
   Object.defineProperties(Element.prototype, {
@@ -1895,6 +1941,7 @@
     get baseURI() { return __fritsUrl(); },
     get title() { return __fritsTitle(); },
     set title(v) { __fritsSetTitle(text(v)); },
+    get forms() { return named_items(by_tag('form')); },
     get readyState() { return state; },
     get characterSet() { return 'UTF-8'; },
     get compatibility() { return 'CSS1Compat'; },

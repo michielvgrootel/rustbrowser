@@ -9332,6 +9332,34 @@ mod tests {
     }
 
     #[test]
+    fn forms_and_their_named_control_collections_are_available_to_scripts() {
+        let page = "<!doctype html><form name=compareProductListing>\
+                    <input name=\"products[]\"><input name=\"products[]\"><input name=other>\
+                    </form>";
+        let dir = workspace(&[("form.html", page)]);
+        let (mut engine, _) = open(&address(&dir, "form.html"));
+        assert_eq!(
+            engine
+                .evaluate("document.forms['compareProductListing'].elements['products[]'].length")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.forms[0] === document.forms['compareProductListing']")
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            engine
+                .evaluate("document.forms['compareProductListing'].elements.other.tagName")
+                .unwrap(),
+            "INPUT"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
     fn a_script_that_moves_the_address_bar_moves_the_tab() {
         let first = r#"<title>First</title><script>console.log("before");
                location.href = "second.html";</script>"#;
