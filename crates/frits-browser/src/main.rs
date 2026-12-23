@@ -17,7 +17,7 @@
 //!   frits https://example.com               open one now
 //!   frits a b c                             open three tabs, one per address
 //!   frits --width 1024 --height 768         the viewport the page is laid out in
-//!   frits --shot frame.png --run-ms 8000    paint once at rest, write it, close
+//!   frits --shot frame.png --run-ms 8000    paint at rest or deadline, write it, close
 //!   frits --stop-at-gates                   leave a consent gate standing
 //!   frits --bookmarks mine.txt              keep the saved pages somewhere else
 //! ```
@@ -170,7 +170,7 @@ struct Cli {
     /// How far the page is zoomed when it opens. 1 is the page's own idea of its size.
     #[arg(long, default_value_t = 1.0, value_name = "X")]
     zoom: f32,
-    /// Paint one frame once the page comes to rest, write it here, and close.
+    /// Paint one frame when the page comes to rest or `--run-ms` expires, write it here, and close.
     #[arg(long, value_name = "FILE")]
     shot: Option<PathBuf>,
     /// Close after this long however far the page has come. 0 runs until the window closes.
@@ -815,14 +815,23 @@ impl Browser {
             if self.page().dirty {
                 self.paint(false);
             }
-            // `--shot` wants the page as it settled, not a frame from halfway there. Only this
-            // paint may write the file: asking for an address makes the next frame dirty too, and
-            // the frame it paints is an empty document.
-            if self.shot.is_some() && !self.page().engine.has_pending_work() {
+            // `--shot` normally wants the page as it settled, not a frame from halfway there.
+            // Only this paint may write the file: asking for an address makes the next frame dirty
+            // too, and the frame it paints is an empty document. A requested run deadline is the
+            // exception: intervals keep an engine busy forever, so closing without writing would
+            // silently discard the screenshot that was asked for. Write whatever has arrived then.
+            let timed_out = closes.is_some_and(|t| Instant::now() >= t);
+            let pending = self.page().engine.has_pending_work();
+            if shot_due(self.shot.is_some(), pending, timed_out) {
+                if pending {
+                    eprintln!(
+                        "frits: run deadline reached with work pending; writing current frame"
+                    );
+                }
                 self.paint(true);
                 self.quit = true;
             }
-            if !self.window.isVisible() || closes.is_some_and(|t| Instant::now() >= t) {
+            if !self.window.isVisible() || timed_out {
                 self.quit = true;
             }
         }
@@ -1667,12 +1676,12 @@ impl Browser {
 
     /// Paint the frame into the page view, and the page's own words into the title.
     ///
-    /// `settled` says this is the frame `--shot` asked for, and only it may write the file.
+    /// `write_shot` says this is the frame `--shot` asked for, and only it may write the file.
     ///
     /// Only the tab showing is painted. A background tab's engine still runs and still owes frames,
     /// and its frames are asked for when it is looked at — a window that painted every tab every
     /// pass would be doing the work of a compositor for pages nobody is reading.
-    fn paint(&mut self, settled: bool) {
+    fn paint(&mut self, write_shot: bool) {
         let page = &mut self.pages[self.active];
         page.dirty = false;
         let (width, height) = page.viewport;
@@ -1695,7 +1704,7 @@ impl Browser {
             }
         };
         let Some(pixels) = frame.pixels else { return };
-        if settled {
+        if write_shot {
             if let Some(path) = self.shot.take() {
                 match write_png(&pixels, &path) {
                     Ok(()) => println!("frits: wrote {}", path.display()),
@@ -2441,6 +2450,14 @@ fn picture(frame: &PixelVec, size: CGSize) -> Option<Retained<NSImage>> {
     ))
 }
 
+/// Whether a requested screenshot should be written on this pass.
+///
+/// Pending work alone is not a reason to wait forever: a timer can keep it pending past the run
+/// deadline, and the requested file must still be written when that deadline arrives.
+fn shot_due(requested: bool, pending: bool, timed_out: bool) -> bool {
+    requested && (!pending || timed_out)
+}
+
 /// One frame as a PNG, which is how a window gets reviewed by someone not looking at it.
 fn write_png(frame: &PixelVec, path: &Path) -> Result<(), String> {
     image::save_buffer(
@@ -2627,6 +2644,25 @@ mod tests {
         // A row with no room in it, and a row with nothing in it, are not divided into something.
         assert_eq!(tab_width(3, 0.0), 0.0);
         assert_eq!(tab_width(0, 720.0), 0.0);
+    }
+
+    /// A requested shot waits for a settled page, but not past the run deadline when a timer or
+    /// another piece of pending work keeps the engine busy.
+    #[test]
+    fn a_requested_shot_is_written_when_idle_or_at_the_run_deadline() {
+        assert!(shot_due(true, false, false), "an idle page can be captured");
+        assert!(
+            shot_due(true, true, true),
+            "the deadline captures the current frame despite pending work"
+        );
+        assert!(
+            !shot_due(true, true, false),
+            "pending work before the deadline does not capture halfway through"
+        );
+        assert!(
+            !shot_due(false, false, true),
+            "a deadline alone does not request a file"
+        );
     }
 
     /// A page is called by the name it gave itself, and by its address when it gave itself none.
