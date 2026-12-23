@@ -3655,3 +3655,70 @@ fn a_page_that_is_not_behind_a_gate_is_answered_the_same_way_either_way() {
         err(&held)
     );
 }
+
+/// A finished page can own a timer without being a page that is still loading. A distant
+/// one-shot is left for the shell instead of consuming the CLI's whole pump budget.
+#[test]
+fn a_distant_timer_does_not_exhaust_the_cli_settling_budget() {
+    const PAGE: &str = r#"<!doctype html><title>before</title><p>ready</p>
+        <script>setTimeout(function () { document.title = 'too late'; }, 120000);</script>"#;
+    let dir = workspace(&[("timer.html", PAGE)]);
+    let page = frits(
+        &dir,
+        &["load", &address(&dir, "timer.html"), "--pumps", "200"],
+    );
+
+    assert!(page.status.success(), "{}", err(&page));
+    assert!(
+        out(&page).contains("finished"),
+        "the document still reached its finished event: {}",
+        out(&page)
+    );
+    assert!(
+        !err(&page).contains("still working"),
+        "a timer beyond the run's budget is not load work: {}",
+        err(&page)
+    );
+    assert_eq!(
+        title_of(&page),
+        "before",
+        "the distant callback was not run early or late by the CLI"
+    );
+}
+
+/// The budget is deadline-aware rather than “ignore every timer”: a callback that is due inside
+/// the wait still gets its chance to change the page.
+#[test]
+fn a_timer_inside_the_cli_settling_budget_still_runs() {
+    const PAGE: &str = r#"<!doctype html><title>before</title><p>ready</p>
+        <script>setTimeout(function () { document.title = 'timer ran'; }, 5);</script>"#;
+    let dir = workspace(&[("timer.html", PAGE)]);
+    let page = frits(
+        &dir,
+        &["load", &address(&dir, "timer.html"), "--pumps", "200"],
+    );
+
+    assert!(page.status.success(), "{}", err(&page));
+    assert_eq!(title_of(&page), "timer ran", "{}", out(&page));
+    assert!(!err(&page).contains("still working"), "{}", err(&page));
+}
+
+/// A live interval is different from a distant one-shot: it remains pending even when its next
+/// deadline is beyond the budget, so the CLI still reports that the page has not come to rest.
+#[test]
+fn a_repeating_timer_still_reports_the_pump_limit() {
+    const PAGE: &str = r#"<!doctype html><title>live</title><p>ready</p>
+        <script>setInterval(function () {}, 1);</script>"#;
+    let dir = workspace(&[("timer.html", PAGE)]);
+    let page = frits(
+        &dir,
+        &["load", &address(&dir, "timer.html"), "--pumps", "200"],
+    );
+
+    assert!(page.status.success(), "{}", err(&page));
+    assert!(
+        err(&page).contains("still working after 200 pumps"),
+        "a repeating timer must not be mistaken for a settled page: {}",
+        err(&page)
+    );
+}

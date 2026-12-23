@@ -41,7 +41,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use frits_core::dom::{Document, NodeId};
@@ -76,6 +76,9 @@ struct Cli {
     #[arg(long, default_value_t = 0.0, global = true, value_name = "PX")]
     scroll: f32,
     /// How many pumps to allow before giving up on a page that will not come to rest.
+    ///
+    /// Each pump allows two milliseconds for replies. A one-shot timer beyond that wait is left
+    /// to the shell; navigation and pipeline work still count, as do repeating timers.
     #[arg(long, default_value_t = 3000, global = true, value_name = "N")]
     pumps: u32,
     /// Ask for the page with this `User-Agent` instead of the one this build reports.
@@ -299,16 +302,18 @@ impl Tab {
         Ok(())
     }
 
-    /// Pump until the engine has nothing pending, keeping everything it said.
+    /// Pump until the engine has nothing pending within this run's budget, keeping everything it said.
     ///
-    /// `has_pending_work` is the question and `pump` the only way the answers come out, so the
+    /// `has_pending_work_until` is the question and `pump` the only way the answers come out, so the
     /// two have to be interleaved: asking one and then stopping drops the `Finished` of a page
     /// that came to rest in between. The sleep lets the client's thread deliver a reply — it is
-    /// patience, not a deadline the page is judged against.
+    /// patience, not a deadline the page is judged against. Non-timer work still counts after the
+    /// budget; a distant one-shot is left for a later shell, while repeating timers keep counting.
     fn settle(&mut self, pumps: u32) {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(pumps) * 2);
         for _ in 0..pumps {
             self.events.append(&mut self.engine.pump());
-            if !self.engine.has_pending_work() {
+            if !self.engine.has_pending_work_until(deadline) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(2));

@@ -159,6 +159,11 @@ impl Timers {
         self.len() == 0
     }
 
+    /// Whether any live timer will come back after firing.
+    pub(crate) fn has_interval(&self) -> bool {
+        self.timers.iter().any(|t| !t.dead && t.every.is_some())
+    }
+
     /// Drop every timer — what a navigation does to the old page's timers.
     pub fn clear(&mut self) {
         self.timers.clear();

@@ -559,6 +559,34 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Whether work remains that a caller waiting until `deadline` should keep pumping for.
+    ///
+    /// Navigation, fetches and pipeline passes always count. A one-shot timer counts
+    /// while its deadline is inside the caller's wait, or once it is due; a distant one-shot is
+    /// left for a later shell. A repeating timer always counts, because the page never comes to
+    /// rest. The shell's [`EngineBackend::has_pending_work`] deliberately asks the broader question
+    /// and includes every timer.
+    pub fn has_pending_work_until(&self, deadline: Instant) -> bool {
+        let now = Instant::now();
+        self.has_pending_load()
+            || self.timers.has_interval()
+            || self
+                .timers
+                .next_deadline()
+                .is_some_and(|next| next <= deadline || next <= now)
+    }
+
+    /// The document, its fetches and its pipeline, without the page's own clock.
+    fn has_pending_load(&self) -> bool {
+        self.pending.is_some()
+            || self.page.state.is_loading()
+            || self.fetch.inflight > 0
+            || !self.queued.is_empty()
+            || self.need_style
+            || self.need_layout
+            || self.need_list
+    }
+
     /// An engine with a client of the stock settings — the cookies, cache and sockets a
     /// single tab needs.
     pub fn new() -> Engine {
@@ -3893,14 +3921,7 @@ impl EngineBackend for Engine {
     /// than running it, and the events the passes produce belong to `pump` — so a shell that
     /// painted here would show a frame and lose the title change that produced it.
     fn has_pending_work(&self) -> bool {
-        self.pending.is_some()
-            || self.page.state.is_loading()
-            || self.fetch.inflight > 0
-            || !self.queued.is_empty()
-            || self.need_style
-            || self.need_layout
-            || self.need_list
-            || !self.timers.is_empty()
+        self.has_pending_load() || !self.timers.is_empty()
     }
 
     /// A frame, painted now.
