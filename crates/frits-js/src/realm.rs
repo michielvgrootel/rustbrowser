@@ -102,6 +102,8 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsTitle", 0, title_native),
     ("__fritsSetTitle", 1, set_title_native),
     ("__fritsUserAgent", 0, user_agent_native),
+    ("__fritsMedia", 0, media_native),
+    ("__fritsMatchMedia", 1, match_media_native),
     ("__fritsNavigate", 1, navigate_native),
     ("__fritsReload", 0, reload_native),
     ("__fritsArm", 3, arm_native),
@@ -562,6 +564,53 @@ fn user_agent_native(
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     Ok(js_string!(page_of(context).user_agent).into())
+}
+
+/// The viewport and preferences a media query is evaluated against. The engine refreshes this
+/// `Page` on every request, so a script that asks again after a resize sees the new state.
+fn media_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let media = page_of(context).media;
+    let mut row = ObjectInitializer::new(context);
+    row.property(
+        js_string!("width"),
+        f64::from(media.width),
+        Attribute::all(),
+    )
+    .property(
+        js_string!("height"),
+        f64::from(media.height),
+        Attribute::all(),
+    )
+    .property(js_string!("dppx"), f64::from(media.dppx), Attribute::all())
+    .property(js_string!("dark"), media.dark, Attribute::all())
+    .property(
+        js_string!("reducedMotion"),
+        media.reduced_motion,
+        Attribute::all(),
+    )
+    .property(
+        js_string!("finePointer"),
+        media.fine_pointer,
+        Attribute::all(),
+    )
+    .property(
+        js_string!("hoverPossible"),
+        media.hover_possible,
+        Attribute::all(),
+    );
+    Ok(row.build().into())
+}
+
+/// `window.matchMedia(query).matches`. This is the same evaluator the cascade uses for `@media`;
+/// in particular, an unknown or malformed feature does not silently become a hard-coded match.
+fn match_media_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let query = arg(args, 0, context);
+    let media = page_of(context).media;
+    Ok(frits_css::media_matches(&query, &media).into())
 }
 
 /// `location.href = …`, `location.assign`, `location.replace` and `location = …`.

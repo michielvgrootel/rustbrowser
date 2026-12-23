@@ -72,6 +72,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use frits_core::engine::{ConsoleLevel, Modifiers};
+use frits_css::MediaCtx;
 
 mod realm;
 
@@ -160,10 +161,11 @@ pub enum Effect {
 
 /// Something the engine knows happened to the page, and which element it happened to.
 ///
-/// The engine is the only author of these: nothing a script does moves a pointer or a keyboard, and a
-/// script has no `dispatchEvent` on an element either. That is what makes the list short and worth
-/// listing — every event a page can hear here is something that genuinely happened to it, and there is
-/// no half-second where the engine has invented a gesture on the page's behalf.
+/// The engine is the only author of these input events: nothing a script does moves a pointer or a
+/// keyboard. Page-created events are dispatched inside the realm and are not part of this enum. That
+/// is what makes the list short and worth listing — every event in it is something that genuinely
+/// happened to the page, and there is no half-second where the engine has invented a gesture on its
+/// behalf.
 ///
 /// The engine's say in what follows lasts exactly as long as it takes to hear back whether the page
 /// objects; everything else, from the order the listeners go off in to what a throwing handler costs
@@ -457,6 +459,9 @@ pub struct Page {
     pub user_agent: String,
     /// The tab's name, which is what `document.title` reads.
     pub title: String,
+    /// The viewport and media preferences the current page was laid out with. `matchMedia` and the
+    /// window's dimensions are answers about this state, not values invented by the realm.
+    pub media: MediaCtx,
     /// The document's elements, in document order, as [`Element`] describes them. Empty for a tab
     /// that has no document — `about:blank` has no elements either.
     ///

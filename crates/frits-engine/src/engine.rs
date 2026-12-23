@@ -2318,6 +2318,7 @@ impl Engine {
             cookie: self.document_cookies(),
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
+            media: self.style.media(),
             elements: self.js_elements(),
             // Taken rather than copied: the realm is told once what the elements it made became,
             // and telling it twice would have it moving handles it has already moved.
@@ -8153,6 +8154,36 @@ mod tests {
                 "{lines:?} has no {expected:?}"
             );
         }
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_script_reads_the_viewport_the_engine_is_using() {
+        let page = scripted(
+            r#"console.log([innerWidth, innerHeight, devicePixelRatio,
+               matchMedia('(min-width: 700px)').matches,
+               matchMedia('(max-width: 500px)').matches].join('|'));"#,
+        );
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (mut engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(
+            lines.iter().any(|line| line == "Log: 800|600|2|true|false"),
+            "the realm did not receive the load's media state: {lines:?}"
+        );
+
+        // The same realm is asked again after a resize. The value must come from the new
+        // `MediaCtx`, not from a constant captured when the document first opened.
+        engine.resize(400.0, 600.0, 1.0);
+        assert_eq!(
+            engine
+                .evaluate(
+                    "[innerWidth, devicePixelRatio, matchMedia('(max-width: 500px)').matches].join('|')",
+                )
+                .ok()
+                .as_deref(),
+            Some("400|1|true")
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

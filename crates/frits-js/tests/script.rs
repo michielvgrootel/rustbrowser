@@ -118,6 +118,7 @@ fn page() -> Page {
         cookie: "sid=1; theme=dark".to_string(),
         user_agent: "frits-test/1".to_string(),
         title: "Example".to_string(),
+        media: Default::default(),
         elements: document(),
         // Nothing has been made yet, so there is nothing to say what it became.
         adopted: Vec::new(),
@@ -188,6 +189,47 @@ fn a_script_sees_the_page_it_was_asked_about() {
         out.value,
         "https://example.test:8443/a/b?q=1#frag|sid=1; theme=dark|frits-test/1|Example|https://example.test:8443/a/b?q=1#frag"
     );
+}
+
+#[test]
+fn media_queries_are_answered_from_the_current_viewport() {
+    let mut runtime = opened();
+    let mut current = page();
+    current.media.width = 1280.0;
+    current.media.height = 800.0;
+    current.media.dppx = 2.0;
+    current.media.dark = true;
+
+    let out = runtime.evaluate(
+        "[innerWidth, innerHeight, devicePixelRatio,\n\
+         matchMedia('(min-width: 1000px)').matches,\n\
+         matchMedia('(max-width: 600px)').matches,\n\
+         matchMedia('(prefers-color-scheme: dark)').matches,\n\
+         matchMedia('(prefers-color-scheme: light)').matches,\n\
+         matchMedia('(min-resolution: 2dppx)').matches].join('|')",
+        &current,
+    );
+    assert_eq!(out.error, None, "media queries should not fail: {out:?}");
+    assert_eq!(out.value, "1280|800|2|true|false|true|false|true");
+
+    // Keep the same MediaQueryList alive and change the page handed to the next request. Its
+    // `matches` getter must ask the engine again rather than freeze the first answer.
+    runtime.run(
+        "window.narrowQuery = matchMedia('(max-width: 600px)')",
+        &current,
+    );
+    current.media.width = 500.0;
+    current.media.height = 700.0;
+    current.media.dppx = 1.0;
+    current.media.dark = false;
+    let out = runtime.evaluate(
+        "[innerWidth, innerHeight, devicePixelRatio, narrowQuery.matches,\n\
+         matchMedia('(prefers-color-scheme: dark)').matches,\n\
+         matchMedia('(prefers-color-scheme: light)').matches].join('|')",
+        &current,
+    );
+    assert_eq!(out.error, None, "media queries should not fail: {out:?}");
+    assert_eq!(out.value, "500|700|1|true|false|true");
 }
 
 #[test]
@@ -1774,6 +1816,41 @@ fn a_pages_own_event_is_refused_only_when_it_was_written_to_be() {
 }
 
 #[test]
+fn script_events_keep_their_detail_and_dispatch_to_elements() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('themeChanged', function (e) {\n\
+           heard.push([e === window.themeEvent, e.detail.theme, e.bubbles, e.cancelable, e.composed, e.isTrusted].join(':'));\n\
+           e.preventDefault();\n\
+         });\n\
+         window.themeEvent = new CustomEvent('themeChanged', { detail: { theme: 'dark' }, cancelable: true, composed: true });\n\
+         window.themeResult = document.dispatchEvent(window.themeEvent);\n\
+         document.getElementById('headline').addEventListener('change', function (e) {\n\
+           heard.push('element:' + e.target.id + ':' + e.currentTarget.id);\n\
+         });\n\
+         document.addEventListener('change', function (e) { heard.push('document:' + e.target.id); });\n\
+         window.elementResult = document.getElementById('headline').dispatchEvent(new Event('change', { bubbles: true }));",
+        &page(),
+    );
+    assert_eq!(out.error, None, "script events should not fail: {out:?}");
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "true:dark:false:true:true:false | element:headline:headline | document:headline",
+        "the CustomEvent keeps its identity and detail, and a bubbling Event reaches the document"
+    );
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[themeResult, elementResult, themeEvent.defaultPrevented,\n\
+             themeEvent instanceof CustomEvent, themeEvent instanceof Event].join('|')",
+        ),
+        "false|true|true|true|true",
+        "cancellation and the constructor prototypes survive dispatch"
+    );
+}
+
+#[test]
 fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
     let mut runtime = opened();
     runtime.run(
@@ -1827,6 +1904,7 @@ fn the_documents_two_own_moments_are_not_ones_a_page_can_refuse() {
 // ```
 fn fields() -> Page {
     Page {
+        media: Default::default(),
         elements: vec![
             Element {
                 node: 1,
@@ -2277,6 +2355,7 @@ fn option(
 
 fn selects() -> Page {
     Page {
+        media: Default::default(),
         elements: vec![
             Element {
                 node: 1,

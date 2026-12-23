@@ -1055,6 +1055,7 @@ version = "0.1.0"
 dependencies = [
  "boa_engine",
  "frits-core",
+ "frits-css",
  "rustc-hash 2.1.3",
 ]
 

@@ -56,6 +56,23 @@
   var t0 = Date.now();
   globalThis.performance = { now: function () { return Date.now() - t0; }, timeOrigin: t0 };
 
+  // The window's dimensions and media queries belong to the page the engine is running, not to a
+  // constant in this realm. Read them through the native on every access: a resize between two
+  // scripts must be visible to both `innerWidth` and an existing MediaQueryList.
+  var media_state = function () { return __fritsMedia(); };
+  Object.defineProperties(globalThis, {
+    innerWidth: { get: function () { return media_state().width; }, enumerable: true },
+    innerHeight: { get: function () { return media_state().height; }, enumerable: true },
+    devicePixelRatio: { get: function () { return media_state().dppx; }, enumerable: true }
+  });
+  globalThis.matchMedia = function (query) {
+    var mediaQuery = text(query);
+    return {
+      media: mediaQuery,
+      get matches() { return __fritsMatchMedia(mediaQuery); }
+    };
+  };
+
   // Boa has Error, but not the DOMException constructor that browser bundles use for feature
   // detection. Keep the constructor and its prototype real: core-js reads both before it decides
   // whether it needs to install its own polyfill.
@@ -71,11 +88,44 @@
     globalThis.DOMException = DOMException;
   }
 
+  // Event constructors used by first-party bundles as well as by pages dispatching their own
+  // messages. The dispatcher below decorates the object with its target and propagation state, so
+  // `dispatchEvent(event)` delivers that same object rather than a copy with only its type intact.
+  var Event = function (type, init) {
+    if (!(this instanceof Event)) return new Event(type, init);
+    init = init || {};
+    this.type = String(type);
+    this.bubbles = !!init.bubbles;
+    this.cancelable = !!init.cancelable;
+    this.composed = !!init.composed;
+    this.isTrusted = false;
+    this.defaultPrevented = false;
+    this._propagationStopped = false;
+    this._immediatePropagationStopped = false;
+  };
+  Event.prototype.preventDefault = function () {
+    if (this.cancelable) this.defaultPrevented = true;
+  };
+  Event.prototype.stopPropagation = function () { this._propagationStopped = true; };
+  Event.prototype.stopImmediatePropagation = function () {
+    this._propagationStopped = true;
+    this._immediatePropagationStopped = true;
+  };
+  var CustomEvent = function (type, init) {
+    if (!(this instanceof CustomEvent)) return new CustomEvent(type, init);
+    Event.call(this, type, init);
+    this.detail = init && init.detail !== undefined ? init.detail : null;
+  };
+  CustomEvent.prototype = Object.create(Event.prototype);
+  CustomEvent.prototype.constructor = CustomEvent;
+  globalThis.Event = Event;
+  globalThis.CustomEvent = CustomEvent;
+
   // --- What the page hears when something happens ----------------------------------------------
   //
-  // The engine is the only thing that knows a pointer was released or a key pressed, so it is the only
-  // thing that dispatches: it says what happened and to which element, and everything after that is
-  // settled in here, where a listener is still a function that can be called.
+  // The engine is the only thing that knows a pointer was released or a key pressed, so it supplies
+  // those events and their target. A page can dispatch its own Event through the same path; everything
+  // after that is settled in here, where a listener is still a function that can be called.
   //
   // Listeners live by the node they were hung on. The document's own — which are also the window's, the
   // two having never been told apart in this prelude — go in `listeners`, and the document is the last
@@ -194,7 +244,7 @@
     // Whether this event travels past the element it landed on. The engine says so per event rather than
     // this being read off the name, because it is a fact about the kind of happening: `blur` and `focus`
     // belong to the element the keyboard left and the one it came to, and to nobody written around them.
-    var travels = row.bubbles === undefined ? true : !!row.bubbles;
+    var travels = row.source ? !!row.source.bubbles : (row.bubbles === undefined ? true : !!row.bubbles);
     // The element the event landed on and every element written around it, outermost first. The
     // document is not an element and has no row of its own, so the walk stops below it and the
     // document is told separately, last of all.
@@ -207,12 +257,16 @@
     }
     path.reverse();
 
-    var going = { carry: true, here: true, refused: false };
+    var going = {
+      carry: row.source ? !row.source._propagationStopped : true,
+      here: row.source ? !row.source._immediatePropagationStopped : true,
+      refused: row.source ? !!row.source.defaultPrevented : false
+    };
     // What every event says about itself, and then only what this kind of event can know. A click has
     // no `key` and a key press has no `clientX`: leaving the field out leaves the page reading
     // `undefined` for it, which is what a browser's event answers with too, while a zero would be a
     // pointer at the top-left corner of the window that nobody put there.
-    var event = {
+    var event = row.source || {
       type: type, target: upon_target(hit), relatedTarget: beside(row.relatedTarget),
       bubbles: travels, cancelable: cancel, composed: false, isTrusted: true,
       detail: num(row.detail), view: globalThis,
@@ -228,11 +282,30 @@
       stopPropagation: function () { going.carry = false; },
       stopImmediatePropagation: function () { going.carry = false; going.here = false; }
     };
+    if (row.source) {
+      // A page-created event keeps its identity and its own detail. Only the dispatch-time fields
+      // are replaced; in particular, `detail` on a CustomEvent is not coerced to a number.
+      event.type = type;
+      event.target = upon_target(hit);
+      event.relatedTarget = beside(row.relatedTarget);
+      event.bubbles = travels;
+      event.cancelable = cancel;
+      event.isTrusted = false;
+      event.timeStamp = performance.now();
+      Object.defineProperties(event, {
+        currentTarget: { configurable: true, get: function () { return upon_target(upon); } },
+        eventPhase: { configurable: true, get: function () { return upon === hit ? 2 : (down ? 1 : 3); } },
+        defaultPrevented: { configurable: true, get: function () { return going.refused; } },
+        preventDefault: { configurable: true, writable: true, value: function () { if (cancel) going.refused = true; } },
+        stopPropagation: { configurable: true, writable: true, value: function () { going.carry = false; } },
+        stopImmediatePropagation: { configurable: true, writable: true, value: function () { going.carry = false; going.here = false; } }
+      });
+    }
     // The branch is the kind of happening and not whether one field happens to be missing: an `input`
     // event, a `DOMContentLoaded` and a message the page sent itself have neither a pointer nor a key to
     // report, and reading `undefined` through `num` would have handed every one of them a pointer in the
     // window's top-left corner and a button in the reader's hand.
-    if (type === 'keydown' || type === 'keyup') {
+    if (!row.source && (type === 'keydown' || type === 'keyup')) {
       event.key = text(row.key); event.code = say(row.code);
       event.ctrlKey = !!row.ctrlKey; event.shiftKey = !!row.shiftKey;
       event.altKey = !!row.altKey; event.metaKey = !!row.metaKey;
@@ -240,7 +313,7 @@
       // `keyCode` and `charCode` are deliberately absent rather than answered with `0`: this engine is
       // told a key's *name* and never a code, and `0` is itself the code for a key — a page reading it
       // would act on a key that was not pressed. `undefined` at least sends the page looking.
-    } else if (type === 'click' || type === 'mousedown' || type === 'mouseup') {
+    } else if (!row.source && (type === 'click' || type === 'mousedown' || type === 'mouseup')) {
       event.clientX = num(row.clientX); event.clientY = num(row.clientY);
       event.button = num(row.button);
       // `button` is which button this event is about; `buttons` is which ones are still held once it has
@@ -301,8 +374,15 @@
   // two own moments come through here as nothing a page can refuse — the engine's next step does not
   // depend on a page objecting to being told its document has arrived — and so does a page's own event,
   // unless the page wrote `cancelable` into it.
-  var fire = function (type, cancelable) {
-    return globalThis.__fritsDispatch({ type: text(type), node: NO_NODE, cancelable: !!cancelable });
+  var fire = function (type, cancelable, source, node) {
+    return globalThis.__fritsDispatch({
+      type: text(type), node: node === undefined ? NO_NODE : node,
+      cancelable: !!cancelable, source: source
+    });
+  };
+  var dispatch = function (event, node) {
+    if (!event || !event.type) return true;
+    return !fire(event.type, event.cancelable, event, node);
   };
 
   // `location`, read out of the address the engine holds rather than stored anywhere, so it cannot
@@ -1714,6 +1794,9 @@
   Element.prototype.removeEventListener = function (type, fn, options) {
     forget(this.__node, type, fn);
   };
+  Element.prototype.dispatchEvent = function (event) {
+    return dispatch(event, this.__node);
+  };
   Element.prototype.toString = function () {
     var r = row_of(this.__node);
     return r ? '[element ' + r.tag + ']' : '[element]';
@@ -1793,6 +1876,7 @@
     hidden: false,
     addEventListener: on,
     removeEventListener: off,
+    dispatchEvent: function (event) { return dispatch(event, NO_NODE); },
     hasFocus: function () { return true; }
   };
 
@@ -1807,15 +1891,11 @@
 
   globalThis.addEventListener = on;
   globalThis.removeEventListener = off;
-  // A page can send a message of its own to the document, which is the whole of what `dispatchEvent`
-  // means here: the type arrives and is heard by whoever asked for that type, and the answer is whether
-  // anybody objected to it. The rest of the object the page wrote stays with the page — there is no
-  // `Event` to build a real one out of, and no element to send one to — except `cancelable`, which is
-  // read, because it is the field that decides whether a listener's `preventDefault()` can earn back the
-  // `false` a page checking this return value is looking for.
+  // A page can send an event of its own to the window, document or an element. The same dispatcher
+  // settles its listeners and answers whether anybody objected; script-created events are not
+  // trusted, and a cancelable one can be refused just like an engine-generated one.
   globalThis.dispatchEvent = function (event) {
-    if (event && event.type) return !fire(event.type, event.cancelable);
-    return true;
+    return dispatch(event, NO_NODE);
   };
   // The engine runs these at the two moments they mean: the first when the document's own scripts
   // have all run, the second when everything the document named has come back. Split in two
