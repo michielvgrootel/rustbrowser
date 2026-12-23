@@ -17,6 +17,7 @@
 //! what happened comes in as one object, and whether the page objects to it comes back as an effect.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -29,7 +30,7 @@ use boa_engine::{
 
 use frits_core::engine::ConsoleLevel;
 
-use crate::{Effect, Event, Outcome, Page, Request, MADE_FROM, NO_NODE};
+use crate::{Effect, Event, Outcome, Page, Request, StorageArea, MADE_FROM, NO_NODE};
 
 /// What the engine is asked for when the page has no realm to run in.
 const NO_PAGE: &str = "there is no page open in the script engine";
@@ -98,6 +99,9 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsConsole", 2, console_native),
     ("__fritsSetCookie", 1, set_cookie_native),
     ("__fritsCookie", 0, cookie_native),
+    ("__fritsStorageAvailable", 0, storage_available_native),
+    ("__fritsStorageRead", 3, storage_read_native),
+    ("__fritsStorageWrite", 4, storage_write_native),
     ("__fritsUrl", 0, url_native),
     ("__fritsTitle", 0, title_native),
     ("__fritsSetTitle", 1, set_title_native),
@@ -533,6 +537,114 @@ fn fold_cookie(page: &mut Page, raw: &str) {
 /// left them where a script cannot see them.
 fn cookie_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     Ok(js_string!(page_of(context).cookie).into())
+}
+
+/// The prelude numbers the two areas 0 and 1. Anything else is treated as the local area; the
+/// public `Storage` constructor cannot mint another area.
+fn storage_area(index: u32) -> StorageArea {
+    if index == 1 {
+        StorageArea::Session
+    } else {
+        StorageArea::Local
+    }
+}
+
+fn storage_entries(page: &Page, area: StorageArea) -> &BTreeMap<String, String> {
+    match area {
+        StorageArea::Local => &page.local_storage,
+        StorageArea::Session => &page.session_storage,
+    }
+}
+
+fn storage_entries_mut(page: &mut Page, area: StorageArea) -> &mut BTreeMap<String, String> {
+    match area {
+        StorageArea::Local => &mut page.local_storage,
+        StorageArea::Session => &mut page.session_storage,
+    }
+}
+
+/// Whether the document's origin may use Web Storage at all.
+fn storage_available_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    Ok(page_of(context).storage_available.into())
+}
+
+/// Read one Storage value. Operations are 0 = `length`, 1 = `key(index)`, and 2 = `getItem(key)`.
+/// Missing keys and out-of-range indexes are `null`, not `undefined`.
+fn storage_read_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let entries = storage_entries(&page, storage_area(ordinal(args, 0)));
+    match ordinal(args, 1) {
+        0 => Ok(JsValue::from(entries.len() as u32)),
+        1 => {
+            let index = ordinal(args, 2) as usize;
+            Ok(entries
+                .keys()
+                .nth(index)
+                .map(|key| js_string!(key.clone()).into())
+                .unwrap_or_else(JsValue::null))
+        }
+        _ => {
+            let key = arg(args, 2, context);
+            Ok(entries
+                .get(&key)
+                .map(|value| js_string!(value.clone()).into())
+                .unwrap_or_else(JsValue::null))
+        }
+    }
+}
+
+/// Mutate one Storage area. Operations are 0 = `setItem`, 1 = `removeItem`, and 2 = `clear`.
+/// The snapshot is changed as well as the effect list so the next line in this same script sees the
+/// write. The engine applies the effect to the profile or tab map when the run returns.
+fn storage_write_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let area = storage_area(ordinal(args, 0));
+    let operation = ordinal(args, 1);
+    let key = arg(args, 2, context);
+    let value = arg(args, 3, context);
+    let effect = host(context).and_then(|host| {
+        let mut host = host.borrow_mut();
+        if !host.page.storage_available {
+            return None;
+        }
+        let entries = storage_entries_mut(&mut host.page, area);
+        match operation {
+            0 => {
+                if entries.get(&key) == Some(&value) {
+                    None
+                } else {
+                    entries.insert(key.clone(), value.clone());
+                    Some(Effect::StorageSet { area, key, value })
+                }
+            }
+            1 => entries
+                .remove(&key)
+                .map(|_| Effect::StorageRemove { area, key }),
+            _ => {
+                if entries.is_empty() {
+                    None
+                } else {
+                    entries.clear();
+                    Some(Effect::StorageClear { area })
+                }
+            }
+        }
+    });
+    if let Some(effect) = effect {
+        push(context, effect);
+    }
+    Ok(JsValue::undefined())
 }
 
 /// `location.href`, and everything the prelude derives from it.

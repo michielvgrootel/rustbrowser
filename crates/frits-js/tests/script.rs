@@ -5,7 +5,7 @@
 //! engine.
 
 use frits_core::engine::{ConsoleLevel, Modifiers};
-use frits_js::{Effect, Element, Event, Outcome, Page, Runtime, NO_NODE};
+use frits_js::{Effect, Element, Event, Outcome, Page, Runtime, StorageArea, NO_NODE};
 
 /// The document the fixture page is made of, written the way the engine writes it: one row per
 /// element, in document order. The node ids are the parser's rather than consecutive, because a
@@ -122,6 +122,7 @@ fn page() -> Page {
         elements: document(),
         // Nothing has been made yet, so there is nothing to say what it became.
         adopted: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -361,6 +362,125 @@ fn read_back(outcome: &frits_js::Outcome) -> String {
         }
     }
     panic!("the script logged nothing: {outcome:?}");
+}
+
+#[test]
+fn storage_reads_come_from_the_current_origin_snapshots() {
+    let mut runtime = opened();
+    let mut current = page();
+    current.storage_available = true;
+    current.local_storage = [("alpha".into(), "1".into()), ("beta".into(), "2".into())]
+        .into_iter()
+        .collect();
+    current.session_storage = [("session".into(), "yes".into())].into_iter().collect();
+
+    let out = runtime.evaluate(
+        "[localStorage.length, localStorage.key(0), localStorage.getItem('alpha'),\n\
+          localStorage.getItem('missing') === null, sessionStorage.getItem('session'),\n\
+          localStorage === window.localStorage, localStorage instanceof Storage].join('|')",
+        &current,
+    );
+    assert_eq!(out.error, None, "storage reads should not fail: {out:?}");
+    assert_eq!(out.value, "2|alpha|1|true|yes|true|true");
+}
+
+#[test]
+fn storage_writes_are_effects_and_are_visible_to_the_same_script() {
+    let mut runtime = opened();
+    let mut current = page();
+    current.storage_available = true;
+    current.local_storage = [("alpha".into(), "1".into()), ("beta".into(), "2".into())]
+        .into_iter()
+        .collect();
+    current.session_storage = [("session".into(), "yes".into())].into_iter().collect();
+
+    let out = runtime.run(
+        "localStorage.setItem('gamma', 42);\n\
+         localStorage.setItem('alpha', 'updated');\n\
+         sessionStorage.setItem('tab', true);\n\
+         console.log([localStorage.getItem('gamma'), localStorage.getItem('alpha'),\n\
+           sessionStorage.getItem('tab'), localStorage.length].join('|'));\n\
+         localStorage.removeItem('missing'); localStorage.removeItem('beta');\n\
+         sessionStorage.clear();",
+        &current,
+    );
+    assert_eq!(out.error, None, "storage writes should not fail: {out:?}");
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::StorageSet {
+                area: StorageArea::Local,
+                key: "gamma".into(),
+                value: "42".into(),
+            },
+            Effect::StorageSet {
+                area: StorageArea::Local,
+                key: "alpha".into(),
+                value: "updated".into(),
+            },
+            Effect::StorageSet {
+                area: StorageArea::Session,
+                key: "tab".into(),
+                value: "true".into(),
+            },
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "42|updated|true|3".into(),
+            },
+            Effect::StorageRemove {
+                area: StorageArea::Local,
+                key: "beta".into(),
+            },
+            Effect::StorageClear {
+                area: StorageArea::Session,
+            },
+        ],
+        "writes retain their order and a missing removal is a no-op: {out:?}"
+    );
+
+    let mut empty = page();
+    empty.storage_available = true;
+    let out = runtime.run(
+        "localStorage.setItem('x', '1'); localStorage.setItem('x', '1');\n\
+         localStorage.removeItem('x'); localStorage.removeItem('x');\n\
+         localStorage.clear(); sessionStorage.clear();",
+        &empty,
+    );
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::StorageSet {
+                area: StorageArea::Local,
+                key: "x".into(),
+                value: "1".into(),
+            },
+            Effect::StorageRemove {
+                area: StorageArea::Local,
+                key: "x".into(),
+            },
+        ],
+        "same-value writes and empty removals or clears change nothing"
+    );
+}
+
+#[test]
+fn opaque_origins_refuse_storage_and_storage_cannot_be_constructed() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        "var names = [];\n\
+         ['localStorage', 'sessionStorage'].forEach(function (name) {\n\
+           try { window[name]; names.push('allowed'); } catch (e) { names.push(e.name); }\n\
+         });\n\
+         var constructor;\n\
+         try { new Storage(); } catch (e) { constructor = e.name; }\n\
+         names.join('|') + '|' + constructor",
+        &page(),
+    );
+    assert_eq!(
+        out.error, None,
+        "the feature detection should catch: {out:?}"
+    );
+    assert_eq!(out.value, "SecurityError|SecurityError|TypeError");
 }
 
 #[test]

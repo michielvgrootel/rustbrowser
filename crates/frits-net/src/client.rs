@@ -48,6 +48,7 @@ use crate::cookies::{same_site, Jar};
 use crate::http::{
     format_http_date, now_unix, Destination, Headers, Method, Origin, Request, Response,
 };
+use crate::storage::WebStorage;
 use crate::url::{Url, UrlError};
 
 /// Counters for the devtools panel and for tests that assert the cache worked.
@@ -216,8 +217,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A browser context's network stack: cookies, cache and sockets in one place.
-/// Cloning shares the jar and the cache, which is what a tab and its
+/// A browser context's network stack and profile storage.
+/// Cloning shares the jar, cache and `localStorage`, which is what a tab and its
 /// subresources need.
 #[derive(Clone)]
 pub struct Client {
@@ -225,6 +226,7 @@ pub struct Client {
     http: Arc<reqwest::Client>,
     jar: Arc<Mutex<Jar>>,
     cache: Arc<Mutex<HttpCache>>,
+    storage: Arc<Mutex<WebStorage>>,
     counters: Arc<Counters>,
 }
 
@@ -235,6 +237,7 @@ impl Client {
         Ok(Client {
             jar: Arc::new(Mutex::new(Jar::new())),
             cache: Arc::new(Mutex::new(HttpCache::new(budget))),
+            storage: Arc::new(Mutex::new(WebStorage::default())),
             config: Arc::new(config),
             http: Arc::new(http),
             counters: Arc::new(Counters::default()),
@@ -263,10 +266,16 @@ impl Client {
         lock(&self.cache)
     }
 
+    /// Origin-scoped `localStorage`, shared by every clone of this client.
+    pub fn storage(&self) -> MutexGuard<'_, WebStorage> {
+        lock(&self.storage)
+    }
+
     /// The "clear browsing data" button.
     pub fn clear_browsing_data(&self) {
         lock(&self.jar).clear();
         lock(&self.cache).clear();
+        lock(&self.storage).clear_all();
     }
 
     /// Credit every `Set-Cookie` on a live response to the jar. A cached copy
@@ -920,6 +929,27 @@ mod tests {
             ..Default::default()
         })
         .expect("client")
+    }
+
+    #[test]
+    fn cloned_clients_share_storage_and_clear_browsing_data_clears_it() {
+        let client = test_client();
+        let other = client.clone();
+        client.storage().set(
+            "https://example.test",
+            "consent".to_string(),
+            "yes".to_string(),
+        );
+        assert_eq!(
+            other
+                .storage()
+                .entries("https://example.test")
+                .get("consent"),
+            Some(&"yes".to_string())
+        );
+
+        other.clear_browsing_data();
+        assert!(client.storage().entries("https://example.test").is_empty());
     }
 
     #[test]

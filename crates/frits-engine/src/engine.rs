@@ -77,10 +77,10 @@ use frits_css::StyleStats;
 use frits_html::decode_html;
 use frits_js::{
     Effect, Element as JsElement, Event as JsEvent, Outcome as JsOutcome, Page as JsPage,
-    Runtime as JsRuntime, NO_NODE,
+    Runtime as JsRuntime, StorageArea, NO_NODE,
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
-use frits_net::{Client, Destination, Request, Url};
+use frits_net::{Client, Destination, Request, Url, WebStorage};
 use frits_paint::{display_list_with_glyphs, render_scaled};
 
 use crate::extract::{extract_with_scripts, Css, Extracted, Loading, LocatedScript, Script};
@@ -447,6 +447,9 @@ fn clamp_axis(v: f32) -> f32 {
 /// One tab's engine: the document, everything derived from it, and the work in flight.
 pub struct Engine {
     client: Client,
+    /// `sessionStorage`, partitioned by origin and kept for this tab across documents. Unlike the
+    /// client's `localStorage`, this is deliberately not shared with another tab.
+    session_storage: WebStorage,
     fetch: Fetcher,
     /// Jobs that could not start because [`CONCURRENCY`] were already out. They live
     /// here rather than in the fetcher so a new navigation can drop them outright, the
@@ -631,6 +634,7 @@ impl Engine {
         let viewport = Sz::new(width, height);
         let mut engine = Engine {
             client,
+            session_storage: WebStorage::default(),
             fetch: Fetcher::new(),
             queued: VecDeque::new(),
             page: Page::blank(),
@@ -2308,14 +2312,42 @@ impl Engine {
         self.js_prevented
     }
 
+    /// Web Storage exists only for origins with an authority. Opaque `about:`, `data:` and similar
+    /// documents refuse it rather than sharing one global bucket.
+    fn storage_origin(&self) -> Option<String> {
+        if matches!(self.page.url.scheme.as_str(), "http" | "https")
+            && self.page.url.has_authority()
+        {
+            Some(self.page.url.origin())
+        } else {
+            None
+        }
+    }
+
     /// The page as the realm is told about it: where it is, what it is called, what it calls
-    /// itself, and what the jar will let a script see. Read at the moment of the call rather than
-    /// kept, because a script that set a cookie on the line before is entitled to read it back —
-    /// and it is the jar, not the realm, that decides whether it is there.
+    /// itself, and what the jar and storage will let a script see. Read at the moment of the call
+    /// rather than kept, because a script that set a cookie or storage value on the line before is
+    /// entitled to read it back.
     fn js_page(&mut self) -> JsPage {
+        let origin = self.storage_origin();
+        let storage_available = origin.is_some();
+        let (local_storage, session_storage) = if let Some(origin) = origin {
+            (
+                self.client.storage().entries(&origin),
+                self.session_storage.entries(&origin),
+            )
+        } else {
+            (
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+            )
+        };
         JsPage {
             url: self.doc_url.clone(),
             cookie: self.document_cookies(),
+            storage_available,
+            local_storage,
+            session_storage,
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
             media: self.style.media(),
@@ -2443,6 +2475,41 @@ impl Engine {
                     self.client
                         .jar()
                         .set_from_response(&url, raw, false, now_secs());
+                }
+                Effect::StorageSet { area, key, value } => {
+                    if let Some(origin) = self.storage_origin() {
+                        match area {
+                            StorageArea::Local => {
+                                self.client
+                                    .storage()
+                                    .set(&origin, key.clone(), value.clone())
+                            }
+                            StorageArea::Session => {
+                                self.session_storage
+                                    .set(&origin, key.clone(), value.clone())
+                            }
+                        }
+                    }
+                }
+                Effect::StorageRemove { area, key } => {
+                    if let Some(origin) = self.storage_origin() {
+                        match area {
+                            StorageArea::Local => {
+                                let _ = self.client.storage().remove(&origin, key);
+                            }
+                            StorageArea::Session => {
+                                let _ = self.session_storage.remove(&origin, key);
+                            }
+                        }
+                    }
+                }
+                Effect::StorageClear { area } => {
+                    if let Some(origin) = self.storage_origin() {
+                        match area {
+                            StorageArea::Local => self.client.storage().clear_origin(&origin),
+                            StorageArea::Session => self.session_storage.clear_origin(&origin),
+                        }
+                    }
                 }
                 Effect::Navigate(raw) => match self.resolve(raw) {
                     Some(url) if is_loadable(&url) => {
@@ -4332,6 +4399,20 @@ mod tests {
         engine.load(&request).expect("a file address is loadable");
         settle(&mut engine, &mut events);
         (engine, events)
+    }
+
+    /// An engine whose current document is an HTTP(S) origin, for storage tests that do not need
+    /// to fetch bytes. Evaluation still goes through the realm and applies its effects for real.
+    fn engine_at(client: Client, url: &str) -> Engine {
+        let mut engine = Engine::with_client(client);
+        at_url(&mut engine, url);
+        engine
+    }
+
+    fn at_url(engine: &mut Engine, url: &str) {
+        let parsed = Url::parse(url).expect("a storage test origin parses");
+        engine.page.url = parsed.clone();
+        engine.doc_url = parsed.serialize();
     }
 
     fn saw(events: &[NavEvent], what: impl Fn(&NavEvent) -> bool) -> bool {
@@ -9111,6 +9192,143 @@ mod tests {
             "the page read {read:?}"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn local_storage_is_shared_by_tabs_only_within_an_origin() {
+        let client = Client::default_client().expect("a profile client");
+        let mut first = engine_at(client.clone(), "https://example.test/one");
+        let mut same = engine_at(client.clone(), "https://example.test:443/two");
+        let mut insecure = engine_at(client.clone(), "http://example.test/");
+        let mut other_port = engine_at(client.clone(), "https://example.test:444/");
+        let mut other_host = engine_at(client, "https://other.test/");
+
+        assert_eq!(
+            first
+                .evaluate("localStorage.setItem('theme', 'dark'); localStorage.getItem('theme')")
+                .expect("the first tab writes storage"),
+            "dark"
+        );
+        assert_eq!(
+            same.evaluate("localStorage.getItem('theme')")
+                .expect("the same origin reads it"),
+            "dark",
+            "a default port does not make a different origin"
+        );
+        assert_eq!(
+            insecure.evaluate("localStorage.getItem('theme')").unwrap(),
+            "null"
+        );
+        assert_eq!(
+            other_port
+                .evaluate("localStorage.getItem('theme')")
+                .unwrap(),
+            "null"
+        );
+        assert_eq!(
+            other_host
+                .evaluate("localStorage.getItem('theme')")
+                .unwrap(),
+            "null"
+        );
+
+        insecure
+            .evaluate("localStorage.setItem('theme', 'light')")
+            .expect("the insecure origin writes its own value");
+        other_port
+            .evaluate("localStorage.setItem('theme', 'port')")
+            .expect("the other port writes its own value");
+        other_host
+            .evaluate("localStorage.setItem('theme', 'host')")
+            .expect("the other host writes its own value");
+        same.evaluate("localStorage.removeItem('missing'); localStorage.clear()")
+            .expect("clearing one origin succeeds");
+        assert_eq!(
+            first.evaluate("localStorage.getItem('theme')").unwrap(),
+            "null",
+            "clear affects every tab at the origin"
+        );
+        assert_eq!(
+            insecure.evaluate("localStorage.getItem('theme')").unwrap(),
+            "light"
+        );
+        assert_eq!(
+            other_port
+                .evaluate("localStorage.getItem('theme')")
+                .unwrap(),
+            "port"
+        );
+        assert_eq!(
+            other_host
+                .evaluate("localStorage.getItem('theme')")
+                .unwrap(),
+            "host"
+        );
+    }
+
+    #[test]
+    fn session_storage_is_isolated_by_tab_and_partitioned_by_origin() {
+        let client = Client::default_client().expect("a profile client");
+        let mut first = engine_at(client.clone(), "https://example.test/one");
+        let mut second = engine_at(client, "https://example.test/two");
+
+        first
+            .evaluate(
+                "localStorage.setItem('profile', 'yes'); sessionStorage.setItem('tab', 'first')",
+            )
+            .expect("the first tab writes both areas");
+        assert_eq!(
+            second
+                .evaluate(
+                    "[String(localStorage.getItem('profile')), String(sessionStorage.getItem('tab'))].join('|')"
+                )
+                .expect("the second tab reads both areas"),
+            "yes|null",
+            "local storage crosses tabs but session storage does not"
+        );
+        second
+            .evaluate("sessionStorage.setItem('tab', 'second')")
+            .expect("the second tab writes its own session value");
+        assert_eq!(
+            first.evaluate("sessionStorage.getItem('tab')").unwrap(),
+            "first"
+        );
+        assert_eq!(
+            second.evaluate("sessionStorage.getItem('tab')").unwrap(),
+            "second"
+        );
+
+        at_url(&mut first, "https://example.test/next");
+        assert_eq!(
+            first.evaluate("sessionStorage.getItem('tab')").unwrap(),
+            "first",
+            "the tab keeps its session value at another path on the same origin"
+        );
+        at_url(&mut first, "https://other.test/");
+        assert_eq!(
+            first
+                .evaluate(
+                    "[String(localStorage.getItem('profile')), String(sessionStorage.getItem('tab'))].join('|')"
+                )
+                .unwrap(),
+            "null|null"
+        );
+        at_url(&mut first, "https://example.test/next");
+        assert_eq!(
+            first.evaluate("sessionStorage.getItem('tab')").unwrap(),
+            "first"
+        );
+
+        second.evaluate("sessionStorage.clear()").unwrap();
+        assert_eq!(
+            second.evaluate("sessionStorage.getItem('tab')").unwrap(),
+            "null"
+        );
+        assert_eq!(
+            first.evaluate("sessionStorage.getItem('tab')").unwrap(),
+            "first",
+            "clearing one tab's session storage leaves another tab alone"
+        );
     }
 
     #[test]

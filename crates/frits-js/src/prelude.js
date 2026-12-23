@@ -88,6 +88,55 @@
     globalThis.DOMException = DOMException;
   }
 
+  // Web Storage. The two global objects are stable for the life of the realm, while every method
+  // reads the current origin's snapshot from the engine. Writes update that snapshot immediately
+  // and send an effect to the profile (localStorage) or this tab (sessionStorage).
+  var storage_token = {};
+  var Storage = function (area, token) {
+    if (token !== storage_token) throw new TypeError('Illegal constructor');
+    Object.defineProperty(this, '__area', { value: area });
+  };
+  var storage_area = function (self) {
+    if (!(self instanceof Storage)) throw new TypeError('Illegal invocation');
+    return self.__area;
+  };
+  Storage.prototype.getItem = function (key) {
+    return __fritsStorageRead(storage_area(this), 2, text(key));
+  };
+  Storage.prototype.setItem = function (key, value) {
+    __fritsStorageWrite(storage_area(this), 0, text(key), text(value));
+  };
+  Storage.prototype.removeItem = function (key) {
+    __fritsStorageWrite(storage_area(this), 1, text(key), '');
+  };
+  Storage.prototype.clear = function () {
+    __fritsStorageWrite(storage_area(this), 2, '', '');
+  };
+  Storage.prototype.key = function (index) {
+    return __fritsStorageRead(storage_area(this), 1, Number(index) >>> 0);
+  };
+  Object.defineProperty(Storage.prototype, 'length', {
+    get: function () { return __fritsStorageRead(storage_area(this), 0, 0); }
+  });
+  Storage.prototype.toString = function () { return '[object Storage]'; };
+  globalThis.Storage = Storage;
+
+  var local_storage = new Storage(0, storage_token);
+  var session_storage = new Storage(1, storage_token);
+  var storage_getter = function (area, storage) {
+    return function () {
+      if (!__fritsStorageAvailable()) {
+        var name = area === 0 ? 'localStorage' : 'sessionStorage';
+        throw new DOMException("Failed to read the '" + name + "' property from 'Window': storage is disabled for this origin.", 'SecurityError');
+      }
+      return storage;
+    };
+  };
+  Object.defineProperties(globalThis, {
+    localStorage: { get: storage_getter(0, local_storage), enumerable: true },
+    sessionStorage: { get: storage_getter(1, session_storage), enumerable: true }
+  });
+
   // Event constructors used by first-party bundles as well as by pages dispatching their own
   // messages. The dispatcher below decorates the object with its target and propagation state, so
   // `dispatchEvent(event)` delivers that same object rather than a copy with only its type intact.

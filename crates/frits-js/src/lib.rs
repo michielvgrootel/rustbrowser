@@ -68,6 +68,7 @@
 //!
 //! [`EngineBackend`]: frits_core::engine::EngineBackend
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -76,6 +77,15 @@ use frits_css::MediaCtx;
 
 mod realm;
 
+/// Which Web Storage area a mutation belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageArea {
+    /// Profile-wide storage, shared by tabs with the same origin.
+    Local,
+    /// Storage belonging to this tab alone.
+    Session,
+}
+
 /// What the page asked the world to do, as data the engine can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -83,6 +93,16 @@ pub enum Effect {
     Console { level: ConsoleLevel, text: String },
     /// `document.cookie = "…"`, the string as the page wrote it. The jar decides what it means.
     Cookie(String),
+    /// `Storage.setItem`: store a string under a key in one Web Storage area.
+    StorageSet {
+        area: StorageArea,
+        key: String,
+        value: String,
+    },
+    /// `Storage.removeItem`: remove a key when it exists.
+    StorageRemove { area: StorageArea, key: String },
+    /// `Storage.clear`: empty one Web Storage area for the current origin.
+    StorageClear { area: StorageArea },
     /// `location.href = …`, `assign`, `replace`, or `location = …`. The address is **raw**: the
     /// engine resolves it against the document, because that is where the base URL lives.
     Navigate(String),
@@ -454,6 +474,13 @@ pub struct Page {
     /// What `document.cookie` should read: the jar's pairs for this address, `name=value` joined by
     /// `"; "`. `HttpOnly` ones are the engine's to leave out before they get here.
     pub cookie: String,
+    /// Whether this document has a storage origin. Opaque origins such as `about:` and `data:`
+    /// refuse both Web Storage areas with `SecurityError`.
+    pub storage_available: bool,
+    /// `localStorage` for the document's origin, snapshotted when this request starts.
+    pub local_storage: BTreeMap<String, String>,
+    /// `sessionStorage` for this tab and the document's origin, snapshotted with it.
+    pub session_storage: BTreeMap<String, String>,
     /// `navigator.userAgent`, so a script that branches on it sees the request that was actually
     /// made rather than Boa's own.
     pub user_agent: String,
