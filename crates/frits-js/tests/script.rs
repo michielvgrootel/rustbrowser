@@ -154,6 +154,66 @@ fn fire(runtime: &mut Runtime, id: u32) -> frits_js::Outcome {
 }
 
 #[test]
+fn image_elements_expose_their_dom_collection_and_loading_state() {
+    let mut elements = document();
+    elements[2].children.push(11);
+    elements.push(Element {
+        node: 11,
+        tag: "img".into(),
+        parent: 3,
+        id: "hero".into(),
+        attrs: vec![
+            ("id".into(), "hero".into()),
+            ("src".into(), "pic.png".into()),
+            ("width".into(), "20".into()),
+            ("height".into(), "30".into()),
+        ],
+        ..Default::default()
+    });
+    let mut page = page();
+    page.elements = elements;
+    page.image_states = vec![(
+        11,
+        frits_js::ImageState {
+            src: "https://example.test:8443/a/pic.png".into(),
+            natural_width: 2,
+            natural_height: 3,
+            complete: true,
+        },
+    )];
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.evaluate(
+        r#"[
+          typeof Image,
+          typeof HTMLImageElement,
+          document.images.length,
+          document.images.item(0) === document.querySelector('img'),
+          document.images.namedItem('hero') === document.images[0],
+          document.images[0] instanceof HTMLImageElement,
+          document.images[0].src,
+          document.images[0].currentSrc,
+          document.images[0].naturalWidth,
+          document.images[0].naturalHeight,
+          document.images[0].complete,
+          document.images[0].width,
+          document.images[0].height,
+          (function () {
+            var im = new Image(32, 16);
+            return [im instanceof HTMLImageElement, im.width, im.height,
+                    im.complete, im.naturalWidth].join(':');
+          })()
+        ].join('|')"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "function|function|1|true|true|true|https://example.test:8443/a/pic.png|https://example.test:8443/a/pic.png|2|3|true|20|30|true:32:16:true:0"
+    );
+}
+
+#[test]
 fn console_lines_come_back_as_effects() {
     let mut runtime = opened();
     let out = runtime.run(

@@ -1150,6 +1150,36 @@
     return rect_object(raw.x - viewport.scrollX, raw.y - viewport.scrollY, raw.width, raw.height);
   };
 
+  // Image URL reflection and loading state come from different times in the engine's snapshot
+  // model. The attribute in `row_of` may already have been written by this script, while the
+  // native state still describes the previous request. Comparing the two prevents an old decoded
+  // image from being reported as the new source's result.
+  var absolute_url = function (raw) {
+    var value = String(raw);
+    if (value === '') return '';
+    try { return new URL(value, __fritsUrl()).href; }
+    catch (e) { return value; }
+  };
+  var image_source = function (node) {
+    var r = row_of(node);
+    return r && holds(r.attrs, 'src') ? absolute_url(r.attrs.src) : '';
+  };
+  var image_state = function (node) {
+    var source = image_source(node), raw = __fritsImage(node);
+    if (raw && raw.src === source) return raw;
+    return { src: source, naturalWidth: 0, naturalHeight: 0, complete: source === '' };
+  };
+  var image_dimension = function (element, name) {
+    var r = row_of(element.__node);
+    if (r && holds(r.attrs, name)) {
+      var written = Number(r.attrs[name]);
+      return isFinite(written) && written >= 0 ? Math.floor(written) : 0;
+    }
+    var rect = rect_of(element.__node), rendered = name === 'width' ? rect.width : rect.height;
+    if (rendered > 0) return rendered;
+    return image_state(element.__node)[name === 'width' ? 'naturalWidth' : 'naturalHeight'];
+  };
+
   // A short-lived journal makes records available to `takeRecords()` in the same script. Each tag
   // is acknowledged by the engine's applied record batch, which prevents a second delivery.
   var mutation_tag_seq = 1;
@@ -1354,6 +1384,9 @@
     var m = made.get(node);
     if (m && !m.built) {
       m.attrs[name] = value;
+      // A detached image still loads. Build it when its source arrives, rather than waiting for
+      // an append that may never happen; `build` sends the other attributes with the creation.
+      if (m.tag === 'img' && name === 'src') build(node);
       return;
     }
     var r = row_of(node), tag = r ? next_mutation_tag(node) : null;
@@ -1483,9 +1516,13 @@
   function HTMLElement(node) { Element.call(this, node); }
   HTMLElement.prototype = Object.create(Element.prototype);
   HTMLElement.prototype.constructor = HTMLElement;
+  function HTMLImageElement(node) { HTMLElement.call(this, node); }
+  HTMLImageElement.prototype = Object.create(HTMLElement.prototype);
+  HTMLImageElement.prototype.constructor = HTMLImageElement;
   globalThis.Node = Node;
   globalThis.Element = Element;
   globalThis.HTMLElement = HTMLElement;
+  globalThis.HTMLImageElement = HTMLImageElement;
 
   var wrap = function (node) {
     if (node === 0) return globalThis.document || null;
@@ -1493,7 +1530,8 @@
     if (!row) return null;
     var seen = given.get(node);
     if (seen) return seen;
-    var object = (row.kind || 1) === 1 ? new HTMLElement(node) : new Element(node);
+    var object = (row.kind || 1) !== 1 ? new Element(node)
+      : row.tag === 'img' ? new HTMLImageElement(node) : new HTMLElement(node);
     given.set(node, object);
     return object;
   };
@@ -1761,6 +1799,38 @@
       if (tag === '*' || rows.get(order[i]).tag === tag) out.push(wrap(order[i]));
     }
     return out;
+  };
+  // `document.images` is a live collection, not a one-time array. Each property read asks the
+  // current document for its images, so a collection held by a script follows later DOM writes.
+  var image_collection = function () {
+    var items = function () { return by_tag('img'); };
+    var numeric = function (key) {
+      return typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) ? Number(key) : -1;
+    };
+    return new Proxy({}, {
+      get: function (_, key) {
+        if (key === 'length') return items().length;
+        if (key === 'item') return function (index) {
+          var at = Number(index), list = items();
+          return at >= 0 && Math.floor(at) === at && at < list.length ? list[at] : null;
+        };
+        if (key === 'namedItem') return function (name) {
+          var wanted = String(name), list = items();
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].id === wanted || list[i].getAttribute('name') === wanted) return list[i];
+          }
+          return null;
+        };
+        if (key === Symbol.iterator) return function () { return items()[Symbol.iterator](); };
+        var at = numeric(key), list = items();
+        return at >= 0 && at < list.length ? list[at] : undefined;
+      },
+      has: function (_, key) {
+        if (key === 'length' || key === 'item' || key === 'namedItem' || key === Symbol.iterator) return true;
+        var at = numeric(key);
+        return at >= 0 && at < items().length;
+      }
+    });
   };
   var by_class = function (names) {
     read();
@@ -2164,6 +2234,25 @@
     parentElement: { get: function () { var r = row_of(this.__node); return r ? wrap(r.parent) : null; } }
   });
 
+  Object.defineProperties(HTMLImageElement.prototype, {
+    src: {
+      get: function () { return image_source(this.__node); },
+      set: function (v) { write_attr(this.__node, 'src', text(v)); }
+    },
+    currentSrc: { get: function () { return image_state(this.__node).src; } },
+    naturalWidth: { get: function () { return image_state(this.__node).naturalWidth; } },
+    naturalHeight: { get: function () { return image_state(this.__node).naturalHeight; } },
+    complete: { get: function () { return image_state(this.__node).complete; } },
+    width: {
+      get: function () { return image_dimension(this, 'width'); },
+      set: function (v) { write_attr(this.__node, 'width', text(v)); }
+    },
+    height: {
+      get: function () { return image_dimension(this, 'height'); },
+      set: function (v) { write_attr(this.__node, 'height', text(v)); }
+    }
+  });
+
   // Attribute names are lowercased on both sides, which is what an HTML document does with them —
   // a page asking for `HREF` is not asking for a different attribute than one asking for `href`.
   Element.prototype.getAttribute = function (name) {
@@ -2419,7 +2508,8 @@
     // is the same object the page was handed rather than a second one that happens to agree. Without
     // this, `el === document.querySelector(…)` would be false about an element the page is holding,
     // and `contains` would answer false about a node it had just been given.
-    var object = kind === 1 ? new HTMLElement(node) : new Element(node);
+    var object = kind !== 1 ? new Element(node)
+      : tag === 'img' ? new HTMLImageElement(node) : new HTMLElement(node);
     given.set(node, object);
     return object;
   };
@@ -2446,6 +2536,7 @@
     get title() { return __fritsTitle(); },
     set title(v) { __fritsSetTitle(text(v)); },
     get forms() { return named_items(by_tag('form')); },
+    get images() { return image_collection(); },
     get readyState() { return state; },
     get characterSet() { return 'UTF-8'; },
     get compatibility() { return 'CSS1Compat'; },
@@ -2486,6 +2577,16 @@
   };
 
   Object.setPrototypeOf(globalThis.document, Node.prototype);
+
+  // The HTMLImageElement constructor is an img element with optional rendered dimensions. It is
+  // deliberately the same object as document.createElement('img'), including its identity and
+  // event listeners, rather than a separate JavaScript-only image record.
+  globalThis.Image = function (width, height) {
+    var image = globalThis.document.createElement('img');
+    if (width !== undefined) image.width = width;
+    if (height !== undefined) image.height = height;
+    return image;
+  };
 
   // Mutation observers keep their callbacks and registrations here. The engine sends records only
   // after applying them, so a callback reads the same document the mutation produced.

@@ -163,6 +163,14 @@ impl Resources {
         self.pending_images.insert(url.to_string());
     }
 
+    pub fn image_pending(&self, url: &str) -> bool {
+        self.pending_images.contains(url)
+    }
+
+    pub fn image_failed(&self, url: &str) -> bool {
+        self.failed_images.contains(url)
+    }
+
     /// Take a decoded image, evicting the oldest until the budget holds again.
     pub fn put_image(&mut self, bits: Arc<ImageBits>) {
         let url = bits.src.clone();

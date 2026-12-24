@@ -79,9 +79,9 @@ use frits_core::{EngineKind, DEFAULT_USER_AGENT};
 use frits_css::StyleStats;
 use frits_html::decode_html;
 use frits_js::{
-    Effect, Element as JsElement, Event as JsEvent, Mutation as JsMutation,
-    MutationKind as JsMutationKind, Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime,
-    StorageArea, NO_NODE,
+    Effect, Element as JsElement, Event as JsEvent, ImageState as JsImageState,
+    Mutation as JsMutation, MutationKind as JsMutationKind, Outcome as JsOutcome, Page as JsPage,
+    Runtime as JsRuntime, StorageArea, NO_NODE,
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{Client, Destination, Request, Url, WebStorage};
@@ -1092,6 +1092,46 @@ impl Engine {
         out
     }
 
+    /// Ask for the current `src` of one image node. The node id is retained even when the node is
+    /// detached: `new Image()` is allowed to load without ever being appended to the document.
+    fn queue_image_for_node(&mut self, node: NodeId) -> bool {
+        let doc = &self.page.doc;
+        let is_image = doc
+            .node(node)
+            .is_some_and(|n| n.kind == NodeKind::Element && Some(n.tag) == doc.lookup("img"));
+        if !is_image {
+            return false;
+        }
+        let raw = doc
+            .lookup("src")
+            .and_then(|name| doc.attr(node, name))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let Some(url) = self.resolve(&raw) else {
+            return false;
+        };
+        let key = url.serialize();
+        if !self.resources.want_image(&key) {
+            return false;
+        }
+        self.resources.mark_image_pending(&key);
+        self.request_node(url, What::Image, self.page.generation, Some(node));
+        true
+    }
+
+    /// Queue every image in the current extraction, returning how many new requests were made.
+    fn queue_extracted_images(&mut self) -> usize {
+        let nodes = self.page.extracted.image_nodes.clone();
+        let mut asked = 0;
+        for (node, _) in nodes {
+            if self.queue_image_for_node(node) {
+                asked += 1;
+            }
+        }
+        asked
+    }
+
     /// Put the page's background pictures on the wire, and say how many were not already.
     ///
     /// This cannot ride along with [`Engine::plan_and_queue`], which asks for everything the
@@ -1812,17 +1852,7 @@ impl Engine {
         // Images are fetched and decoded here, on the reply's thread, so that the picture
         // is in the cache by the time a box needs its size and the display list can blit it
         // without another round trip. Their count is also what the URL-bar meter is made of.
-        for raw in self.page.extracted.images.clone() {
-            let Some(url) = self.resolve(&raw) else {
-                continue;
-            };
-            let key = url.serialize();
-            if self.resources.want_image(&key) {
-                self.resources.mark_image_pending(&key);
-                self.request(url, What::Image, gen);
-                expected += 1;
-            }
-        }
+        expected += self.queue_extracted_images();
         self.page.sub_expected = expected;
         self.page.sub_done = 0;
     }
@@ -1851,10 +1881,47 @@ impl Engine {
         self.finish_if_done();
     }
 
+    /// Every image element currently naming the address that just answered. Several elements can
+    /// share one request; each one gets its own event, including a detached `new Image()` node.
+    fn image_event_targets(&self, url: &str, fallback: Option<NodeId>) -> Vec<NodeId> {
+        let doc = &self.page.doc;
+        let image_tag = doc.lookup("img");
+        let src_name = doc.lookup("src");
+        let mut targets = Vec::new();
+        for (index, node) in doc.nodes.iter() {
+            if node.kind != NodeKind::Element || Some(node.tag) != image_tag {
+                continue;
+            }
+            let id = NodeId(index as u32);
+            let raw = src_name
+                .and_then(|name| doc.attr(id, name))
+                .unwrap_or("")
+                .trim();
+            if self.resolve(raw).map(|u| u.serialize()).as_deref() == Some(url) {
+                targets.push(id);
+            }
+        }
+        if targets.is_empty() {
+            if let Some(id) = fallback {
+                let current = src_name
+                    .and_then(|name| doc.attr(id, name))
+                    .unwrap_or("")
+                    .trim();
+                if self.resolve(current).map(|u| u.serialize()).as_deref() == Some(url) {
+                    targets.push(id);
+                }
+            }
+        }
+        targets
+    }
+
     /// An image, decoded on the thread that fetched it.
     fn apply_image(&mut self, done: Done) {
         self.page.requests += 1;
         self.page.sub_done += 1;
+        let loaded = matches!(&done.outcome, Ok(Payload::Image(_)));
+        let url = done.url.clone();
+        let fallback = done.node;
         match done.outcome {
             Ok(Payload::Image(bits)) => {
                 self.page.bytes += done.bytes;
@@ -1871,6 +1938,14 @@ impl Engine {
             // hole is the same size as the one that was there before it, so nothing
             // below it moves.
             _ => self.resources.fail_image(&done.url),
+        }
+        for target in self.image_event_targets(&url, fallback) {
+            let event = if loaded {
+                JsEvent::ImageLoad { target: target.0 }
+            } else {
+                JsEvent::ImageError { target: target.0 }
+            };
+            self.dispatch_event(event);
         }
         self.emit(NavEvent::Progress(self.progress()));
         self.finish_if_done();
@@ -2386,6 +2461,7 @@ impl Engine {
                 self.page.scroll.y as f64,
             ],
             rects: self.js_rects(),
+            image_states: self.js_image_states(),
             elements: self.js_elements(),
             node_rows: self.js_node_rows(),
             // Taken rather than copied: the realm is told once what the elements it made became,
@@ -2491,6 +2567,52 @@ impl Engine {
             },
             selection: if self.focus == Some(id) { place } else { None },
         })
+    }
+
+    /// The current request and decoded dimensions of every image node, including detached nodes
+    /// made by a script. The source comparison in the realm also handles a write made earlier in
+    /// the same script, before this snapshot can be refreshed.
+    fn js_image_states(&self) -> Vec<(u32, JsImageState)> {
+        let doc = &self.page.doc;
+        let image_tag = doc.lookup("img");
+        let src_name = doc.lookup("src");
+        doc.nodes
+            .iter()
+            .filter_map(|(index, node)| {
+                if node.kind != NodeKind::Element || Some(node.tag) != image_tag {
+                    return None;
+                }
+                let id = NodeId(index as u32);
+                let raw = src_name
+                    .and_then(|name| doc.attr(id, name))
+                    .unwrap_or("")
+                    .trim();
+                let resolved = self.resolve(raw);
+                let src = resolved
+                    .as_ref()
+                    .map(Url::serialize)
+                    .unwrap_or_else(|| raw.to_string());
+                let (natural_width, natural_height, complete) =
+                    if raw.is_empty() || resolved.is_none() {
+                        (0, 0, true)
+                    } else if let Some(bits) = self.resources.image(&src) {
+                        (bits.width, bits.height, true)
+                    } else if self.resources.image_failed(&src) {
+                        (0, 0, true)
+                    } else {
+                        (0, 0, false)
+                    };
+                Some((
+                    id.0,
+                    JsImageState {
+                        src,
+                        natural_width,
+                        natural_height,
+                        complete,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Border boxes in layer coordinates, unioned across every box belonging to an element. The
@@ -2764,6 +2886,13 @@ impl Engine {
                         let atom = self.page.doc.intern(name);
                         self.page.doc.set_attr(at, atom, value.clone());
                         changed = true;
+                        if name == "src" && self.queue_image_for_node(at) {
+                            self.page.sub_expected += 1;
+                            if self.page.state == LoadState::Complete {
+                                self.page.state = LoadState::Loading;
+                            }
+                            self.emit(NavEvent::Progress(self.progress()));
+                        }
                     }
                 }
                 Effect::RemoveAttr { node, name } => {
@@ -2881,6 +3010,17 @@ impl Engine {
     fn js_reextract(&mut self) {
         let (extracted, scripts) = extract_with_scripts(&self.page.doc);
         self.page.extracted = extracted;
+        // A script may have inserted an image or changed its `src`. Queue only requests that are
+        // not already held, pending, or known to have failed; the ordinary document plan uses the
+        // same helper, so parser and script insertion cannot diverge.
+        let asked = self.queue_extracted_images();
+        if asked > 0 {
+            self.page.sub_expected += asked;
+            if self.page.state == LoadState::Complete {
+                self.page.state = LoadState::Loading;
+            }
+            self.emit(NavEvent::Progress(self.progress()));
+        }
         // The walk sees every script in the document, including the parser's original ones. Only
         // an identity not already handed to the queue is new; moving or editing an existing element
         // must not initialize the page a second time.
@@ -9962,6 +10102,84 @@ mod tests {
                 "{lines:?} has no {expected:?}"
             );
         }
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn image_elements_load_report_state_and_tell_their_own_listeners() {
+        let page = r#"<!doctype html><html><body>
+             <img id="hero" src="pic.png" width="20" height="30">
+             <img id="broken" src="missing.png">
+             <script>
+               window.imageEvents = [];
+               var hero = document.getElementById('hero');
+               hero.addEventListener('load', function () {
+                 window.imageEvents.push('hero-load:' + hero.naturalWidth + 'x' +
+                   hero.naturalHeight + ':' + hero.complete);
+               });
+               hero.addEventListener('error', function () { window.imageEvents.push('hero-error'); });
+               var broken = document.getElementById('broken');
+               broken.addEventListener('error', function () {
+                 window.imageEvents.push('broken-error:' + broken.complete + ':' + broken.naturalWidth);
+               });
+               window.dynamic = new Image();
+               window.dynamicEvents = [];
+               window.dynamic.onload = function () {
+                 window.dynamicEvents.push('dynamic-load:' + window.dynamic.naturalWidth + 'x' +
+                   window.dynamic.naturalHeight);
+               };
+               window.dynamic.onerror = function () { window.dynamicEvents.push('dynamic-error'); };
+               window.dynamic.src = 'dynamic.png';
+               console.log('dom:' + [document.images.length,
+                 hero instanceof HTMLImageElement, hero.width, hero.height].join('|'));
+             </script>
+           </body></html>"#;
+        let pic = png(2, 3, [40, 120, 40, 255]);
+        let dynamic = png(2, 3, [120, 40, 40, 255]);
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("pic.png", pic.as_slice()),
+            ("dynamic.png", dynamic.as_slice()),
+        ]);
+        let (mut engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(
+            lines.iter().any(|line| line == "Log: dom:2|true|20|30"),
+            "the image collection and rendered attributes are visible: {lines:?}"
+        );
+        let heard = engine
+            .evaluate("window.imageEvents.join('|')")
+            .expect("read parser image events");
+        assert!(
+            heard.contains("hero-load:2x3:true"),
+            "a decoded parser image reports its intrinsic size and completion: {heard}"
+        );
+        assert!(
+            heard.contains("broken-error:true:0"),
+            "a failed image is complete with no intrinsic size: {heard}"
+        );
+        assert_eq!(
+            engine
+                .evaluate("window.dynamicEvents.join('|')")
+                .expect("read the detached image event"),
+            "dynamic-load:2x3",
+            "new Image loads even without being appended"
+        );
+        assert_eq!(
+            engine
+                .evaluate(
+                    "[
+                  document.images.length,
+                  hero.naturalWidth, hero.naturalHeight, hero.complete,
+                  hero.currentSrc === hero.src,
+                  broken.complete, broken.naturalWidth,
+                  window.dynamic.naturalWidth, window.dynamic.naturalHeight,
+                  window.dynamic.complete
+                ].join('|')"
+                )
+                .expect("read final image state"),
+            "2|2|3|true|true|true|0|2|3|true"
+        );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

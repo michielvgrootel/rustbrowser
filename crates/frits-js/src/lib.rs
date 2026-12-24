@@ -352,6 +352,10 @@ pub enum Event {
     ScriptLoad { target: u32 },
     /// An external script could not be fetched or decoded. The target is the script element.
     ScriptError { target: u32 },
+    /// An image finished fetching and decoding. The target is the image element.
+    ImageLoad { target: u32 },
+    /// An image could not be fetched or decoded. The target is the image element.
+    ImageError { target: u32 },
 }
 
 impl Event {
@@ -369,8 +373,8 @@ impl Event {
             Event::Input { .. } => "input",
             Event::Change { .. } => "change",
             Event::Submit { .. } => "submit",
-            Event::ScriptLoad { .. } => "load",
-            Event::ScriptError { .. } => "error",
+            Event::ScriptLoad { .. } | Event::ImageLoad { .. } => "load",
+            Event::ScriptError { .. } | Event::ImageError { .. } => "error",
         }
     }
 
@@ -388,7 +392,9 @@ impl Event {
             | Event::Change { target, .. }
             | Event::Submit { target, .. }
             | Event::ScriptLoad { target, .. }
-            | Event::ScriptError { target, .. } => *target,
+            | Event::ScriptError { target, .. }
+            | Event::ImageLoad { target, .. }
+            | Event::ImageError { target, .. } => *target,
         }
     }
 
@@ -405,6 +411,8 @@ impl Event {
                 | Event::Focus { .. }
                 | Event::ScriptLoad { .. }
                 | Event::ScriptError { .. }
+                | Event::ImageLoad { .. }
+                | Event::ImageError { .. }
         )
     }
 
@@ -426,8 +434,22 @@ impl Event {
                 | Event::Change { .. }
                 | Event::ScriptLoad { .. }
                 | Event::ScriptError { .. }
+                | Event::ImageLoad { .. }
+                | Event::ImageError { .. }
         )
     }
+}
+
+/// The loading state of one image element, as the engine has decoded it.
+///
+/// `src` is the resolved address of the current request, not the raw attribute. A missing or
+/// invalid source is complete with no intrinsic size; a request still in flight is not complete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageState {
+    pub src: String,
+    pub natural_width: u32,
+    pub natural_height: u32,
+    pub complete: bool,
 }
 
 /// One element of the document, as the engine has to say it: everything a script may read about
@@ -531,6 +553,8 @@ pub struct Page {
     pub viewport: [f64; 4],
     /// Element rectangles in layer coordinates as `[x, y, width, height]` pairs.
     pub rects: Vec<(u32, [f64; 4])>,
+    /// Decoded image state for every image node, including detached nodes made by a script.
+    pub image_states: Vec<(u32, ImageState)>,
     /// The document's elements, in document order, as [`Element`] describes them. Empty for a tab
     /// that has no document — `about:blank` has no elements either.
     ///

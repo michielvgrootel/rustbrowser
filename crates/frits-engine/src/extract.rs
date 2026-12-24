@@ -44,6 +44,9 @@ pub struct Extracted {
     pub css: Vec<Css>,
     /// `<img src>` in document order; duplicates kept, because the count is a stat.
     pub images: Vec<String>,
+    /// The same image sources with their element identities, for load/error events and dynamic
+    /// insertion. The string view above remains the layout and statistics input.
+    pub image_nodes: Vec<(NodeId, String)>,
     /// Tab stops, in document order.
     pub focusable: Vec<NodeId>,
     /// The boxes a reader settles — `<input type=checkbox>` and `<input type=radio>` — in document order,
@@ -345,6 +348,7 @@ pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScr
         } else if is(n.img) {
             if let Some(s) = attr(doc, id, n.src) {
                 out.images.push(s.to_string());
+                out.image_nodes.push((id, s.to_string()));
             }
         }
 

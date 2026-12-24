@@ -119,6 +119,7 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsMatchMedia", 1, match_media_native),
     ("__fritsViewport", 0, viewport_native),
     ("__fritsRect", 1, rect_native),
+    ("__fritsImage", 1, image_native),
     ("__fritsIntersectionWatch", 1, intersection_watch_native),
     ("__fritsMutationTag", 1, mutation_tag_native),
     ("__fritsNavigate", 1, navigate_native),
@@ -454,7 +455,9 @@ fn row_of(context: &mut Context, event: &Event) -> JsValue {
         | Event::Change { .. }
         | Event::Submit { .. }
         | Event::ScriptLoad { .. }
-        | Event::ScriptError { .. } => {}
+        | Event::ScriptError { .. }
+        | Event::ImageLoad { .. }
+        | Event::ImageError { .. } => {}
     }
     row.build().into()
 }
@@ -850,6 +853,34 @@ fn rect_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
         .property(js_string!("y"), rect[1], Attribute::all())
         .property(js_string!("width"), rect[2], Attribute::all())
         .property(js_string!("height"), rect[3], Attribute::all());
+    Ok(row.build().into())
+}
+
+/// The decoded state of one image element. `null` means the realm has a temporary node that the
+/// engine has not adopted yet; the prelude answers from that node's local attribute description.
+fn image_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let node = ordinal(args, 0);
+    let Some((_, state)) = page.image_states.iter().find(|(id, _)| *id == node) else {
+        return Ok(JsValue::null());
+    };
+    let mut row = ObjectInitializer::new(context);
+    row.property(
+        js_string!("src"),
+        js_string!(state.src.clone()),
+        Attribute::all(),
+    )
+    .property(
+        js_string!("naturalWidth"),
+        state.natural_width,
+        Attribute::all(),
+    )
+    .property(
+        js_string!("naturalHeight"),
+        state.natural_height,
+        Attribute::all(),
+    )
+    .property(js_string!("complete"), state.complete, Attribute::all());
     Ok(row.build().into())
 }
 
