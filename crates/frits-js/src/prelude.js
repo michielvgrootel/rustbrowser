@@ -1150,6 +1150,19 @@
     return rect_object(raw.x - viewport.scrollX, raw.y - viewport.scrollY, raw.width, raw.height);
   };
 
+  var content_rect_of = function (node) {
+    var raw = __fritsRect(node);
+    if (raw === null || !raw.content) return rect_of(node);
+    var viewport = viewport_of(), content = raw.content;
+    return rect_object(content.x - viewport.scrollX, content.y - viewport.scrollY,
+      content.width, content.height);
+  };
+  var scroll_size_of = function (node) {
+    var raw = __fritsRect(node);
+    if (raw === null) return { width: 0, height: 0 };
+    return { width: raw.scrollWidth, height: raw.scrollHeight };
+  };
+
   // Image URL reflection and loading state come from different times in the engine's snapshot
   // model. The attribute in `row_of` may already have been written by this script, while the
   // native state still describes the previous request. Comparing the two prevents an old decoded
@@ -2222,6 +2235,8 @@
       return named_items(this.querySelectorAll('input,select,textarea,button,fieldset,object,output'));
     } },
     children: { get: function () { var r = row_of(this.__node); return some(r ? r.children : []); } },
+    scrollWidth: { get: function () { return scroll_size_of(this.__node).width; } },
+    scrollHeight: { get: function () { return scroll_size_of(this.__node).height; } },
     firstElementChild: { get: function () {
       var r = row_of(this.__node);
       return r && r.children.length ? wrap(r.children[0]) : null;
@@ -2761,6 +2776,7 @@
   };
 
   var intersection_observers = [];
+  var resize_observers = [];
   var intersection_watched = false;
   var watch_intersections = function (active) {
     active = !!active;
@@ -2772,6 +2788,13 @@
     var active = false;
     for (var i = 0; i < intersection_observers.length; i++) {
       if (intersection_observers[i].__targets.length) { active = true; break; }
+    }
+    // Both observer kinds share the engine's geometry tick. Keeping one watch flag avoids a realm
+    // round trip on every pump for pages that observe neither kind.
+    if (!active) {
+      for (var j = 0; j < resize_observers.length; j++) {
+        if (resize_observers[j].__targets.length) { active = true; break; }
+      }
     }
     watch_intersections(active);
   };
@@ -2918,9 +2941,105 @@
       if (observer.__targets.length) update_intersection(observer);
     }, 0);
   };
+  // ResizeObserver entries are delivered after layout, just like intersection entries. The previous
+  // content size and pixel ratio are kept per target so repeated pumps do not repeat an unchanged
+  // notification, while a zoom-only change still updates devicePixelContentBoxSize.
+  var deliver_resize = function (observer, entries) {
+    if (!observer.__pendingEntries) observer.__pendingEntries = [];
+    observer.__pendingEntries = observer.__pendingEntries.concat(entries);
+    if (observer.__callbackScheduled) return;
+    observer.__callbackScheduled = true;
+    queueMicrotask(function () {
+      observer.__callbackScheduled = false;
+      var pending = observer.__pendingEntries || [];
+      observer.__pendingEntries = [];
+      if (!pending.length) return;
+      try {
+        observer.__callback.call(observer, pending, observer);
+      } catch (e) {
+        __fritsConsole(2, 'Uncaught ' + text(e));
+      }
+    });
+  };
+  var resize_sizes = function (rect, scale) {
+    scale = scale === undefined ? 1 : scale;
+    return [{ inlineSize: rect.width * scale, blockSize: rect.height * scale }];
+  };
+  var update_resize = function (observer) {
+    var entries = [], dppx = media_state().dppx;
+    for (var i = 0; i < observer.__targets.length; i++) {
+      var target = observer.__targets[i], border = rect_of(target.__node),
+          content = content_rect_of(target.__node),
+          previous = observer.__previous.get(target.__node);
+      if (previous && previous.width === content.width &&
+          previous.height === content.height && previous.dppx === dppx) continue;
+      observer.__previous.set(target.__node,
+        { width: content.width, height: content.height, dppx: dppx });
+      entries.push({
+        target: target,
+        contentRect: rect_object(0, 0, content.width, content.height),
+        borderBoxSize: resize_sizes(border),
+        contentBoxSize: resize_sizes(content),
+        devicePixelContentBoxSize: resize_sizes(content, dppx)
+      });
+    }
+    if (entries.length) deliver_resize(observer, entries);
+  };
+  function ResizeObserver(callback) {
+    if (!(this instanceof ResizeObserver)) throw new TypeError('ResizeObserver must be constructed with new');
+    if (typeof callback !== 'function') throw new TypeError('ResizeObserver wants a callback function');
+    this.__callback = callback;
+    this.__targets = [];
+    this.__previous = new Map();
+    this.__pendingEntries = [];
+    this.__callbackScheduled = false;
+    this.__updateScheduled = false;
+    resize_observers.push(this);
+  }
+  ResizeObserver.prototype.observe = function (target) {
+    if (!target || typeof target.__node !== 'number' || target.nodeType !== 1) {
+      throw new TypeError('observe wants an element');
+    }
+    for (var i = 0; i < this.__targets.length; i++) {
+      if (this.__targets[i].__node === target.__node) return;
+    }
+    this.__targets.push(target);
+    refresh_intersection_watch();
+    schedule_resize(this);
+  };
+  ResizeObserver.prototype.unobserve = function (target) {
+    if (!target || typeof target.__node !== 'number') return;
+    for (var i = 0; i < this.__targets.length; i++) {
+      if (this.__targets[i].__node === target.__node) {
+        this.__targets.splice(i, 1);
+        this.__previous.delete(target.__node);
+        break;
+      }
+    }
+    refresh_intersection_watch();
+  };
+  ResizeObserver.prototype.disconnect = function () {
+    this.__targets = [];
+    this.__previous = new Map();
+    this.__pendingEntries = [];
+    refresh_intersection_watch();
+  };
+  var schedule_resize = function (observer) {
+    if (observer.__updateScheduled || !observer.__targets.length) return;
+    observer.__updateScheduled = true;
+    setTimeout(function () {
+      observer.__updateScheduled = false;
+      if (observer.__targets.length) update_resize(observer);
+    }, 0);
+  };
+  globalThis.ResizeObserver = ResizeObserver;
+
   globalThis.__fritsTick = function () {
     for (var i = 0; i < intersection_observers.length; i++) {
       if (intersection_observers[i].__targets.length) update_intersection(intersection_observers[i]);
+    }
+    for (var j = 0; j < resize_observers.length; j++) {
+      if (resize_observers[j].__targets.length) update_resize(resize_observers[j]);
     }
   };
 

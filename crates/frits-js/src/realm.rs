@@ -839,7 +839,8 @@ fn viewport_native(
     Ok(row.build().into())
 }
 
-/// One element's border box in layer coordinates. Elements without a box answer a zero rectangle,
+/// One element's border box in layer coordinates, with its content box and scroll extents alongside
+/// it for the prelude's resize and scroll getters. Elements without a box answer a zero rectangle,
 /// as `getBoundingClientRect` does for a non-rendered element.
 fn rect_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let page = page_of(context);
@@ -848,11 +849,40 @@ fn rect_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
         return Ok(JsValue::null());
     };
     let rect = *rect;
+    let content = page
+        .content_rects
+        .iter()
+        .find(|(id, _)| *id == node)
+        .map(|(_, rect)| {
+            let mut content = ObjectInitializer::new(context);
+            content
+                .property(js_string!("x"), rect[0], Attribute::all())
+                .property(js_string!("y"), rect[1], Attribute::all())
+                .property(js_string!("width"), rect[2], Attribute::all())
+                .property(js_string!("height"), rect[3], Attribute::all());
+            content.build().into()
+        })
+        .unwrap_or_else(JsValue::null);
+    let scroll_width = page
+        .scroll_sizes
+        .iter()
+        .find(|(id, _)| *id == node)
+        .map(|(_, size)| size[0])
+        .unwrap_or(rect[2]);
+    let scroll_height = page
+        .scroll_sizes
+        .iter()
+        .find(|(id, _)| *id == node)
+        .map(|(_, size)| size[1])
+        .unwrap_or(rect[3]);
     let mut row = ObjectInitializer::new(context);
     row.property(js_string!("x"), rect[0], Attribute::all())
         .property(js_string!("y"), rect[1], Attribute::all())
         .property(js_string!("width"), rect[2], Attribute::all())
-        .property(js_string!("height"), rect[3], Attribute::all());
+        .property(js_string!("height"), rect[3], Attribute::all())
+        .property(js_string!("content"), content, Attribute::all())
+        .property(js_string!("scrollWidth"), scroll_width, Attribute::all())
+        .property(js_string!("scrollHeight"), scroll_height, Attribute::all());
     Ok(row.build().into())
 }
 

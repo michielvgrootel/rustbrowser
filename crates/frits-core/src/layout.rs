@@ -41,6 +41,9 @@ pub struct LineBox {
 pub struct LayoutBox {
     /// Owning DOM node; `None` for anonymous boxes.
     pub node: Option<NodeId>,
+    /// Whether this is the document root. Its overflow port is the viewport, not a clip in the
+    /// page's layer coordinates; paint and hit testing use that distinction when scrolling.
+    pub document_root: bool,
     pub kind: BoxKind,
     pub rect: Rect,
     /// Resolved margin / border / padding offsets from `rect`.
@@ -140,6 +143,7 @@ impl LayoutBox {
     pub fn new(kind: BoxKind, rect: Rect) -> Self {
         Self {
             node: None,
+            document_root: false,
             kind,
             rect,
             margin: Rect::ZERO,
@@ -545,10 +549,16 @@ impl LayoutBox {
         // read them against the click — they do not ride into the plane, where their
         // numbers would measure the wrong space, so the children below a plane are
         // cut by the port alone.
-        let inner = if self.plane().is_some() {
-            self.scroll_port()
+        let port = if self.document_root {
+            // The viewport, rather than the root's original layer rectangle, clips the document.
+            None
         } else {
-            match self.scroll_port() {
+            self.scroll_port()
+        };
+        let inner = if self.plane().is_some() {
+            port
+        } else {
+            match port {
                 Some(port) => match clip {
                     // A port disjoint from the clip above paints no content at all.
                     Some(outer) => outer.intersect(&port),

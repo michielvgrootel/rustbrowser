@@ -644,10 +644,16 @@ fn paint_list(
     if list.is_empty() {
         return;
     }
-    let clip = b.scroll_port().map(|rect| Clip {
-        rect,
-        radii: clip_radii(b),
-    });
+    let clip = if b.document_root {
+        // The raster viewport is the document root's scroll port. A layer-space clip would move
+        // away with the page and blank every frame after the first viewport.
+        None
+    } else {
+        b.scroll_port().map(|rect| Clip {
+            rect,
+            radii: clip_radii(b),
+        })
+    };
     if let Some(clip) = clip {
         dl.push(PaintItem::PushClip(clip));
         rings.open.push(clip);

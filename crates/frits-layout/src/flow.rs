@@ -457,7 +457,7 @@ fn finish(doc: &Document, viewport: Sz, mut roots: Vec<Placed>) -> (LayoutBox, F
     // One root element (`<html>`) is the normal case and *is* the root box; with
     // several (or none) the initial containing block becomes an anonymous box so
     // the tree still has a single root.
-    let root = if roots.len() == 1 {
+    let mut root = if roots.len() == 1 {
         roots.pop().unwrap().node
     } else {
         let union = roots.iter().map(|p| p.rect).fold(Rect::ZERO, |a, r| {
@@ -486,9 +486,16 @@ fn finish(doc: &Document, viewport: Sz, mut roots: Vec<Placed>) -> (LayoutBox, F
         b.painted = b.children.iter().fold(b.rect, |a, c| a.union(&c.painted));
         b
     };
+    root.document_root = true;
     let boxes = root.count();
     let line_boxes = root.count_lines();
-    let scroll = Sz::new(root.rect.right().max(far), root.rect.bottom().max(low));
+    // A clipping root keeps its overflow in its own scroll box even though `Placed::max_bottom`
+    // stops at that root's border. Include that scroll box when the root is the document scroller;
+    // otherwise a tall page with `overflow` on `<html>` reports a viewport-sized `scrollHeight`
+    // while its body and descendants visibly extend much farther.
+    let root_right = (root.border.x + root.scroll_width).max(root.rect.right());
+    let root_bottom = (root.border.y + root.scroll_height).max(root.rect.bottom());
+    let scroll = Sz::new(root_right.max(far), root_bottom.max(low));
     (
         root,
         FlowStats {
@@ -10788,6 +10795,20 @@ mod tests {
         let p = by_id(&root, &doc, "p");
         assert_eq!((p.rect.h, p.scroll_height), (30.0, 60.0));
         assert_eq!((stats.scroll.w, stats.scroll.h), (400.0, 30.0));
+    }
+
+    #[test]
+    fn a_clipping_document_root_keeps_its_scroll_area() {
+        let (_doc, root, stats) = layout(
+            "<div id=c></div>",
+            "html{overflow:hidden}#c{height:1000px}",
+            400.0,
+        );
+        assert_eq!(root.scroll_height, 1000.0);
+        assert_eq!(
+            stats.scroll.h, 1000.0,
+            "the root's own scroll box is the document's scrollable extent"
+        );
     }
 
     #[test]

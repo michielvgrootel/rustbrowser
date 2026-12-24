@@ -135,8 +135,8 @@ pub enum Effect {
     Reload,
     /// Tag the next DOM effect so the realm can acknowledge its synchronous journal entry.
     MutationTag(u32),
-    /// Whether any `IntersectionObserver` has a target. The engine uses this to avoid a realm
-    /// round trip on every pump for pages that never observe geometry.
+    /// Whether any `IntersectionObserver` or `ResizeObserver` has a target. The engine uses this
+    /// to avoid a realm round trip on every pump for pages that never observe geometry.
     IntersectionWatch(bool),
     /// Arm a timer. `every` marks an interval, which the engine re-arms rather than drops.
     /// `source` is what to run when it comes due — the realm writes `__fritsFire(id)` — and running
@@ -553,6 +553,10 @@ pub struct Page {
     pub viewport: [f64; 4],
     /// Element rectangles in layer coordinates as `[x, y, width, height]` pairs.
     pub rects: Vec<(u32, [f64; 4])>,
+    /// Content-box rectangles for resize observation, in the same coordinates as `rects`.
+    pub content_rects: Vec<(u32, [f64; 4])>,
+    /// Per-element scroll extents as `[width, height]` pairs.
+    pub scroll_sizes: Vec<(u32, [f64; 2])>,
     /// Decoded image state for every image node, including detached nodes made by a script.
     pub image_states: Vec<(u32, ImageState)>,
     /// The document's elements, in document order, as [`Element`] describes them. Empty for a tab

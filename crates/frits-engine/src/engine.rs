@@ -498,7 +498,8 @@ pub struct Engine {
     js_flushing: bool,
     /// The realm write tag applying to the next DOM effect.
     js_mutation_tag: Option<u32>,
-    /// Whether the realm currently has at least one intersection target.
+    /// Whether the realm currently has at least one intersection or resize target. The existing
+    /// native effect name is retained, but the tick updates both observer kinds.
     js_intersection_active: bool,
     js_script_dirty: bool,
     /// Whether `DOMContentLoaded` has been said for this document — where the document has got to,
@@ -2445,6 +2446,7 @@ impl Engine {
                 std::collections::BTreeMap::new(),
             )
         };
+        let (rects, content_rects, scroll_sizes) = self.js_geometry();
         JsPage {
             url: self.doc_url.clone(),
             cookie: self.document_cookies(),
@@ -2460,7 +2462,9 @@ impl Engine {
                 self.page.scroll.x as f64,
                 self.page.scroll.y as f64,
             ],
-            rects: self.js_rects(),
+            rects,
+            content_rects,
+            scroll_sizes,
             image_states: self.js_image_states(),
             elements: self.js_elements(),
             node_rows: self.js_node_rows(),
@@ -2615,56 +2619,130 @@ impl Engine {
             .collect()
     }
 
-    /// Border boxes in layer coordinates, unioned across every box belonging to an element. The
-    /// realm subtracts the viewport scroll when it answers `getBoundingClientRect` or computes an
-    /// intersection, so both use the same geometry as painting and hit testing.
-    fn js_rects(&self) -> Vec<(u32, [f64; 4])> {
-        fn collect(bx: &LayoutBox, out: &mut FxHashMap<NodeId, Rect>) {
+    /// Border boxes, content boxes, and scroll extents in layer coordinates, unioned across every
+    /// box belonging to an element. The realm subtracts the viewport scroll when it answers
+    /// `getBoundingClientRect` or computes an intersection, so all three views use the same layout
+    /// as painting and hit testing. One walk supplies all of them to each realm snapshot.
+    fn js_geometry(
+        &self,
+    ) -> (
+        Vec<(u32, [f64; 4])>,
+        Vec<(u32, [f64; 4])>,
+        Vec<(u32, [f64; 2])>,
+    ) {
+        fn union(out: &mut FxHashMap<NodeId, Rect>, id: NodeId, rect: Rect) {
+            out.entry(id)
+                .and_modify(|bounds| {
+                    let left = bounds.x.min(rect.x);
+                    let top = bounds.y.min(rect.y);
+                    let right = (bounds.x + bounds.w).max(rect.x + rect.w);
+                    let bottom = (bounds.y + bounds.h).max(rect.y + rect.h);
+                    *bounds = Rect::from_ltrb(left, top, right, bottom);
+                })
+                .or_insert(rect);
+        }
+        fn collect(
+            bx: &LayoutBox,
+            borders: &mut FxHashMap<NodeId, Rect>,
+            contents: &mut FxHashMap<NodeId, Rect>,
+            scrolls: &mut FxHashMap<NodeId, (f32, f32)>,
+        ) {
             if let Some(id) = bx.node {
-                let rect = bx.rect;
-                out.entry(id)
-                    .and_modify(|bounds| {
-                        let left = bounds.x.min(rect.x);
-                        let top = bounds.y.min(rect.y);
-                        let right = (bounds.x + bounds.w).max(rect.x + rect.w);
-                        let bottom = (bounds.y + bounds.h).max(rect.y + rect.h);
-                        *bounds = Rect::from_ltrb(left, top, right, bottom);
+                union(borders, id, bx.rect);
+                union(contents, id, bx.padding);
+                // Clipping boxes already carry their measured scroll area. For visible overflow,
+                // the painted union is the corresponding extent; never let it shrink below the
+                // box's own scroll port.
+                let scroll_width = if bx.scroll_width > 0.0 {
+                    bx.scroll_width
+                } else {
+                    (bx.painted.right() - bx.border.x).max(bx.border.w).max(0.0)
+                };
+                let scroll_height = if bx.scroll_height > 0.0 {
+                    bx.scroll_height
+                } else {
+                    (bx.painted.bottom() - bx.border.y)
+                        .max(bx.border.h)
+                        .max(0.0)
+                };
+                scrolls
+                    .entry(id)
+                    .and_modify(|size| {
+                        size.0 = size.0.max(scroll_width);
+                        size.1 = size.1.max(scroll_height);
                     })
-                    .or_insert(rect);
+                    .or_insert((scroll_width, scroll_height));
             }
             for child in &bx.children {
-                collect(child, out);
+                collect(child, borders, contents, scrolls);
             }
         }
         let Some(tree) = self.page.tree.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new(), Vec::new());
         };
-        let mut boxes = FxHashMap::default();
-        collect(&tree.root, &mut boxes);
-        let mut out = Vec::new();
-        for id in self.page.doc.descendants(NodeId::ROOT) {
-            if !self
-                .page
-                .doc
+        let mut borders = FxHashMap::default();
+        let mut contents = FxHashMap::default();
+        let mut scrolls = FxHashMap::default();
+        collect(&tree.root, &mut borders, &mut contents, &mut scrolls);
+
+        // The document element's scroll box is the layout's total extent, not merely the body's
+        // own border box. Body and root reads use the larger of that extent and their own painted
+        // overflow, as they do in a browser's root scroller.
+        let doc = &self.page.doc;
+        let html = doc.lookup("html");
+        let body = doc.lookup("body");
+        for id in doc.descendants(NodeId::ROOT) {
+            if doc.node(id).is_some_and(|node| {
+                node.kind == NodeKind::Element && (Some(node.tag) == html || Some(node.tag) == body)
+            }) {
+                let measured = scrolls.get(&id).copied().unwrap_or((0.0, 0.0));
+                scrolls.insert(
+                    id,
+                    (
+                        measured.0.max(tree.scroll_extent.w),
+                        measured.1.max(tree.scroll_extent.h),
+                    ),
+                );
+            }
+        }
+
+        let mut border_rows = Vec::new();
+        let mut content_rows = Vec::new();
+        let mut scroll_rows = Vec::new();
+        for id in doc.descendants(NodeId::ROOT) {
+            if !doc
                 .node(id)
                 .is_some_and(|node| node.kind == NodeKind::Element)
             {
                 continue;
             }
-            let Some(bounds) = boxes.get(&id).copied() else {
-                continue;
-            };
-            out.push((
-                id.0,
-                [
-                    bounds.x as f64,
-                    bounds.y as f64,
-                    bounds.w as f64,
-                    bounds.h as f64,
-                ],
-            ));
+            if let Some(bounds) = borders.get(&id).copied() {
+                border_rows.push((
+                    id.0,
+                    [
+                        bounds.x as f64,
+                        bounds.y as f64,
+                        bounds.w as f64,
+                        bounds.h as f64,
+                    ],
+                ));
+            }
+            if let Some(bounds) = contents.get(&id).copied() {
+                content_rows.push((
+                    id.0,
+                    [
+                        bounds.x as f64,
+                        bounds.y as f64,
+                        bounds.w as f64,
+                        bounds.h as f64,
+                    ],
+                ));
+            }
+            if let Some((width, height)) = scrolls.get(&id).copied() {
+                scroll_rows.push((id.0, [width as f64, height as f64]));
+            }
         }
-        out
+        (border_rows, content_rows, scroll_rows)
     }
 
     /// The jar's pairs for the address on screen, with the `HttpOnly` ones left out — those exist
@@ -3035,7 +3113,10 @@ impl Engine {
             self.queue_extracted_scripts(fresh);
         }
         // Style, then boxes, then the list: a new element has no computed style and no box, and the
-        // frame is drawn from the boxes.
+        // frame is drawn from the boxes. Attribute writes (notably `style`) are document changes too;
+        // without invalidating the cache's document state, an unchanged stylesheet list would make
+        // the next restyle a no-op and leave the old computed style in place.
+        self.style.invalidate_document();
         self.need_style = true;
         self.need_layout = true;
         self.need_list = true;
@@ -8082,6 +8163,24 @@ mod tests {
     }
 
     #[test]
+    fn a_clipping_root_does_not_hide_scrolled_content_from_hits() {
+        let page = "<style>html,body{margin:0}html{overflow:hidden}#spacer{height:900px}#link{display:block;height:40px;background:red}</style>\
+                    <div id=spacer></div><a id=link href=two.html>go</a>";
+        let dir = workspace(&[("page.html", page), ("two.html", SECOND)]);
+        let (mut engine, _) = open(&address(&dir, "page.html"));
+        engine.scroll_to(0.0, 350.0);
+        let link = engine.element_by_id("link").expect("the link has a box");
+        let hit = engine
+            .hit(10.0, 570.0)
+            .expect("the link is visible after the root-clipped scroll");
+        assert_eq!(
+            hit.node, link,
+            "paint and hit testing use the same viewport"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
     fn a_click_on_a_link_moves_the_tab_and_says_where() {
         let dir = workspace(&[
             ("one.html", FIRST),
@@ -8595,6 +8694,103 @@ mod tests {
                 .ok()
                 .as_deref(),
             Some("400|1|true")
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_script_reads_the_documents_scroll_extent() {
+        let page = "<style>body{margin:0}#box{width:1000px;height:1200px;padding:10px;border:5px solid #000}</style>\
+                    <div id=box></div>";
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, _) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            engine
+                .evaluate(
+                    "[\n                      document.body.scrollWidth >= 1000,\n                      document.body.scrollHeight >= 1200,\n                      document.documentElement.scrollWidth === document.body.scrollWidth,\n                      document.documentElement.scrollHeight === document.body.scrollHeight,\n                      document.getElementById('box').scrollWidth >= 1000,\n                      document.getElementById('box').scrollHeight >= 1200\n                    ].join('|')",
+                )
+                .expect("read scroll dimensions"),
+            "true|true|true|true|true|true"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn resize_observer_follows_layout_and_can_be_disconnected() {
+        let page = r#"<!doctype html><html><head><style>
+             body { margin: 0 }
+             #target { width: 50%; height: 50px; padding: 10px; border: 5px solid #000 }
+           </style></head><body><div id="target"></div><script>
+             window.resizeEvents = [];
+             var target = document.getElementById('target');
+             var observer = new ResizeObserver(function (entries) {
+               for (var i = 0; i < entries.length; i++) {
+                 var r = entries[i];
+                 window.resizeEvents.push([
+                   r.target.id, r.contentRect.width, r.contentRect.height,
+                   r.borderBoxSize.length, r.contentBoxSize.length,
+                   r.devicePixelContentBoxSize[0].inlineSize
+                 ].join(':'));
+               }
+             });
+             observer.observe(target);
+           </script></body></html>"#;
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        let initial = engine
+            .evaluate("window.resizeEvents.join('|')")
+            .expect("read initial resize entries");
+        assert!(
+            initial.contains("target:400:50:1:1:800"),
+            "the initial entry has content, border/content box lists, and device pixels: {initial}"
+        );
+
+        engine.resize(800.0, 600.0, 1.0);
+        settle(&mut engine, &mut events);
+        let zoomed = engine
+            .evaluate("window.resizeEvents.join('|')")
+            .expect("read entries after a pixel-ratio change");
+        assert!(
+            zoomed.contains("target:400:50:1:1:400"),
+            "a zoom-only change updates the device-pixel entry: {zoomed}"
+        );
+
+        engine.resize(400.0, 600.0, 1.0);
+        settle(&mut engine, &mut events);
+        let resized = engine
+            .evaluate("window.resizeEvents.join('|')")
+            .expect("read resize entries after viewport change");
+        assert!(
+            resized.contains("target:200:50:1:1:200"),
+            "the target's new content and device-pixel sizes are delivered: {resized}"
+        );
+
+        engine
+            .evaluate("target.setAttribute('style', 'width:75%;height:80px;padding:0;border:0')")
+            .expect("change the target's layout");
+        settle(&mut engine, &mut events);
+        let restyled = engine
+            .evaluate("window.resizeEvents.join('|')")
+            .expect("read entries after a DOM-driven relayout");
+        assert!(
+            restyled.contains("target:300:80:1:1:300"),
+            "a script-driven style change produces a new content size: {restyled}"
+        );
+
+        engine
+            .evaluate("observer.disconnect()")
+            .expect("disconnect");
+        let before = engine
+            .evaluate("window.resizeEvents.join('|')")
+            .expect("read entries before disconnect");
+        engine.resize(800.0, 600.0, 2.0);
+        settle(&mut engine, &mut events);
+        assert_eq!(
+            engine
+                .evaluate("window.resizeEvents.join('|')")
+                .expect("read entries after disconnect"),
+            before,
+            "a disconnected observer receives no more geometry"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
