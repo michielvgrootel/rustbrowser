@@ -9585,11 +9585,11 @@ mod tests {
     /// queued, still run, and still get their effects applied.
     #[test]
     fn a_page_that_throws_loses_the_script_that_threw_and_nothing_behind_it() {
-        // A selector with a combinator in it is one this engine cannot read, and it throws rather
+        // A selector with a sibling combinator is one this engine cannot read, and it throws rather
         // than answering with the empty list it cannot honestly mean — which makes it the one call
         // here that a page can get wrong on purpose.
         let page = r#"<title>Two scripts</title>
-             <script>console.log("before"); document.querySelector("ul > li"); console.log("never");</script>
+             <script>console.log("before"); document.querySelector("ul + li"); console.log("never");</script>
              <script>console.log("second script"); document.title = "The second script got here";</script>
              <ul><li>one</li></ul>"#;
         let dir = workspace(&[("page.html", page)]);

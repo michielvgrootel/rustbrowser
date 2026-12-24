@@ -544,7 +544,9 @@ fn accept_for(d: Destination) -> &'static str {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         }
         Destination::Stylesheet => "text/css,*/*;q=0.1",
-        Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        // Do not offer AVIF here: the decoder in `frits-engine` does not read it, and a
+        // content-negotiating image host will otherwise return bytes we cannot paint.
+        Destination::Image => "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         _ => "*/*",
     }
 }
@@ -1225,6 +1227,11 @@ mod tests {
         let lower = server.request(1).to_ascii_lowercase();
         assert!(lower.contains("sec-fetch-site: cross-site"), "{lower}");
         assert!(lower.contains("sec-fetch-dest: image"), "{lower}");
+        assert!(lower.contains("accept: image/webp"), "{lower}");
+        assert!(
+            !lower.contains("image/avif"),
+            "the image decoder cannot read AVIF: {lower}"
+        );
         // Cross-origin, so only the origin leaks, not the query.
         assert!(lower.contains("referer: https://example.com/"), "{lower}");
         assert!(!lower.contains("secret"), "query leaked: {lower}");

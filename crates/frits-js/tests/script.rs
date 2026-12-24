@@ -1034,7 +1034,7 @@ fn a_selector_this_engine_cannot_read_is_an_error_not_an_empty_list() {
     // or first, which is a claim about the page rather than about the engine.
     for selector in [
         "a:hover",
-        "ul > li",
+        ":scope >",
         "li + li",
         "li ~ li",
         "li:nth-child(1)",
@@ -1248,12 +1248,18 @@ fn a_selector_finds_the_elements_a_page_would_have_found() {
                 document.querySelector('li').parentElement.className,
                 document.querySelector('li.sel').closest('body').id,
                 document.querySelector('em').matches('h1.lead em'),
-                document.querySelector('em').matches('ul em')].join('|')"#
+                document.querySelector('em').matches('ul em'),
+                document.querySelectorAll('ul > li').length,
+                document.body.querySelectorAll(':scope > ul > li').length,
+                document.querySelector('ul').querySelectorAll(':scope > li').length,
+                document.querySelector('ul').querySelectorAll(':scope > a').length,
+                document.getElementById('headline').querySelectorAll(':scope em').length].join('|')"#
         ),
         // `*` counts every element of the fixture; a space means anywhere inside, so `ul .item`
         // reaches the two `<li>`s two levels down; and a descendant selector that runs off the top
-        // of the tree simply does not match.
-        "9|2|2|1|0|2|1|0|1|H1|one|list|top|true|false"
+        // of the tree simply does not match. `>` requires a direct parent, and `:scope` keeps the
+        // chain anchored at the element on which the query was made.
+        "9|2|2|1|0|2|1|0|1|H1|one|list|top|true|false|2|2|2|0|1"
     );
     // A query asked of an element searches inside it and not around it: `li` is below `body` and not
     // below `h1`, and an element is never its own descendant.
@@ -1269,6 +1275,43 @@ fn a_selector_finds_the_elements_a_page_would_have_found() {
         "2|0|world|6|HTML"
     );
 }
+#[test]
+fn scoped_child_selectors_stay_inside_their_anchor() {
+    let mut page = page();
+    for element in &mut page.elements {
+        match element.node {
+            3 => element.children.push(11),
+            4 => element.children.push(12),
+            _ => {}
+        }
+    }
+    page.elements.push(Element {
+        node: 11,
+        tag: "img".into(),
+        parent: 3,
+        attrs: vec![("src".into(), "direct.png".into())],
+        ..Default::default()
+    });
+    page.elements.push(Element {
+        node: 12,
+        tag: "img".into(),
+        parent: 4,
+        attrs: vec![("src".into(), "nested.png".into())],
+        ..Default::default()
+    });
+    let mut runtime = Runtime::new();
+    runtime.open(&page);
+    let out = runtime.evaluate(
+        r#"[document.body.querySelectorAll(':scope > img').length,
+            document.getElementById('headline').querySelectorAll(':scope > img').length,
+            document.body.querySelectorAll(':scope img').length,
+            document.body.querySelector(':scope > img').getAttribute('src')].join('|')"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "the scoped selectors should run: {out:?}");
+    assert_eq!(out.value, "1|1|2|direct.png");
+}
+
 #[test]
 fn one_element_is_one_object_while_its_document_lives() {
     let mut runtime = opened();

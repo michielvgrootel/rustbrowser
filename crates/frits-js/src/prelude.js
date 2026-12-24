@@ -1533,15 +1533,120 @@
     if (!c.any && !c.tag && !c.id && !c.class.length && !c.attr.length) throw unreadable(selector);
     return c;
   };
-  // A selector is a list of chains; a chain is the compounds of one alternative, left to right,
-  // every one of them meaning "somewhere inside the one before it".
+  // Split alternatives without treating a comma in an attribute or a functional pseudo-class as
+  // the end of one. The compound reader still rejects the functional pseudo-class itself.
+  var alternatives = function (selector) {
+    var source = String(selector), parts = [], start = 0, square = 0, round = 0, quote = '';
+    for (var i = 0; i < source.length; i++) {
+      var ch = source.charAt(i);
+      if (quote) {
+        if (ch === quote && source.charAt(i - 1) !== '\\') quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '[') square++;
+      else if (ch === ']' && square > 0) square--;
+      else if (ch === '(') round++;
+      else if (ch === ')' && round > 0) round--;
+      else if (ch === ',' && square === 0 && round === 0) {
+        parts.push(source.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(source.slice(start));
+    return parts;
+  };
+  var is_combinator = function (ch) { return ch === '>' || ch === '+' || ch === '~'; };
+  // Tokenize one alternative into compounds and the combinator between each neighbouring pair.
+  // Whitespace inside `[]`, quotes or parentheses is not a combinator. Sibling combinators are
+  // recognised here so they can be refused explicitly rather than becoming a different selector.
+  var chain_parts = function (written, selector) {
+    var tokens = [], relations = [], start = -1, pending = null;
+    var square = 0, round = 0, quote = '';
+    var flush = function (end) {
+      if (start >= 0) { tokens.push(written.slice(start, end)); start = -1; }
+    };
+    for (var i = 0; i <= written.length; i++) {
+      var ch = i < written.length ? written.charAt(i) : '';
+      if (quote) {
+        if (ch === quote && written.charAt(i - 1) !== '\\') quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; if (start < 0) start = i; continue; }
+      if (ch === '[') { square++; if (start < 0) start = i; continue; }
+      if (ch === ']') { if (square > 0) square--; if (start < 0) start = i; continue; }
+      if (ch === '(') { round++; if (start < 0) start = i; continue; }
+      if (ch === ')') { if (round > 0) round--; if (start < 0) start = i; continue; }
+      if (square === 0 && round === 0 && i === written.length) { flush(i); break; }
+      if (square === 0 && round === 0 && /\s/.test(ch)) {
+        flush(i);
+        var next = i;
+        while (next < written.length && /\s/.test(written.charAt(next))) next++;
+        if (tokens.length && pending === null && next < written.length &&
+            !is_combinator(written.charAt(next))) pending = ' ';
+        i = next - 1;
+        continue;
+      }
+      if (square === 0 && round === 0 && is_combinator(ch)) {
+        flush(i);
+        if (!tokens.length || pending !== null || ch !== '>') throw unreadable(selector);
+        pending = ch;
+        var after = i + 1;
+        while (after < written.length && /\s/.test(written.charAt(after))) after++;
+        i = after - 1;
+        continue;
+      }
+      if (start < 0) {
+        if (tokens.length) {
+          if (pending === null) throw unreadable(selector);
+          relations.push(pending);
+          pending = null;
+        }
+        start = i;
+      }
+    }
+    if (quote || square !== 0 || round !== 0 || start >= 0 ||
+        pending !== null || !tokens.length) throw unreadable(selector);
+    var compounds = [];
+    for (var b = 0; b < tokens.length; b++) compounds.push(compound(tokens[b], selector));
+    return { compounds: compounds, combinators: relations };
+  };
+  // A selector is a list of chains. Alongside the ordinary compounds, a chain may be anchored at
+  // `:scope`: `leading` describes the relation from that anchor to its first compound, and
+  // `combinators` describes the relations between the remaining compounds.
   var parse = function (selector) {
-    var parts = String(selector).split(','), list = [];
+    var parts = alternatives(selector), list = [];
     for (var p = 0; p < parts.length; p++) {
       var written = parts[p].trim();
       if (written === '') throw unreadable(selector);
-      var bits = written.split(/\s+/), chain = [];
-      for (var b = 0; b < bits.length; b++) chain.push(compound(bits[b], selector));
+      var scoped = false, leading = null, rest = written;
+      if (written.indexOf(':scope') === 0) {
+        var after_scope = written.charAt(6);
+        if (after_scope !== '' && after_scope !== '>' && !/\s/.test(after_scope)) {
+          throw unreadable(selector);
+        }
+        scoped = true;
+        rest = written.slice(6);
+        var whitespace = rest.match(/^\s*/)[0].length;
+        if (whitespace) leading = ' ';
+        rest = rest.slice(whitespace);
+        if (rest.charAt(0) === '>') {
+          leading = '>';
+          rest = rest.slice(1).replace(/^\s+/, '');
+        }
+        if (rest === '') {
+          if (leading !== null) throw unreadable(selector);
+          var only_scope = [];
+          only_scope.scoped = true;
+          only_scope.leading = null;
+          only_scope.combinators = [];
+          list.push(only_scope);
+          continue;
+        }
+      }
+      var parsed = chain_parts(rest, selector), chain = parsed.compounds;
+      chain.combinators = parsed.combinators;
+      if (scoped) { chain.scoped = true; chain.leading = leading || ' '; }
       list.push(chain);
     }
     return list;
@@ -1560,20 +1665,53 @@
     return true;
   };
   // Right to left, which is how a selector is really matched: the last compound has to describe the
-  // element itself, and each compound before it some element above it — in order, but not touching,
-  // which is all a space between two compounds has ever meant.
-  var matches_chain = function (node, chains) {
+  // element itself. A space walks upwards until the previous compound matches; `>` requires its
+  // parent to match. A scoped chain then checks the relation from the original scope to the first
+  // compound, rather than allowing an ancestor outside that scope to satisfy it.
+  var matches_chain = function (node, chains, scope) {
     for (var k = 0; k < chains.length; k++) {
-      var chain = chains[k], i = chain.length - 1;
-      var row = row_of(node);
-      if (!hits(row, chain[i])) continue;
-      for (var up = row.parent; i > 0;) {
-        var above = row_of(up);
-        if (!above) break;
-        if (hits(above, chain[i - 1])) i--;
-        up = above.parent;
+      var chain = chains[k];
+      if (chain.scoped && chain.length === 0) {
+        if (node === scope) return true;
+        continue;
       }
-      if (i === 0) return true;
+      var i = chain.length - 1, current = node, row = row_of(current);
+      if (!hits(row, chain[i])) continue;
+      var matched = true;
+      for (var relation = i - 1; relation >= 0; relation--) {
+        var parent = row_of(current);
+        if (!parent) { matched = false; break; }
+        if (chain.combinators[relation] === '>') {
+          current = parent.parent;
+          row = row_of(current);
+          if (!hits(row, chain[relation])) { matched = false; break; }
+        } else {
+          current = parent.parent;
+          row = row_of(current);
+          while (row && !hits(row, chain[relation])) {
+            current = row.parent;
+            row = row_of(current);
+          }
+          if (!row) { matched = false; break; }
+        }
+      }
+      if (!matched) continue;
+      if (chain.scoped) {
+        var first = row_of(current);
+        if (chain.leading === '>') {
+          if (!first || first.parent !== scope) continue;
+        } else {
+          var at = first ? first.parent : NO_NODE, found = false;
+          while (at !== NO_NODE) {
+            if (at === scope) { found = true; break; }
+            var above = row_of(at);
+            if (!above) break;
+            at = above.parent;
+          }
+          if (!found) continue;
+        }
+      }
+      return true;
     }
     return false;
   };
@@ -1593,12 +1731,18 @@
   };
   var looked = function (root, chain) {
     var list = root === undefined ? (read(), order) : below(root), out = [];
-    for (var i = 0; i < list.length; i++) if (matches_chain(list[i], chain)) out.push(wrap(list[i]));
+    var scope = root === undefined ? 0 : root;
+    for (var i = 0; i < list.length; i++) {
+      if (matches_chain(list[i], chain, scope)) out.push(wrap(list[i]));
+    }
     return out;
   };
   var looked_one = function (root, chain) {
     var list = root === undefined ? (read(), order) : below(root);
-    for (var i = 0; i < list.length; i++) if (matches_chain(list[i], chain)) return wrap(list[i]);
+    var scope = root === undefined ? 0 : root;
+    for (var i = 0; i < list.length; i++) {
+      if (matches_chain(list[i], chain, scope)) return wrap(list[i]);
+    }
     return null;
   };
   var by_id = function (wanted) {
@@ -2029,13 +2173,15 @@
     return holds(r.attrs, key) ? r.attrs[key] : null;
   };
   Element.prototype.hasAttribute = function (name) { return this.getAttribute(name) !== null; };
-  Element.prototype.matches = function (selector) { return matches_chain(this.__node, parse(selector)); };
+  Element.prototype.matches = function (selector) {
+    return matches_chain(this.__node, parse(selector), this.__node);
+  };
   Element.prototype.closest = function (selector) {
-    var chains = parse(selector), at = this.__node;
+    var chains = parse(selector), at = this.__node, scope = this.__node;
     for (;;) {
       var row = row_of(at);
       if (!row) return null;
-      if (matches_chain(at, chains)) return wrap(at);
+      if (matches_chain(at, chains, scope)) return wrap(at);
       at = row.parent;
     }
   };
