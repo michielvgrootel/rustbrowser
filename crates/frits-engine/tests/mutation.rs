@@ -1,0 +1,232 @@
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use frits_core::engine::{EngineBackend, LoadRequest};
+use frits_engine::Engine;
+
+fn settle(engine: &mut Engine) {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    for _ in 0..100 {
+        engine.pump();
+        if !engine.has_pending_work_until(deadline) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("the page did not come to rest");
+}
+
+#[test]
+fn engine_delivers_mutation_records_with_detached_node_identity() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("frits-mutation-{unique}"));
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
+    let page = dir.join("page.html");
+    std::fs::write(
+        &page,
+        r#"<!doctype html><html><body><div id="root"><span id="existing"></span></div><script>
+             window.seen = [];
+             window.sameRemovedNode = false;
+             var child = document.createElement('span');
+             child.id = 'child';
+             child.textContent = 'words';
+             var observer = new MutationObserver(function (records) {
+               for (var i = 0; i < records.length; i++) {
+                 var r = records[i];
+                 window.seen.push([r.type, r.target.id, r.addedNodes.length,
+                                   r.removedNodes.length, r.attributeName, r.oldValue].join(','));
+                 if (r.removedNodes.length && r.removedNodes[0] === child) {
+                   window.sameRemovedNode = true;
+                 }
+               }
+             });
+             observer.observe(document.getElementById('root'), {
+               childList: true, subtree: true, attributes: true, attributeOldValue: true
+             });
+             window.immediate = [];
+             var existing = document.getElementById('existing');
+             existing.setAttribute('data-value', 'one');
+             window.immediate.push(observer.takeRecords().length);
+             document.getElementById('root').appendChild(existing);
+             window.immediate.push(observer.takeRecords().length);
+             existing.remove();
+             window.immediate.push(observer.takeRecords().length);
+             document.getElementById('root').appendChild(child);
+             child.setAttribute('data-value', 'one');
+             child.remove();
+           </script></body></html>"#,
+    )
+    .expect("write the fixture");
+    let url = format!("file://{}", page.display());
+    let mut engine = Engine::new();
+    engine
+        .load(&LoadRequest::new(&url, 800.0, 600.0))
+        .expect("load the fixture");
+    settle(&mut engine);
+
+    let seen = engine
+        .evaluate("window.seen.join('|')")
+        .expect("read mutations");
+    assert_eq!(
+        seen, "childList,root,1,0,,|attributes,child,0,0,data-value,|childList,root,0,1,,",
+        "each applied mutation is delivered exactly once"
+    );
+    assert_eq!(
+        engine
+            .evaluate("window.immediate.join('|')")
+            .expect("read synchronous mutation records"),
+        "1|2|1"
+    );
+    assert_eq!(
+        engine
+            .evaluate("String(window.sameRemovedNode)")
+            .expect("check removed node identity"),
+        "true"
+    );
+    std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
+}
+
+#[test]
+fn engine_journals_text_and_new_node_records_synchronously() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("frits-mutation-text-{unique}"));
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
+    let page = dir.join("page.html");
+    std::fs::write(
+        &page,
+        r#"<!doctype html><html><body><div id="root"><p id="text">old<span id="inner">inner</span></p></div><script>
+             window.seen = [];
+             window.sameFresh = false;
+             window.sameAddedNode = false;
+             window.sameRemovedNode = false;
+             var taken = new MutationObserver(function () {});
+             var seenObserver = new MutationObserver(function (records) {
+               for (var i = 0; i < records.length; i++) {
+                 var r = records[i];
+                 window.seen.push([r.type, r.target.id || '#' + r.target.nodeType,
+                                   r.addedNodes.length, r.removedNodes.length,
+                                   r.attributeName, r.oldValue].join(','));
+                 if (r.type === 'characterData' && r.target === fresh) window.sameFresh = true;
+                 if (r.addedNodes.length && r.addedNodes[0] === child) window.sameAddedNode = true;
+                 if (r.removedNodes.length && r.removedNodes[0] === child) window.sameRemovedNode = true;
+               }
+             });
+             var options = { childList: true, subtree: true, attributes: true,
+                             attributeOldValue: true, characterData: true,
+                             characterDataOldValue: true };
+             taken.observe(document.getElementById('root'), options);
+             seenObserver.observe(document.getElementById('root'), options);
+             window.immediate = [];
+             var text = document.getElementById('text');
+             text.textContent = 'new';
+             window.immediate.push(taken.takeRecords().length);
+             var fresh = text.firstChild;
+             window.sameFreshChild = fresh === text.firstChild;
+             fresh.textContent = 'changed';
+             window.immediate.push(taken.takeRecords().length);
+             var child = document.createElement('span');
+             child.id = 'child';
+             document.getElementById('root').appendChild(child);
+             window.immediate.push(taken.takeRecords().length);
+             child.setAttribute('data-value', 'one');
+             window.immediate.push(taken.takeRecords().length);
+             child.remove();
+             window.immediate.push(taken.takeRecords().length);
+           </script></body></html>"#,
+    )
+    .expect("write the fixture");
+    let url = format!("file://{}", page.display());
+    let mut engine = Engine::new();
+    engine
+        .load(&LoadRequest::new(&url, 800.0, 600.0))
+        .expect("load the fixture");
+    settle(&mut engine);
+
+    assert_eq!(
+        engine
+            .evaluate("window.immediate.join('|')")
+            .expect("read synchronous text and node records"),
+        "3|1|1|1|1"
+    );
+    assert_eq!(
+        engine
+            .evaluate("String(window.sameFreshChild)")
+            .expect("check the fresh text node"),
+        "true"
+    );
+    assert_eq!(
+        engine.evaluate("window.seen.join('|')").expect("read mutations"),
+        "childList,text,0,1,,|childList,text,0,1,,|childList,text,1,0,,|characterData,#3,0,0,,new|childList,root,1,0,,|attributes,child,0,0,data-value,|childList,root,0,1,,",
+        "each local record is delivered once, with no engine duplicate"
+    );
+    assert_eq!(
+        engine
+            .evaluate("[window.sameFresh, window.sameAddedNode, window.sameRemovedNode].join('|')")
+            .expect("check mutation node identity"),
+        "true|true|true"
+    );
+    std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
+}
+
+#[test]
+fn engine_journals_comment_character_data() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("frits-mutation-comment-{unique}"));
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
+    let page = dir.join("page.html");
+    std::fs::write(
+        &page,
+        r#"<!doctype html><html><body><div id="root"><!--old--></div><script>
+             window.seen = [];
+             var taken = new MutationObserver(function () {});
+             var seenObserver = new MutationObserver(function (records) {
+               for (var i = 0; i < records.length; i++) {
+                 var r = records[i];
+                 window.seen.push([r.type, '#' + r.target.nodeType, r.oldValue].join(','));
+               }
+             });
+             var options = { characterData: true, characterDataOldValue: true, subtree: true };
+             taken.observe(document.getElementById('root'), options);
+             seenObserver.observe(document.getElementById('root'), options);
+             var comment = document.getElementById('root').firstChild;
+             comment.textContent = 'new';
+             window.immediate = taken.takeRecords().length;
+             window.commentText = comment.textContent;
+           </script></body></html>"#,
+    )
+    .expect("write the fixture");
+    let url = format!("file://{}", page.display());
+    let mut engine = Engine::new();
+    engine
+        .load(&LoadRequest::new(&url, 800.0, 600.0))
+        .expect("load the fixture");
+    settle(&mut engine);
+
+    assert_eq!(
+        engine
+            .evaluate("String(window.immediate)")
+            .expect("read records"),
+        "1"
+    );
+    assert_eq!(
+        engine
+            .evaluate("window.seen.join('|')")
+            .expect("read mutations"),
+        "characterData,#8,old"
+    );
+    assert_eq!(
+        engine
+            .evaluate("window.commentText")
+            .expect("read comment text"),
+        "new"
+    );
+    std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
+}

@@ -63,7 +63,11 @@
   Object.defineProperties(globalThis, {
     innerWidth: { get: function () { return media_state().width; }, enumerable: true },
     innerHeight: { get: function () { return media_state().height; }, enumerable: true },
-    devicePixelRatio: { get: function () { return media_state().dppx; }, enumerable: true }
+    devicePixelRatio: { get: function () { return media_state().dppx; }, enumerable: true },
+    scrollX: { get: function () { return __fritsViewport().scrollX; }, enumerable: true },
+    scrollY: { get: function () { return __fritsViewport().scrollY; }, enumerable: true },
+    pageXOffset: { get: function () { return __fritsViewport().scrollX; }, enumerable: true },
+    pageYOffset: { get: function () { return __fritsViewport().scrollY; }, enumerable: true }
   });
   globalThis.matchMedia = function (query) {
     var mediaQuery = text(query);
@@ -1021,6 +1025,7 @@
   // document nothing at all — which is what a page that builds a list and throws half of it away
   // deserves, and what one that builds ten thousand elements a second does not deserve to pay for.
   var made = null;
+  var known = null;  // all-node rows supplied with a mutation batch, including detached nodes
 
   // Move every realm-side association when the engine assigns a real node id to a made element.
   // This is separate from reading the document because a script may insert an element and never
@@ -1049,16 +1054,27 @@
       }
       made.delete(was);
     }
+    if (observers) {
+      for (var i = 0; i < observers.length; i++) {
+        var observations = observers[i].__observations;
+        for (var j = 0; j < observations.length; j++) {
+          if (observations[j].target === was) observations[j].target = now;
+        }
+      }
+    }
   };
   var read = function () {
     if (rows) return;
     rows = new Map(); order = [];
     adopt();
+    known = new Map();
     var list = __fritsDocument();
     for (var j = 0; j < list.length; j++) {
       rows.set(list[j].node, list[j]);
       order.push(list[j].node);
     }
+    var extra = __fritsNodes();
+    for (var k = 0; k < extra.length; k++) known.set(extra[k].node, extra[k]);
   };
   // The rows are the realm's copy of a document the engine owns, and the engine writes into it: a
   // character the reader typed is in the field before the page is told about it, and the reader's place
@@ -1067,7 +1083,7 @@
   // afterwards gets the document as it is now rather than as it was when the page first looked. What is
   // *not* dropped is `given` — an element the page holds in a variable is one object for as long as the
   // document lives, and two lookups of the same element still have to be `===` to each other.
-  var stale = function () { rows = null; };
+  var stale = function () { rows = null; known = null; };
   // The engine's way of saying *look again*. Everything comes in through here — a script, a timer's
   // callback, an event — because the engine may have written into the document since the last of them, and
   // a telling is not the only thing it does. A dispatch goes through it twice over, which costs nothing:
@@ -1091,6 +1107,8 @@
       tag: m.tag,
       parent: m.parent === undefined ? NO_NODE : m.parent,
       children: m.kids,
+      childNodes: m.kids,
+      kind: m.kind || 1,
       id: m.attrs['id'] || '',
       class: classes,
       attrs: m.attrs,
@@ -1102,7 +1120,88 @@
     read();
     var m = made.get(node);
     if (m) return made_row(node, m);
-    return rows.get(node);
+    if (node === 0) {
+      var root = order.length ? rows.get(order[0]) : null;
+      return {
+        node: 0, tag: '', kind: 9, parent: NO_NODE,
+        children: root && root.parent === 0 ? [root.node] : [],
+        childNodes: root && root.parent === 0 ? [root.node] : [],
+        id: '', class: [], attrs: {}, text: root ? root.text : '', selection: null
+      };
+    }
+    return rows.get(node) || known.get(node);
+  };
+
+  var direct_nodes = function (row) {
+    if (row.__canonical_child_nodes && row.childNodes) return row.childNodes;
+    return row.childNodes && row.childNodes.length ? row.childNodes : row.children;
+  };
+  var viewport_of = function () { return __fritsViewport(); };
+  var rect_object = function (x, y, width, height) {
+    return {
+      x: x, y: y, width: width, height: height,
+      top: y, left: x, right: x + width, bottom: y + height
+    };
+  };
+  var rect_of = function (node) {
+    var raw = __fritsRect(node);
+    if (raw === null) return rect_object(0, 0, 0, 0);
+    var viewport = viewport_of();
+    return rect_object(raw.x - viewport.scrollX, raw.y - viewport.scrollY, raw.width, raw.height);
+  };
+
+  // A short-lived journal makes records available to `takeRecords()` in the same script. Each tag
+  // is acknowledged by the engine's applied record batch, which prevents a second delivery.
+  var mutation_tag_seq = 1;
+  var local_mutations = new Map();
+  var local_routed = new Set();
+  var acknowledged_mutation_through = 0;
+  // A made node can be the target of a write in the same script after it has been put into a live
+  // tree. Its engine id is not known until the next realm request, but the temporary id is enough
+  // for a local record: `adopt` moves the same wrapper when the engine answers.
+  var made_in_tree = function (node) {
+    var m = made.get(node);
+    if (!m || !m.built) return false;
+    var at = m.parent, guard = 0;
+    while (at !== undefined && at !== NO_NODE && guard++ < 1024) {
+      var parent = made.get(at);
+      if (!parent) return true;
+      if (!parent.built) return false;
+      at = parent.parent;
+    }
+    return false;
+  };
+  var next_mutation_tag = function (node) {
+    if (!made) read();
+    if (!observers || !observers.length) return null;
+    if (made.has(node) && !made_in_tree(node)) return null;
+    return mutation_tag_seq++;
+  };
+  var mutation_ancestors_js = function (node) {
+    var out = [], row = row_of(node), at = row ? row.parent : NO_NODE;
+    while (at !== NO_NODE) {
+      out.push(at);
+      var parent = row_of(at);
+      at = parent ? parent.parent : NO_NODE;
+    }
+    return out;
+  };
+  var local_row = function (type, target, added, removed, previous, next, ancestors,
+                            attribute, old, tag) {
+    return {
+      type: type, target: target, addedNodes: added, removedNodes: removed,
+      previousSibling: previous, nextSibling: next, ancestors: ancestors,
+      attributeName: attribute, oldValue: old, tag: tag
+    };
+  };
+  var queue_local_mutation = function (tag, rows) {
+    if (tag === null) return;
+    local_mutations.set(tag, rows);
+    // Route now, while temporary ids still name the wrappers the page holds. The engine's later
+    // tagged batch is only an acknowledgement; it must not route a second copy after adoption.
+    local_routed.add(tag);
+    for (var i = 0; i < rows.length; i++) route_mutation(rows[i]);
+    __fritsMutationTag(tag);
   };
 
   // --- Writing -----------------------------------------------------------------------------------
@@ -1121,7 +1220,7 @@
     var m = made.get(node);
     if (!m || m.built) return;
     m.built = true;
-    __fritsBuild(node, m.kind === 3, m.tag, m.text);
+    __fritsBuild(node, m.kind === 3, m.tag, m.text, m.kind === 8);
     for (var name in m.attrs) __fritsMark(node, name, m.attrs[name]);
   };
 
@@ -1138,9 +1237,15 @@
   var row_for = function (node) {
     read();
     if (made.has(node)) return null;
-    return rows.get(node) || null;
+    return rows.get(node) || known.get(node) || null;
   };
   var note_attr = function (node, name, value) {
+    var m = made.get(node);
+    if (m) {
+      // A built made node still answers from its description until the engine's adoption arrives.
+      m.attrs[name] = value;
+      return;
+    }
     var r = row_for(node);
     if (!r) return;
     r.attrs[name] = value;
@@ -1155,6 +1260,11 @@
     }
   };
   var forget_attr = function (node, name) {
+    var m = made.get(node);
+    if (m) {
+      delete m.attrs[name];
+      return;
+    }
     var r = row_for(node);
     if (!r) return;
     delete r.attrs[name];
@@ -1162,12 +1272,17 @@
     if (name === 'id') r.id = '';
   };
   var note_text = function (node, text) {
+    var m = made.get(node);
+    if (m) {
+      m.text = text;
+      return;
+    }
     var r = row_for(node);
     if (r) r.text = text;
   };
 
   var write_text = function (node, text) {
-    var m = made.get(node);
+    var m = made ? made.get(node) : null;
     if (m && !m.built) {
       // Writing words over an element empties it, exactly as it does in a DOM: the children go and
       // one text node takes their place, so `m.kids` goes with them rather than surviving behind.
@@ -1181,6 +1296,56 @@
       }
       return;
     }
+    var r = row_of(node);
+    m = made.get(node);
+    var kind = r ? (r.kind || 1) : 1;
+    // A built made element still falls through to `Text`: its initial text run was created by the
+    // engine without a realm id. Live elements and attached character-data nodes journal above;
+    // that detached-description case keeps post-effect delivery rather than inventing an identity.
+    if (r && observers && observers.length &&
+        (!m || ((kind === 3 || kind === 8) && made_in_tree(node)))) {
+      if (kind === 3 || kind === 8) {
+        // CharacterData changes the existing node rather than replacing it. Give the engine the
+        // same tag so its record acknowledges this local one instead of delivering it twice.
+        var tag = next_mutation_tag(node);
+        if (tag !== null) {
+          queue_local_mutation(tag, [local_row('characterData', node, [], [], null, null,
+            mutation_ancestors_js(node), null, r.text, tag)]);
+        }
+        note_text(node, text);
+        __fritsWords(node, text);
+        return;
+      }
+      if (kind === 1) {
+        // The engine creates text nodes itself for `Text`, so there is no realm id to put in a
+        // synchronous record. Use the ordinary create/remove/insert effects instead: the fresh
+        // text node already has a temporary id, and each engine record can be acknowledged by tag.
+        var old_children = direct_nodes(r).slice();
+        if (old_children.length || text !== '') {
+          // During this replacement, an empty childNodes list must not fall back to a stale
+          // children list. Snapshot legacy rows into childNodes first, then keep both caches in
+          // step when the replacement is complete.
+          r.childNodes = old_children.slice();
+          r.__canonical_child_nodes = true;
+          var fresh = null;
+          if (text !== '') {
+            fresh = globalThis.document.createTextNode(text);
+            build(fresh.__node);
+          }
+          note_text(node, text);
+          for (var i = 0; i < old_children.length; i++) take(node, old_children[i]);
+          if (fresh) put(node, fresh.__node, undefined);
+          var elements = [];
+          for (var j = 0; j < r.childNodes.length; j++) {
+            var child = row_of(r.childNodes[j]);
+            if (child && (child.kind || 1) === 1) elements.push(r.childNodes[j]);
+          }
+          r.children = elements;
+          delete r.__canonical_child_nodes;
+          return;
+        }
+      }
+    }
     note_text(node, text);
     __fritsWords(node, text);
   };
@@ -1191,6 +1356,12 @@
       m.attrs[name] = value;
       return;
     }
+    var r = row_of(node), tag = r ? next_mutation_tag(node) : null;
+    if (tag !== null) {
+      var old = holds(r.attrs, name) ? r.attrs[name] : null;
+      queue_local_mutation(tag, [local_row('attributes', node, [], [], null, null,
+        mutation_ancestors_js(node), name, old, tag)]);
+    }
     note_attr(node, name, value);
     __fritsMark(node, name, value);
   };
@@ -1200,6 +1371,12 @@
     if (m && !m.built) {
       delete m.attrs[name];
       return;
+    }
+    var r = row_of(node), old = r && holds(r.attrs, name) ? r.attrs[name] : null,
+        tag = old !== null ? next_mutation_tag(node) : null;
+    if (tag !== null) {
+      queue_local_mutation(tag, [local_row('attributes', node, [], [], null, null,
+        mutation_ancestors_js(node), name, old, tag)]);
     }
     forget_attr(node, name);
     __fritsUnmark(node, name);
@@ -1213,7 +1390,44 @@
     var m = made.get(node);
     if (m) return m.kids;
     var r = row_for(node);
-    return r ? r.children : null;
+    if (!r) return null;
+    return direct_nodes(r);
+  };
+
+  var journal_put = function (parent, child, before) {
+    var tag = next_mutation_tag(parent);
+    if (tag === null) return;
+    var child_row = row_of(child), old_parent = child_row ? child_row.parent : NO_NODE,
+        rows = [];
+    if (old_parent !== NO_NODE) {
+      var old_kids = kids_of(old_parent) || [], at = old_kids.indexOf(child);
+      if (at >= 0) rows.push(local_row('childList', old_parent, [], [child],
+        at > 0 ? old_kids[at - 1] : null,
+        at + 1 < old_kids.length ? old_kids[at + 1] : null,
+        mutation_ancestors_js(old_parent), null, null, tag));
+    }
+    var remaining = (kids_of(parent) || []).filter(function (id) { return id !== child; }),
+        where = before === undefined || before === null ? -1 : remaining.indexOf(before),
+        previous = null, next = null;
+    if (where < 0) {
+      if (remaining.length) previous = remaining[remaining.length - 1];
+    } else {
+      next = remaining[where];
+      if (where > 0) previous = remaining[where - 1];
+    }
+    rows.push(local_row('childList', parent, [child], [], previous, next,
+      mutation_ancestors_js(parent), null, null, tag));
+    queue_local_mutation(tag, rows);
+  };
+  var journal_take = function (parent, child) {
+    var kids = kids_of(parent) || [], at = kids.indexOf(child);
+    if (at < 0) return;
+    var tag = next_mutation_tag(parent);
+    if (tag === null) return;
+    queue_local_mutation(tag, [local_row('childList', parent, [], [child],
+      at > 0 ? kids[at - 1] : null,
+      at + 1 < kids.length ? kids[at + 1] : null,
+      mutation_ancestors_js(parent), null, null, tag)]);
   };
 
   // Put a node into a parent. `before` names the sibling it goes in front of, and is undefined for
@@ -1222,6 +1436,7 @@
   var put = function (parent, child, before) {
     build(parent);
     build(child);
+    journal_put(parent, child, before);
     __fritsPut(parent, child, before);
     var kids = kids_of(parent);
     if (kids) {
@@ -1243,6 +1458,7 @@
   var take = function (parent, child) {
     var m = made.get(child);
     if (m && !m.built) return;
+    journal_take(parent, child);
     __fritsTake(parent, child);
     var kids = kids_of(parent);
     if (kids) {
@@ -1259,16 +1475,27 @@
     throw new Error('a script cannot change this document; there is nothing here to write to');
   };
 
-  function Element(node) { this.__node = node; }
+  function Node(node) { this.__node = node; }
+  Node.prototype.constructor = Node;
+  function Element(node) { Node.call(this, node); }
+  Element.prototype = Object.create(Node.prototype);
+  Element.prototype.constructor = Element;
+  function HTMLElement(node) { Element.call(this, node); }
+  HTMLElement.prototype = Object.create(Element.prototype);
+  HTMLElement.prototype.constructor = HTMLElement;
+  globalThis.Node = Node;
+  globalThis.Element = Element;
+  globalThis.HTMLElement = HTMLElement;
 
   var wrap = function (node) {
+    if (node === 0) return globalThis.document || null;
     var row = row_of(node);
     if (!row) return null;
     var seen = given.get(node);
     if (seen) return seen;
-    var made = new Element(node);
-    given.set(node, made);
-    return made;
+    var object = (row.kind || 1) === 1 ? new HTMLElement(node) : new Element(node);
+    given.set(node, object);
+    return object;
   };
   var some = function (list) {
     var out = [];
@@ -1353,13 +1580,13 @@
   // Everything inside `node`, in document order, `node` itself not among it.
   var below = function (node) {
     read();
-    var out = [], stack = [], row = rows.get(node);
+    var out = [], stack = [], row = row_of(node);
     if (!row) return out;
     for (var i = row.children.length - 1; i >= 0; i--) stack.push(row.children[i]);
     while (stack.length) {
       var at = stack.pop();
       out.push(at);
-      var here = rows.get(at);
+      var here = row_of(at);
       if (here) for (var j = here.children.length - 1; j >= 0; j--) stack.push(here.children[j]);
     }
     return out;
@@ -1529,17 +1756,80 @@
     var at = Array.from(held_words(row)).length;
     return [at, at];
   };
+  var dataset_views = new WeakMap();
+  var data_key = function (name) {
+    return name.slice(5).replace(/-([a-z])/g, function (_, letter) { return letter.toUpperCase(); });
+  };
+  var data_name = function (key) {
+    return 'data-' + String(key).replace(/[A-Z]/g, function (letter) { return '-' + letter.toLowerCase(); });
+  };
+  var dataset_of = function (element) {
+    var cached = dataset_views.get(element);
+    if (cached) return cached;
+    var self = element;
+    var view = new Proxy({}, {
+      get: function (_, key) {
+        if (typeof key !== 'string') return undefined;
+        var row = row_of(self.__node);
+        if (!row) return undefined;
+        var name = data_name(key), attrs = row.attrs || {};
+        return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : undefined;
+      },
+      set: function (_, key, value) {
+        write_attr(self.__node, data_name(key), text(value));
+        return true;
+      },
+      deleteProperty: function (_, key) {
+        write_unattr(self.__node, data_name(key));
+        return true;
+      },
+      has: function (_, key) {
+        var row = row_of(self.__node);
+        return !!row && Object.prototype.hasOwnProperty.call(row.attrs || {}, data_name(key));
+      },
+      ownKeys: function () {
+        var row = row_of(self.__node), keys = [];
+        if (!row) return keys;
+        for (var name in (row.attrs || {})) {
+          if (name.indexOf('data-') === 0) keys.push(data_key(name));
+        }
+        return keys;
+      },
+      getOwnPropertyDescriptor: function (_, key) {
+        if (typeof key !== 'string') return undefined;
+        var row = row_of(self.__node), name = data_name(key);
+        if (!row || !Object.prototype.hasOwnProperty.call(row.attrs || {}, name)) return undefined;
+        return { configurable: true, enumerable: true, value: row.attrs[name] };
+      }
+    });
+    dataset_views.set(element, view);
+    return view;
+  };
+
   // What one element will tell a script. Every one of these is read out of the row the engine sent
   // rather than stored, so there is nowhere for the two to disagree; and the ones a page would normally
   // write say what cannot be done instead of doing nothing.
   Object.defineProperties(Element.prototype, {
     nodeType: { get: function () {
+      var r = row_of(this.__node);
+      if (r) return r.kind || 1;
       var m = made.get(this.__node);
       return m && m.kind ? m.kind : 1;
     } },
-    tagName: { get: function () { var r = row_of(this.__node); return r ? r.tag.toUpperCase() : ''; } },
-    nodeName: { get: function () { var r = row_of(this.__node); return r ? r.tag.toUpperCase() : ''; } },
-    localName: { get: function () { var r = row_of(this.__node); return r ? r.tag : ''; } },
+    tagName: { get: function () {
+      var r = row_of(this.__node);
+      return r && (r.kind || 1) === 1 ? r.tag.toUpperCase() : undefined;
+    } },
+    nodeName: { get: function () {
+      var r = row_of(this.__node);
+      if (!r) return '';
+      if ((r.kind || 1) === 1) return r.tag.toUpperCase();
+      return r.kind === 3 ? '#text' : r.kind === 8 ? '#comment' : r.kind === 9 ? '#document' : '#doctype';
+    } },
+    localName: { get: function () {
+      var r = row_of(this.__node);
+      return r && (r.kind || 1) === 1 ? r.tag : undefined;
+    } },
     id: {
       get: function () { var r = row_of(this.__node); return r ? r.id : ''; },
       set: function (v) { write_attr(this.__node, 'id', text(v)); }
@@ -1548,6 +1838,7 @@
       get: function () { var r = row_of(this.__node); return r ? r.class.join(' ') : ''; },
       set: function (v) { write_attr(this.__node, 'class', text(v)); }
     },
+    dataset: { get: function () { return dataset_of(this); } },
     // `src` is an attribute reflection, not a separate JavaScript property. In particular, assigning
     // it before a script is inserted must become the `src` attribute the engine later fetches.
     src: {
@@ -1811,6 +2102,65 @@
     if (!row || row.parent === NO_NODE) return;
     take(row.parent, this.__node);
   };
+  var as_node = function (value) {
+    return value && typeof value.__node === 'number'
+      ? value
+      : globalThis.document.createTextNode(text(value));
+  };
+  var sibling_of = function (node, elements, backward) {
+    var row = row_of(node);
+    if (!row) return null;
+    var parent = row_of(row.parent);
+    if (!parent) return null;
+    var list = elements ? parent.children : direct_nodes(parent);
+    var at = list.indexOf(node), other = backward ? at - 1 : at + 1;
+    return other >= 0 && other < list.length ? wrap(list[other]) : null;
+  };
+  Object.defineProperties(Element.prototype, {
+    previousSibling: { get: function () { return sibling_of(this.__node, false, true); } },
+    nextSibling: { get: function () { return sibling_of(this.__node, false, false); } },
+    previousElementSibling: { get: function () { return sibling_of(this.__node, true, true); } },
+    nextElementSibling: { get: function () { return sibling_of(this.__node, true, false); } }
+  });
+  Element.prototype.cloneNode = function (deep) {
+    var row = row_of(this.__node);
+    if (!row) return null;
+    var kind = row.kind || 1, copy;
+    if (kind === 1) copy = globalThis.document.createElement(row.tag);
+    else if (kind === 3) copy = globalThis.document.createTextNode(row.text);
+    else if (kind === 8) copy = globalThis.document.createComment(row.text);
+    else return null;
+    for (var name in (row.attrs || {})) copy.setAttribute(name, row.attrs[name]);
+    if (deep && kind === 1) {
+      var own = made.get(this.__node);
+      if (own && own.text !== '') copy.appendChild(globalThis.document.createTextNode(own.text));
+      var children = direct_nodes(row);
+      for (var i = 0; i < children.length; i++) {
+        var child = wrap(children[i]);
+        if (child) copy.appendChild(child.cloneNode(true));
+      }
+    }
+    return copy;
+  };
+  Element.prototype.before = function () {
+    var row = row_of(this.__node);
+    if (!row || row.parent === NO_NODE) return;
+    var parent = wrap(row.parent);
+    if (!parent || typeof parent.insertBefore !== 'function') return;
+    for (var i = 0; i < arguments.length; i++) parent.insertBefore(as_node(arguments[i]), this);
+  };
+  Element.prototype.after = function () {
+    var row = row_of(this.__node);
+    if (!row || row.parent === NO_NODE) return;
+    var parent = wrap(row.parent), next = this.nextSibling;
+    if (!parent || typeof parent.insertBefore !== 'function') return;
+    for (var i = 0; i < arguments.length; i++) parent.insertBefore(as_node(arguments[i]), next);
+  };
+  Element.prototype.prepend = function () {
+    var before = this.firstChild;
+    for (var i = 0; i < arguments.length; i++) this.insertBefore(as_node(arguments[i]), before);
+  };
+
   /// One child for another, in the same place. The new node takes the old one's *position* rather
   /// than going to the end of the list, which is what `replace` has ever meant — a list that grew a
   /// new entry at the bottom every time something was swapped for it would be a list in the wrong
@@ -1839,9 +2189,12 @@
   Element.prototype.hasChildNodes = function () {
     var r = row_of(this.__node);
     if (!r) return false;
-    if (r.children.length > 0 || r.text.length > 0) return true;
+    var kind = r.kind || 1;
+    if (kind !== 1 && kind !== 9) return false;
+    var direct = direct_nodes(r);
+    if (direct.length > 0) return true;
     var m = made.get(this.__node);
-    return !!(m && (m.text.length > 0 || m.kids.length > 0));
+    return !!(m && (m.text.length > 0 || m.kids.length > 0)) || (!m && r.text.length > 0);
   };
   // The children a page walks a whole subtree with, text nodes included — `children` above is the
   // elements only, which is what a page counting boxes wants and what `childNodes` is not.
@@ -1850,12 +2203,13 @@
       var r = row_of(this.__node);
       if (!r) return [];
       var out = [];
+      var direct = direct_nodes(r);
       var m = made.get(this.__node);
       // A made element's own words are one node of the description's rather than a new node per
       // reading: a page that walked `firstChild` twice would otherwise be handed two nodes that were
       // never the same node, and `contains` between them would answer false about a node it had just
       // been given.
-      if (m && m.text !== '') {
+      if (m && (m.kind || 1) === 1 && m.text !== '') {
         if (!m.words) {
           m.words = globalThis.document.createTextNode(m.text);
           // Standing inside the element whose words they are, which is what makes
@@ -1866,7 +2220,7 @@
         }
         out.push(m.words);
       }
-      for (var i = 0; i < r.children.length; i++) out.push(wrap(r.children[i]));
+      for (var i = 0; i < direct.length; i++) out.push(wrap(direct[i]));
       return out;
     } },
     firstChild: { get: function () {
@@ -1892,6 +2246,7 @@
   Element.prototype.dispatchEvent = function (event) {
     return dispatch(event, this.__node);
   };
+  Element.prototype.getBoundingClientRect = function () { return rect_of(this.__node); };
   Element.prototype.toString = function () {
     var r = row_of(this.__node);
     return r ? '[element ' + r.tag + ']' : '[element]';
@@ -1918,7 +2273,7 @@
     // is the same object the page was handed rather than a second one that happens to agree. Without
     // this, `el === document.querySelector(…)` would be false about an element the page is holding,
     // and `contains` would answer false about a node it had just been given.
-    var object = new Element(node);
+    var object = kind === 1 ? new HTMLElement(node) : new Element(node);
     given.set(node, object);
     return object;
   };
@@ -1931,6 +2286,9 @@
   };
 
   globalThis.document = {
+    __node: 0,
+    nodeType: 9,
+    nodeName: '#document',
     get cookie() { return __fritsCookie(); },
     set cookie(v) { __fritsSetCookie(text(v)); },
     get URL() { return __fritsUrl(); },
@@ -1963,6 +2321,11 @@
       node.textContent = text(words);
       return node;
     },
+    createComment: function (words) {
+      var node = make('', 8);
+      node.textContent = text(words);
+      return node;
+    },
     getElementById: function (id) { return by_id(text(id)); },
     getElementsByTagName: function (name) { return by_tag(text(name).toLowerCase()); },
     getElementsByClassName: function (names) { return by_class(text(names)); },
@@ -1974,6 +2337,344 @@
     removeEventListener: off,
     dispatchEvent: function (event) { return dispatch(event, NO_NODE); },
     hasFocus: function () { return true; }
+  };
+
+  Object.setPrototypeOf(globalThis.document, Node.prototype);
+
+  // Mutation observers keep their callbacks and registrations here. The engine sends records only
+  // after applying them, so a callback reads the same document the mutation produced.
+  var observers = [];
+  function MutationObserver(callback) {
+    if (!(this instanceof MutationObserver)) throw new TypeError('MutationObserver must be constructed with new');
+    if (typeof callback !== 'function') throw new TypeError('MutationObserver wants a callback function');
+    this.__callback = callback;
+    this.__records = [];
+    this.__observations = [];
+    this.__scheduled = false;
+    observers.push(this);
+  }
+  MutationObserver.prototype.observe = function (target, options) {
+    if (!target || typeof target.__node !== 'number' || target.__node === NO_NODE) {
+      throw new TypeError('observe wants a node of this document');
+    }
+    if (!options || typeof options !== 'object') throw new TypeError('observe wants an options object');
+    var filter = null;
+    if (options.attributeFilter !== undefined) {
+      if (!options.attributeFilter || typeof options.attributeFilter.length !== 'number') {
+        throw new TypeError('attributeFilter wants an array of attribute names');
+      }
+      filter = [];
+      for (var i = 0; i < options.attributeFilter.length; i++) {
+        filter.push(String(options.attributeFilter[i]).toLowerCase());
+      }
+    }
+    var attributes = options.attributes;
+    var character_data = options.characterData;
+    if (attributes === undefined && (options.attributeOldValue !== undefined || filter)) attributes = true;
+    if (character_data === undefined && options.characterDataOldValue !== undefined) character_data = true;
+    attributes = !!attributes;
+    character_data = !!character_data;
+    var child_list = !!options.childList;
+    if (!child_list && !attributes && !character_data) {
+      throw new TypeError('observe wants childList, attributes or characterData');
+    }
+    if ((options.attributeOldValue && !attributes) ||
+        (options.characterDataOldValue && !character_data) || (filter && !attributes)) {
+      throw new TypeError('old values and attribute filters require their mutation type');
+    }
+    var observation = {
+      target: target.__node,
+      childList: child_list,
+      attributes: attributes,
+      characterData: character_data,
+      subtree: !!options.subtree,
+      attributeOldValue: !!options.attributeOldValue,
+      characterDataOldValue: !!options.characterDataOldValue,
+      attributeFilter: filter
+    };
+    for (var j = 0; j < this.__observations.length; j++) {
+      if (this.__observations[j].target === observation.target) {
+        this.__observations.splice(j, 1);
+        break;
+      }
+    }
+    this.__observations.push(observation);
+  };
+  MutationObserver.prototype.disconnect = function () {
+    this.__observations = [];
+    this.__records = [];
+  };
+  MutationObserver.prototype.takeRecords = function () {
+    route_local_mutations();
+    var records = this.__records.slice();
+    this.__records = [];
+    return records;
+  };
+  globalThis.MutationObserver = MutationObserver;
+
+  var mutation_matches = function (observation, row) {
+    if (row.type === 'childList' && !observation.childList) return false;
+    if (row.type === 'attributes' && !observation.attributes) return false;
+    if (row.type === 'characterData' && !observation.characterData) return false;
+    if (row.type === 'attributes' && observation.attributeFilter &&
+        observation.attributeFilter.indexOf(row.attributeName) < 0) return false;
+    if (row.target === observation.target) return true;
+    if (!observation.subtree) return false;
+    if (row.ancestors) return row.ancestors.indexOf(observation.target) >= 0;
+    var at = row.target;
+    while (at !== NO_NODE) {
+      if (at === observation.target) return true;
+      if (at === 0) return false;
+      var current = row_of(at);
+      if (!current) return false;
+      at = current.parent;
+    }
+    return false;
+  };
+  var mutation_sibling = function (node) {
+    return node === null || node === undefined ? null : wrap(node);
+  };
+  var mutation_record = function (observation, row) {
+    var added = [], removed = [];
+    for (var i = 0; i < row.addedNodes.length; i++) added.push(wrap(row.addedNodes[i]));
+    for (var j = 0; j < row.removedNodes.length; j++) removed.push(wrap(row.removedNodes[j]));
+    var old = null;
+    if (row.type === 'attributes' && observation.attributeOldValue) old = row.oldValue;
+    if (row.type === 'characterData' && observation.characterDataOldValue) old = row.oldValue;
+    return {
+      type: row.type,
+      target: wrap(row.target),
+      addedNodes: added,
+      removedNodes: removed,
+      previousSibling: mutation_sibling(row.previousSibling),
+      nextSibling: mutation_sibling(row.nextSibling),
+      attributeName: row.attributeName,
+      attributeNamespace: null,
+      oldValue: old
+    };
+  };
+  var schedule_mutation = function (observer) {
+    if (observer.__scheduled || !observer.__records.length) return;
+    observer.__scheduled = true;
+    queueMicrotask(function () {
+      observer.__scheduled = false;
+      if (!observer.__records.length || !observer.__observations.length) return;
+      var records = observer.takeRecords();
+      if (!records.length) return;
+      try {
+        observer.__callback.call(observer, records, observer);
+      } catch (e) {
+        __fritsConsole(2, 'Uncaught ' + text(e));
+      }
+    });
+  };
+  var route_mutation = function (row) {
+    for (var j = 0; j < observers.length; j++) {
+      var observer = observers[j];
+      for (var k = 0; k < observer.__observations.length; k++) {
+        var observation = observer.__observations[k];
+        if (!mutation_matches(observation, row)) continue;
+        observer.__records.push(mutation_record(observation, row));
+        break;
+      }
+    }
+  };
+  var route_local_mutations = function () {
+    read();
+    local_mutations.forEach(function (rows, tag) {
+      if (local_routed.has(tag)) return;
+      for (var i = 0; i < rows.length; i++) route_mutation(rows[i]);
+      local_routed.add(tag);
+    });
+  };
+  globalThis.__fritsMutate = function (rows) {
+    read();
+    route_local_mutations();
+    var acknowledged = new Map();
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i], tagged = row.tag !== null && row.tag !== undefined;
+      // Tags are allocated in effect order. The high-water mark is a one-way acknowledgement for
+      // the rest of this realm, so a surplus or delayed engine row cannot be routed as a new one.
+      if (tagged && row.tag <= acknowledged_mutation_through) continue;
+      if (tagged && local_mutations.has(row.tag)) {
+        var count = (acknowledged.get(row.tag) || 0) + 1;
+        acknowledged.set(row.tag, count);
+        if (count >= local_mutations.get(row.tag).length) {
+          local_mutations.delete(row.tag);
+          local_routed.delete(row.tag);
+          if (row.tag > acknowledged_mutation_through) {
+            acknowledged_mutation_through = row.tag;
+          }
+        }
+        continue;
+      }
+      route_mutation(row);
+    }
+    for (var j = 0; j < observers.length; j++) schedule_mutation(observers[j]);
+  };
+
+  var intersection_observers = [];
+  var intersection_watched = false;
+  var watch_intersections = function (active) {
+    active = !!active;
+    if (intersection_watched === active) return;
+    intersection_watched = active;
+    __fritsIntersectionWatch(active);
+  };
+  var refresh_intersection_watch = function () {
+    var active = false;
+    for (var i = 0; i < intersection_observers.length; i++) {
+      if (intersection_observers[i].__targets.length) { active = true; break; }
+    }
+    watch_intersections(active);
+  };
+  var intersection_thresholds = function (input) {
+    var list = Array.isArray(input) ? input.slice() : [input === undefined ? 0 : input];
+    if (!list.length) list = [0];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var value = Number(list[i]);
+      if (!isFinite(value) || value < 0 || value > 1) throw new RangeError('threshold must be between 0 and 1');
+      out.push(value);
+    }
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  };
+  var intersection_margin = function (input) {
+    var parts = String(input === undefined ? '0px' : input).trim().split(/\s+/),
+        values = [];
+    if (!parts.length || parts.length > 4 || parts[0] === '') throw new RangeError('invalid rootMargin');
+    for (var i = 0; i < parts.length; i++) {
+      var match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(parts[i]),
+          value = match ? Number(match[1]) : NaN,
+          unit = match && match[2] ? match[2] : 'px';
+      if (!isFinite(value) || (match && !match[2] && value !== 0)) throw new RangeError('invalid rootMargin');
+      values.push({ value: value, unit: unit });
+    }
+    if (values.length === 1) return [values[0], values[0], values[0], values[0]];
+    if (values.length === 2) return [values[0], values[1], values[0], values[1]];
+    if (values.length === 3) return [values[0], values[1], values[2], values[1]];
+    return values;
+  };
+  function IntersectionObserver(callback, options) {
+    if (!(this instanceof IntersectionObserver)) throw new TypeError('IntersectionObserver must be constructed with new');
+    if (typeof callback !== 'function') throw new TypeError('IntersectionObserver wants a callback function');
+    options = options || {};
+    this.__callback = callback;
+    this.__root = options.root || null;
+    if (this.__root && (typeof this.__root.__node !== 'number' || this.__root.nodeType !== 1)) {
+      throw new TypeError('root must be an element or null');
+    }
+    this.__rootMargin = intersection_margin(options.rootMargin);
+    this.__thresholds = intersection_thresholds(options.threshold);
+    this.__targets = [];
+    this.__previous = new Map();
+    this.__updateScheduled = false;
+    this.__callbackScheduled = false;
+    intersection_observers.push(this);
+  }
+  IntersectionObserver.prototype.observe = function (target) {
+    if (!target || typeof target.__node !== 'number' || target.nodeType !== 1) {
+      throw new TypeError('observe wants an element');
+    }
+    for (var i = 0; i < this.__targets.length; i++) {
+      if (this.__targets[i].__node === target.__node) return;
+    }
+    this.__targets.push(target);
+    refresh_intersection_watch();
+    schedule_intersection(this);
+  };
+  IntersectionObserver.prototype.unobserve = function (target) {
+    if (!target || typeof target.__node !== 'number') return;
+    for (var i = 0; i < this.__targets.length; i++) {
+      if (this.__targets[i].__node === target.__node) {
+        this.__targets.splice(i, 1);
+        this.__previous.delete(target.__node);
+        break;
+      }
+    }
+    refresh_intersection_watch();
+  };
+  IntersectionObserver.prototype.disconnect = function () {
+    this.__targets = [];
+    this.__previous = new Map();
+    this.__pendingEntries = [];
+    refresh_intersection_watch();
+  };
+  globalThis.IntersectionObserver = IntersectionObserver;
+
+  var intersection_expand = function (rect, margin) {
+    var top = margin[0].value * (margin[0].unit === '%' ? rect.height / 100 : 1),
+        right = margin[1].value * (margin[1].unit === '%' ? rect.width / 100 : 1),
+        bottom = margin[2].value * (margin[2].unit === '%' ? rect.height / 100 : 1),
+        left = margin[3].value * (margin[3].unit === '%' ? rect.width / 100 : 1);
+    return rect_object(rect.left - left, rect.top - top,
+      rect.width + left + right, rect.height + top + bottom);
+  };
+  var intersection_between = function (a, b) {
+    var left = Math.max(a.left, b.left), top = Math.max(a.top, b.top),
+        right = Math.min(a.right, b.right), bottom = Math.min(a.bottom, b.bottom);
+    if (right <= left || bottom <= top) return rect_object(0, 0, 0, 0);
+    return rect_object(left, top, right - left, bottom - top);
+  };
+  var intersection_index = function (thresholds, ratio) {
+    var index = 0;
+    while (index + 1 < thresholds.length && ratio >= thresholds[index + 1]) index++;
+    return index;
+  };
+  var deliver_intersection = function (observer, entries) {
+    if (!observer.__pendingEntries) observer.__pendingEntries = [];
+    observer.__pendingEntries = observer.__pendingEntries.concat(entries);
+    if (observer.__callbackScheduled) return;
+    observer.__callbackScheduled = true;
+    queueMicrotask(function () {
+      observer.__callbackScheduled = false;
+      var pending = observer.__pendingEntries || [];
+      observer.__pendingEntries = [];
+      if (!pending.length) return;
+      try {
+        observer.__callback.call(observer, pending, observer);
+      } catch (e) {
+        __fritsConsole(2, 'Uncaught ' + text(e));
+      }
+    });
+  };
+  var update_intersection = function (observer) {
+    var viewport = viewport_of(),
+        root = observer.__root ? rect_of(observer.__root.__node)
+          : rect_object(0, 0, viewport.width, viewport.height),
+        rootBounds = intersection_expand(root, observer.__rootMargin), entries = [];
+    for (var i = 0; i < observer.__targets.length; i++) {
+      var target = observer.__targets[i], targetRect = rect_of(target.__node),
+          intersection = intersection_between(targetRect, rootBounds),
+          area = targetRect.width * targetRect.height,
+          ratio = area > 0 ? intersection.width * intersection.height / area : 0,
+          intersecting = intersection.width > 0 && intersection.height > 0,
+          index = intersection_index(observer.__thresholds, ratio), previous;
+      ratio = Math.max(0, Math.min(1, ratio));
+      previous = observer.__previous.get(target.__node);
+      if (previous && previous.intersecting === intersecting && previous.index === index) continue;
+      observer.__previous.set(target.__node, { intersecting: intersecting, index: index });
+      entries.push({
+        time: performance.now(), target: target, rootBounds: rootBounds,
+        boundingClientRect: targetRect, intersectionRect: intersection,
+        isIntersecting: intersecting, intersectionRatio: ratio
+      });
+    }
+    if (entries.length) deliver_intersection(observer, entries);
+  };
+  var schedule_intersection = function (observer) {
+    if (observer.__updateScheduled || !observer.__targets.length) return;
+    observer.__updateScheduled = true;
+    setTimeout(function () {
+      observer.__updateScheduled = false;
+      if (observer.__targets.length) update_intersection(observer);
+    }, 0);
+  };
+  globalThis.__fritsTick = function () {
+    for (var i = 0; i < intersection_observers.length; i++) {
+      if (intersection_observers[i].__targets.length) update_intersection(intersection_observers[i]);
+    }
   };
 
   globalThis.navigator = {

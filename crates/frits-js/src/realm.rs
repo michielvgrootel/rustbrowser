@@ -30,7 +30,9 @@ use boa_engine::{
 
 use frits_core::engine::ConsoleLevel;
 
-use crate::{Effect, Event, Outcome, Page, Request, StorageArea, MADE_FROM, NO_NODE};
+use crate::{
+    Effect, Event, Mutation, MutationKind, Outcome, Page, Request, StorageArea, MADE_FROM, NO_NODE,
+};
 
 /// What the engine is asked for when the page has no realm to run in.
 const NO_PAGE: &str = "there is no page open in the script engine";
@@ -86,6 +88,13 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
                     ..Default::default()
                 },
             },
+            Request::Mutate { mutations, page } => match &mut realm {
+                Some(context) => mutate(context, &mutations, &page),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
         };
         if replies.send(reply).is_err() {
             break;
@@ -108,13 +117,18 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsUserAgent", 0, user_agent_native),
     ("__fritsMedia", 0, media_native),
     ("__fritsMatchMedia", 1, match_media_native),
+    ("__fritsViewport", 0, viewport_native),
+    ("__fritsRect", 1, rect_native),
+    ("__fritsIntersectionWatch", 1, intersection_watch_native),
+    ("__fritsMutationTag", 1, mutation_tag_native),
     ("__fritsNavigate", 1, navigate_native),
     ("__fritsReload", 0, reload_native),
     ("__fritsArm", 3, arm_native),
     ("__fritsCancel", 1, cancel_native),
     ("__fritsDocument", 0, document_native),
+    ("__fritsNodes", 0, nodes_native),
     ("__fritsMake", 0, make_native),
-    ("__fritsBuild", 4, build_native),
+    ("__fritsBuild", 5, build_native),
     ("__fritsPut", 3, put_native),
     ("__fritsTake", 2, take_native),
     ("__fritsWords", 2, words_native),
@@ -272,6 +286,87 @@ fn dispatch(context: &mut Context, event: &Event, page: &Page) -> Outcome {
         }
         Ok(Outcome::default())
     })
+}
+
+/// Deliver an already-applied batch of DOM changes to the prelude's observer dispatcher.
+fn mutate(context: &mut Context, mutations: &[Mutation], page: &Page) -> Outcome {
+    attempt(context, page, |context| {
+        let rows = mutation_rows(context, mutations)?;
+        let deliver = context
+            .global_object()
+            .get(js_string!("__fritsMutate"), context)?;
+        if !deliver.is_callable() {
+            return Err(JsError::from_opaque(
+                js_string!("the prelude's mutation dispatcher is missing").into(),
+            ));
+        }
+        let function = deliver.as_object().expect("a callable value is an object");
+        function.call(&JsValue::undefined(), &[rows], context)?;
+        Ok(Outcome::default())
+    })
+}
+
+/// Turn the engine's data records into plain objects for the prelude. Node wrappers and observer
+/// matching stay in JavaScript, where the page's objects and callbacks live.
+fn mutation_rows(context: &mut Context, mutations: &[Mutation]) -> Result<JsValue, JsError> {
+    let rows = JsArray::new(context)?;
+    for mutation in mutations {
+        let kind = match mutation.kind {
+            MutationKind::ChildList => "childList",
+            MutationKind::Attributes => "attributes",
+            MutationKind::CharacterData => "characterData",
+        };
+        let added = JsArray::from_iter(
+            mutation.added_nodes.iter().map(|node| JsValue::from(*node)),
+            context,
+        );
+        let removed = JsArray::from_iter(
+            mutation
+                .removed_nodes
+                .iter()
+                .map(|node| JsValue::from(*node)),
+            context,
+        );
+        let ancestors = JsArray::from_iter(
+            mutation.ancestors.iter().map(|node| JsValue::from(*node)),
+            context,
+        );
+        let tag = mutation
+            .tag
+            .map(JsValue::from)
+            .unwrap_or_else(JsValue::null);
+        let previous = mutation
+            .previous_sibling
+            .map(JsValue::from)
+            .unwrap_or_else(JsValue::null);
+        let next = mutation
+            .next_sibling
+            .map(JsValue::from)
+            .unwrap_or_else(JsValue::null);
+        let attribute = mutation
+            .attribute_name
+            .as_ref()
+            .map(|name| js_string!(name.clone()).into())
+            .unwrap_or_else(JsValue::null);
+        let old = mutation
+            .old_value
+            .as_ref()
+            .map(|value| js_string!(value.clone()).into())
+            .unwrap_or_else(JsValue::null);
+        let mut row = ObjectInitializer::new(context);
+        row.property(js_string!("type"), js_string!(kind), Attribute::all())
+            .property(js_string!("target"), mutation.target, Attribute::all())
+            .property(js_string!("addedNodes"), added, Attribute::all())
+            .property(js_string!("removedNodes"), removed, Attribute::all())
+            .property(js_string!("previousSibling"), previous, Attribute::all())
+            .property(js_string!("nextSibling"), next, Attribute::all())
+            .property(js_string!("ancestors"), ancestors, Attribute::all())
+            .property(js_string!("tag"), tag, Attribute::all())
+            .property(js_string!("attributeName"), attribute, Attribute::all())
+            .property(js_string!("oldValue"), old, Attribute::all());
+        rows.push(row.build(), context)?;
+    }
+    Ok(rows.into())
 }
 
 /// Pass the event to the prelude's dispatcher, and report whether the page refused what it meant.
@@ -725,6 +820,60 @@ fn match_media_native(
     Ok(frits_css::media_matches(&query, &media).into())
 }
 
+/// The viewport and current scroll offset, in CSS pixels.
+fn viewport_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let viewport = page.viewport;
+    let mut row = ObjectInitializer::new(context);
+    row.property(js_string!("width"), viewport[0], Attribute::all())
+        .property(js_string!("height"), viewport[1], Attribute::all())
+        .property(js_string!("scrollX"), viewport[2], Attribute::all())
+        .property(js_string!("scrollY"), viewport[3], Attribute::all());
+    Ok(row.build().into())
+}
+
+/// One element's border box in layer coordinates. Elements without a box answer a zero rectangle,
+/// as `getBoundingClientRect` does for a non-rendered element.
+fn rect_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let node = ordinal(args, 0);
+    let Some((_, rect)) = page.rects.iter().find(|(id, _)| *id == node) else {
+        return Ok(JsValue::null());
+    };
+    let rect = *rect;
+    let mut row = ObjectInitializer::new(context);
+    row.property(js_string!("x"), rect[0], Attribute::all())
+        .property(js_string!("y"), rect[1], Attribute::all())
+        .property(js_string!("width"), rect[2], Attribute::all())
+        .property(js_string!("height"), rect[3], Attribute::all());
+    Ok(row.build().into())
+}
+
+fn mutation_tag_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    push(context, Effect::MutationTag(ordinal(args, 0)));
+    Ok(JsValue::undefined())
+}
+
+fn intersection_watch_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    push(
+        context,
+        Effect::IntersectionWatch(args.get(0).map(|v| v.to_boolean()).unwrap_or(false)),
+    );
+    Ok(JsValue::undefined())
+}
+
 /// `location.href = …`, `location.assign`, `location.replace` and `location = …`.
 fn navigate_native(
     _t: &JsValue,
@@ -776,16 +925,15 @@ fn cancel_native(
 /// realm is given stays right for as long as the realm is the one for this document — a script
 /// cannot add, remove or rewrite an element, so there is nothing for the table to fall behind, and
 /// a new document arrives with a new realm.
-fn document_native(
-    _t: &JsValue,
-    _a: &[JsValue],
-    context: &mut Context,
-) -> Result<JsValue, JsError> {
-    let page = page_of(context);
+fn element_rows(context: &mut Context, elements: &[crate::Element]) -> Result<JsValue, JsError> {
     let rows = JsArray::new(context)?;
-    for element in &page.elements {
+    for element in elements {
         let children =
             JsArray::from_iter(element.children.iter().map(|n| JsValue::from(*n)), context);
+        let child_nodes = JsArray::from_iter(
+            element.child_nodes.iter().map(|n| JsValue::from(*n)),
+            context,
+        );
         let classes = JsArray::from_iter(
             element.classes.iter().map(|c| js_string!(c.clone()).into()),
             context,
@@ -820,6 +968,12 @@ fn document_native(
                 )
                 .property(js_string!("parent"), element.parent, Attribute::all())
                 .property(js_string!("children"), children, Attribute::all())
+                .property(js_string!("childNodes"), child_nodes, Attribute::all())
+                .property(
+                    js_string!("kind"),
+                    if element.kind == 0 { 1 } else { element.kind },
+                    Attribute::all(),
+                )
                 .property(
                     js_string!("id"),
                     js_string!(element.id.clone()),
@@ -838,6 +992,20 @@ fn document_native(
         rows.push(row, context)?;
     }
     Ok(rows.into())
+}
+
+fn document_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    element_rows(context, &page.elements)
+}
+
+fn nodes_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    element_rows(context, &page.node_rows)
 }
 
 /// `document.createElement(tag)` — a number, and nothing else.
@@ -866,12 +1034,14 @@ fn build_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result
     let words = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
     let tag = arg(args, 2, context).trim().to_ascii_lowercase();
     let text = arg(args, 3, context);
+    let comment = args.get(4).map(|v| v.to_boolean()).unwrap_or(false);
     push(
         context,
         Effect::Create {
             temp,
             tag,
             words,
+            comment,
             text,
         },
     );

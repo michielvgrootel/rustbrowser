@@ -34,6 +34,36 @@ pub enum NodeKind {
     Doctype,
 }
 
+/// The kind of change a [`Mutation`] describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationKind {
+    ChildList,
+    Attributes,
+    CharacterData,
+}
+
+/// One actual change to a document, recorded when mutation logging is enabled.
+///
+/// Node ids name the nodes involved at the moment of the change. In particular, `removed_nodes`
+/// remain useful after unlinking: the record is a description of what happened, not a live tree
+/// query. `NULL` siblings mean that there was no sibling on that side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mutation {
+    pub kind: MutationKind,
+    pub target: NodeId,
+    pub added_nodes: Vec<NodeId>,
+    pub removed_nodes: Vec<NodeId>,
+    pub previous_sibling: NodeId,
+    pub next_sibling: NodeId,
+    /// Ancestors of `target` at the moment of the change, parent first. Subtree observers must use
+    /// this path rather than the tree's final state after a later removal in the same batch.
+    pub ancestors: Vec<NodeId>,
+    /// Identifies the script write that produced this record, when one was supplied by the realm.
+    pub tag: Option<u32>,
+    pub attribute_name: Option<Atom>,
+    pub old_value: Option<String>,
+}
+
 /// Rendering mode the parser chose from the doctype declaration. CSS reads it
 /// (`<img>` baseline in limited quirks, percent heights in quirks), so it has
 /// to travel with the document rather than stay inside the parser.
@@ -105,6 +135,12 @@ pub struct Document {
     pub elements_created: usize,
     /// Quirks mode, set once by the parser before anything renders.
     pub quirks: Quirks,
+    /// Mutation records are collected only while a script realm can consume them. Parsing a page
+    /// therefore pays for no observer bookkeeping, while script and input mutations do not need a
+    /// second, parallel description of the tree.
+    mutation_logging: bool,
+    mutation_tag: Option<u32>,
+    mutations: Vec<Mutation>,
 }
 
 impl Default for Document {
@@ -126,7 +162,53 @@ impl Document {
             id_index: FxHashMap::default(),
             elements_created: 0,
             quirks: Quirks::default(),
+            mutation_logging: false,
+            mutation_tag: None,
+            mutations: Vec::new(),
         }
+    }
+
+    /// Start or stop collecting mutation records. Disabling also drops records from the old
+    /// document; a navigation replaces the document and must not deliver its observers into the
+    /// next one.
+    pub fn set_mutation_logging(&mut self, enabled: bool) {
+        self.mutation_logging = enabled;
+        if !enabled {
+            self.mutations.clear();
+        }
+    }
+
+    pub fn set_mutation_tag(&mut self, tag: Option<u32>) {
+        self.mutation_tag = tag;
+    }
+
+    pub fn has_mutations(&self) -> bool {
+        !self.mutations.is_empty()
+    }
+
+    /// Take the records in mutation order, leaving the document ready for the next batch.
+    pub fn take_mutations(&mut self) -> Vec<Mutation> {
+        std::mem::take(&mut self.mutations)
+    }
+
+    fn record_mutation(&mut self, mut mutation: Mutation) {
+        if self.mutation_logging {
+            mutation.tag = self.mutation_tag;
+            self.mutations.push(mutation);
+        }
+    }
+
+    fn mutation_ancestors(&self, id: NodeId) -> Vec<NodeId> {
+        if !self.mutation_logging {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut current = self.node(id).map(|node| node.parent).unwrap_or(NULL);
+        while !current.is_null() {
+            out.push(current);
+            current = self.node(current).map(|node| node.parent).unwrap_or(NULL);
+        }
+        out
     }
 
     /// Intern a string. Callers lowercase first (HTML names are
@@ -178,6 +260,31 @@ impl Document {
         self.create_data(NodeKind::Text, data)
     }
 
+    /// Change a text or comment payload without replacing the node. This is the character-data
+    /// counterpart of `textContent` on an element, and is recorded as such when logging is on.
+    pub fn set_data(&mut self, id: NodeId, data: String) {
+        let Some(node) = self.node(id) else { return };
+        if !matches!(node.kind, NodeKind::Text | NodeKind::Comment) {
+            return;
+        }
+        let old = node.data.clone();
+        if let Some(node) = self.node_mut(id) {
+            node.data = data;
+        }
+        self.record_mutation(Mutation {
+            kind: MutationKind::CharacterData,
+            target: id,
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
+            previous_sibling: NULL,
+            next_sibling: NULL,
+            ancestors: self.mutation_ancestors(id),
+            tag: None,
+            attribute_name: None,
+            old_value: Some(old),
+        });
+    }
+
     #[inline]
     pub fn create_comment(&mut self, data: String) -> NodeId {
         self.create_data(NodeKind::Comment, data)
@@ -221,6 +328,22 @@ impl Document {
             self.nodes[last.0 as usize].next = child;
         }
         self.nodes[parent.0 as usize].last = child;
+        let (previous_sibling, next_sibling) = {
+            let node = &self.nodes[child.0 as usize];
+            (node.prev, node.next)
+        };
+        self.record_mutation(Mutation {
+            kind: MutationKind::ChildList,
+            target: parent,
+            added_nodes: vec![child],
+            removed_nodes: Vec::new(),
+            previous_sibling,
+            next_sibling,
+            ancestors: self.mutation_ancestors(parent),
+            tag: None,
+            attribute_name: None,
+            old_value: None,
+        });
     }
 
     /// Unlink a node from its parent, keeping its own subtree intact.
@@ -235,6 +358,18 @@ impl Document {
         if parent.is_null() {
             return;
         }
+        self.record_mutation(Mutation {
+            kind: MutationKind::ChildList,
+            target: parent,
+            added_nodes: Vec::new(),
+            removed_nodes: vec![child],
+            previous_sibling: prev,
+            next_sibling: next,
+            ancestors: self.mutation_ancestors(parent),
+            tag: None,
+            attribute_name: None,
+            old_value: None,
+        });
         if prev.is_null() {
             self.nodes[parent.0 as usize].first = next;
         } else {
@@ -267,12 +402,26 @@ impl Document {
             self.nodes[rprev.0 as usize].next = child;
         }
         self.nodes[r.0 as usize].prev = child;
+        self.record_mutation(Mutation {
+            kind: MutationKind::ChildList,
+            target: parent,
+            added_nodes: vec![child],
+            removed_nodes: Vec::new(),
+            previous_sibling: rprev,
+            next_sibling: r,
+            ancestors: self.mutation_ancestors(parent),
+            tag: None,
+            attribute_name: None,
+            old_value: None,
+        });
     }
 
     /// Set an attribute and keep the derived fast-path fields (`id_attr`,
     /// `classes`, `inline_style`, `id_index`) in sync.
     pub fn set_attr(&mut self, id: NodeId, name: Atom, value: String) {
         let key = self.atom(name).to_string();
+        let old = self.attr(id, name).map(str::to_string);
+        let exists = self.node(id).is_some();
         if let Some(n) = self.nodes.get_mut(id.0 as usize) {
             match n.attrs.iter_mut().find(|(k, _)| *k == name) {
                 Some(slot) => slot.1 = value.clone(),
@@ -304,6 +453,20 @@ impl Document {
             }
             _ => {}
         }
+        if exists {
+            self.record_mutation(Mutation {
+                kind: MutationKind::Attributes,
+                target: id,
+                added_nodes: Vec::new(),
+                removed_nodes: Vec::new(),
+                previous_sibling: NULL,
+                next_sibling: NULL,
+                ancestors: self.mutation_ancestors(id),
+                tag: None,
+                attribute_name: Some(name),
+                old_value: old,
+            });
+        }
     }
 
     /// Take an attribute away, keeping the same derived fast-path fields [`Document::set_attr`] keeps.
@@ -313,6 +476,7 @@ impl Document {
     /// `id_index` behind would have `getElementById` answer for an element that no longer has an `id`.
     pub fn remove_attr(&mut self, id: NodeId, name: Atom) {
         let key = self.atom(name).to_string();
+        let old = self.attr(id, name).map(str::to_string);
         let kept_id = if let Some(n) = self.nodes.get_mut(id.0 as usize) {
             n.attrs.retain(|(k, _)| *k != name);
             n.id_attr
@@ -344,6 +508,20 @@ impl Document {
                 }
             }
             _ => {}
+        }
+        if old.is_some() {
+            self.record_mutation(Mutation {
+                kind: MutationKind::Attributes,
+                target: id,
+                added_nodes: Vec::new(),
+                removed_nodes: Vec::new(),
+                previous_sibling: NULL,
+                next_sibling: NULL,
+                ancestors: self.mutation_ancestors(id),
+                tag: None,
+                attribute_name: Some(name),
+                old_value: old,
+            });
         }
     }
 
@@ -571,5 +749,45 @@ mod tests {
             None,
             "and the index lets go of an element with no `id` now"
         );
+    }
+
+    #[test]
+    fn mutation_log_is_opt_in_and_describes_actual_changes() {
+        let mut d = Document::new();
+        let div = d.intern("div");
+        let class = d.intern("class");
+        let parent = d.create_element(div);
+        let child = d.create_element(div);
+        let text = d.create_text("before".into());
+        d.append(parent, child);
+        d.append(child, text);
+        d.set_mutation_logging(true);
+
+        d.append(parent, text);
+        d.set_attr(child, class, "first".into());
+        d.set_data(text, "after".into());
+        d.detach(child);
+
+        let records = d.take_mutations();
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[0].kind, MutationKind::ChildList);
+        assert_eq!(records[0].target, child);
+        assert_eq!(records[0].removed_nodes, vec![text]);
+        assert_eq!(records[1].kind, MutationKind::ChildList);
+        assert_eq!(records[1].target, parent);
+        assert_eq!(records[1].added_nodes, vec![text]);
+        assert_eq!(records[2].kind, MutationKind::Attributes);
+        assert_eq!(records[2].attribute_name, Some(class));
+        assert_eq!(records[2].old_value, None);
+        assert_eq!(records[3].kind, MutationKind::CharacterData);
+        assert_eq!(records[3].target, text);
+        assert_eq!(records[3].old_value.as_deref(), Some("before"));
+        assert_eq!(records[4].kind, MutationKind::ChildList);
+        assert_eq!(records[4].removed_nodes, vec![child]);
+        assert!(!d.has_mutations());
+
+        d.set_mutation_logging(false);
+        d.set_attr(child, class, "ignored".into());
+        assert!(d.take_mutations().is_empty());
     }
 }

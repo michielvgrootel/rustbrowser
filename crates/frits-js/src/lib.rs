@@ -86,6 +86,31 @@ pub enum StorageArea {
     Session,
 }
 
+/// The kind of DOM change in a [`Mutation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationKind {
+    ChildList,
+    Attributes,
+    CharacterData,
+}
+
+/// A DOM change, with the node ids and old value needed to build a `MutationRecord` in the realm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mutation {
+    pub kind: MutationKind,
+    pub target: u32,
+    pub added_nodes: Vec<u32>,
+    pub removed_nodes: Vec<u32>,
+    pub previous_sibling: Option<u32>,
+    pub next_sibling: Option<u32>,
+    /// Parent-first ancestor ids captured when the mutation happened.
+    pub ancestors: Vec<u32>,
+    /// The realm write tag used to acknowledge a synchronous journal entry.
+    pub tag: Option<u32>,
+    pub attribute_name: Option<String>,
+    pub old_value: Option<String>,
+}
+
 /// What the page asked the world to do, as data the engine can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -108,6 +133,11 @@ pub enum Effect {
     Navigate(String),
     /// `location.reload()`.
     Reload,
+    /// Tag the next DOM effect so the realm can acknowledge its synchronous journal entry.
+    MutationTag(u32),
+    /// Whether any `IntersectionObserver` has a target. The engine uses this to avoid a realm
+    /// round trip on every pump for pages that never observe geometry.
+    IntersectionWatch(bool),
     /// Arm a timer. `every` marks an interval, which the engine re-arms rather than drops.
     /// `source` is what to run when it comes due — the realm writes `__fritsFire(id)` — and running
     /// it is all the engine has to do: the callback itself stays in the realm's own registry, so
@@ -145,6 +175,9 @@ pub enum Effect {
         /// children, and the document keeps the two as different kinds of node — which is why this
         /// says which it is rather than leaving the engine to guess from an empty tag.
         words: bool,
+        /// Whether this is a comment rather than a text node. Comments have the same detached
+        /// creation path but a different node kind and must not be cloned as words.
+        comment: bool,
         /// What the node holds: the words of a text node, or what `textContent` was set to before
         /// an element went anywhere. Empty means nothing was written.
         text: String,
@@ -415,6 +448,11 @@ pub struct Element {
     pub parent: u32,
     /// The elements inside this one, in document order — `children`, which is not `childNodes`.
     pub children: Vec<u32>,
+    /// Every direct child, including text and comment nodes, for `childNodes`.
+    pub child_nodes: Vec<u32>,
+    /// DOM node type: 1 for an element, 3 for text, 8 for a comment, 9 for a document.
+    /// Zero is treated as an element for compatibility with hand-written test rows.
+    pub kind: u8,
     /// `id`, empty when the element carries none.
     pub id: String,
     /// `class`, already split the way HTML splits it.
@@ -489,6 +527,10 @@ pub struct Page {
     /// The viewport and media preferences the current page was laid out with. `matchMedia` and the
     /// window's dimensions are answers about this state, not values invented by the realm.
     pub media: MediaCtx,
+    /// Viewport width, height, and scroll x/y in CSS pixels.
+    pub viewport: [f64; 4],
+    /// Element rectangles in layer coordinates as `[x, y, width, height]` pairs.
+    pub rects: Vec<(u32, [f64; 4])>,
     /// The document's elements, in document order, as [`Element`] describes them. Empty for a tab
     /// that has no document — `about:blank` has no elements either.
     ///
@@ -501,6 +543,10 @@ pub struct Page {
     /// and the reader's place as they are now. Nothing in a script can make it a moment out of date, and
     /// the engine may still have moved the document along between two of these.
     pub elements: Vec<Element>,
+    /// A snapshot of every node, including text and detached nodes. Live selectors still use
+    /// `elements` above; this separate view lets `childNodes`, cloning and mutation records name
+    /// text nodes and nodes that have already been detached.
+    pub node_rows: Vec<Element>,
     /// What the elements the page made have become, as pairs of the number the realm invented and the
     /// node id the document gave.
     ///
@@ -552,6 +598,12 @@ pub enum Request {
     /// order; the answer is an [`Outcome`] like any other run's, whose effects say whether the page
     /// objects to what the engine was about to do in response.
     Dispatch { event: Event, page: Page },
+    /// The engine applied a batch of DOM mutations. Deliver them to registered observers after the
+    /// document snapshot has been updated.
+    Mutate {
+        mutations: Vec<Mutation>,
+        page: Page,
+    },
     /// Close the thread.
     Quit,
 }
@@ -625,6 +677,15 @@ impl Runtime {
     pub fn dispatch(&mut self, event: &Event, page: &Page) -> Outcome {
         self.ask(Request::Dispatch {
             event: event.clone(),
+            page: page.clone(),
+        })
+    }
+
+    /// Tell the realm about mutations the engine has already applied. The prelude queues records
+    /// for its observers and schedules their callbacks as microtasks.
+    pub fn mutate(&mut self, mutations: &[Mutation], page: &Page) -> Outcome {
+        self.ask(Request::Mutate {
+            mutations: mutations.to_vec(),
             page: page.clone(),
         })
     }

@@ -62,7 +62,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use frits_core::color::Color;
-use frits_core::dom::{Document, NodeId, NodeKind};
+use frits_core::dom::{
+    Document, Mutation as DocumentMutation, MutationKind as DocumentMutationKind, NodeId, NodeKind,
+    NULL,
+};
 use frits_core::engine::{
     ConsoleLevel, EngineBackend, EngineCapabilities, EngineError, EngineStats, FrameInfo,
     FrameTarget, InputEvent, InputOutcome, LoadReason, LoadRequest, Modifiers, NavEvent, PageInfo,
@@ -76,8 +79,9 @@ use frits_core::{EngineKind, DEFAULT_USER_AGENT};
 use frits_css::StyleStats;
 use frits_html::decode_html;
 use frits_js::{
-    Effect, Element as JsElement, Event as JsEvent, Outcome as JsOutcome, Page as JsPage,
-    Runtime as JsRuntime, StorageArea, NO_NODE,
+    Effect, Element as JsElement, Event as JsEvent, Mutation as JsMutation,
+    MutationKind as JsMutationKind, Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime,
+    StorageArea, NO_NODE,
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{Client, Destination, Request, Url, WebStorage};
@@ -489,6 +493,13 @@ pub struct Engine {
     /// Whether the script queues are already being pumped. DOM writes from a script queue more
     /// work for the outer pump instead of recursively running it in the middle of its effects.
     js_pumping: bool,
+    /// True while an observer callback batch is being applied. Nested script pumps must leave the
+    /// new records for the outer loop instead of recursively delivering them.
+    js_flushing: bool,
+    /// The realm write tag applying to the next DOM effect.
+    js_mutation_tag: Option<u32>,
+    /// Whether the realm currently has at least one intersection target.
+    js_intersection_active: bool,
     js_script_dirty: bool,
     /// Whether `DOMContentLoaded` has been said for this document — where the document has got to,
     /// rather than what a realm has been told. Said once, from the moment the two queues the page
@@ -601,6 +612,7 @@ impl Engine {
             || self.need_style
             || self.need_layout
             || self.need_list
+            || self.page.doc.has_mutations()
     }
 
     /// An engine with a client of the stock settings — the cookies, cache and sockets a
@@ -649,6 +661,9 @@ impl Engine {
             js_defer: VecDeque::new(),
             js_seen_scripts: FxHashSet::default(),
             js_pumping: false,
+            js_flushing: false,
+            js_mutation_tag: None,
+            js_intersection_active: false,
             js_script_dirty: false,
             js_ready: false,
             js_prevented: false,
@@ -812,6 +827,10 @@ impl Engine {
         self.js_defer.clear();
         self.js_seen_scripts.clear();
         self.js_pumping = false;
+        self.js_flushing = false;
+        self.js_mutation_tag = None;
+        self.js_intersection_active = false;
+        self.page.doc.set_mutation_logging(false);
         self.js_script_dirty = false;
         self.js_ready = false;
         self.js_open = false;
@@ -1575,6 +1594,12 @@ impl Engine {
             self.navigate(url, reason, None);
         }
         self.run_pipeline();
+        // Input and form code can change the document without producing a script effect batch.
+        // Give those changes the same observer delivery as script writes.
+        self.flush_mutations();
+        if self.js_open && self.js_intersection_active {
+            self.run_script("__fritsTick()");
+        }
     }
 
     /// Fold a document's bytes into the engine: parse, extract, resolve, and ask for
@@ -2281,13 +2306,16 @@ impl Engine {
             // the page before, since an engine that rebuilt its boxes but kept the last page's
             // `window` would be the worst of both.
             self.js_open = true;
+            self.page.doc.set_mutation_logging(true);
             let opened = self.js.open(&page);
             self.apply_effects(&opened);
+            self.flush_mutations();
         }
         let started = Instant::now();
         let outcome = what(&mut self.js, &page);
         self.page.script_ms += elapsed_ms(started);
         self.apply_effects(&outcome);
+        self.flush_mutations();
         outcome
     }
 
@@ -2351,7 +2379,15 @@ impl Engine {
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
             media: self.style.media(),
+            viewport: [
+                self.viewport.w as f64,
+                self.viewport.h as f64,
+                self.page.scroll.x as f64,
+                self.page.scroll.y as f64,
+            ],
+            rects: self.js_rects(),
             elements: self.js_elements(),
+            node_rows: self.js_node_rows(),
             // Taken rather than copied: the realm is told once what the elements it made became,
             // and telling it twice would have it moving handles it has already moved.
             adopted: std::mem::take(&mut self.js_adopted),
@@ -2370,64 +2406,141 @@ impl Engine {
     /// elements written *behind* the running script. This engine parses a document and only then
     /// runs its scripts, so there is no half-parsed moment for a script to look around in.
     fn js_elements(&self) -> Vec<JsElement> {
+        let place = self.js_place();
+        self.page
+            .doc
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter(|id| {
+                self.page
+                    .doc
+                    .node(*id)
+                    .is_some_and(|node| node.kind == NodeKind::Element)
+            })
+            .filter_map(|id| self.js_row(id, place))
+            .collect()
+    }
+
+    /// Every node, including text and nodes no longer attached to the document. Detached nodes in
+    /// `removedNodes` still have a real row while ordinary selector reads remain limited to the
+    /// live element snapshot.
+    fn js_node_rows(&self) -> Vec<JsElement> {
+        let place = self.js_place();
+        self.page
+            .doc
+            .nodes
+            .iter()
+            .filter_map(|(index, _)| self.js_row(NodeId(index as u32), place))
+            .collect()
+    }
+
+    fn js_place(&self) -> Option<[u32; 2]> {
         let doc = &self.page.doc;
-        // The engine keeps a place for one element — the field that has the keyboard — and working
-        // out where in that field's words it stands is this side's business rather than the realm's:
-        // the place is measured against what the field *shows*, which is what the caret is drawn
-        // against and what a password shows as one bullet to a character. Clamped to what the field
-        // holds *now*, the way the caret is when it is painted, because words written out from under
-        // the reader can leave their place past the end of them; and the two ends given low first,
-        // so what crosses is a place and a choice rather than two numbers to be made sense of.
-        let place = self.focus.and_then(|focused| {
-            let held = frits_layout::control_of(doc, focused)?
-                .shown
-                .chars()
-                .count();
-            let at = self.caret.map_or(held, |at| at.min(held));
-            let anchor = self.anchor.map_or(at, |anchor| anchor.min(held));
-            Some([at.min(anchor) as u32, at.max(anchor) as u32])
-        });
-        let found = doc.descendants(NodeId::ROOT);
-        let mut out = Vec::with_capacity(found.len());
-        for id in found {
-            let Some(node) = doc.node(id) else { continue };
-            if node.kind != NodeKind::Element {
+        let focused = self.focus?;
+        let held = frits_layout::control_of(doc, focused)?
+            .shown
+            .chars()
+            .count();
+        let at = self.caret.map_or(held, |at| at.min(held));
+        let anchor = self.anchor.map_or(at, |anchor| anchor.min(held));
+        Some([at.min(anchor) as u32, at.max(anchor) as u32])
+    }
+
+    fn js_row(&self, id: NodeId, place: Option<[u32; 2]>) -> Option<JsElement> {
+        let doc = &self.page.doc;
+        let node = doc.node(id)?;
+        let child_nodes: Vec<u32> = doc.children(id).into_iter().map(|child| child.0).collect();
+        let children = child_nodes
+            .iter()
+            .copied()
+            .filter(|child| {
+                doc.node(NodeId(*child))
+                    .is_some_and(|node| node.kind == NodeKind::Element)
+            })
+            .collect();
+        let kind = match node.kind {
+            NodeKind::Document => 9,
+            NodeKind::Element => 1,
+            NodeKind::Text => 3,
+            NodeKind::Comment => 8,
+            NodeKind::Doctype => 10,
+        };
+        Some(JsElement {
+            node: id.0,
+            tag: doc.atom(node.tag).to_string(),
+            parent: node.parent.0,
+            children,
+            child_nodes,
+            kind,
+            id: node
+                .id_attr
+                .map_or_else(String::new, |a| doc.atom(a).to_string()),
+            classes: node
+                .classes
+                .iter()
+                .map(|c| doc.atom(*c).to_string())
+                .collect(),
+            attrs: node
+                .attrs
+                .iter()
+                .map(|(k, v)| (doc.atom(*k).to_string(), v.clone()))
+                .collect(),
+            text: match node.kind {
+                NodeKind::Text | NodeKind::Comment => node.data.clone(),
+                _ => doc.text_content(id),
+            },
+            selection: if self.focus == Some(id) { place } else { None },
+        })
+    }
+
+    /// Border boxes in layer coordinates, unioned across every box belonging to an element. The
+    /// realm subtracts the viewport scroll when it answers `getBoundingClientRect` or computes an
+    /// intersection, so both use the same geometry as painting and hit testing.
+    fn js_rects(&self) -> Vec<(u32, [f64; 4])> {
+        fn collect(bx: &LayoutBox, out: &mut FxHashMap<NodeId, Rect>) {
+            if let Some(id) = bx.node {
+                let rect = bx.rect;
+                out.entry(id)
+                    .and_modify(|bounds| {
+                        let left = bounds.x.min(rect.x);
+                        let top = bounds.y.min(rect.y);
+                        let right = (bounds.x + bounds.w).max(rect.x + rect.w);
+                        let bottom = (bounds.y + bounds.h).max(rect.y + rect.h);
+                        *bounds = Rect::from_ltrb(left, top, right, bottom);
+                    })
+                    .or_insert(rect);
+            }
+            for child in &bx.children {
+                collect(child, out);
+            }
+        }
+        let Some(tree) = self.page.tree.as_ref() else {
+            return Vec::new();
+        };
+        let mut boxes = FxHashMap::default();
+        collect(&tree.root, &mut boxes);
+        let mut out = Vec::new();
+        for id in self.page.doc.descendants(NodeId::ROOT) {
+            if !self
+                .page
+                .doc
+                .node(id)
+                .is_some_and(|node| node.kind == NodeKind::Element)
+            {
                 continue;
             }
-            // Text nodes have no row of their own; they arrive as the `text` of the element they
-            // are inside, which is all of them a script can ask for.
-            let children = doc
-                .children(id)
-                .into_iter()
-                .filter(|c| doc.node(*c).is_some_and(|n| n.kind == NodeKind::Element))
-                .map(|c| c.0)
-                .collect();
-            out.push(JsElement {
-                node: id.0,
-                tag: doc.atom(node.tag).to_string(),
-                // `NULL` and `frits_js::NO_NODE` are the same number on purpose: the document node is
-                // not an element, so an element under it has no row to be found in.
-                parent: node.parent.0,
-                children,
-                id: node
-                    .id_attr
-                    .map_or_else(String::new, |a| doc.atom(a).to_string()),
-                classes: node
-                    .classes
-                    .iter()
-                    .map(|c| doc.atom(*c).to_string())
-                    .collect(),
-                attrs: node
-                    .attrs
-                    .iter()
-                    .map(|(k, v)| (doc.atom(*k).to_string(), v.clone()))
-                    .collect(),
-                text: doc.text_content(id),
-                // Only the field the keyboard is in has a place to report; every other row says so
-                // by saying nothing, and the realm answers a field nobody is writing in from the
-                // length of its own words.
-                selection: if self.focus == Some(id) { place } else { None },
-            });
+            let Some(bounds) = boxes.get(&id).copied() else {
+                continue;
+            };
+            out.push((
+                id.0,
+                [
+                    bounds.x as f64,
+                    bounds.y as f64,
+                    bounds.w as f64,
+                    bounds.h as f64,
+                ],
+            ));
         }
         out
     }
@@ -2465,6 +2578,12 @@ impl Engine {
         }
         let mut changed = false;
         for effect in &outcome.effects {
+            if let Effect::MutationTag(tag) = effect {
+                self.js_mutation_tag = Some(*tag);
+                continue;
+            }
+            let tag = self.js_mutation_tag.take();
+            self.page.doc.set_mutation_tag(tag);
             match effect {
                 Effect::Console { level, text } => self.console(*level, text.clone()),
                 Effect::Cookie(raw) => {
@@ -2534,6 +2653,10 @@ impl Engine {
                         self.emit(NavEvent::Title(title));
                     }
                 }
+                Effect::MutationTag(_) => unreachable!("tags are handled before the effect match"),
+                Effect::IntersectionWatch(active) => {
+                    self.js_intersection_active = *active;
+                }
                 Effect::Arm {
                     id,
                     delay_ms,
@@ -2565,13 +2688,16 @@ impl Engine {
                     temp,
                     tag,
                     words,
+                    comment,
                     text,
                 } => {
                     // An element the page has made is going somewhere, so the document is told what
                     // it is. Built detached and linked by the effect that follows, because where a
                     // node goes is the next decision's and folding the two together would be one
                     // effect answering two questions.
-                    let node = if *words {
+                    let node = if *comment {
+                        self.page.doc.create_comment(text.clone())
+                    } else if *words {
                         self.page.doc.create_text(text.clone())
                     } else {
                         let atom = self.page.doc.intern(tag);
@@ -2613,15 +2739,22 @@ impl Engine {
                 }
                 Effect::Text { node, text } => {
                     if let Some(at) = self.js_node(*node) {
-                        // Every child goes and one run of words takes their place, which is what
-                        // `textContent` means and what makes writing the empty string a way to empty
-                        // an element rather than a way to give it an invisible child.
-                        for child in self.page.doc.children(at) {
-                            self.page.doc.detach(child);
-                        }
-                        if !text.is_empty() {
-                            let run = self.page.doc.create_text(text.clone());
-                            self.page.doc.append(at, run);
+                        let character_data = self.page.doc.node(at).is_some_and(|node| {
+                            matches!(node.kind, NodeKind::Text | NodeKind::Comment)
+                        });
+                        if character_data {
+                            self.page.doc.set_data(at, text.clone());
+                        } else {
+                            // Every child goes and one run of words takes their place, which is what
+                            // `textContent` means and what makes writing the empty string a way to empty
+                            // an element rather than a way to give it an invisible child.
+                            for child in self.page.doc.children(at) {
+                                self.page.doc.detach(child);
+                            }
+                            if !text.is_empty() {
+                                let run = self.page.doc.create_text(text.clone());
+                                self.page.doc.append(at, run);
+                            }
                         }
                         changed = true;
                     }
@@ -2647,6 +2780,7 @@ impl Engine {
                     self.js_prevented = true;
                 }
             }
+            self.page.doc.set_mutation_tag(None);
         }
         if changed {
             // The document moved, and everything that reads it rather than paints it is now a moment
@@ -2658,6 +2792,65 @@ impl Engine {
             self.js_reextract();
             self.pump_scripts();
         }
+    }
+
+    /// Deliver records after the engine has applied them. Callback effects go through the ordinary
+    /// effect path; if they change the document again, the loop takes that next batch rather than
+    /// recursively entering the realm while its previous answer is still being applied.
+    fn flush_mutations(&mut self) {
+        if !self.js_open || self.js_flushing {
+            return;
+        }
+        self.js_flushing = true;
+        while self.page.doc.has_mutations() {
+            // Build this before taking the log: `js_page` includes the all-node snapshot, which is
+            // what makes removed nodes wrappable in the realm.
+            let page = self.js_page();
+            let recorded = self.page.doc.take_mutations();
+            let mutations = self.js_mutations(recorded);
+            let started = Instant::now();
+            let outcome = self.js.mutate(&mutations, &page);
+            self.page.script_ms += elapsed_ms(started);
+            self.apply_effects(&outcome);
+        }
+        self.js_flushing = false;
+    }
+
+    fn js_mutations(&self, recorded: Vec<DocumentMutation>) -> Vec<JsMutation> {
+        recorded
+            .into_iter()
+            .map(|mutation| {
+                let attribute_name = mutation
+                    .attribute_name
+                    .map(|name| self.page.doc.atom(name).to_string());
+                JsMutation {
+                    kind: match mutation.kind {
+                        DocumentMutationKind::ChildList => JsMutationKind::ChildList,
+                        DocumentMutationKind::Attributes => JsMutationKind::Attributes,
+                        DocumentMutationKind::CharacterData => JsMutationKind::CharacterData,
+                    },
+                    target: mutation.target.0,
+                    added_nodes: mutation
+                        .added_nodes
+                        .into_iter()
+                        .map(|node| node.0)
+                        .collect(),
+                    removed_nodes: mutation
+                        .removed_nodes
+                        .into_iter()
+                        .map(|node| node.0)
+                        .collect(),
+                    previous_sibling: (mutation.previous_sibling != NULL)
+                        .then_some(mutation.previous_sibling.0),
+                    next_sibling: (mutation.next_sibling != NULL)
+                        .then_some(mutation.next_sibling.0),
+                    ancestors: mutation.ancestors.into_iter().map(|node| node.0).collect(),
+                    tag: mutation.tag,
+                    attribute_name,
+                    old_value: mutation.old_value,
+                }
+            })
+            .collect()
     }
 
     /// A node the realm named, as the document knows it.
@@ -3485,9 +3678,7 @@ impl Engine {
                 }
                 match kept {
                     Some(text) => {
-                        if let Some(n) = doc.node_mut(text) {
-                            n.data = words.to_string();
-                        }
+                        doc.set_data(text, words.to_string());
                     }
                     None => {
                         let text = doc.create_text(words.to_string());

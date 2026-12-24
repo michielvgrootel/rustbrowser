@@ -5,7 +5,9 @@
 //! engine.
 
 use frits_core::engine::{ConsoleLevel, Modifiers};
-use frits_js::{Effect, Element, Event, Outcome, Page, Runtime, StorageArea, NO_NODE};
+use frits_js::{
+    Effect, Element, Event, Mutation, MutationKind, Outcome, Page, Runtime, StorageArea, NO_NODE,
+};
 
 /// The document the fixture page is made of, written the way the engine writes it: one row per
 /// element, in document order. The node ids are the parser's rather than consecutive, because a
@@ -736,6 +738,7 @@ fn a_page_can_build_an_element_and_put_it_somewhere() {
                 temp: FIRST_MADE,
                 tag: "p".to_string(),
                 words: false,
+                comment: false,
                 text: "hi".to_string(),
             },
             Effect::Put {
@@ -978,6 +981,7 @@ fn a_node_put_in_front_of_another_names_the_sibling_it_goes_before() {
                 temp: FIRST_MADE,
                 tag: "i".to_string(),
                 words: false,
+                comment: false,
                 text: String::new(),
             },
             Effect::Put {
@@ -1004,6 +1008,7 @@ fn a_run_of_words_is_a_node_of_its_own() {
                 temp: FIRST_MADE,
                 tag: String::new(),
                 words: true,
+                comment: false,
                 text: "words".to_string(),
             },
             Effect::Put {
@@ -3507,4 +3512,98 @@ fn an_addresses_pairs_are_its_query_and_not_a_copy_of_it() {
         out.value,
         "https://elsewhere.test/away?a=1&back=https%3A%2F%2Felsewhere.test%2Faway"
     );
+}
+
+#[test]
+fn dataset_and_deep_clone_reflect_attributes_text_and_siblings() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var el = document.createElement('div');
+               el.dataset.fooBar = 'one';
+               el.textContent = 'hello';
+               var clone = el.cloneNode(true);
+               [el.getAttribute('data-foo-bar'), clone.getAttribute('data-foo-bar'),
+                clone.textContent, clone.childNodes.length, clone === el,
+                clone.firstChild.nodeType].join('|')"#
+        ),
+        "one|one|hello|1|false|3"
+    );
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var parent = document.createElement('div');
+               var a = document.createElement('a'), b = document.createElement('b');
+               parent.append(a, b);
+               var c = document.createElement('c');
+               b.before(c);
+               [parent.children.length, parent.children[1] === c,
+                c.nextSibling === b, b.previousElementSibling === c].join('|')"#
+        ),
+        "3|true|true|true"
+    );
+}
+
+#[test]
+fn mutation_observers_batch_records_and_take_records() {
+    let mut runtime = opened();
+    runtime.run(
+        "var observer = new MutationObserver(function (records) { \
+           console.log(records.map(function (r) { \
+             return [r.type, r.target.tagName, r.addedNodes.length, r.removedNodes.length, \
+                     String(r.attributeName), String(r.oldValue)].join(':'); \
+           }).join('|')); \
+         }); \
+         observer.observe(document.body, { childList: true, attributes: true, \
+                           attributeOldValue: true, subtree: true });",
+        &page(),
+    );
+    let mutations = vec![
+        Mutation {
+            kind: MutationKind::ChildList,
+            target: 3,
+            added_nodes: vec![10],
+            removed_nodes: vec![4],
+            previous_sibling: Some(7),
+            next_sibling: None,
+            ancestors: vec![1, 0],
+            tag: None,
+            attribute_name: None,
+            old_value: None,
+        },
+        Mutation {
+            kind: MutationKind::Attributes,
+            target: 4,
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
+            ancestors: vec![3, 1, 0],
+            tag: None,
+            attribute_name: Some("class".to_string()),
+            old_value: Some("big lead".to_string()),
+        },
+    ];
+    let out = runtime.mutate(&mutations, &page());
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Console { text, .. }
+                if text == "childList:BODY:1:1:null:null|attributes:H1:0:0:class:big lead"
+        )),
+        "the callback receives both records with their node identities: {out:?}"
+    );
+
+    let taken = runtime.evaluate(
+        "var o = new MutationObserver(function () {}); \
+         o.observe(document.getElementById('headline'), { attributes: true, attributeOldValue: true }); \
+         __fritsMutate([{ type: 'attributes', target: 4, addedNodes: [], removedNodes: [], \
+                         previousSibling: null, nextSibling: null, attributeName: 'class', \
+                         oldValue: 'big lead' }]); \
+         var records = o.takeRecords(); \
+         [records.length, records[0].oldValue, o.takeRecords().length].join('|')",
+        &page(),
+    );
+    assert_eq!(taken.value, "1|big lead|0");
 }

@@ -498,9 +498,13 @@ impl<'a> Parser<'a> {
                 .node(last)
                 .is_some_and(|n| n.kind == NodeKind::Text)
         {
-            if let Some(n) = self.doc.node_mut(last) {
-                n.data.push_str(text);
-            }
+            let data = self
+                .doc
+                .node(last)
+                .map(|n| n.data.clone())
+                .unwrap_or_default()
+                + text;
+            self.doc.set_data(last, data);
             return;
         }
         let t = self.doc.create_text(text.to_string());
@@ -565,9 +569,13 @@ impl<'a> Parser<'a> {
                 .node(prev)
                 .is_some_and(|n| n.kind == NodeKind::Text)
         {
-            if let Some(n) = self.doc.node_mut(prev) {
-                n.data.push_str(text);
-            }
+            let data = self
+                .doc
+                .node(prev)
+                .map(|n| n.data.clone())
+                .unwrap_or_default()
+                + text;
+            self.doc.set_data(prev, data);
             return;
         }
         let t = self.doc.create_text(text.to_string());
