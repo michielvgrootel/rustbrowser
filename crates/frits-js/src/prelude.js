@@ -288,6 +288,48 @@
   // happened to, and the fields of that kind of happening — and what comes back is the one thing the
   // engine has to learn from a page: whether it refuses to let the engine do what the event was heading
   // for.
+  // Avoid turning the whole document into Boa rows for an event nobody can
+  // hear. The engine supplies the event path when it can; without one, fall
+  // back to checking all element listeners conservatively. Document/window
+  // listeners matter only in the phase the dispatcher will actually visit.
+  var event_has_listeners = function (type, travels, hit, path) {
+    var list = listeners[type];
+    if (list && list.length) {
+      if (travels || hit === NO_NODE) return true;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].capture) return true;
+      }
+    }
+    var found = false;
+    var contains_hit = hit === NO_NODE;
+    if (path && path.length) {
+      for (var i = 0; i < path.length; i++) {
+        if (path[i] === hit) contains_hit = true;
+        var where = on_element.get(path[i]), held = where && where[type];
+        if (!held) continue;
+        for (var j = 0; j < held.length; j++) {
+          if (held[j].capture || travels || path[i] === hit) return true;
+        }
+      }
+    }
+    if (contains_hit) return false;
+    // A detached target or a caller without a path cannot be matched against
+    // the live tree here. Keep the old conservative answer in that case.
+    on_element.forEach(function (where) {
+      if (found) return;
+      var held = where[type];
+      if (held && held.length) found = true;
+    });
+    return found;
+  };
+  globalThis.__fritsHasListeners = function (type, node, bubbles, path) {
+    return event_has_listeners(
+      text(type),
+      bubbles === undefined ? true : !!bubbles,
+      typeof node === 'number' ? node : NO_NODE,
+      path
+    );
+  };
   globalThis.__fritsDispatch = function (row) {
     stale();
     read();
@@ -432,6 +474,12 @@
       type: text(type), node: node === undefined ? NO_NODE : node,
       cancelable: !!cancelable, source: source
     });
+  };
+  // The document's own lifecycle events have no observable event object when nobody listens.
+  // Avoid the dispatch's DOM refresh in that case; the caller still updates readyState first.
+  var fire_document = function (type) {
+    if (!event_has_listeners(type, true, NO_NODE, [])) return false;
+    return fire(type, false);
   };
   var dispatch = function (event, node) {
     if (!event || !event.type) return true;
@@ -1025,7 +1073,9 @@
   // document nothing at all — which is what a page that builds a list and throws half of it away
   // deserves, and what one that builds ten thousand elements a second does not deserve to pay for.
   var made = null;
-  var known = null;  // all-node rows supplied with a mutation batch, including detached nodes
+  var known = null;  // lazily fetched all-node rows, including text and detached nodes
+  var row_list = null; // the native element array behind rows
+  var refresh = false, adopted_rows = false;
 
   // Move every realm-side association when the engine assigns a real node id to a made element.
   // This is separate from reading the document because a script may insert an element and never
@@ -1034,6 +1084,7 @@
     if (!given) given = new Map();
     if (!made) made = new Map();
     var adopted = __fritsAdopted();
+    if (adopted.length) adopted_rows = true;
     for (var i = 0; i < adopted.length; i += 2) {
       var was = adopted[i], now = adopted[i + 1];
       var held = given.get(was);
@@ -1064,26 +1115,57 @@
     }
   };
   var read = function () {
-    if (rows) return;
-    rows = new Map(); order = [];
+    if (rows && !refresh) return;
     adopt();
-    known = new Map();
     var list = __fritsDocument();
-    for (var j = 0; j < list.length; j++) {
-      rows.set(list[j].node, list[j]);
-      order.push(list[j].node);
+    // If the native array is unchanged, neither element rows nor their order moved. Adoption is
+    // different: node ids may have changed even when the rows themselves are identical.
+    if (rows && list === row_list && !adopted_rows) {
+      refresh = false;
+      // Detached rows can change while the element table stays identical, so their lazy
+      // entries must start fresh on this refresh rather than surviving in `known`.
+      known = new Map();
+      return;
     }
-    var extra = __fritsNodes();
-    for (var k = 0; k < extra.length; k++) known.set(extra[k].node, extra[k]);
+    var changed = list.__fritsChanged;
+    var shape_changed = list.__fritsShapeChanged;
+    if (rows && !adopted_rows && !shape_changed && changed) {
+      // Only the rows rebuilt by the native cache need to replace their map entries.
+      for (var j = 0; j < changed.length; j++) {
+        var row = list[changed[j]];
+        rows.set(row.node, row);
+      }
+    } else {
+      // Missing metadata, membership changes, and reordering use the conservative full rebuild.
+      rows = new Map(); order = [];
+      for (var j = 0; j < list.length; j++) {
+        rows.set(list[j].node, list[j]);
+        order.push(list[j].node);
+      }
+    }
+    row_list = list;
+    // All-node rows are loaded on demand from here. A new element table can also describe a new
+    // set of detached nodes, so old lazy rows must not survive it.
+    known = new Map();
+    refresh = false;
+    adopted_rows = false;
+  };
+  var known_row = function (node) {
+    if (!known) return null;
+    var row = known.get(node);
+    if (row) return row;
+    row = __fritsNode(node);
+    if (row) known.set(node, row);
+    return row;
   };
   // The rows are the realm's copy of a document the engine owns, and the engine writes into it: a
   // character the reader typed is in the field before the page is told about it, and the reader's place
-  // inside a field moves with an arrow key that tells the page nothing at all. So every request starts by
-  // throwing the copy away — which is what `__fritsForget` below is for — and whoever asks a question
-  // afterwards gets the document as it is now rather than as it was when the page first looked. What is
-  // *not* dropped is `given` — an element the page holds in a variable is one object for as long as the
-  // document lives, and two lookups of the same element still have to be `===` to each other.
-  var stale = function () { rows = null; known = null; };
+  // inside a field moves with an arrow key that tells the page nothing at all. Every request marks the
+  // view for refresh — which is what `__fritsForget` below is for — and `read` reuses it only when the
+  // native table proves that nothing moved. What is *not* dropped is `given` — an element the page holds
+  // in a variable is one object for as long as the document lives, and two lookups of the same element
+  // still have to be `===` to each other.
+  var stale = function () { refresh = true; };
   // The engine's way of saying *look again*. Everything comes in through here — a script, a timer's
   // callback, an event — because the engine may have written into the document since the last of them, and
   // a telling is not the only thing it does. A dispatch goes through it twice over, which costs nothing:
@@ -1129,7 +1211,7 @@
         id: '', class: [], attrs: {}, text: root ? root.text : '', selection: null
       };
     }
-    return rows.get(node) || known.get(node);
+    return rows.get(node) || known_row(node);
   };
 
   var direct_nodes = function (row) {
@@ -1280,7 +1362,7 @@
   var row_for = function (node) {
     read();
     if (made.has(node)) return null;
-    return rows.get(node) || known.get(node) || null;
+    return rows.get(node) || known_row(node) || null;
   };
   var note_attr = function (node, name, value) {
     var m = made.get(node);
@@ -1665,7 +1747,7 @@
   // A selector is a list of chains. Alongside the ordinary compounds, a chain may be anchored at
   // `:scope`: `leading` describes the relation from that anchor to its first compound, and
   // `combinators` describes the relations between the remaining compounds.
-  var parse = function (selector) {
+  var parse_uncached = function (selector) {
     var parts = alternatives(selector), list = [];
     for (var p = 0; p < parts.length; p++) {
       var written = parts[p].trim();
@@ -1702,6 +1784,36 @@
     }
     return list;
   };
+  // Parsing is independent of the document. Mutation callbacks often ask `matches()` for the same
+  // selector thousands of times, so retain the parsed chains instead of running the regular
+  // expression parser on every node.
+  var parsed_selectors = new Map();
+  var parse = function (selector) {
+    var key = String(selector), cached = parsed_selectors.get(key);
+    if (cached) return cached;
+    var parsed = parse_uncached(key);
+    parsed_selectors.set(key, parsed);
+    return parsed;
+  };
+  // A chain consisting of one unscoped tag needs no ancestor walk. Split these alternatives out
+  // of a selector list so a page querying dozens of custom tags does not test every tag against
+  // every element separately.
+  var simple_tag = function (chain) {
+    if (chain.scoped || chain.length !== 1 || chain.combinators.length) return null;
+    var compound = chain[0];
+    if (!compound.tag || compound.any || compound.id || compound.class.length ||
+        compound.attr.length || (compound.not && compound.not.length)) return null;
+    return compound.tag;
+  };
+  var split_simple_tags = function (chains) {
+    var tags = new Set(), complex = [];
+    for (var i = 0; i < chains.length; i++) {
+      var tag = simple_tag(chains[i]);
+      if (tag === null) complex.push(chains[i]);
+      else tags.add(tag);
+    }
+    return { tags: tags, complex: complex };
+  };
   var hits = function (row, c) {
     if (!row || !c) return false;
     if (c.tag && row.tag !== c.tag) return false;
@@ -1720,6 +1832,13 @@
   // parent to match. A scoped chain then checks the relation from the original scope to the first
   // compound, rather than allowing an ancestor outside that scope to satisfy it.
   var matches_chain = function (node, chains, scope) {
+    if (chains.length === 1) {
+      var tag = simple_tag(chains[0]);
+      if (tag !== null) {
+        var simple_row = row_of(node);
+        return !!simple_row && simple_row.tag === tag;
+      }
+    }
     for (var k = 0; k < chains.length; k++) {
       var chain = chains[k];
       if (chain.scoped && chain.length === 0) {
@@ -1783,16 +1902,28 @@
   var looked = function (root, chain) {
     var list = root === undefined ? (read(), order) : below(root), out = [];
     var scope = root === undefined ? 0 : root;
+    var simple = split_simple_tags(chain);
     for (var i = 0; i < list.length; i++) {
-      if (matches_chain(list[i], chain, scope)) out.push(wrap(list[i]));
+      var row = row_of(list[i]);
+      var matched = !!row && simple.tags.has(row.tag);
+      if (!matched && simple.complex.length) {
+        matched = matches_chain(list[i], simple.complex, scope);
+      }
+      if (matched) out.push(wrap(list[i]));
     }
     return out;
   };
   var looked_one = function (root, chain) {
     var list = root === undefined ? (read(), order) : below(root);
     var scope = root === undefined ? 0 : root;
+    var simple = split_simple_tags(chain);
     for (var i = 0; i < list.length; i++) {
-      if (matches_chain(list[i], chain, scope)) return wrap(list[i]);
+      var row = row_of(list[i]);
+      var matched = !!row && simple.tags.has(row.tag);
+      if (!matched && simple.complex.length) {
+        matched = matches_chain(list[i], simple.complex, scope);
+      }
+      if (matched) return wrap(list[i]);
     }
     return null;
   };
@@ -2673,6 +2804,18 @@
     return records;
   };
   globalThis.MutationObserver = MutationObserver;
+  // The engine asks this before deciding whether a mutation batch needs a snapshot and a realm
+  // call. A disconnected observer can still have local journal entries waiting for acknowledgement,
+  // so keep those entries in the answer even when no observer can receive a new record.
+  globalThis.__fritsHasMutationObservers = function () {
+    // A disconnected observer remains in this array, but has no registration that can receive a
+    // record. Do not make the engine pay for a snapshot and a realm delivery for every mutation
+    // merely because such an object still exists. Local records still need acknowledgement.
+    for (var i = 0; i < observers.length; i++) {
+      if (observers[i].__observations.length) return true;
+    }
+    return local_mutations.size > 0;
+  };
 
   var mutation_matches = function (observation, row) {
     if (row.type === 'childList' && !observation.childList) return false;
@@ -3067,12 +3210,12 @@
   // answer the specification gives it.
   globalThis.__fritsReady = function () {
     state = 'interactive';
-    fire('DOMContentLoaded');
+    fire_document('DOMContentLoaded');
   };
 
   globalThis.__fritsLoad = function () {
     state = 'complete';
-    fire('load');
+    fire_document('load');
   };
 
   // Dialogues this browser has no window for. The words still reach the console, which is where a

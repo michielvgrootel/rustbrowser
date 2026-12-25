@@ -17,9 +17,10 @@
 //! what happened comes in as one object, and whether the page objects to it comes back as an effect.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 use boa_engine::{
     js_string,
@@ -41,6 +42,29 @@ const NO_PAGE: &str = "there is no page open in the script engine";
 /// here, and [`crate::MADE_FROM`] is where it stops.
 const MADE_NEXT: u32 = NO_NODE - 1;
 
+/// Converted JavaScript rows and the engine snapshot they came from.
+#[derive(Debug)]
+struct RowCache {
+    snapshot: Arc<Page>,
+    rows: JsValue,
+    /// Converted rows by node id, together with the source row they were built from. A changed
+    /// document only needs to rebuild the rows whose source actually changed.
+    values: BTreeMap<u32, (crate::Element, JsValue)>,
+    /// Rows optimistically changed in JavaScript but not yet confirmed by the engine. They must be
+    /// rebuilt even when the engine declined the corresponding effect.
+    dirty_nodes: BTreeSet<u32>,
+}
+
+/// A newly converted table and the small amount of metadata the prelude needs to update its maps.
+struct ConvertedRows {
+    rows: JsArray,
+    values: BTreeMap<u32, (crate::Element, JsValue)>,
+    /// Indices of rows whose JavaScript object was rebuilt, not node ids.
+    changed: Vec<u32>,
+    /// Whether node membership or document order changed and a full map rebuild is required.
+    shape_changed: bool,
+}
+
 /// The realm's own state.
 ///
 /// A `RefCell` rather than a plain field because Boa hands a native function only a shared borrow of
@@ -48,7 +72,11 @@ const MADE_NEXT: u32 = NO_NODE - 1;
 /// into JavaScript, which is what keeps the borrow from ever being contested.
 #[derive(Debug)]
 struct Host {
-    page: Page,
+    // Native calls only borrow this snapshot. Sharing the handle avoids cloning the
+    // document's element and node tables for every property a script reads.
+    page: Arc<Page>,
+    document_rows: Option<RowCache>,
+    node_rows: Option<RowCache>,
     /// What the script has asked for since the last answer was taken.
     effects: Vec<Effect>,
     /// The number the next element the page makes will be invented as.
@@ -69,7 +97,7 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
         let reply = match request {
             Request::Quit => break,
             Request::Open { page } => {
-                realm = Some(new_realm(&page));
+                realm = Some(new_realm(page));
                 Outcome::default()
             }
             Request::Run { source, page } | Request::Evaluate { source, page } => {
@@ -83,6 +111,25 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
             }
             Request::Dispatch { event, page } => match &mut realm {
                 Some(context) => dispatch(context, &event, &page),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
+            Request::HasListeners {
+                kind,
+                target,
+                bubbles,
+                path,
+            } => match &mut realm {
+                Some(context) => has_listeners(context, &kind, target, bubbles, &path),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
+            Request::HasMutationObservers => match &mut realm {
+                Some(context) => has_mutation_observers(context),
                 None => Outcome {
                     error: Some(NO_PAGE.to_string()),
                     ..Default::default()
@@ -128,6 +175,7 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsCancel", 1, cancel_native),
     ("__fritsDocument", 0, document_native),
     ("__fritsNodes", 0, nodes_native),
+    ("__fritsNode", 1, node_native),
     ("__fritsMake", 0, make_native),
     ("__fritsBuild", 5, build_native),
     ("__fritsPut", 3, put_native),
@@ -142,10 +190,12 @@ const NATIVES: &[(&str, usize, Native)] = &[
 type Native = fn(&JsValue, &[JsValue], &mut Context) -> Result<JsValue, JsError>;
 
 /// A realm for one document: the natives, then the objects built out of them.
-fn new_realm(page: &Page) -> Context {
+fn new_realm(page: Arc<Page>) -> Context {
     let mut context = Context::default();
     context.insert_data(RefCell::new(Host {
-        page: page.clone(),
+        page,
+        document_rows: None,
+        node_rows: None,
         effects: Vec::new(),
         made: MADE_NEXT,
     }));
@@ -183,7 +233,7 @@ const PANIC: &str = "the script engine panicked; the next page gets a new one";
 /// than a browser that reports itself broken.
 fn attempt(
     context: &mut Context,
-    page: &Page,
+    page: &Arc<Page>,
     work: impl FnOnce(&mut Context) -> Result<Outcome, JsError>,
 ) -> Outcome {
     set_page(context, page);
@@ -252,7 +302,7 @@ fn forget(context: &mut Context) -> Result<(), JsError> {
 }
 
 /// Run one script: parse, evaluate, settle the promises it started, and report.
-fn evaluate(context: &mut Context, source: &str, page: &Page) -> Outcome {
+fn evaluate(context: &mut Context, source: &str, page: &Arc<Page>) -> Outcome {
     attempt(context, page, |context| {
         let value = run(context, source)?;
         Ok(Outcome {
@@ -276,7 +326,7 @@ fn run(context: &mut Context, source: &str) -> Result<JsValue, JsError> {
 /// was heading for. That answer is filed as an [`Effect::PreventDefault`] among the run's other effects
 /// rather than carried in a field of its own, which is what keeps one answer type on the channel — and
 /// puts a page's objection in the same list as the console line it logged in the same breath.
-fn dispatch(context: &mut Context, event: &Event, page: &Page) -> Outcome {
+fn dispatch(context: &mut Context, event: &Event, page: &Arc<Page>) -> Outcome {
     attempt(context, page, |context| {
         let refused = send(context, event)?;
         if refused {
@@ -290,7 +340,7 @@ fn dispatch(context: &mut Context, event: &Event, page: &Page) -> Outcome {
 }
 
 /// Deliver an already-applied batch of DOM changes to the prelude's observer dispatcher.
-fn mutate(context: &mut Context, mutations: &[Mutation], page: &Page) -> Outcome {
+fn mutate(context: &mut Context, mutations: &[Mutation], page: &Arc<Page>) -> Outcome {
     attempt(context, page, |context| {
         let rows = mutation_rows(context, mutations)?;
         let deliver = context
@@ -368,6 +418,78 @@ fn mutation_rows(context: &mut Context, mutations: &[Mutation]) -> Result<JsValu
         rows.push(row.build(), context)?;
     }
     Ok(rows.into())
+}
+
+/// Answer listener registration without invalidating or reading the DOM.
+fn has_listeners(
+    context: &mut Context,
+    kind: &str,
+    target: u32,
+    bubbles: bool,
+    path: &[u32],
+) -> Outcome {
+    let answer = (|| {
+        let function = context
+            .global_object()
+            .get(js_string!("__fritsHasListeners"), context)?;
+        if !function.is_callable() {
+            return Err(JsError::from_opaque(
+                js_string!("the prelude's listener query is missing").into(),
+            ));
+        }
+        let function = function.as_object().expect("a callable value is an object");
+        let path_rows = JsArray::from_iter(path.iter().map(|node| JsValue::from(*node)), context);
+        function
+            .call(
+                &JsValue::undefined(),
+                &[
+                    js_string!(kind).into(),
+                    JsValue::from(target),
+                    JsValue::from(bubbles),
+                    path_rows.into(),
+                ],
+                context,
+            )
+            .map(|value| value.to_boolean())
+    })();
+    match answer {
+        Ok(true) => Outcome {
+            value: "1".to_string(),
+            ..Default::default()
+        },
+        Ok(false) => Outcome::default(),
+        Err(error) => Outcome {
+            error: Some(error.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+/// Answer mutation-delivery registration without reading or invalidating the DOM.
+fn has_mutation_observers(context: &mut Context) -> Outcome {
+    let answer = (|| {
+        let function = context
+            .global_object()
+            .get(js_string!("__fritsHasMutationObservers"), context)?;
+        if !function.is_callable() {
+            return Err(JsError::from_opaque(
+                js_string!("the prelude's mutation observer query is missing").into(),
+            ));
+        }
+        let function = function.as_object().expect("a callable value is an object");
+        function.call(&JsValue::undefined(), &[], context)
+    })();
+    match answer {
+        Ok(value) if value.to_boolean() => Outcome {
+            value: "1".to_string(),
+            ..Default::default()
+        },
+        Ok(_) => Outcome::default(),
+        Err(error) => Outcome {
+            error: Some(error.to_string()),
+            ..Default::default()
+        },
+    }
 }
 
 /// Pass the event to the prelude's dispatcher, and report whether the page refused what it meant.
@@ -475,9 +597,12 @@ fn host(context: &Context) -> Option<&State> {
 }
 
 /// Tell the realm which document the script it is about to run belongs to.
-fn set_page(context: &Context, page: &Page) {
+fn set_page(context: &Context, page: &Arc<Page>) {
     if let Some(host) = host(context) {
-        host.borrow_mut().page = page.clone();
+        let mut host = host.borrow_mut();
+        if !Arc::ptr_eq(&host.page, page) {
+            host.page = Arc::clone(page);
+        }
     }
 }
 
@@ -497,10 +622,99 @@ fn push(context: &Context, effect: Effect) {
 }
 
 /// The page, or the empty one a realm with no host data implies.
-fn page_of(context: &Context) -> Page {
+fn page_of(context: &Context) -> Arc<Page> {
     host(context)
-        .map(|host| host.borrow().page.clone())
+        .map(|host| Arc::clone(&host.borrow().page))
         .unwrap_or_default()
+}
+
+/// The whole converted table is reusable while its source snapshot is unchanged. If the snapshot
+/// changed, the caller takes this cache and `element_rows` reuses each unchanged row individually;
+/// keeping the source beside the JavaScript value makes that distinction explicit.
+fn cached_rows(context: &Context, page: &Arc<Page>, nodes: bool) -> Option<JsValue> {
+    let host = host(context)?;
+    let host = host.borrow();
+    let cache = if nodes {
+        &host.node_rows
+    } else {
+        &host.document_rows
+    };
+    cache
+        .as_ref()
+        .filter(|cache| {
+            if !cache.dirty_nodes.is_empty() {
+                return false;
+            }
+            if Arc::ptr_eq(&cache.snapshot, page) {
+                true
+            } else if nodes {
+                cache.snapshot.node_rows.as_slice() == page.node_rows.as_slice()
+            } else {
+                cache.snapshot.elements.as_slice() == page.elements.as_slice()
+            }
+        })
+        .map(|cache| cache.rows.clone())
+}
+
+fn cache_rows(
+    context: &Context,
+    page: &Arc<Page>,
+    rows: JsValue,
+    values: BTreeMap<u32, (crate::Element, JsValue)>,
+    nodes: bool,
+) {
+    let Some(host) = host(context) else {
+        return;
+    };
+    let mut host = host.borrow_mut();
+    let cache = RowCache {
+        snapshot: Arc::clone(page),
+        rows,
+        values,
+        dirty_nodes: BTreeSet::new(),
+    };
+    if nodes {
+        host.node_rows = Some(cache);
+    } else {
+        host.document_rows = Some(cache);
+    }
+}
+
+/// Take the old converted table so its unchanged rows can be reused while the new table is built.
+fn take_rows(context: &Context, nodes: bool) -> Option<RowCache> {
+    let host = host(context)?;
+    let mut host = host.borrow_mut();
+    if nodes {
+        host.node_rows.take()
+    } else {
+        host.document_rows.take()
+    }
+}
+
+/// A write can change a row in the current script before the engine applies its
+/// effect. Drop the converted values now; the next request will rebuild them from
+/// the applied document rather than reusing a row edited only on the JavaScript side.
+fn invalidate_rows(context: &Context) {
+    if let Some(host) = host(context) {
+        let mut host = host.borrow_mut();
+        host.document_rows = None;
+        host.node_rows = None;
+    }
+}
+
+/// An attribute write updates its JavaScript row optimistically. Keep the other converted rows,
+/// but force this node to be rebuilt from the next engine snapshot, whether or not the engine
+/// applies the effect.
+fn invalidate_row(context: &Context, node: u32) {
+    if let Some(host) = host(context) {
+        let mut host = host.borrow_mut();
+        if let Some(cache) = host.document_rows.as_mut() {
+            cache.dirty_nodes.insert(node);
+        }
+        if let Some(cache) = host.node_rows.as_mut() {
+            cache.dirty_nodes.insert(node);
+        }
+    }
 }
 
 /// A value as a person reading a console would want it.
@@ -586,7 +800,8 @@ fn set_cookie_native(
     // The write is also folded into the page the realm is holding, because `document.cookie` is a
     // property a page writes on one line and reads on the next.
     if let Some(host) = host(context) {
-        fold_cookie(&mut host.borrow_mut().page, &raw);
+        let mut host = host.borrow_mut();
+        fold_cookie(Arc::make_mut(&mut host.page), &raw);
     }
     Ok(JsValue::undefined())
 }
@@ -634,7 +849,7 @@ fn fold_cookie(page: &mut Page, raw: &str) {
 /// What `document.cookie` reads. `HttpOnly` cookies are already missing from the string: the engine
 /// left them where a script cannot see them.
 fn cookie_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    Ok(js_string!(page_of(context).cookie).into())
+    Ok(js_string!(page_of(context).cookie.clone()).into())
 }
 
 /// The prelude numbers the two areas 0 and 1. Anything else is treated as the local area; the
@@ -716,7 +931,8 @@ fn storage_write_native(
         if !host.page.storage_available {
             return None;
         }
-        let entries = storage_entries_mut(&mut host.page, area);
+        let page = Arc::make_mut(&mut host.page);
+        let entries = storage_entries_mut(page, area);
         match operation {
             0 => {
                 if entries.get(&key) == Some(&value) {
@@ -747,12 +963,12 @@ fn storage_write_native(
 
 /// `location.href`, and everything the prelude derives from it.
 fn url_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    Ok(js_string!(page_of(context).url).into())
+    Ok(js_string!(page_of(context).url.clone()).into())
 }
 
 /// What the tab shows as the page's name.
 fn title_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
-    Ok(js_string!(page_of(context).title).into())
+    Ok(js_string!(page_of(context).title.clone()).into())
 }
 
 /// `document.title = "…"` — the one thing outside the page a script may rewrite without asking for
@@ -773,7 +989,7 @@ fn user_agent_native(
     _a: &[JsValue],
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
-    Ok(js_string!(page_of(context).user_agent).into())
+    Ok(js_string!(page_of(context).user_agent.clone()).into())
 }
 
 /// The viewport and preferences a media query is evaluated against. The engine refreshes this
@@ -978,81 +1194,127 @@ fn cancel_native(
     Ok(JsValue::undefined())
 }
 
-/// The document's elements, as the prelude wants them: one plain object per element, in document
-/// order, holding nothing a script could use to change any of it.
-///
-/// Asked for once per document rather than handed over with every script, because the page that
-/// never reaches for an element should not pay for a walk of a tree it will not look at. What the
-/// realm is given stays right for as long as the realm is the one for this document — a script
-/// cannot add, remove or rewrite an element, so there is nothing for the table to fall behind, and
-/// a new document arrives with a new realm.
-fn element_rows(context: &mut Context, elements: &[crate::Element]) -> Result<JsValue, JsError> {
+/// Convert one source row to the plain object the prelude uses. Keeping this separate from the
+/// table walk lets an unchanged row retain its JavaScript object when another row changes.
+fn element_row(context: &mut Context, element: &crate::Element) -> Result<JsValue, JsError> {
+    let children = JsArray::from_iter(element.children.iter().map(|n| JsValue::from(*n)), context);
+    let child_nodes = JsArray::from_iter(
+        element.child_nodes.iter().map(|n| JsValue::from(*n)),
+        context,
+    );
+    let classes = JsArray::from_iter(
+        element.classes.iter().map(|c| js_string!(c.clone()).into()),
+        context,
+    );
+    let attributes = {
+        let mut attrs = ObjectInitializer::new(context);
+        for (name, value) in &element.attrs {
+            attrs.property(
+                js_string!(name.clone()),
+                js_string!(value.clone()),
+                Attribute::all(),
+            );
+        }
+        attrs.build()
+    };
+    // Absent is `undefined` rather than an empty pair, so the realm can distinguish no selection
+    // from a selection that starts at nought.
+    let place: JsValue = match element.selection {
+        Some([lo, hi]) => {
+            JsArray::from_iter([JsValue::from(lo), JsValue::from(hi)], context).into()
+        }
+        None => JsValue::undefined(),
+    };
+    let row = {
+        let mut row = ObjectInitializer::new(context);
+        row.property(js_string!("node"), element.node, Attribute::all())
+            .property(
+                js_string!("tag"),
+                js_string!(element.tag.clone()),
+                Attribute::all(),
+            )
+            .property(js_string!("parent"), element.parent, Attribute::all())
+            .property(js_string!("children"), children, Attribute::all())
+            .property(js_string!("childNodes"), child_nodes, Attribute::all())
+            .property(
+                js_string!("kind"),
+                if element.kind == 0 { 1 } else { element.kind },
+                Attribute::all(),
+            )
+            .property(
+                js_string!("id"),
+                js_string!(element.id.clone()),
+                Attribute::all(),
+            )
+            .property(js_string!("class"), classes, Attribute::all())
+            .property(js_string!("attrs"), attributes, Attribute::all())
+            .property(
+                js_string!("text"),
+                js_string!(element.text.clone()),
+                Attribute::all(),
+            )
+            .property(js_string!("selection"), place, Attribute::all());
+        row.build()
+    };
+    Ok(row.into())
+}
+
+/// Build a table of converted rows, reusing objects whose source row is unchanged. The previous
+/// cache is consumed because the new table also becomes the next request's source of reusable rows.
+fn element_rows(
+    context: &mut Context,
+    elements: &[crate::Element],
+    previous: Option<RowCache>,
+    nodes: bool,
+) -> Result<ConvertedRows, JsError> {
+    let previous_order = previous.as_ref().map(|cache| {
+        let source = if nodes {
+            &cache.snapshot.node_rows
+        } else {
+            &cache.snapshot.elements
+        };
+        source
+            .iter()
+            .map(|element| element.node)
+            .collect::<Vec<_>>()
+    });
+    let shape_changed = previous_order.as_ref().is_none_or(|order| {
+        order.len() != elements.len()
+            || order
+                .iter()
+                .zip(elements)
+                .any(|(node, element)| *node != element.node)
+    });
+    let (mut cached, dirty) = previous.map_or_else(
+        || (BTreeMap::new(), BTreeSet::new()),
+        |cache| (cache.values, cache.dirty_nodes),
+    );
     let rows = JsArray::new(context)?;
-    for element in elements {
-        let children =
-            JsArray::from_iter(element.children.iter().map(|n| JsValue::from(*n)), context);
-        let child_nodes = JsArray::from_iter(
-            element.child_nodes.iter().map(|n| JsValue::from(*n)),
-            context,
-        );
-        let classes = JsArray::from_iter(
-            element.classes.iter().map(|c| js_string!(c.clone()).into()),
-            context,
-        );
-        let attributes = {
-            let mut attrs = ObjectInitializer::new(context);
-            for (name, value) in &element.attrs {
-                attrs.property(
-                    js_string!(name.clone()),
-                    js_string!(value.clone()),
-                    Attribute::all(),
-                );
+    let mut values = BTreeMap::new();
+    let mut changed = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let row = match cached.remove(&element.node) {
+            Some((source, row)) if !dirty.contains(&element.node) && source == *element => {
+                // Keep the old source row too: cloning every unchanged element (including its
+                // subtree text and attributes) would make each write as expensive as a rebuild.
+                values.insert(element.node, (source, row.clone()));
+                row
             }
-            attrs.build()
-        };
-        // The reader's place, where the engine keeps one for this element. Absent is `undefined`
-        // rather than an empty pair, so that the realm can tell "there is no place here" from
-        // "the reader stands at nought".
-        let place: JsValue = match element.selection {
-            Some([lo, hi]) => {
-                JsArray::from_iter([JsValue::from(lo), JsValue::from(hi)], context).into()
+            _ => {
+                changed.push(index as u32);
+                let row = element_row(context, element)?;
+                values.insert(element.node, (element.clone(), row.clone()));
+                row
             }
-            None => JsValue::undefined(),
-        };
-        let row = {
-            let mut row = ObjectInitializer::new(context);
-            row.property(js_string!("node"), element.node, Attribute::all())
-                .property(
-                    js_string!("tag"),
-                    js_string!(element.tag.clone()),
-                    Attribute::all(),
-                )
-                .property(js_string!("parent"), element.parent, Attribute::all())
-                .property(js_string!("children"), children, Attribute::all())
-                .property(js_string!("childNodes"), child_nodes, Attribute::all())
-                .property(
-                    js_string!("kind"),
-                    if element.kind == 0 { 1 } else { element.kind },
-                    Attribute::all(),
-                )
-                .property(
-                    js_string!("id"),
-                    js_string!(element.id.clone()),
-                    Attribute::all(),
-                )
-                .property(js_string!("class"), classes, Attribute::all())
-                .property(js_string!("attrs"), attributes, Attribute::all())
-                .property(
-                    js_string!("text"),
-                    js_string!(element.text.clone()),
-                    Attribute::all(),
-                )
-                .property(js_string!("selection"), place, Attribute::all());
-            row.build()
         };
         rows.push(row, context)?;
     }
-    Ok(rows.into())
+    Ok(ConvertedRows {
+        rows,
+        values,
+        changed,
+        shape_changed,
+    })
 }
 
 fn document_native(
@@ -1061,12 +1323,79 @@ fn document_native(
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     let page = page_of(context);
-    element_rows(context, &page.elements)
+    if let Some(rows) = cached_rows(context, &page, false) {
+        return Ok(rows);
+    }
+    let previous = take_rows(context, false);
+    let ConvertedRows {
+        rows,
+        values,
+        changed,
+        shape_changed,
+    } = element_rows(context, &page.elements, previous, false)?;
+    rows.set(
+        js_string!("__fritsChanged"),
+        JsArray::from_iter(changed.into_iter().map(JsValue::from), context),
+        true,
+        context,
+    )?;
+    rows.set(
+        js_string!("__fritsShapeChanged"),
+        shape_changed,
+        true,
+        context,
+    )?;
+    let rows: JsValue = rows.into();
+    cache_rows(context, &page, rows.clone(), values, false);
+    Ok(rows)
 }
 
 fn nodes_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let page = page_of(context);
-    element_rows(context, &page.node_rows)
+    if let Some(rows) = cached_rows(context, &page, true) {
+        return Ok(rows);
+    }
+    let previous = take_rows(context, true);
+    let ConvertedRows {
+        rows,
+        values,
+        changed,
+        shape_changed,
+    } = element_rows(context, &page.node_rows, previous, true)?;
+    rows.set(
+        js_string!("__fritsChanged"),
+        JsArray::from_iter(changed.into_iter().map(JsValue::from), context),
+        true,
+        context,
+    )?;
+    rows.set(
+        js_string!("__fritsShapeChanged"),
+        shape_changed,
+        true,
+        context,
+    )?;
+    let rows: JsValue = rows.into();
+    cache_rows(context, &page, rows.clone(), values, true);
+    Ok(rows)
+}
+
+/// Convert just one all-node row. The prelude uses this for text and detached nodes instead of
+/// paying to convert the entire arena whenever a mutation is delivered.
+fn node_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let page = page_of(context);
+    // The engine builds this arena in node-id order. Hand-written snapshots need not be sorted,
+    // so retain the linear fallback rather than assuming that invariant at the API boundary.
+    let element = page
+        .node_rows
+        .binary_search_by_key(&node, |element| element.node)
+        .ok()
+        .map(|index| &page.node_rows[index])
+        .or_else(|| page.node_rows.iter().find(|element| element.node == node));
+    let Some(element) = element else {
+        return Ok(JsValue::null());
+    };
+    element_row(context, element)
 }
 
 /// `document.createElement(tag)` — a number, and nothing else.
@@ -1121,6 +1450,7 @@ fn put_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<J
         Some(value) if !value.is_undefined() && !value.is_null() => Some(ordinal(args, 2)),
         _ => None,
     };
+    invalidate_rows(context);
     push(
         context,
         Effect::Put {
@@ -1136,6 +1466,7 @@ fn put_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<J
 fn take_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let parent = ordinal(args, 0);
     let child = ordinal(args, 1);
+    invalidate_rows(context);
     push(context, Effect::Take { parent, child });
     Ok(JsValue::undefined())
 }
@@ -1144,6 +1475,7 @@ fn take_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
 fn words_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let node = ordinal(args, 0);
     let text = arg(args, 1, context);
+    invalidate_rows(context);
     push(context, Effect::Text { node, text });
     Ok(JsValue::undefined())
 }
@@ -1156,6 +1488,7 @@ fn mark_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
     let node = ordinal(args, 0);
     let name = arg(args, 1, context).to_ascii_lowercase();
     let value = arg(args, 2, context);
+    invalidate_row(context, node);
     push(context, Effect::SetAttr { node, name, value });
     Ok(JsValue::undefined())
 }
@@ -1168,6 +1501,7 @@ fn unmark_native(
 ) -> Result<JsValue, JsError> {
     let node = ordinal(args, 0);
     let name = arg(args, 1, context).to_ascii_lowercase();
+    invalidate_row(context, node);
     push(context, Effect::RemoveAttr { node, name });
     Ok(JsValue::undefined())
 }
@@ -1207,3 +1541,37 @@ fn adopted_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result
 /// page can hear is still limited by what the engine can say happened — a click and a key press — and
 /// not by anything the prelude declined to write.
 const PRELUDE: &str = include_str!("prelude.js");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_rows_survive_boa_collection() {
+        let page = Arc::new(Page {
+            elements: vec![crate::Element {
+                node: 7,
+                tag: "div".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut context = new_realm(Arc::clone(&page));
+        let first = document_native(&JsValue::undefined(), &[], &mut context).unwrap();
+        drop(first);
+        boa_engine::gc::force_collect();
+
+        let second = document_native(&JsValue::undefined(), &[], &mut context).unwrap();
+        let row = second
+            .as_object()
+            .unwrap()
+            .get(js_string!("0"), &mut context)
+            .unwrap();
+        let node = row
+            .as_object()
+            .unwrap()
+            .get(js_string!("node"), &mut context)
+            .unwrap();
+        assert_eq!(node, JsValue::from(7));
+    }
+}

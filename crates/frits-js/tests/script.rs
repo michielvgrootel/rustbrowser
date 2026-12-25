@@ -1164,6 +1164,23 @@ fn the_document_is_only_ready_when_the_engine_says_it_is() {
 }
 
 #[test]
+fn lifecycle_moments_advance_without_listeners() {
+    let mut runtime = opened();
+    let ready = runtime.run("__fritsReady()", &page());
+    assert_eq!(ready.error, None, "{ready:?}");
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "interactive"
+    );
+    let loaded = runtime.run("__fritsLoad()", &page());
+    assert_eq!(loaded.error, None, "{loaded:?}");
+    assert_eq!(
+        runtime.evaluate("document.readyState", &page()).value,
+        "complete"
+    );
+}
+
+#[test]
 fn a_promises_body_runs_before_the_answer_comes_back() {
     let mut runtime = opened();
     let out = runtime.run(
@@ -2080,6 +2097,41 @@ fn a_pages_own_event_is_refused_only_when_it_was_written_to_be() {
             "[heard[0], heard[1], cancelled, plain, notype].join('|')"
         ),
         "ping cancelable=true prevented=true|ping cancelable=false prevented=false|false|true|true"
+    );
+}
+
+#[test]
+fn resource_listener_queries_use_the_actual_event_path() {
+    let mut runtime = opened();
+    let headline = Event::ImageLoad { target: 4 };
+    let link = Event::ImageLoad { target: 10 };
+
+    assert!(!runtime.has_listeners(&headline, &[1, 3, 4]));
+    runtime.run(
+        "document.getElementById('headline').addEventListener('load', function () {});",
+        &page(),
+    );
+    assert!(runtime.has_listeners(&headline, &[1, 3, 4]));
+    assert!(
+        !runtime.has_listeners(&link, &[1, 3, 10]),
+        "a listener on another element must not keep this event alive"
+    );
+
+    runtime.run(
+        "document.addEventListener('load', function () {});",
+        &page(),
+    );
+    assert!(
+        !runtime.has_listeners(&link, &[1, 3, 10]),
+        "a non-bubbling resource event does not reach a document bubble listener"
+    );
+    runtime.run(
+        "document.addEventListener('load', function () {}, true);",
+        &page(),
+    );
+    assert!(
+        runtime.has_listeners(&link, &[1, 3, 10]),
+        "a document capture listener can hear the event"
     );
 }
 
@@ -3651,6 +3703,7 @@ fn dataset_and_deep_clone_reflect_attributes_text_and_siblings() {
 #[test]
 fn mutation_observers_batch_records_and_take_records() {
     let mut runtime = opened();
+    assert!(!runtime.has_mutation_observers());
     runtime.run(
         "var observer = new MutationObserver(function (records) { \
            console.log(records.map(function (r) { \
@@ -3662,6 +3715,7 @@ fn mutation_observers_batch_records_and_take_records() {
                            attributeOldValue: true, subtree: true });",
         &page(),
     );
+    assert!(runtime.has_mutation_observers());
     let mutations = vec![
         Mutation {
             kind: MutationKind::ChildList,
@@ -3709,4 +3763,156 @@ fn mutation_observers_batch_records_and_take_records() {
         &page(),
     );
     assert_eq!(taken.value, "1|big lead|0");
+}
+
+#[test]
+fn cached_rows_follow_applied_writes_but_not_unapplied_ones() {
+    let mut runtime = opened();
+    let write = runtime.run(
+        "document.getElementById('headline').textContent = 'changed'",
+        &page(),
+    );
+    assert!(
+        write
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Text { .. })),
+        "the write should ask the engine to change the text: {write:?}"
+    );
+
+    // The realm may optimistically update its row for the current script. If the engine does not
+    // apply that effect, the next request must be rebuilt from the page it was actually given.
+    let unchanged = runtime.evaluate("document.getElementById('headline').textContent", &page());
+    assert_eq!(unchanged.error, None, "{unchanged:?}");
+    assert_eq!(unchanged.value, "Hello world");
+
+    let mut changed = page();
+    changed.elements[3].text = "changed".into();
+    let applied = runtime.evaluate("document.getElementById('headline').textContent", &changed);
+    assert_eq!(applied.error, None, "{applied:?}");
+    assert_eq!(applied.value, "changed");
+}
+
+#[test]
+fn attribute_writes_invalidate_only_their_row() {
+    let mut runtime = opened();
+    runtime.evaluate("var originalRows = __fritsDocument();", &page());
+    let write = runtime.run(
+        "document.getElementById('headline').setAttribute('data-x', 'y')",
+        &page(),
+    );
+    assert!(
+        write
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SetAttr { .. })),
+        "the attribute write should reach the engine: {write:?}"
+    );
+
+    // The engine did not apply the write. The optimistically edited row must come back from the
+    // original snapshot, while unchanged rows can retain their converted objects.
+    let unchanged = runtime.evaluate(
+        "__fritsDocument()[3].attrs['data-x'] === undefined",
+        &page(),
+    );
+    assert_eq!(unchanged.error, None, "{unchanged:?}");
+    assert_eq!(unchanged.value, "true");
+
+    let mut changed = page();
+    changed.elements[3]
+        .attrs
+        .push(("data-x".into(), "y".into()));
+    let applied = runtime.evaluate(
+        "var current = __fritsDocument(); [current[0] === originalRows[0], \
+         current[3] === originalRows[3], current[3].attrs['data-x']].join('|')",
+        &changed,
+    );
+    assert_eq!(applied.error, None, "{applied:?}");
+    assert_eq!(applied.value, "true|false|y");
+}
+
+#[test]
+fn disconnected_observers_do_not_force_mutation_delivery() {
+    let mut runtime = opened();
+    runtime.run(
+        "var observer = new MutationObserver(function () {}); \
+         observer.observe(document.body, { childList: true }); observer.disconnect();",
+        &page(),
+    );
+    assert!(!runtime.has_mutation_observers());
+}
+
+#[test]
+fn lazy_all_node_rows_include_text_nodes() {
+    let mut page = page();
+    page.node_rows = page.elements.clone();
+    page.node_rows.push(Element {
+        node: 20,
+        parent: 4,
+        kind: 3,
+        text: "Hello ".into(),
+        ..Default::default()
+    });
+    page.elements[3].child_nodes = vec![20, 5];
+    let mut runtime = Runtime::new();
+    runtime.open(&page);
+    let out = runtime.evaluate(
+        "var text = document.getElementById('headline').firstChild; \
+         [text.nodeType, text.textContent, text === text].join('|')",
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "3|Hello |true");
+}
+
+#[test]
+fn simple_tag_alternatives_keep_complex_matches_and_document_order() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "document.querySelectorAll('em, h1.big').map(function (e) { return e.tagName; }).join(',')"
+        ),
+        "H1,EM"
+    );
+    assert_eq!(
+        read(&mut runtime, "document.querySelector('em, h1.big').tagName"),
+        "H1"
+    );
+}
+
+#[test]
+fn detached_rows_refresh_when_the_element_table_is_unchanged() {
+    let mut page = page();
+    page.node_rows = page.elements.clone();
+    page.node_rows.push(Element {
+        node: 20,
+        parent: NO_NODE,
+        tag: "div".into(),
+        kind: 1,
+        text: "before".into(),
+        ..Default::default()
+    });
+    let mut runtime = Runtime::new();
+    runtime.open(&page);
+    let out = runtime.evaluate(
+        r#"var observer = new MutationObserver(function () {});
+           observer.observe(document.body, { childList: true });
+           __fritsMutate([{
+             type: 'childList', target: 3, addedNodes: [], removedNodes: [20],
+             previousSibling: null, nextSibling: null, ancestors: [3],
+             attributeName: null, oldValue: null, tag: null
+           }]);
+           var records = observer.takeRecords();
+           globalThis.detached = records[0].removedNodes[0];
+           detached.textContent;"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "before");
+
+    page.node_rows.last_mut().unwrap().text = "after".into();
+    let out = runtime.evaluate("detached.textContent", &page);
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "after");
 }

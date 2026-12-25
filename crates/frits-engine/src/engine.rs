@@ -2356,9 +2356,9 @@ impl Engine {
     fn ask_realm(&mut self, source: &str, keep_value: bool) -> JsOutcome {
         self.with_realm(move |js, page| {
             if keep_value {
-                js.evaluate(source, page)
+                js.evaluate_shared(source, page)
             } else {
-                js.run(source, page)
+                js.run_shared(source, page)
             }
         })
     }
@@ -2374,8 +2374,11 @@ impl Engine {
     /// Every question the realm is asked comes through here, a `<script>` and a dispatched event
     /// alike, so that a page's click handler cannot quietly cost less or more than the script that
     /// wrote it: same realm, same accounting, same effects applied in the order the page asked.
-    fn with_realm(&mut self, what: impl FnOnce(&mut JsRuntime, &JsPage) -> JsOutcome) -> JsOutcome {
-        let page = self.js_page();
+    fn with_realm(
+        &mut self,
+        what: impl FnOnce(&mut JsRuntime, &Arc<JsPage>) -> JsOutcome,
+    ) -> JsOutcome {
+        let page = Arc::new(self.js_page());
         if !self.js_open {
             // The document's first script. Built here rather than when the document arrived, so
             // that a page of text and pictures costs nothing; and `open` is also what throws away
@@ -2383,7 +2386,7 @@ impl Engine {
             // `window` would be the worst of both.
             self.js_open = true;
             self.page.doc.set_mutation_logging(true);
-            let opened = self.js.open(&page);
+            let opened = self.js.open_shared(&page);
             self.apply_effects(&opened);
             self.flush_mutations();
         }
@@ -2411,8 +2414,25 @@ impl Engine {
         if !self.js_open {
             return false;
         }
+        // Resource completion events are not cancelable. If nobody registered
+        // a listener for the kind, avoid building a full page snapshot and
+        // walking the event path just to discover that there is nobody to tell.
+        if matches!(event.kind(), "load" | "error") {
+            let mut path = Vec::new();
+            let mut at = NodeId(event.target());
+            while !at.is_null() {
+                path.push(at.0);
+                at = self.page.doc.node(at).map_or(NULL, |node| node.parent);
+            }
+            path.reverse();
+            let heard = self.js.has_listeners(&event, &path);
+            if !heard {
+                self.flush_mutations();
+                return false;
+            }
+        }
         self.js_prevented = false;
-        self.with_realm(move |js, page| js.dispatch(&event, page));
+        self.with_realm(move |js, page| js.dispatch_shared(&event, page));
         self.js_prevented
     }
 
@@ -2447,6 +2467,7 @@ impl Engine {
             )
         };
         let (rects, content_rects, scroll_sizes) = self.js_geometry();
+        let text = self.js_text_content();
         JsPage {
             url: self.doc_url.clone(),
             cookie: self.document_cookies(),
@@ -2466,12 +2487,77 @@ impl Engine {
             content_rects,
             scroll_sizes,
             image_states: self.js_image_states(),
-            elements: self.js_elements(),
-            node_rows: self.js_node_rows(),
+            elements: self.js_elements(&text),
+            node_rows: self.js_node_rows(&text),
             // Taken rather than copied: the realm is told once what the elements it made became,
             // and telling it twice would have it moving handles it has already moved.
             adopted: std::mem::take(&mut self.js_adopted),
         }
+    }
+
+    /// Text content for every node, computed once as a shared subtree table.
+    ///
+    /// Asking `Document::text_content` separately for every row walks each subtree again. On a
+    /// document with thousands of elements that makes snapshot construction quadratic in the
+    /// number of nodes, and the same table is needed by both script views below. An explicit stack
+    /// keeps deep documents off the call stack; the visiting set also handles a malformed cycle.
+    fn js_text_content(&self) -> Vec<String> {
+        struct Frame {
+            id: NodeId,
+            next: NodeId,
+            value: String,
+        }
+
+        fn frame(doc: &Document, id: NodeId) -> Frame {
+            let node = doc.node(id);
+            let value = match node {
+                Some(node) if node.kind == NodeKind::Text => node.data.clone(),
+                _ => String::new(),
+            };
+            Frame {
+                id,
+                next: node.map_or(NULL, |node| node.first),
+                value,
+            }
+        }
+
+        let doc = &self.page.doc;
+        let mut text: Vec<Option<String>> = vec![None; doc.nodes.len()];
+        let mut visiting = vec![false; doc.nodes.len()];
+        let mut stack = Vec::new();
+        for index in 0..doc.nodes.len() {
+            if text[index].is_some() {
+                continue;
+            }
+            let id = NodeId(index as u32);
+            visiting[index] = true;
+            stack.push(frame(doc, id));
+            while let Some(mut current) = stack.pop() {
+                if !current.next.is_null() {
+                    let child = current.next;
+                    current.next = doc.node(child).map_or(NULL, |node| node.next);
+                    if let Some(child_text) = &text[child.0 as usize] {
+                        current.value.push_str(child_text);
+                        stack.push(current);
+                        continue;
+                    }
+                    if visiting[child.0 as usize] {
+                        stack.push(current);
+                        continue;
+                    }
+                    visiting[child.0 as usize] = true;
+                    stack.push(current);
+                    stack.push(frame(doc, child));
+                    continue;
+                }
+                visiting[current.id.0 as usize] = false;
+                if let Some(parent) = stack.last_mut() {
+                    parent.value.push_str(&current.value);
+                }
+                text[current.id.0 as usize] = Some(current.value);
+            }
+        }
+        text.into_iter().map(Option::unwrap_or_default).collect()
     }
 
     /// The document as a script reads it: one row per element, in document order, carrying the
@@ -2485,7 +2571,7 @@ impl Engine {
     /// Note what this gives a page that a browser does not: the whole document, including the
     /// elements written *behind* the running script. This engine parses a document and only then
     /// runs its scripts, so there is no half-parsed moment for a script to look around in.
-    fn js_elements(&self) -> Vec<JsElement> {
+    fn js_elements(&self, text: &[String]) -> Vec<JsElement> {
         let place = self.js_place();
         self.page
             .doc
@@ -2497,20 +2583,20 @@ impl Engine {
                     .node(*id)
                     .is_some_and(|node| node.kind == NodeKind::Element)
             })
-            .filter_map(|id| self.js_row(id, place))
+            .filter_map(|id| self.js_row(id, place, &text[id.0 as usize]))
             .collect()
     }
 
     /// Every node, including text and nodes no longer attached to the document. Detached nodes in
     /// `removedNodes` still have a real row while ordinary selector reads remain limited to the
     /// live element snapshot.
-    fn js_node_rows(&self) -> Vec<JsElement> {
+    fn js_node_rows(&self, text: &[String]) -> Vec<JsElement> {
         let place = self.js_place();
         self.page
             .doc
             .nodes
             .iter()
-            .filter_map(|(index, _)| self.js_row(NodeId(index as u32), place))
+            .filter_map(|(index, _)| self.js_row(NodeId(index as u32), place, &text[index]))
             .collect()
     }
 
@@ -2526,18 +2612,22 @@ impl Engine {
         Some([at.min(anchor) as u32, at.max(anchor) as u32])
     }
 
-    fn js_row(&self, id: NodeId, place: Option<[u32; 2]>) -> Option<JsElement> {
+    fn js_row(&self, id: NodeId, place: Option<[u32; 2]>, text: &str) -> Option<JsElement> {
         let doc = &self.page.doc;
         let node = doc.node(id)?;
-        let child_nodes: Vec<u32> = doc.children(id).into_iter().map(|child| child.0).collect();
-        let children = child_nodes
-            .iter()
-            .copied()
-            .filter(|child| {
-                doc.node(NodeId(*child))
-                    .is_some_and(|node| node.kind == NodeKind::Element)
-            })
-            .collect();
+        let mut child_nodes = Vec::new();
+        let mut children = Vec::new();
+        let mut child = node.first;
+        while !child.is_null() {
+            child_nodes.push(child.0);
+            if doc
+                .node(child)
+                .is_some_and(|node| node.kind == NodeKind::Element)
+            {
+                children.push(child.0);
+            }
+            child = doc.node(child).map_or(NULL, |node| node.next);
+        }
         let kind = match node.kind {
             NodeKind::Document => 9,
             NodeKind::Element => 1,
@@ -2567,7 +2657,7 @@ impl Engine {
                 .collect(),
             text: match node.kind {
                 NodeKind::Text | NodeKind::Comment => node.data.clone(),
-                _ => doc.text_content(id),
+                _ => text.to_string(),
             },
             selection: if self.focus == Some(id) { place } else { None },
         })
@@ -3009,14 +3099,22 @@ impl Engine {
             return;
         }
         self.js_flushing = true;
-        while self.page.doc.has_mutations() {
+        while self.page.doc.has_mutations() || !self.js_adopted.is_empty() {
+            // With no observer, and no local journal entry awaiting acknowledgement, there is
+            // nobody to receive this batch. Ask without building a snapshot; a failed query keeps
+            // the conservative delivery path below. Pending adoptions are different: the realm
+            // must still see them so listeners on a newly made node follow its real node id.
+            if self.js_adopted.is_empty() && !self.js.has_mutation_observers() {
+                self.page.doc.take_mutations();
+                continue;
+            }
             // Build this before taking the log: `js_page` includes the all-node snapshot, which is
             // what makes removed nodes wrappable in the realm.
-            let page = self.js_page();
+            let page = Arc::new(self.js_page());
             let recorded = self.page.doc.take_mutations();
             let mutations = self.js_mutations(recorded);
             let started = Instant::now();
-            let outcome = self.js.mutate(&mutations, &page);
+            let outcome = self.js.mutate_shared(&mutations, &page);
             self.page.script_ms += elapsed_ms(started);
             self.apply_effects(&outcome);
         }
@@ -10759,5 +10857,30 @@ mod tests {
             "and the pointer stands on it, not on its neighbour"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn script_text_table_matches_every_subtree_without_recursion() {
+        let mut engine = Engine::new();
+        let doc = &mut engine.page.doc;
+        let tag = doc.intern("div");
+        let mut parent = NodeId::ROOT;
+        for _ in 0..2048 {
+            let node = doc.create_element(tag);
+            doc.append(parent, node);
+            parent = node;
+        }
+        let first = doc.create_text("first".into());
+        doc.append(parent, first);
+        let last = doc.create_text("last".into());
+        doc.append(parent, last);
+        let detached = doc.create_element(tag);
+        let detached_text = doc.create_text("detached".into());
+        doc.append(detached, detached_text);
+
+        let expected: Vec<String> = (0..doc.nodes.len())
+            .map(|index| doc.text_content(NodeId(index as u32)))
+            .collect();
+        assert_eq!(engine.js_text_content(), expected);
     }
 }

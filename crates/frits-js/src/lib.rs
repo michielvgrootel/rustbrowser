@@ -70,6 +70,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use frits_core::engine::{ConsoleLevel, Modifiers};
@@ -617,20 +618,33 @@ impl Outcome {
 #[derive(Clone, Debug)]
 pub enum Request {
     /// A new document: build a fresh realm, dropping the last page's globals, timers and closures.
-    Open { page: Page },
+    Open { page: Arc<Page> },
     /// Run a `<script>` body. The source a timer armed comes back the same way.
-    Run { source: String, page: Page },
+    Run { source: String, page: Arc<Page> },
     /// Run source and keep its value, for the shell's console and for tests.
-    Evaluate { source: String, page: Page },
+    Evaluate { source: String, page: Arc<Page> },
     /// Something happened to the document. The realm decides which listeners hear it and in what
     /// order; the answer is an [`Outcome`] like any other run's, whose effects say whether the page
     /// objects to what the engine was about to do in response.
-    Dispatch { event: Event, page: Page },
+    Dispatch { event: Event, page: Arc<Page> },
+    /// Check listener registration without sending a DOM snapshot. The answer is
+    /// carried in `Outcome::value` as `1` or `0` because the realm channel has
+    /// one response type for every request.
+    HasListeners {
+        kind: String,
+        target: u32,
+        bubbles: bool,
+        /// Event path supplied by the engine, outermost first.
+        path: Vec<u32>,
+    },
+    /// Check whether a mutation batch has a recipient. This is a lightweight realm query: it does
+    /// not build or invalidate a DOM snapshot.
+    HasMutationObservers,
     /// The engine applied a batch of DOM mutations. Deliver them to registered observers after the
     /// document snapshot has been updated.
     Mutate {
         mutations: Vec<Mutation>,
-        page: Page,
+        page: Arc<Page>,
     },
     /// Close the thread.
     Quit,
@@ -670,23 +684,40 @@ impl Runtime {
     /// A document arrived. The old page's realm — its globals, its held closures, whatever it was
     /// mid-way through — goes with it.
     pub fn open(&mut self, page: &Page) -> Outcome {
-        self.ask(Request::Open { page: page.clone() })
+        self.open_shared(&Arc::new(page.clone()))
+    }
+
+    /// Open with an already shared snapshot, avoiding a deep copy of its DOM tables.
+    pub fn open_shared(&mut self, page: &Arc<Page>) -> Outcome {
+        self.ask(Request::Open {
+            page: Arc::clone(page),
+        })
     }
 
     /// Run one `<script>` body against `page`. A timer that came due comes back through here too,
     /// running the `source` its [`Effect::Arm`] named.
     pub fn run(&mut self, source: &str, page: &Page) -> Outcome {
+        self.run_shared(source, &Arc::new(page.clone()))
+    }
+
+    /// Run with an already shared snapshot.
+    pub fn run_shared(&mut self, source: &str, page: &Arc<Page>) -> Outcome {
         self.ask(Request::Run {
             source: source.to_string(),
-            page: page.clone(),
+            page: Arc::clone(page),
         })
     }
 
     /// Run source and keep the value it produced.
     pub fn evaluate(&mut self, source: &str, page: &Page) -> Outcome {
+        self.evaluate_shared(source, &Arc::new(page.clone()))
+    }
+
+    /// Evaluate with an already shared snapshot.
+    pub fn evaluate_shared(&mut self, source: &str, page: &Arc<Page>) -> Outcome {
         self.ask(Request::Evaluate {
             source: source.to_string(),
-            page: page.clone(),
+            page: Arc::clone(page),
         })
     }
 
@@ -703,18 +734,53 @@ impl Runtime {
     /// That is the only part of an event the engine has to read, and reading it is the only reason this
     /// waits.
     pub fn dispatch(&mut self, event: &Event, page: &Page) -> Outcome {
+        self.dispatch_shared(event, &Arc::new(page.clone()))
+    }
+
+    /// Dispatch with an already shared snapshot.
+    pub fn dispatch_shared(&mut self, event: &Event, page: &Arc<Page>) -> Outcome {
         self.ask(Request::Dispatch {
             event: event.clone(),
-            page: page.clone(),
+            page: Arc::clone(page),
         })
     }
 
     /// Tell the realm about mutations the engine has already applied. The prelude queues records
     /// for its observers and schedules their callbacks as microtasks.
     pub fn mutate(&mut self, mutations: &[Mutation], page: &Page) -> Outcome {
+        self.mutate_shared(mutations, &Arc::new(page.clone()))
+    }
+
+    /// Ask whether any listener can hear an engine resource event. This is a
+    /// lightweight realm query: it does not build or invalidate a DOM snapshot.
+    pub fn has_listeners(&mut self, event: &Event, path: &[u32]) -> bool {
+        if !self.live {
+            return false;
+        }
+        let outcome = self.ask(Request::HasListeners {
+            kind: event.kind().to_string(),
+            target: event.target(),
+            bubbles: event.bubbles(),
+            path: path.to_vec(),
+        });
+        // If the query itself fails, dispatch normally rather than silently
+        // dropping an event because the optimization could not answer.
+        outcome.error.is_some() || outcome.value == "1"
+    }
+
+    /// Ask whether a mutation batch has a recipient. Pending local records count too: the
+    /// engine still has to send their acknowledgements even after an observer disconnects.
+    /// A failed query is conservative and answers `true` so delivery is not lost.
+    pub fn has_mutation_observers(&mut self) -> bool {
+        let outcome = self.ask(Request::HasMutationObservers);
+        outcome.error.is_some() || outcome.value == "1"
+    }
+
+    /// Deliver mutations with an already shared snapshot.
+    pub fn mutate_shared(&mut self, mutations: &[Mutation], page: &Arc<Page>) -> Outcome {
         self.ask(Request::Mutate {
             mutations: mutations.to_vec(),
-            page: page.clone(),
+            page: Arc::clone(page),
         })
     }
 
