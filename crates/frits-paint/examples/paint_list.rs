@@ -146,8 +146,10 @@ fn wallpaper() -> Backgrounds {
         Arc::new(ImageBits {
             width,
             height,
+            raster_scale: 1,
             rgba: Arc::new(rgba),
             src: src.to_string(),
+            current_color: None,
         }),
     );
     pictures

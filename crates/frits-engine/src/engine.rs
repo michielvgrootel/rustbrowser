@@ -79,12 +79,12 @@ use frits_core::{EngineKind, DEFAULT_USER_AGENT};
 use frits_css::StyleStats;
 use frits_html::decode_html;
 use frits_js::{
-    Effect, Element as JsElement, Event as JsEvent, ImageState as JsImageState,
-    Mutation as JsMutation, MutationKind as JsMutationKind, Outcome as JsOutcome, Page as JsPage,
-    Runtime as JsRuntime, StorageArea, NO_NODE,
+    Effect, Element as JsElement, Event as JsEvent, HttpCredentials, ImageState as JsImageState,
+    ModuleRequest, ModuleSource, Mutation as JsMutation, MutationKind as JsMutationKind,
+    Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime, StorageArea, XhrResponse, NO_NODE,
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
-use frits_net::{Client, Destination, Request, Url, WebStorage};
+use frits_net::{decode_body, Client, Credentials, Destination, Method, Request, Url, WebStorage};
 use frits_paint::{display_list_with_glyphs, render_scaled};
 
 use crate::extract::{extract_with_scripts, Css, Extracted, Loading, LocatedScript, Script};
@@ -95,9 +95,10 @@ use crate::resource::{decode_image, Resources};
 use crate::style::{SheetRef, StyleCache};
 use crate::timers::{Task, Timers};
 
-/// How many exchanges may be out at once. Six is what a browser per host used to be,
-/// and it is enough that a page of images streams without a thread per picture.
-const CONCURRENCY: usize = 6;
+/// How many exchanges may be out at once. Keep the queue bounded: independent
+/// stylesheets and images should be able to overlap without creating a thread per
+/// resource on a page that names hundreds of them.
+const CONCURRENCY: usize = 16;
 
 /// Where the current document is in its life.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,7 +233,12 @@ enum What {
     /// the document's encoding sniffing, and a reply for one must not be mistaken for a
     /// stylesheet that arrived late.
     Script,
+    /// A source fetch for one import in a module graph. The id links the reply to every raw
+    /// request waiting for that URL; it is not a script element event.
+    Module(u32),
     Image,
+    /// An asynchronous `XMLHttpRequest` or `fetch`, identified by the realm's request id.
+    Xhr(u32),
 }
 
 /// One request plus everything a worker thread needs to run it alone.
@@ -263,6 +269,11 @@ struct Done {
     fetched: Url,
     ms: f64,
     bytes: usize,
+    /// HTTP metadata is retained for XHR even when the status is not 2xx.
+    status: u16,
+    headers: String,
+    /// The host was sinkholed by the network policy, rather than merely unreachable.
+    blocked: bool,
     /// `Err` covers a transport failure and any non-2xx, which is what an error page and
     /// a broken image indicator are both drawn from.
     outcome: Result<Payload, String>,
@@ -280,6 +291,7 @@ enum Payload {
 struct Fetched {
     url: Url,
     status: u16,
+    headers: String,
     body: Vec<u8>,
     /// The `Content-Type` charset, if it named one. `None` leaves the decision to
     /// `<meta charset>` and the encoding sniffer, which is the right order.
@@ -343,6 +355,29 @@ impl Fetcher {
     }
 }
 
+/// Whether DNS has been deliberately sinkholed to an unspecified address. This is different
+/// from an ordinary connection failure: there is no usable origin to fetch, and a script error
+/// event is more useful than repeating the same console error on every load.
+fn sinkholed_script(url: &Url) -> bool {
+    use std::net::ToSocketAddrs;
+
+    if !matches!(url.scheme.as_str(), "http" | "https") || url.host_str().is_empty() {
+        return false;
+    }
+    let Ok(addresses) = (url.host_str(), url.effective_port()).to_socket_addrs() else {
+        // A resolver failure is left to reqwest so its ordinary network error remains visible.
+        return false;
+    };
+    let mut any = false;
+    for address in addresses {
+        any = true;
+        if !address.ip().is_unspecified() {
+            return false;
+        }
+    }
+    any
+}
+
 /// Do the exchange and put the body in the shape its consumer wants. This is the worker
 /// thread, so everything in here is allowed to block.
 fn run_job(job: Job) -> Done {
@@ -365,32 +400,45 @@ fn run_job(job: Job) -> Done {
         fetched: asked,
         ms: 0.0,
         bytes: 0,
+        status: 0,
+        headers: String::new(),
+        blocked: false,
         outcome: Err(String::new()),
     };
-    done.outcome = match exchange(&client, request) {
-        Err(e) => Err(e),
-        Ok(f) => {
-            done.fetched = f.url;
-            done.bytes = f.body.len();
-            if !(200..300).contains(&f.status) {
-                Err(format!("HTTP {}", f.status))
-            } else if what == What::Image {
-                // Decoded here rather than in the pump: a megabyte of PNG is neither
-                // parsed nor measured on the thread that answers the window server.
-                decode_image(&f.body, &done.url).map(Payload::Image)
-            } else if what == What::Script {
-                // Not the document's sniffer: a script's bytes are UTF-8 by the rules, and
-                // guessing a Windows-1252 window for one only turns a single stray byte into a
-                // syntax error the page never had. The body is not parsed here for the same
-                // reason it is not parsed for a stylesheet: it is not the engine's grammar.
-                Ok(Payload::Text(String::from_utf8_lossy(&f.body).into_owned()))
-            } else {
-                Ok(Payload::Text(
-                    decode_html(&f.body, f.charset.as_deref()).text,
-                ))
+    if matches!(what, What::Script | What::Module(_)) && sinkholed_script(&request.url) {
+        done.blocked = true;
+        done.outcome = Err("blocked by network policy: sinkholed DNS".into());
+    } else {
+        done.outcome = match exchange(&client, request) {
+            Err(e) => Err(e),
+            Ok(f) => {
+                done.fetched = f.url;
+                done.status = f.status;
+                done.headers = f.headers.clone();
+                done.bytes = f.body.len();
+                if matches!(what, What::Xhr(_)) {
+                    // XHR exposes HTTP error statuses as responses, not as transport failures.
+                    Ok(Payload::Text(decode_body(&f.body, f.charset.as_deref())))
+                } else if !(200..300).contains(&f.status) {
+                    Err(format!("HTTP {}", f.status))
+                } else if what == What::Image {
+                    // Decoded here rather than in the pump: a megabyte of PNG is neither
+                    // parsed nor measured on the thread that answers the window server.
+                    decode_image(&f.body, &done.url).map(Payload::Image)
+                } else if matches!(what, What::Script | What::Module(_)) {
+                    // Not the document's sniffer: a script's bytes are UTF-8 by the rules, and
+                    // guessing a Windows-1252 window for one only turns a single stray byte into a
+                    // syntax error the page never had. The body is not parsed here for the same
+                    // reason it is not parsed for a stylesheet: it is not the engine's grammar.
+                    Ok(Payload::Text(String::from_utf8_lossy(&f.body).into_owned()))
+                } else {
+                    Ok(Payload::Text(
+                        decode_html(&f.body, f.charset.as_deref()).text,
+                    ))
+                }
             }
-        }
-    };
+        };
+    }
     done.ms = elapsed_ms(started);
     done
 }
@@ -401,9 +449,15 @@ fn run_job(job: Job) -> Done {
 fn exchange(client: &Client, request: Request) -> Result<Fetched, String> {
     let res = client.fetch_blocking(request).map_err(|e| e.to_string())?;
     let ctype = res.content_type();
+    let headers = res
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     Ok(Fetched {
         url: res.url.clone(),
         status: res.status,
+        headers,
         charset: ctype.as_ref().and_then(|c| c.charset()).map(str::to_string),
         body: res.body,
     })
@@ -487,6 +541,8 @@ pub struct Engine {
     /// them once the document's own scripts have all run — still before `DOMContentLoaded`, which
     /// is the whole reason a page marks a script `defer` instead of `async`.
     js_defer: VecDeque<JsScript>,
+    /// Module source answers, redirects, and dependency jobs for this document.
+    modules: ModuleState,
     /// Script elements already handed to the queue. A later DOM walk sees the parser's scripts
     /// again; node identity, rather than URL or text, is what keeps those from running twice.
     js_seen_scripts: FxHashSet<NodeId>,
@@ -528,6 +584,9 @@ pub struct Engine {
     /// the end of the pump rather than where it was written: `location.href` in the middle of
     /// installing a document would otherwise be answered by a page not on screen yet.
     js_nav: Option<(Url, LoadReason)>,
+    /// A history traversal requested by script, deferred until the script has returned just like
+    /// an ordinary navigation so the old document is not torn down from inside its own callback.
+    js_history_nav: Option<isize>,
     resources: Resources,
     style: StyleCache,
     /// One shaper per tab, because finding the system fonts costs more than a layout
@@ -660,6 +719,7 @@ impl Engine {
             js_scripts: VecDeque::new(),
             js_async: VecDeque::new(),
             js_defer: VecDeque::new(),
+            modules: ModuleState::default(),
             js_seen_scripts: FxHashSet::default(),
             js_pumping: false,
             js_flushing: false,
@@ -671,6 +731,7 @@ impl Engine {
             js_made: FxHashMap::default(),
             js_adopted: Vec::new(),
             js_nav: None,
+            js_history_nav: None,
             resources: Resources::default(),
             style: StyleCache::new(StyleCache::media_of(viewport, 2.0, false, false)),
             text: TextMeasurer::new(),
@@ -717,6 +778,14 @@ impl Engine {
             return None;
         }
         Url::parse_relative(raw, Some(&self.page.base)).ok()
+    }
+
+    /// Inline modules need a distinct cache identity even though their relative imports use the
+    /// document as their base. A fragment supplies that identity without another network fetch.
+    fn inline_module_url(&self, node: NodeId) -> String {
+        let mut url = self.page.url.clone();
+        url.fragment = Some(format!("frits-module-{}", node.0));
+        url.serialize()
     }
 
     fn emit(&mut self, event: NavEvent) {
@@ -826,6 +895,7 @@ impl Engine {
         self.js_scripts.clear();
         self.js_async.clear();
         self.js_defer.clear();
+        self.modules = ModuleState::default();
         self.js_seen_scripts.clear();
         self.js_pumping = false;
         self.js_flushing = false;
@@ -842,6 +912,7 @@ impl Engine {
         self.js_made.clear();
         self.js_adopted.clear();
         self.js_nav = None;
+        self.js_history_nav = None;
         self.emit(NavEvent::Started);
         self.emit(NavEvent::UrlChanged(url.serialize()));
         self.request(url, What::Document, gen);
@@ -857,16 +928,163 @@ impl Engine {
         self.request_node(url, What::Script, self.page.generation, Some(node));
     }
 
+    /// Resolve one raw import against its importing module, then either reuse an answer, join an
+    /// existing job, or start the bounded fetch that will answer it.
+    fn request_module(&mut self, request: ModuleRequest) {
+        let base = Url::parse(&request.referrer).ok();
+        let resolved = Url::parse_relative(request.specifier.trim(), base.as_ref());
+        let mut url = match resolved {
+            Ok(url) => url,
+            Err(error) => {
+                let key = request.specifier.clone();
+                let error = format!("unusable module address `{}`: {error}", request.specifier);
+                self.modules.answers.insert(key.clone(), Err(error.clone()));
+                self.queue_module_answer(key, Err(error), request);
+                return;
+            }
+        };
+        url.fragment = None;
+        let key = url.serialize();
+        let canonical = self
+            .modules
+            .canonical
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| key.clone());
+        let answer = self
+            .modules
+            .answers
+            .get(&key)
+            .cloned()
+            .or_else(|| self.modules.answers.get(&canonical).cloned());
+        if let Some(answer) = answer {
+            self.queue_module_answer(canonical, answer, request);
+            return;
+        }
+        if let Some(id) = self.modules.inflight.get(&key).copied() {
+            self.modules.pending.entry(id).or_default().push(request);
+            return;
+        }
+        let id = self.modules.next_id;
+        self.modules.next_id = self.modules.next_id.wrapping_add(1);
+        self.modules.inflight.insert(key, id);
+        self.modules.pending.insert(id, vec![request]);
+        self.page.sub_expected += 1;
+        self.request_node(url, What::Module(id), self.page.generation, None);
+    }
+
+    fn queue_module_answer(
+        &mut self,
+        url: String,
+        answer: Result<String, String>,
+        request: ModuleRequest,
+    ) {
+        let source = match answer {
+            Ok(text) => ModuleSource::new(url, text, Some(request)),
+            Err(error) => ModuleSource::failure(url, error, Some(request)),
+        };
+        self.modules.updates.push(source);
+        self.modules.retry = true;
+    }
+
     fn request_node(&mut self, url: Url, what: What, gen: u64, node: Option<NodeId>) {
         let dest = match what {
             What::Document => Destination::Document,
             What::Sheet => Destination::Stylesheet,
-            What::Script => Destination::Script,
+            What::Script | What::Module(_) => Destination::Script,
             What::Image => Destination::Image,
+            What::Xhr(_) => Destination::Xhr,
         };
         // The key is what the page wrote, not what a redirect ended on: a stylesheet's
         // relative `url()`s and the restyle plan both speak the original address.
         let key = url.serialize();
+        let mut request = Request::get(url.clone())
+            .with_destination(dest)
+            .with_header("user-agent", &self.user_agent);
+        if matches!(what, What::Xhr(_)) {
+            request.is_xmlhttp = true;
+            request.initiator = Some(self.page.url.clone());
+        }
+        if let Some(referer) = &self.referrer {
+            request.headers.insert("referer", referer);
+        }
+        if self.no_cache {
+            // `frits_net` reads this and skips its own cache for the request.
+            request.headers.insert("cache-control", "no-cache");
+        }
+        self.start_request(request, what, gen, node, key, url);
+    }
+
+    /// Submit an asynchronous XHR or Fetch through the same bounded queue as other subresources.
+    fn request_xhr(
+        &mut self,
+        id: u32,
+        method: &str,
+        raw_url: &str,
+        body: &str,
+        headers: &[(String, String)],
+        credentials: HttpCredentials,
+    ) {
+        let Some(url) = self.resolve(raw_url) else {
+            self.fail_xhr(id, raw_url, format!("unusable address: {raw_url}"));
+            return;
+        };
+        let Some(method) = Method::parse(method) else {
+            self.fail_xhr(id, raw_url, format!("unsupported HTTP method: {method}"));
+            return;
+        };
+        let key = url.serialize();
+        let mut request = Request::get(url.clone())
+            .with_destination(Destination::Xhr)
+            .with_header("user-agent", &self.user_agent);
+        request.credentials = match credentials {
+            HttpCredentials::Include => Credentials::Include,
+            HttpCredentials::SameOrigin => Credentials::SameOrigin,
+            HttpCredentials::Omit => Credentials::Omit,
+        };
+        request.method = method;
+        request.body = body.as_bytes().to_vec();
+        request.is_xmlhttp = true;
+        request.initiator = Some(self.page.url.clone());
+        for (name, value) in headers {
+            request.headers.insert(name, value);
+        }
+        if let Some(referer) = &self.referrer {
+            request.headers.insert("referer", referer);
+        }
+        if self.no_cache {
+            request.headers.insert("cache-control", "no-cache");
+        }
+        self.start_request(request, What::Xhr(id), self.page.generation, None, key, url);
+    }
+
+    /// A malformed XHR request is an answer too, delivered through the normal reply path rather
+    /// than re-entering the realm from the middle of applying its effects.
+    fn fail_xhr(&mut self, id: u32, raw_url: &str, error: String) {
+        self.fetch.deliver(Done {
+            gen: self.page.generation,
+            what: What::Xhr(id),
+            node: None,
+            url: raw_url.to_string(),
+            fetched: self.page.url.clone(),
+            ms: 0.0,
+            bytes: 0,
+            status: 0,
+            headers: String::new(),
+            blocked: false,
+            outcome: Err(error),
+        });
+    }
+
+    fn start_request(
+        &mut self,
+        request: Request,
+        what: What,
+        gen: u64,
+        node: Option<NodeId>,
+        key: String,
+        url: Url,
+    ) {
         if url.scheme == "about" {
             self.fetch.deliver(Done {
                 gen,
@@ -876,23 +1094,18 @@ impl Engine {
                 fetched: url,
                 ms: 0.0,
                 bytes: 0,
+                status: 0,
+                headers: String::new(),
+                blocked: false,
                 outcome: if what == What::Image {
                     Err("an image has to be bytes, and about: is an address".into())
+                } else if matches!(what, What::Xhr(_)) {
+                    Err("XHR does not support about: addresses".into())
                 } else {
                     Ok(Payload::Text(String::new()))
                 },
             });
             return;
-        }
-        let mut request = Request::get(url)
-            .with_destination(dest)
-            .with_header("user-agent", &self.user_agent);
-        if let Some(referer) = &self.referrer {
-            request.headers.insert("referer", referer);
-        }
-        if self.no_cache {
-            // `frits_net` reads this and skips its own cache for the request.
-            request.headers.insert("cache-control", "no-cache");
         }
         let job = Job {
             client: self.client.clone(),
@@ -1097,16 +1310,15 @@ impl Engine {
     /// detached: `new Image()` is allowed to load without ever being appended to the document.
     fn queue_image_for_node(&mut self, node: NodeId) -> bool {
         let doc = &self.page.doc;
-        let is_image = doc
-            .node(node)
-            .is_some_and(|n| n.kind == NodeKind::Element && Some(n.tag) == doc.lookup("img"));
+        let is_image = doc.node(node).is_some_and(|n| {
+            n.kind == NodeKind::Element && matches!(doc.atom(n.tag), "img" | "svg")
+        });
         if !is_image {
             return false;
         }
         let raw = doc
-            .lookup("src")
-            .and_then(|name| doc.attr(node, name))
-            .unwrap_or("")
+            .replaced_image_source(node)
+            .unwrap_or_default()
             .trim()
             .to_string();
         let Some(url) = self.resolve(&raw) else {
@@ -1611,7 +1823,9 @@ impl Engine {
                 What::Document => self.apply_document(done),
                 What::Sheet => self.apply_sheet(done),
                 What::Script => self.apply_script(done),
+                What::Module(_) => self.apply_module(done),
                 What::Image => self.apply_image(done),
+                What::Xhr(_) => self.apply_xhr(done),
             }
         }
         // Timers fire on the shell's clock, so an interval's deadlines stay honest and a
@@ -1631,6 +1845,13 @@ impl Engine {
         // A script that left the page leaves here, once every reply of this turn has been
         // applied and the timers have had their turn. `navigate` rewrites half the engine's
         // state, so it cannot be answered from the middle of a document being installed.
+        if let Some(delta) = self.js_history_nav.take() {
+            if !self.history_go(delta) && self.js_nav.is_none() {
+                // A zero or out-of-range traversal is a no-op, not a reason to leave the document
+                // in its loading state forever.
+                self.finish_if_done();
+            }
+        }
         if let Some((url, reason)) = self.js_nav.take() {
             self.navigate(url, reason, None);
         }
@@ -1746,13 +1967,6 @@ impl Engine {
         }
 
         self.plan_and_queue();
-        // Scripts are queued last among the things the document decides for itself, because a
-        // `<script src>` has to be added to a subresource total that is otherwise final. The
-        // queue this fills may drain in this same pump — a page whose scripts are all inline is
-        // finished with them before the function returns, and says `DOMContentLoaded` from
-        // here; one with a `<script src>` on the wire leaves the queue waiting, and the ready
-        // event waits with it.
-        self.queue_scripts(scripts);
         // Those headers were for this fetch. The next page gets its cache back.
         self.no_cache = false;
         self.need_style = true;
@@ -1768,12 +1982,22 @@ impl Engine {
             let title = self.page.title.clone();
             self.emit(NavEvent::Title(title));
         }
+        // Record the document before running its scripts. Inline scripts can drain from the queue
+        // below immediately, and a pushState in one must extend this entry rather than be followed
+        // by a second ordinary entry for the same document.
         self.record_history(reason);
         let (can_back, can_forward) = (self.history.can_back(), self.history.can_forward());
         self.emit(NavEvent::History {
             can_back,
             can_forward,
         });
+        // Scripts are queued last among the things the document decides for itself, because a
+        // `<script src>` has to be added to a subresource total that is otherwise final. The
+        // queue this fills may drain in this same pump — a page whose scripts are all inline is
+        // finished with them before the function returns, and says `DOMContentLoaded` from
+        // here; one with a `<script src>` on the wire leaves the queue waiting, and the ready
+        // event waits with it.
+        self.queue_scripts(scripts);
         self.emit(NavEvent::Stage {
             stage: "network",
             micro: (done.ms * 1000.0) as u64,
@@ -1886,29 +2110,27 @@ impl Engine {
     /// share one request; each one gets its own event, including a detached `new Image()` node.
     fn image_event_targets(&self, url: &str, fallback: Option<NodeId>) -> Vec<NodeId> {
         let doc = &self.page.doc;
-        let image_tag = doc.lookup("img");
-        let src_name = doc.lookup("src");
         let mut targets = Vec::new();
         for (index, node) in doc.nodes.iter() {
-            if node.kind != NodeKind::Element || Some(node.tag) != image_tag {
+            if node.kind != NodeKind::Element || !matches!(doc.atom(node.tag), "img" | "svg") {
                 continue;
             }
             let id = NodeId(index as u32);
-            let raw = src_name
-                .and_then(|name| doc.attr(id, name))
-                .unwrap_or("")
-                .trim();
+            let raw = doc.replaced_image_source(id).unwrap_or_default();
+            let raw = raw.trim();
             if self.resolve(raw).map(|u| u.serialize()).as_deref() == Some(url) {
                 targets.push(id);
             }
         }
         if targets.is_empty() {
             if let Some(id) = fallback {
-                let current = src_name
-                    .and_then(|name| doc.attr(id, name))
-                    .unwrap_or("")
-                    .trim();
-                if self.resolve(current).map(|u| u.serialize()).as_deref() == Some(url) {
+                let current = doc.replaced_image_source(id).unwrap_or_default();
+                if self
+                    .resolve(current.trim())
+                    .map(|u| u.serialize())
+                    .as_deref()
+                    == Some(url)
+                {
                     targets.push(id);
                 }
             }
@@ -1973,7 +2195,7 @@ impl Engine {
         // A script that has already sent the tab elsewhere leaves nothing to finish: the page
         // the handler would be told about is on its way out, and calling it `complete` would
         // have the shell redraw a document that is about to be replaced.
-        if self.js_nav.is_some() {
+        if self.js_nav.is_some() || self.js_history_nav.is_some() {
             return;
         }
         self.page.state = LoadState::Complete;
@@ -1987,6 +2209,55 @@ impl Engine {
         }
     }
 
+    /// Apply a same-document History API write. Unlike `location.assign`, this changes the
+    /// current entry and address without starting a document request; the document and its realm
+    /// stay alive for the router that wrote it.
+    fn history_navigate(&mut self, raw: &str, state: &str, replace: bool) {
+        let Some(url) = self.resolve(raw) else {
+            self.console(ConsoleLevel::Warn, format!("unusable address: {raw}"));
+            return;
+        };
+        if url.origin() != self.page.url.origin() {
+            self.console(
+                ConsoleLevel::Warn,
+                "history state cannot cross origins".to_string(),
+            );
+            return;
+        }
+        let old_url = self.page.url.clone();
+        let serialized = url.serialize();
+        let mut entry = Entry::new(serialized.clone());
+        entry.title = self.page.title.clone();
+        entry.scroll_y = self.page.scroll.y;
+        entry.state = if state.is_empty() {
+            "null".into()
+        } else {
+            state.into()
+        };
+        if replace {
+            self.history.replace(entry);
+        } else {
+            self.history.push(entry);
+        }
+        self.doc_url = serialized.clone();
+        self.page.url = url.clone();
+        // An explicit <base> is independent of the document address. Otherwise relative URLs
+        // follow the new same-document address, just as they do after a normal navigation.
+        if self.page.base == old_url {
+            self.page.base = url.clone();
+        }
+        let target = url.fragment.clone();
+        if self.style.set_target(target.as_deref()) {
+            self.need_style = true;
+        }
+        self.emit(NavEvent::UrlChanged(serialized));
+        let (can_back, can_forward) = (self.history.can_back(), self.history.can_forward());
+        self.emit(NavEvent::History {
+            can_back,
+            can_forward,
+        });
+    }
+
     /// Record where we are.
     ///
     /// The entry appears when a document arrives, not when it was asked for: a failed
@@ -1994,6 +2265,14 @@ impl Engine {
     fn record_history(&mut self, reason: LoadReason) {
         let mut entry = Entry::new(self.doc_url.clone());
         entry.title = self.page.title.clone();
+        if reason == LoadReason::Reload {
+            // Reloading replaces the document, not the script state attached to its history entry.
+            entry.state = self
+                .history
+                .current()
+                .map(|current| current.state.clone())
+                .unwrap_or_else(|| "null".into());
+        }
         match reason {
             // A reload is the same address with new bytes, so the entry is replaced where it
             // stands.
@@ -2034,6 +2313,30 @@ enum Ordered {
     Deferred,
 }
 
+/// Source answers and imports waiting in the current document's module graphs.
+#[derive(Default)]
+struct ModuleState {
+    /// Successful and failed answers by requested and final URL.
+    answers: FxHashMap<String, Result<String, String>>,
+    /// Requested URL to the address after a redirect, when they differ.
+    canonical: FxHashMap<String, String>,
+    /// One network job to all raw import requests waiting for its answer.
+    pending: FxHashMap<u32, Vec<ModuleRequest>>,
+    inflight: FxHashMap<String, u32>,
+    /// Answers not yet delivered to the realm.
+    updates: Vec<ModuleSource>,
+    /// Whether a queued module should retry its loading phase.
+    retry: bool,
+    next_id: u32,
+}
+
+/// The result of one module root's loading/evaluation attempt.
+enum ModuleRun {
+    Loaded,
+    Pending,
+    Failed,
+}
+
 /// One `<script>` the document wrote that has not run yet.
 #[derive(Debug)]
 struct JsScript {
@@ -2050,6 +2353,12 @@ struct JsScript {
     /// has to be treated as one: a page whose ad script is missing otherwise waits for a reply
     /// that is never coming, and takes the `load` event with it.
     expected: bool,
+    /// Whether this entry is an ECMAScript module rather than a classic script.
+    module: bool,
+    /// The root module's final address. Classic entries leave this empty.
+    module_url: String,
+    /// Whether a dependency is still being fetched; the entry must not run or be popped yet.
+    module_pending: bool,
 }
 
 impl Engine {
@@ -2082,39 +2391,56 @@ impl Engine {
     /// document that arrived and for scripts found by a later DOM walk; the caller decides when
     /// the queues are pumped, so a batch of DOM effects is never interrupted halfway through.
     fn queue_extracted_scripts(&mut self, scripts: Vec<LocatedScript>) {
-        let mut modules = 0usize;
         for located in scripts {
             let node = located.node;
             let script = located.script;
-            if !script.is_javascript() {
-                // Something that sits inside a `<script>` without being one — a block of JSON, an
-                // import map — is not this engine's to run. A module is a different case and is
-                // counted, because a page written entirely in modules is a page that does not run
-                // here at all, and deserves one line saying so rather than silence.
-                if script.is_module() {
-                    modules += 1;
-                }
+            let is_module = script.is_module();
+            if !script.is_javascript() && !is_module {
+                // JSON, import maps, and other data blocks are not JavaScript to execute.
                 continue;
             }
-            // The queue a script belongs to is the page's choice, and the walk has already read
-            // it: an inline script arrives here marked `Blocking` whatever was written on the tag,
-            // because both marks are about a fetch there was never going to be. See
-            // [`crate::extract::Loading`].
+            // Modules are deferred by default, just like external `defer` scripts. An explicit
+            // `async` remains the one mark that lets them run as soon as their graph is ready.
             let loading = script.loading();
+            let loading = if is_module && loading != Loading::Async {
+                Loading::Deferred
+            } else {
+                loading
+            };
             let entry = match script {
-                Script::Inline { text, .. } => JsScript {
-                    key: String::new(),
-                    node: Some(node),
-                    external: false,
-                    text: Some(text),
-                    expected: false,
-                },
+                Script::Inline { text, .. } => {
+                    let module_url = if is_module {
+                        self.inline_module_url(node)
+                    } else {
+                        String::new()
+                    };
+                    if is_module {
+                        self.modules
+                            .answers
+                            .insert(module_url.clone(), Ok(text.clone()));
+                    }
+                    JsScript {
+                        key: module_url.clone(),
+                        node: Some(node),
+                        external: false,
+                        text: Some(text),
+                        expected: false,
+                        module: is_module,
+                        module_url,
+                        module_pending: false,
+                    }
+                }
                 Script::External { src, .. } => match self.resolve(&src) {
                     Some(url) => {
                         // The serialized address is what a reply comes back speaking, so it is what
                         // this entry has to be recognised by. The node is carried separately because
                         // two elements may legitimately name the same address.
                         let key = url.serialize();
+                        let module_url = if is_module {
+                            key.clone()
+                        } else {
+                            String::new()
+                        };
                         // Part of the page's household of requests now: the meter counts it and
                         // `complete` waits for it, so a page with a script still on the wire is not
                         // finished with. `async` asks for the bytes early, not for fewer of them.
@@ -2126,18 +2452,29 @@ impl Engine {
                             external: true,
                             text: None,
                             expected: true,
+                            module: is_module,
+                            module_url,
+                            module_pending: false,
                         }
                     }
                     None => {
                         self.console(ConsoleLevel::Error, format!("script has no address: {src}"));
                         // Keep a failed entry so the element still receives its error event and the
                         // queue does not mistake it for a reply that is still outstanding.
+                        let module_url = if is_module {
+                            src.clone()
+                        } else {
+                            String::new()
+                        };
                         JsScript {
                             key: src,
                             node: Some(node),
                             external: true,
                             text: None,
                             expected: false,
+                            module: is_module,
+                            module_url,
+                            module_pending: false,
                         }
                     }
                 },
@@ -2147,14 +2484,6 @@ impl Engine {
                 Loading::Async => self.js_async.push_back(entry),
                 Loading::Deferred => self.js_defer.push_back(entry),
             }
-        }
-        if modules > 0 {
-            self.console(
-                ConsoleLevel::Warn,
-                format!(
-                    "{modules} `<script type=module>` left unrun: this engine loads no modules"
-                ),
-            );
         }
     }
 
@@ -2170,6 +2499,14 @@ impl Engine {
         }
         self.js_pumping = true;
         loop {
+            if self.modules.retry {
+                for queue in [&mut self.js_scripts, &mut self.js_async, &mut self.js_defer] {
+                    for script in queue.iter_mut().filter(|script| script.module) {
+                        script.module_pending = false;
+                    }
+                }
+                self.modules.retry = false;
+            }
             self.js_script_dirty = false;
             // The document's own scripts first and in document order: these are the ones the page
             // waits for, and nothing written behind one gets to go early.
@@ -2194,7 +2531,7 @@ impl Engine {
             }
             // DOM writes made by any of the scripts above may have queued another batch. Run that
             // batch before leaving, without recursing into the middle of an effect list.
-            if !self.js_script_dirty {
+            if !self.js_script_dirty && !self.modules.retry {
                 break;
             }
         }
@@ -2209,12 +2546,11 @@ impl Engine {
             // one whose body is missing: a `<script src>` that came back as a 404 has no text for
             // the same reason an empty `<script></script>` has none, and treating that as a script
             // still out would leave every script written behind it — and the page's `load` event —
-            // waiting on a reply that has already arrived. A queue that has run out is done for
-            // now in the same breath, and that is what makes the pop below safe.
-            let done_for_now = self
-                .ordered(which)
-                .front()
-                .is_none_or(|front| front.expected && front.text.is_none());
+            // waiting on a reply that has already arrived. A module with an unfinished graph stays
+            // here for the same reason, until a source answer wakes it.
+            let done_for_now = self.ordered(which).front().is_none_or(|front| {
+                (front.expected && front.text.is_none()) || front.module_pending
+            });
             if done_for_now {
                 return;
             }
@@ -2223,6 +2559,24 @@ impl Engine {
                 .ordered(which)
                 .pop_front()
                 .expect("a front was just checked");
+            if script.module {
+                if script.text.as_deref().is_none_or(|text| text.is_empty()) {
+                    let loaded = script.text.is_some();
+                    self.script_event(&script, loaded);
+                    continue;
+                }
+                match self.run_module(&script) {
+                    ModuleRun::Loaded => self.script_event(&script, true),
+                    ModuleRun::Failed => self.script_event(&script, false),
+                    ModuleRun::Pending => {
+                        let mut script = script;
+                        script.module_pending = true;
+                        self.ordered(which).push_front(script);
+                        return;
+                    }
+                }
+                continue;
+            }
             // An empty body is a successful answer; a missing body with no reply owed is a failed
             // fetch. In both cases the element gets its event, but only a non-empty body is run.
             let loaded = match script.text.as_deref() {
@@ -2247,7 +2601,7 @@ impl Engine {
         let mut ready: Vec<JsScript> = Vec::new();
         let mut pending = VecDeque::new();
         for script in std::mem::take(&mut self.js_async) {
-            if script.text.is_some() || !script.expected {
+            if !script.module_pending && (script.text.is_some() || !script.expected) {
                 // A failed reply (`expected == false`, `text == None`) is ready to report an error;
                 // only a reply still owed stays on the wire.
                 ready.push(script);
@@ -2259,6 +2613,23 @@ impl Engine {
         // can decide to leave, and what is still on the wire belongs to the document being left.
         self.js_async = pending;
         for script in ready {
+            if script.module {
+                if script.text.as_deref().is_none_or(|text| text.is_empty()) {
+                    let loaded = script.text.is_some();
+                    self.script_event(&script, loaded);
+                    continue;
+                }
+                match self.run_module(&script) {
+                    ModuleRun::Loaded => self.script_event(&script, true),
+                    ModuleRun::Failed => self.script_event(&script, false),
+                    ModuleRun::Pending => {
+                        let mut script = script;
+                        script.module_pending = true;
+                        self.js_async.push_back(script);
+                    }
+                }
+                continue;
+            }
             let loaded = match script.text.as_deref() {
                 Some(text) => {
                     if !text.is_empty() {
@@ -2296,11 +2667,79 @@ impl Engine {
         }
     }
 
+    /// Deliver an XHR reply to the realm that asked for it. HTTP statuses, including 404 and 500,
+    /// arrive as responses; only a transport/URL failure populates `error`.
+    fn apply_xhr(&mut self, done: Done) {
+        let What::Xhr(id) = done.what else {
+            return;
+        };
+        let (body, error) = match done.outcome {
+            Ok(Payload::Text(text)) => (text, None),
+            Ok(Payload::Image(_)) => (String::new(), Some("XHR returned image payload".into())),
+            Err(error) => (String::new(), Some(error)),
+        };
+        let response = XhrResponse {
+            status: done.status,
+            body,
+            headers: done.headers,
+            error,
+        };
+        let _ = self.with_realm(move |js, page| js.xhr_complete(id, response, page));
+        self.finish_if_done();
+    }
+
+    /// A module source reply. Join every raw import waiting for this URL, remember the answer for
+    /// later aliases (including redirects), and let the realm retry only its loading phase.
+    fn apply_module(&mut self, done: Done) {
+        let What::Module(id) = done.what else {
+            return;
+        };
+        let requested = done.url.clone();
+        let fetched = done.fetched.serialize();
+        let blocked = done.blocked;
+        let result = match done.outcome {
+            Ok(Payload::Text(text)) => {
+                self.page.bytes += done.bytes;
+                Ok(text)
+            }
+            Ok(Payload::Image(_)) => Err("module returned an image payload".into()),
+            Err(error) => {
+                if !blocked {
+                    self.console(
+                        ConsoleLevel::Error,
+                        format!("could not load module {requested}: {error}"),
+                    );
+                }
+                Err(error)
+            }
+        };
+        self.page.requests += 1;
+        self.page.sub_done += 1;
+        self.modules.inflight.remove(&requested);
+        let requests = self.modules.pending.remove(&id).unwrap_or_default();
+        self.modules
+            .canonical
+            .insert(requested.clone(), fetched.clone());
+        self.modules.answers.insert(requested, result.clone());
+        self.modules.answers.insert(fetched.clone(), result.clone());
+        for request in requests {
+            self.queue_module_answer(fetched.clone(), result.clone(), request);
+        }
+        self.pump_scripts();
+        self.finish_if_done();
+    }
+
     /// A `<script src>` that has come back, filed in its place in the queue rather than run on
     /// the spot: the script written before it may still be out on the wire.
     fn apply_script(&mut self, done: Done) {
         let key = done.url.clone();
+        let fetched = done.fetched.serialize();
         let node = done.node;
+        let blocked = done.blocked;
+        let module_error = match &done.outcome {
+            Err(error) => Some(error.clone()),
+            _ => None,
+        };
         // Counted like any other subresource, whatever it came back as: a page is not finished
         // while one of its scripts is still out.
         self.page.requests += 1;
@@ -2313,10 +2752,12 @@ impl Engine {
             // A script that is not there is a page missing that script, not a navigation that
             // failed. The reader stays where they are and the console says what is missing.
             Err(err) => {
-                self.console(
-                    ConsoleLevel::Error,
-                    format!("could not load script {key}: {err}"),
-                );
+                if !blocked {
+                    self.console(
+                        ConsoleLevel::Error,
+                        format!("could not load script {key}: {err}"),
+                    );
+                }
                 None
             }
             Ok(Payload::Image(_)) => None,
@@ -2328,6 +2769,25 @@ impl Engine {
             if let Some(slot) = queue.iter_mut().find(|s| {
                 s.expected && s.key == key && (node.is_none() || s.node.is_none() || s.node == node)
             }) {
+                if slot.module {
+                    let module_url = if text.is_some() {
+                        fetched.clone()
+                    } else {
+                        key.clone()
+                    };
+                    slot.module_url = module_url.clone();
+                    let answer = match text.as_ref() {
+                        Some(text) => Ok(text.clone()),
+                        None => Err(module_error
+                            .clone()
+                            .unwrap_or_else(|| "script could not be loaded".into())),
+                    };
+                    self.modules
+                        .canonical
+                        .insert(key.clone(), module_url.clone());
+                    self.modules.answers.insert(key.clone(), answer.clone());
+                    self.modules.answers.insert(module_url, answer);
+                }
                 slot.text = text;
                 slot.expected = false;
                 found = true;
@@ -2342,6 +2802,35 @@ impl Engine {
         self.emit(NavEvent::Progress(self.progress()));
         self.pump_scripts();
         self.finish_if_done();
+    }
+
+    /// Ask the realm to load one module root, then turn any missing imports into bounded fetches.
+    /// A pending outcome never reaches the ordinary uncaught-error path.
+    fn run_module(&mut self, script: &JsScript) -> ModuleRun {
+        let root = ModuleSource::new(
+            script.module_url.clone(),
+            script.text.clone().unwrap_or_default(),
+            None,
+        );
+        let updates = std::mem::take(&mut self.modules.updates);
+        let outcome = self.with_realm(move |js, page| js.run_module_shared(root, updates, page));
+        if outcome.error.is_some() {
+            return ModuleRun::Failed;
+        }
+        if outcome.module_pending {
+            if outcome.module_requests.is_empty() {
+                self.console(
+                    ConsoleLevel::Error,
+                    "module loading remained pending without a fetch".into(),
+                );
+                return ModuleRun::Failed;
+            }
+            for request in outcome.module_requests {
+                self.request_module(request);
+            }
+            return ModuleRun::Pending;
+        }
+        ModuleRun::Loaded
     }
 
     /// Run `source` for the page and do what it asks. Every script the document wrote, both
@@ -2476,6 +2965,12 @@ impl Engine {
             session_storage,
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
+            history_state: self
+                .history
+                .current()
+                .map(|entry| entry.state.clone())
+                .unwrap_or_else(|| "null".into()),
+            history_length: self.history.len(),
             media: self.style.media(),
             viewport: [
                 self.viewport.w as f64,
@@ -2876,6 +3371,14 @@ impl Engine {
             self.page.doc.set_mutation_tag(tag);
             match effect {
                 Effect::Console { level, text } => self.console(*level, text.clone()),
+                Effect::HttpRequest {
+                    id,
+                    method,
+                    url,
+                    body,
+                    headers,
+                    credentials,
+                } => self.request_xhr(*id, method, url, body, headers, *credentials),
                 Effect::Cookie(raw) => {
                     // The `false` is the difference between this and a `Set-Cookie` header: the jar
                     // will not let a script overwrite or read back an `HttpOnly` cookie, and
@@ -2933,6 +3436,12 @@ impl Engine {
                     ),
                     None => self.console(ConsoleLevel::Warn, format!("unusable address: {raw}")),
                 },
+                Effect::HistoryNavigate {
+                    url,
+                    state,
+                    replace,
+                } => self.history_navigate(url, state, *replace),
+                Effect::HistoryGo(delta) => self.js_history_nav = Some(*delta),
                 Effect::Reload => self.js_nav = Some((self.page.url.clone(), LoadReason::Reload)),
                 Effect::Title(title) => {
                     // The same shape as a `<title>`: folded onto one line, and only worth an event
@@ -3004,6 +3513,11 @@ impl Engine {
                     self.js_made.insert(*temp, node);
                     self.js_adopted.push((*temp, node.0));
                 }
+                Effect::ScriptSeen(node) => {
+                    if let Some(node) = self.js_node(*node) {
+                        self.js_seen_scripts.insert(node);
+                    }
+                }
                 Effect::Put {
                     parent,
                     child,
@@ -3024,6 +3538,12 @@ impl Engine {
                         // The parent is named but not needed: unlinking a node is a fact about the
                         // node, and asking who it stood under is a question the tree already answers.
                         self.page.doc.detach(c);
+                        changed = true;
+                    }
+                }
+                Effect::Html { node, html } => {
+                    if let Some(at) = self.js_node(*node) {
+                        self.replace_html(at, html);
                         changed = true;
                     }
                 }
@@ -3054,7 +3574,9 @@ impl Engine {
                         let atom = self.page.doc.intern(name);
                         self.page.doc.set_attr(at, atom, value.clone());
                         changed = true;
-                        if name == "src" && self.queue_image_for_node(at) {
+                        if matches!(name.as_str(), "src" | "href" | "xlink:href")
+                            && self.queue_image_for_node(at)
+                        {
                             self.page.sub_expected += 1;
                             if self.page.state == LoadState::Complete {
                                 self.page.state = LoadState::Loading;
@@ -3176,6 +3698,58 @@ impl Engine {
         Some(NodeId(node)).filter(|id| self.page.doc.node(*id).is_some())
     }
 
+    /// Replace an element's children with a parsed HTML fragment.
+    fn replace_html(&mut self, at: NodeId, html: &str) {
+        for child in self.page.doc.children(at) {
+            self.page.doc.detach(child);
+        }
+        let parsed = frits_html::parse(html);
+        let Some(body) = parsed.body() else {
+            return;
+        };
+        let source = &parsed.doc;
+        for child in source.children(body) {
+            self.clone_html_node(source, child, at);
+        }
+    }
+
+    /// Copy one parsed fragment node into the live document arena. Node ids and
+    /// interned atoms belong to their document, so they cannot be moved directly.
+    fn clone_html_node(&mut self, source: &frits_core::dom::Document, id: NodeId, parent: NodeId) {
+        let Some(node) = source.node(id) else {
+            return;
+        };
+        match node.kind {
+            NodeKind::Element => {
+                let tag = self.page.doc.intern(source.atom(node.tag));
+                let copy = self.page.doc.create_element(tag);
+                if self.page.doc.atom(tag) == "script" {
+                    // Fragment parsing marks script elements as already started. They must not be
+                    // queued again when the fragment is inserted into the live document.
+                    self.js_seen_scripts.insert(copy);
+                }
+                let attrs: Vec<(String, String)> = node
+                    .attrs
+                    .iter()
+                    .map(|(name, value)| (source.atom(*name).to_string(), value.clone()))
+                    .collect();
+                for (name, value) in attrs {
+                    let name = self.page.doc.intern(&name);
+                    self.page.doc.set_attr(copy, name, value);
+                }
+                self.page.doc.append(parent, copy);
+                for child in source.children(id) {
+                    self.clone_html_node(source, child, copy);
+                }
+            }
+            NodeKind::Text | NodeKind::Comment => {
+                let copy = self.page.doc.create_data(node.kind, node.data.clone());
+                self.page.doc.append(parent, copy);
+            }
+            _ => {}
+        }
+    }
+
     /// What the document looks like to everything that reads it rather than paints it.
     ///
     /// Redone after a page changes the tree, because the walk that produced it ran once when the
@@ -3185,11 +3759,35 @@ impl Engine {
     /// initialisation twice, which no page means by changing a paragraph.
     fn js_reextract(&mut self) {
         let (extracted, scripts) = extract_with_scripts(&self.page.doc);
+        // Remember the last walk before replacing its extraction. Only a newly inserted image or
+        // an image whose source changed is new work. An unchanged image may have been evicted from
+        // the decoded-pixel budget; an unrelated DOM write must not turn that cache miss into a
+        // fresh load and refetch every old picture.
+        let previous_images: FxHashMap<NodeId, String> = self
+            .page
+            .extracted
+            .image_nodes
+            .iter()
+            .map(|(node, src)| (*node, src.clone()))
+            .collect();
         self.page.extracted = extracted;
-        // A script may have inserted an image or changed its `src`. Queue only requests that are
-        // not already held, pending, or known to have failed; the ordinary document plan uses the
-        // same helper, so parser and script insertion cannot diverge.
-        let asked = self.queue_extracted_images();
+        let fresh: Vec<NodeId> = self
+            .page
+            .extracted
+            .image_nodes
+            .iter()
+            .filter(|(node, src)| previous_images.get(node) != Some(src))
+            .map(|(node, _)| *node)
+            .collect();
+        // The ordinary document plan uses the same helper, so parser and script insertion cannot
+        // diverge. Explicit `src` writes may already have queued this node; the resource's pending
+        // state makes that second look a no-op rather than a duplicate request.
+        let mut asked = 0;
+        for node in fresh {
+            if self.queue_image_for_node(node) {
+                asked += 1;
+            }
+        }
         if asked > 0 {
             self.page.sub_expected += asked;
             if self.page.state == LoadState::Complete {
@@ -4357,8 +4955,9 @@ const NOTES: &[&str] = &[
      `createTextNode`, `appendChild` and `insertBefore` and `removeChild` and `replaceChild`, \
      `textContent`, `setAttribute` and `removeAttribute`, `className`, `id` and `classList` all reach \
      the document, and a page that builds a list out of nothing lays it out and paints it exactly as \
-     though it had been written into the page. What is not here is the rest of it: no `innerHTML`, \
-     which would mean a parser for a fragment, and no handler written into a tag as an `onclick`. \
+     though it had been written into the page. Fragment writes through `innerHTML` and \
+     custom-element callbacks are supported too; there is no shadow DOM and no handler written into \
+     a tag as an `onclick`. \
      Nor is everything reported: no `mousemove`; the two tellings of the keyboard \
      do not bubble, and `focusin`, `focusout` and the window's own focus have no dispatch here.",
     "An `<img>` and a `background-image: url(…)` are both fetched, decoded and painted; a \
@@ -4510,6 +5109,9 @@ impl EngineBackend for Engine {
             return;
         }
         self.gen += 1;
+        // The document stays visible after a stop, so requests it starts next belong to this
+        // new generation. Replies already on the wire keep the old one and are discarded.
+        self.page.generation = self.gen;
         self.pending = None;
         self.queued.clear();
         // A half-counted subresource would leave the meter short forever; the next document
@@ -4760,6 +5362,24 @@ impl Engine {
     /// here later returns them to the paragraph rather than to the top of the page.
     fn leave_current_entry(&mut self) {
         self.history.set_scroll(self.page.scroll.y);
+    }
+
+    /// A script requested `history.go(delta)`. Validate the whole destination before moving the
+    /// cursor, then use the same document-loading path as the shell's Back and Forward buttons.
+    fn history_go(&mut self, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        self.leave_current_entry();
+        let Some(entry) = self.history.go(delta) else {
+            return false;
+        };
+        let reason = if delta < 0 {
+            LoadReason::Back
+        } else {
+            LoadReason::Forward
+        };
+        self.follow_entry(&entry, reason)
     }
 
     /// Go to an entry the history list has already chosen.
@@ -8597,6 +9217,64 @@ mod tests {
     }
 
     #[test]
+    fn script_history_writes_do_not_refetch_and_keep_their_state() {
+        let history_page = r#"<!doctype html><title>History</title><script>
+            if (history.length === 1) history.pushState({ page: 2 }, '', 'two.html');
+        </script>"#;
+        let dir = workspace(&[
+            ("one.html", history_page),
+            ("two.html", "<!doctype html><title>Second page</title>"),
+        ]);
+        let (mut engine, mut events) = open(&address(&dir, "one.html"));
+        assert_eq!(engine.page_info().url, address(&dir, "two.html"));
+        assert_eq!(
+            engine.stats().requests,
+            1,
+            "pushState did not fetch two.html"
+        );
+        let state = engine.evaluate("history.state.page");
+        assert!(
+            matches!(state.as_ref(), Ok(value) if value.as_str() == "2"),
+            "{state:?}"
+        );
+        assert_eq!(engine.evaluate("history.length").ok().as_deref(), Some("2"));
+        assert!(engine.page_info().can_back);
+        assert!(saw(&events, |event| matches!(
+            event,
+            NavEvent::UrlChanged(url) if url == &address(&dir, "two.html")
+        )));
+
+        engine
+            .evaluate("history.go(0)")
+            .expect("zero delta is a no-op");
+        settle(&mut engine, &mut events);
+        assert!(!engine.page_info().loading);
+        engine
+            .evaluate("history.go(99)")
+            .expect("invalid delta is a no-op");
+        settle(&mut engine, &mut events);
+        assert!(!engine.page_info().loading);
+        assert_eq!(engine.page_info().url, address(&dir, "two.html"));
+
+        assert!(engine.back());
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page_info().url, address(&dir, "one.html"));
+        assert_eq!(
+            engine.evaluate("history.state === null").ok().as_deref(),
+            Some("true")
+        );
+
+        assert!(engine.forward());
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page_info().url, address(&dir, "two.html"));
+        assert_eq!(
+            engine.evaluate("history.state.page").ok().as_deref(),
+            Some("2")
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
     fn an_address_with_nothing_behind_it_fails_without_losing_the_page() {
         let dir = workspace(&[
             ("one.html", FIRST),
@@ -8711,6 +9389,40 @@ mod tests {
         assert!(
             !engine.page_info().loading,
             "and nothing is being waited for"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn a_new_xhr_after_stop_belongs_to_the_visible_page() {
+        let page = scripted(
+            r#"window.events = [];
+               window.oldXhr = new XMLHttpRequest();
+               window.newXhr = new XMLHttpRequest();
+               oldXhr.onload = function () { events.push('old:' + this.responseText); };
+               newXhr.onload = function () { events.push('new:' + this.responseText); };"#,
+        );
+        let dir = workspace(&[
+            ("page.html", page.as_str()),
+            ("old.txt", "stopped"),
+            ("new.txt", "replacement"),
+        ]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        engine
+            .evaluate("oldXhr.open('GET', 'old.txt', true); oldXhr.send();")
+            .expect("start the request that stop will cancel");
+        engine.stop();
+        engine
+            .evaluate("newXhr.open('GET', 'new.txt', true); newXhr.send();")
+            .expect("start a new request on the document that remains visible");
+        settle(&mut engine, &mut events);
+
+        assert_eq!(
+            engine
+                .evaluate("events.join('|')")
+                .expect("read XHR events"),
+            "new:replacement",
+            "stop cancels the old reply without rejecting later requests on this page"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
@@ -10400,6 +11112,53 @@ mod tests {
     }
 
     #[test]
+    fn reextract_does_not_reload_images_evicted_from_the_pixel_budget() {
+        let page = "<title>Budget</title><img src=one.png><img src=two.png><img src=three.png>";
+        let one = png(32, 32, [200, 40, 40, 255]);
+        let two = png(32, 32, [40, 200, 40, 255]);
+        let three = png(32, 32, [40, 40, 200, 255]);
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("one.png", one.as_slice()),
+            ("two.png", two.as_slice()),
+            ("three.png", three.as_slice()),
+        ]);
+        let mut engine = Engine::new();
+        // Each decoded image is 4096 bytes. The first two are evicted as the third arrives.
+        engine.resources = Resources::new(5000);
+        let mut events = Vec::new();
+        engine
+            .load(&LoadRequest::new(address(&dir, "page.html"), 800.0, 600.0))
+            .expect("a file address is loadable");
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page.requests, 4, "document and three pictures");
+        assert_eq!(engine.resources.image_count(), 1, "the budget evicted two");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, NavEvent::Finished))
+                .count(),
+            1
+        );
+
+        // A DOM walk with no new or changed image is not a reason to fetch the evicted pictures
+        // again. In particular, it must not reopen the completed load or emit Finished twice.
+        engine.js_reextract();
+        settle(&mut engine, &mut events);
+        assert_eq!(engine.page.requests, 4, "unchanged images stayed settled");
+        assert_eq!(engine.page.state, LoadState::Complete);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, NavEvent::Finished))
+                .count(),
+            1,
+            "an unrelated re-extraction did not finish the page twice"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
     fn image_elements_load_report_state_and_tell_their_own_listeners() {
         let page = r#"<!doctype html><html><body>
              <img id="hero" src="pic.png" width="20" height="30">
@@ -10557,6 +11316,9 @@ mod tests {
             external: true,
             text: None,
             expected: true,
+            module: false,
+            module_url: String::new(),
+            module_pending: false,
         });
         engine.js_defer.push_back(JsScript {
             key: "ready.js".into(),
@@ -10564,6 +11326,9 @@ mod tests {
             external: true,
             text: Some("console.log('deferred');".into()),
             expected: false,
+            module: false,
+            module_url: String::new(),
+            module_pending: false,
         });
         engine.pump_scripts();
         assert!(
@@ -10708,14 +11473,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
-    /// A `<script>` whose `type` names something other than JavaScript is data that happens to
-    /// live in a `<script>`, and running it would be worse than leaving it: a block of JSON thrown
-    /// at the realm is a syntax error the page never wrote. A module is the one that deserves a
-    /// line of its own — it cannot even be parsed as a classic script, so a page written entirely
-    /// in modules does not run here at all, and silence would leave that page blank with no
-    /// explanation anywhere.
+    /// Non-JavaScript blocks stay data, while both inline modules and classic scripts execute.
     #[test]
-    fn what_a_page_writes_as_data_is_left_alone_and_a_module_says_it_was_left_out() {
+    fn inline_modules_run_and_non_javascript_blocks_stay_data() {
         let page = "<title>Types</title>\n\
              <script type=\"application/json\">console.log('the json ran');</script>\n\
              <script type=\"module\">console.log('the module ran');</script>\n\
@@ -10723,24 +11483,287 @@ mod tests {
         let dir = workspace(&[("page.html", page.as_bytes())]);
         let (_, events) = open(&address(&dir, "page.html"));
         let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: the classic ran"));
         assert!(
-            lines.iter().any(|l| l == "Log: the classic ran"),
-            "a type that means JavaScript runs: {lines:?}"
+            lines.iter().any(|l| l == "Log: the module ran"),
+            "{lines:?}"
         );
+        assert!(!lines.iter().any(|l| l.contains("json ran")));
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// An external module's static graph is fetched through the engine, then evaluated once all of
+    /// its sources are present. The document waits for that graph and finishes normally.
+    #[test]
+    fn external_module_loads_its_graph_and_finishes() {
+        let page = "<title>Modules</title><script type=\"module\" src=\"main.js\"></script>";
+        let main = "import { value } from './dep.js'; console.log('module:' + value);";
+        let dep = "export const value = 'loaded';";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("main.js", main.as_bytes()),
+            ("dep.js", dep.as_bytes()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: module:loaded"), "{lines:?}");
+        assert!(!engine.page_info().loading, "{lines:?}");
+        assert_eq!(engine.page.requests, 3, "page, root module, and dependency");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// JSON attributes travel with the import request, and the answer becomes a synthetic module.
+    #[test]
+    fn external_module_loads_a_json_dependency() {
+        let page = "<title>JSON module</title><script type=\"module\" src=\"main.js\"></script>";
+        let main = "import data from './data.json' with { type: 'json' }; console.log('json:' + data.value);";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("main.js", main.as_bytes()),
+            ("data.json", r#"{"value":"loaded"}"#.as_bytes()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
         assert!(
-            !lines.iter().any(|l| l.contains("json ran")),
-            "a block of JSON is not code: {lines:?}"
+            lines.iter().any(|line| line == "Log: json:loaded"),
+            "{lines:?}"
         );
+        assert!(!engine.page_info().loading, "{lines:?}");
+        assert_eq!(engine.page.requests, 3, "page, root module, and JSON");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Inline modules use the document for relative resolution but have their own cache identity.
+    #[test]
+    fn inline_module_imports_resolve_against_the_document() {
+        let page = "<title>Inline graph</title><script type=\"module\">\
+                    import { value } from './dep.js'; console.log('inline:' + value);\
+                    </script>";
+        let dep = "export const value = 'loaded';";
+        let dir = workspace(&[("page.html", page.as_bytes()), ("dep.js", dep.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: inline:loaded"), "{lines:?}");
+        assert!(!engine.page_info().loading, "{lines:?}");
+        assert_eq!(engine.page.requests, 2, "the inline root was not fetched");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// `async` modules use the same graph loader without joining the deferred queue.
+    #[test]
+    fn async_module_loads_its_graph() {
+        let page =
+            "<title>Async module</title><script async type=\"module\" src=\"main.js\"></script>";
+        let main = "import { value } from './dep.js'; console.log('async:' + value);";
+        let dep = "export const value = 'loaded';";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("main.js", main.as_bytes()),
+            ("dep.js", dep.as_bytes()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: async:loaded"), "{lines:?}");
+        assert!(!engine.page_info().loading, "{lines:?}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A cycle resolves back to the already parsed root instead of fetching or parsing it again.
+    #[test]
+    fn module_cycles_reuse_the_root_module() {
+        let page = "<title>Cycle</title><script type=\"module\" src=\"main.js\"></script>";
+        let main = "import { b } from './b.js'; export const a = 'a'; console.log('main:' + b());";
+        let dependency = "import { a } from './main.js'; export function b() { return a; }";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("main.js", main.as_bytes()),
+            ("b.js", dependency.as_bytes()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(lines.iter().any(|l| l == "Log: main:a"), "{lines:?}");
+        assert!(!engine.page_info().loading, "{lines:?}");
+        assert_eq!(engine.page.requests, 3);
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// Two roots can share a dependency without evaluating that dependency twice.
+    #[test]
+    fn shared_module_dependency_runs_once() {
+        let page = "<title>Shared</title>\
+                    <script type=\"module\" src=\"one.js\"></script>\
+                    <script type=\"module\" src=\"two.js\"></script>";
+        let one = "import { value } from './shared.js'; console.log('one:' + value);";
+        let two = "import { value } from './shared.js'; console.log('two:' + value);";
+        let shared = "console.log('shared'); export const value = 'ok';";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("one.js", one.as_bytes()),
+            ("two.js", two.as_bytes()),
+            ("shared.js", shared.as_bytes()),
+        ]);
+        let (_, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert_eq!(
+            lines.iter().filter(|l| *l == "Log: shared").count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "Log: one:ok"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "Log: two:ok"), "{lines:?}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A redirected module keeps its final address as the base for its own imports. The loopback
+    /// server makes the redirect and the different final directory observable on the wire.
+    #[test]
+    fn redirected_module_imports_resolve_against_the_final_url() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("loopback address").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let html = "<title>Redirect</title><script type=\"module\" src=\"/main.js\"></script>";
+        let server = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while paths.len() < 4 && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept loopback request: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("request read timeout");
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let count = stream.read(&mut buffer).expect("read request head");
+                    assert!(count > 0, "client closed before sending headers");
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&request);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .expect("request target")
+                    .to_string();
+                paths.push(path.clone());
+                let (status, headers, body) = match path.as_str() {
+                    "/page.html" => (
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8".to_string(),
+                        html.as_bytes().to_vec(),
+                    ),
+                    "/main.js" => (
+                        "302 Found",
+                        "Location: /assets/final.js".to_string(),
+                        Vec::new(),
+                    ),
+                    "/assets/final.js" => (
+                        "200 OK",
+                        "Content-Type: text/javascript".to_string(),
+                        b"import { value } from './dep.js'; console.log(import.meta.url + ':' + value);"
+                            .to_vec(),
+                    ),
+                    "/assets/dep.js" => (
+                        "200 OK",
+                        "Content-Type: text/javascript".to_string(),
+                        b"export const value = 'redirected';".to_vec(),
+                    ),
+                    _ => ("404 Not Found", String::new(), Vec::new()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("response head");
+                stream.write_all(&body).expect("response body");
+            }
+            paths
+        });
+        let origin = format!("http://127.0.0.1:{port}");
+        let (engine, events) = open(&format!("{origin}/page.html"));
+        let paths = server.join().expect("loopback module server");
+        assert_eq!(
+            paths,
+            [
+                "/page.html",
+                "/main.js",
+                "/assets/final.js",
+                "/assets/dep.js"
+            ]
+        );
+        let lines = console_of(&events);
         assert!(
-            !lines.iter().any(|l| l.contains("module ran")),
-            "a module wants an import graph this engine has no runner for, so it is not attempted: {lines:?}"
+            lines.contains(&format!("Log: {origin}/assets/final.js:redirected")),
+            "{lines:?}"
         );
+        assert!(!engine.page_info().loading, "{lines:?}");
+    }
+
+    /// Async roots can ask for the same dependency before either one has its answer. That is the
+    /// case where a URL cache alone is not enough: the second request must join the first job.
+    #[test]
+    fn async_modules_coalesce_a_shared_inflight_dependency() {
+        let page = "<title>Concurrent modules</title>\
+                    <script async type=\"module\" src=\"one.js\"></script>\
+                    <script async type=\"module\" src=\"two.js\"></script>";
+        let one = "import { value } from './shared.js'; console.log('one:' + value);";
+        let two = "import { value } from './shared.js'; console.log('two:' + value);";
+        let shared = "console.log('shared'); export const value = 'ok';";
+        let dir = workspace(&[
+            ("page.html", page.as_bytes()),
+            ("one.js", one.as_bytes()),
+            ("two.js", two.as_bytes()),
+            ("shared.js", shared.as_bytes()),
+        ]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert_eq!(
+            lines.iter().filter(|line| *line == "Log: shared").count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "Log: one:ok"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "Log: two:ok"), "{lines:?}");
+        assert!(!engine.page_info().loading, "{lines:?}");
+        assert_eq!(
+            engine.page.requests, 4,
+            "document, two roots, and one shared dependency: {lines:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// A missing dependency is an answered failure, not an endless pending module or a load event
+    /// that never arrives.
+    #[test]
+    fn a_missing_module_dependency_fails_without_pending_work() {
+        let page = "<title>Missing module</title><script type=\"module\" src=\"main.js\"></script>";
+        let main = "import './missing.js'; console.log('must not run');";
+        let dir = workspace(&[("page.html", page.as_bytes()), ("main.js", main.as_bytes())]);
+        let (engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
         assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("Warn:") && l.contains("module")),
-            "and the page is told one script was left out rather than left guessing: {lines:?}"
+            !lines.iter().any(|l| l.contains("must not run")),
+            "{lines:?}"
         );
+        assert!(lines.iter().any(|l| l.starts_with("Error:")), "{lines:?}");
+        assert!(!engine.page_info().loading, "{lines:?}");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -10882,5 +11905,186 @@ mod tests {
             .map(|index| doc.text_content(NodeId(index as u32)))
             .collect();
         assert_eq!(engine.js_text_content(), expected);
+    }
+
+    #[test]
+    fn asynchronous_xhr_uses_the_fetch_worker_and_returns_the_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("loopback address").port();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let server_seen = seen.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept XHR");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let header_end = loop {
+                let count = stream.read(&mut buffer).expect("read request head");
+                assert!(count > 0, "client closed before sending headers");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let content_length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let count = stream.read(&mut buffer).expect("read request body");
+                assert!(count > 0, "client closed before sending its body");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            *server_seen.lock().expect("request capture") =
+                String::from_utf8_lossy(&request).into_owned();
+            let body = b"{\"ok\":true}";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Reply: yes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).expect("response head");
+            stream.write_all(body).expect("response body");
+        });
+
+        let page = r#"<title>XHR</title><script>
+            var xhr = new XMLHttpRequest();
+            xhr.open('POST', 'http://127.0.0.1:PORT/api', true);
+            xhr.setRequestHeader('Content-Type', 'text/plain');
+            xhr.setRequestHeader('X-Test', 'yes');
+            xhr.onreadystatechange = function () {
+              if (this.readyState === 4) console.log('state ' + this.status);
+            };
+            xhr.onerror = function () { console.error('xhr error'); };
+            xhr.onload = function () {
+              console.log([this.readyState, this.status, this.responseText,
+                this.getResponseHeader('X-Reply')].join('|'));
+            };
+            xhr.send('hello');
+            </script>"#
+            .replace("PORT", &port.to_string());
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (_engine, events) = open(&address(&dir, "page.html"));
+        server.join().expect("loopback server");
+        let request = seen.lock().expect("request capture").to_ascii_lowercase();
+        assert!(request.starts_with("post /api http/1.1"), "{request}");
+        assert!(request.contains("content-type: text/plain"), "{request}");
+        assert!(request.contains("x-test: yes"), "{request}");
+        assert!(request.ends_with("hello"), "{request}");
+        let lines = console_of(&events);
+        assert!(lines.contains(&"Log: state 200".to_string()), "{lines:?}");
+        assert!(
+            lines.contains(&"Log: 4|200|{\"ok\":true}|yes".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("xhr error")),
+            "{lines:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn fetch_uses_the_fetch_worker_and_resolves_json() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("loopback address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept fetch");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count = stream.read(&mut buffer).expect("read request");
+                assert!(count > 0, "client closed before sending headers");
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = b"{\"ok\":true}";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Reply: yes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).expect("response head");
+            stream.write_all(body).expect("response body");
+        });
+
+        let page = r#"<title>Fetch</title><script>
+            fetch('http://127.0.0.1:PORT/api', {
+              method: 'POST', headers: { 'X-Test': 'yes' }, body: 'hello'
+            }).then(function (response) {
+              console.log('fetch status:' + response.ok + ':' + response.headers.get('X-Reply'));
+              return response.json();
+            }).then(function (value) {
+              console.log('fetch json:' + value.ok);
+            }).catch(function (error) { console.error('fetch error:' + error); });
+            </script>"#
+            .replace("PORT", &port.to_string());
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (_engine, events) = open(&address(&dir, "page.html"));
+        server.join().expect("loopback server");
+        let lines = console_of(&events);
+        assert!(
+            lines.contains(&"Log: fetch status:true:yes".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"Log: fetch json:true".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("fetch error")),
+            "{lines:?}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn sinkholed_script_fires_its_error_event_without_console_noise() {
+        let page = r#"<title>Blocked</title><script>
+            var blocked = document.createElement('script');
+            blocked.src = 'http://0.0.0.0/missing.js';
+            blocked.onerror = function () { console.log('blocked error event'); };
+            document.body.appendChild(blocked);
+            console.log('after blocked script');
+            </script>"#;
+        let dir = workspace(&[("page.html", page)]);
+        let (_engine, events) = open(&address(&dir, "page.html"));
+        let lines = console_of(&events);
+        assert!(
+            lines.contains(&"Log: blocked error event".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"Log: after blocked script".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("could not load script") || line.contains("sinkholed")),
+            "a policy-blocked host is not reported as an ordinary fetch failure: {lines:?}"
+        );
+        assert!(sinkholed_script(
+            &Url::parse("http://0.0.0.0/").expect("URL")
+        ));
+        assert!(!sinkholed_script(
+            &Url::parse("http://127.0.0.1/").expect("URL")
+        ));
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 }

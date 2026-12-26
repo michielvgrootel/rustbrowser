@@ -30,6 +30,9 @@ pub fn decode_image(bytes: &[u8], src: &str) -> Result<Arc<ImageBits>, String> {
     if bytes.is_empty() {
         return Err(format!("{src}: empty body"));
     }
+    if crate::svg::is_svg(bytes, src) {
+        return crate::svg::decode(bytes, src);
+    }
     let rgba = image::load_from_memory(bytes)
         .map_err(|e| format!("{src}: {e}"))?
         .to_rgba8();
@@ -40,8 +43,10 @@ pub fn decode_image(bytes: &[u8], src: &str) -> Result<Arc<ImageBits>, String> {
     Ok(Arc::new(ImageBits {
         width,
         height,
+        raster_scale: 1,
         rgba: Arc::new(rgba.into_raw()),
         src: src.to_string(),
+        current_color: None,
     }))
 }
 
@@ -198,11 +203,7 @@ impl Resources {
 
     /// The byte total is derived, so an eviction can never drift from the map.
     fn recount(&mut self) {
-        self.image_bytes = self
-            .images
-            .values()
-            .map(|b| b.width as usize * b.height as usize * 4)
-            .sum();
+        self.image_bytes = self.images.values().map(|b| b.rgba.len()).sum();
     }
 
     /// A navigation abandons the old page's in-flight subresources: their replies
@@ -245,8 +246,10 @@ mod tests {
         Arc::new(ImageBits {
             width: w,
             height: h,
+            raster_scale: 1,
             rgba: Arc::new(vec![0; (w as usize) * (h as usize) * 4]),
             src: src.to_string(),
+            current_color: None,
         })
     }
 

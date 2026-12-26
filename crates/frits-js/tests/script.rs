@@ -214,6 +214,44 @@ fn image_elements_expose_their_dom_collection_and_loading_state() {
 }
 
 #[test]
+fn svg_elements_have_their_own_constructor_without_capturing_html() {
+    let mut elements = document();
+    elements[2].children.push(11);
+    elements.push(Element {
+        node: 11,
+        tag: "svg".into(),
+        parent: 3,
+        children: vec![12],
+        ..Default::default()
+    });
+    elements.push(Element {
+        node: 12,
+        tag: "path".into(),
+        parent: 11,
+        ..Default::default()
+    });
+    let mut page = page();
+    page.elements = elements;
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.evaluate(
+        "[document.querySelector('svg') instanceof SVGElement, document.querySelector('path') instanceof SVGElement, document.body instanceof SVGElement, document.createElement('svg') instanceof SVGElement, document.createElement('div') instanceof SVGElement, document.createElementNS('http://www.w3.org/2000/svg', 'path') instanceof SVGElement].join('|')",
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "true|true|false|true|false|true");
+    let namespaces = runtime.evaluate(
+        "[document.querySelector('svg').namespaceURI, document.body.namespaceURI, document.createElementNS('http://www.w3.org/2000/svg', 'path').namespaceURI].join('|')",
+        &page,
+    );
+    assert_eq!(namespaces.error, None, "{namespaces:?}");
+    assert_eq!(
+        namespaces.value,
+        "http://www.w3.org/2000/svg|http://www.w3.org/1999/xhtml|http://www.w3.org/2000/svg"
+    );
+}
+
+#[test]
 fn console_lines_come_back_as_effects() {
     let mut runtime = opened();
     let out = runtime.run(
@@ -328,6 +366,62 @@ fn every_way_a_page_leaves_is_a_navigation() {
     assert_eq!(
         runtime.run("location.reload()", &page()).effects,
         vec![Effect::Reload]
+    );
+}
+
+#[test]
+fn history_writes_are_visible_immediately_and_cross_as_plain_effects() {
+    let mut page = page();
+    page.history_state = "{\"from\":\"host\"}".into();
+    page.history_length = 4;
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.run(
+        "console.log([history.state.from, history.length, location.href].join('|'));\n\
+         history.pushState({ page: 2 }, '', '/next');\n\
+         console.log([history.state.page, history.length, location.href].join('|'));\n\
+         history.replaceState({ page: 3 }, '', '/replaced');\n\
+         console.log([history.state.page, history.length, location.href].join('|'));\n\
+         history.go(-1);",
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert!(out.effects.contains(&Effect::Console {
+        level: ConsoleLevel::Log,
+        text: "host|4|https://example.test:8443/a/b?q=1#frag".into(),
+    }));
+    assert!(out.effects.contains(&Effect::Console {
+        level: ConsoleLevel::Log,
+        text: "2|5|https://example.test:8443/next".into(),
+    }));
+    assert!(out.effects.contains(&Effect::Console {
+        level: ConsoleLevel::Log,
+        text: "3|5|https://example.test:8443/replaced".into(),
+    }));
+    assert!(out.effects.contains(&Effect::HistoryNavigate {
+        url: "https://example.test:8443/next".into(),
+        state: "{\"page\":2}".into(),
+        replace: false,
+    }));
+    assert!(out.effects.contains(&Effect::HistoryNavigate {
+        url: "https://example.test:8443/replaced".into(),
+        state: "{\"page\":3}".into(),
+        replace: true,
+    }));
+    assert!(out.effects.contains(&Effect::HistoryGo(-1)));
+
+    let mut next = page.clone();
+    next.url = "https://example.test:8443/replaced".into();
+    next.history_state = "{\"page\":3}".into();
+    next.history_length = 5;
+    assert_eq!(
+        runtime
+            .evaluate(
+                "[history.state.page, history.length, location.href].join('|')",
+                &next
+            )
+            .value,
+        "3|5|https://example.test:8443/replaced"
     );
 }
 
@@ -675,18 +769,16 @@ fn effects_before_a_failure_are_not_lost_with_it() {
 #[test]
 fn a_script_can_read_the_document_and_write_it() {
     let mut runtime = opened();
-    // The tree can be written to now, and what still cannot be done is *missing* rather than
-    // stubbed: `innerHTML` would mean a parser for a fragment, and a page reaching for one is told
-    // it is not there rather than handed something that answers `null` and leaves the page believing
-    // its markup had landed.
+    // The tree can be written to and a fragment can be parsed into it. The
+    // engine, rather than the realm, owns that parser and the resulting nodes.
     let out = runtime.evaluate(
         "[typeof document.createElement, typeof document.body.innerHTML, \
          typeof document.body.appendChild, typeof document.body.classList.add].join(',')",
         &page(),
     );
     assert_eq!(
-        out.value, "function,undefined,function,function",
-        "a page can build a tree, and cannot parse one into it"
+        out.value, "function,string,function,function",
+        "a page can build a tree and write a fragment into it"
     );
 
     assert_eq!(
@@ -731,6 +823,20 @@ fn a_script_can_read_the_document_and_write_it() {
             .value,
         "Hello world"
     );
+}
+
+#[test]
+fn offset_dimensions_come_from_the_layout_rectangle() {
+    let mut page = page();
+    page.rects = vec![(3, [10.0, 20.0, 300.4, 400.6])];
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.evaluate(
+        "[document.body.offsetWidth, document.body.offsetHeight, document.body.getBoundingClientRect().width].join('|')",
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "300|401|300.4");
 }
 
 #[test]
@@ -1008,6 +1114,51 @@ fn a_child_replaced_takes_the_place_of_the_one_it_replaces() {
 }
 
 #[test]
+fn element_tag_lookup_and_replace_children_follow_the_dom_tree() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "[document.getElementById('headline').getElementsByTagName('EM').length,\n\
+              document.getElementById('headline').getElementsByTagName('h1').length,\n\
+              document.body.getElementsByTagName('li').length].join('|')"
+        ),
+        "1|0|2",
+        "an element searches its descendants, not itself, and tag names are ASCII-insensitive"
+    );
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var list = document.createElement('div');
+               var old = document.createElement('span');
+               list.appendChild(old);
+               var fresh = document.createElement('strong');
+               list.replaceChildren(fresh, 'words');
+               [list.children.length, list.childNodes.length,
+                list.firstChild === fresh, list.textContent].join('|')"#
+        ),
+        "1|2|true|words",
+        "replaceChildren removes the old subtree and appends nodes and text in order"
+    );
+}
+
+#[test]
+fn form_data_collects_ordered_name_value_pairs() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var data = new FormData();
+               data.append('a', '1'); data.append('a', '2'); data.set('b', '3');
+               [data.get('a'), data.getAll('a').join(','), data.get('b'),
+                Array.from(data.keys()).join(','), Array.from(data.values()).join(',')].join('|')"#
+        ),
+        "1|1,2|3|a,a,b|1,2,3",
+        "the click tracker's FormData can be assembled and inspected"
+    );
+}
+
+#[test]
 fn the_first_child_of_an_element_is_the_same_node_every_time_it_is_asked_for() {
     let mut runtime = opened();
     // A made element's words are one text node rather than a new one per reading, so a page that
@@ -1200,6 +1351,25 @@ fn a_promises_body_runs_before_the_answer_comes_back() {
             },
         ],
         "the microtask queue is drained before the script is answered"
+    );
+}
+
+#[test]
+fn queue_microtask_is_not_routed_through_a_polyfilled_promise() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var NativePromise = Promise; \
+         Promise.resolve = function () { queueMicrotask(function () {}); return NativePromise.resolve(); }; \
+         queueMicrotask(function () { console.log('microtask'); });",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "microtask".to_string()
+        }]
     );
 }
 
@@ -1427,6 +1597,20 @@ fn one_element_is_one_object_while_its_document_lives() {
 }
 
 #[test]
+fn parent_element_stops_at_the_document_instead_of_returning_it() {
+    let mut page = page();
+    page.elements[0].parent = 0;
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.evaluate(
+        "[document.documentElement.parentNode === document, document.documentElement.parentElement === null, (function () { var e = document.body; while (e && !e.hasAttribute('data-allow-mismatch')) e = e.parentElement; return e === null; })()].join('|')",
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "true|true|true");
+}
+
+#[test]
 fn a_document_with_nothing_in_it_still_answers() {
     // `about:blank` has no elements at all, and a page that looks for one is told there is none
     // rather than being handed an object that answers with nothing.
@@ -1579,6 +1763,31 @@ fn a_click_travels_from_the_element_it_hit_out_to_the_document() {
     assert_eq!(
         read(&mut runtime, "heard.join(' | ')"),
         "h1/headline/3 | body/page | document/EM"
+    );
+}
+
+#[test]
+fn document_and_window_listeners_keep_their_own_current_target() {
+    let mut runtime = opened();
+    runtime.run(
+        "window.heard = [];\n\
+         document.addEventListener('click', function (e) {\n\
+           heard.push('document:' + (e.currentTarget === document) + ':' + (this === document));\n\
+         });\n\
+         window.addEventListener('click', function (e) {\n\
+           heard.push('window:' + (e.currentTarget === window) + ':' + (this === window));\n\
+         });",
+        &page(),
+    );
+    let out = click(&mut runtime, 5);
+    assert_eq!(
+        out.error, None,
+        "the dispatch itself should not fail: {out:?}"
+    );
+    assert_eq!(
+        read(&mut runtime, "heard.join(' | ')"),
+        "document:true:true | window:true:true",
+        "sharing the listener list must not change which object received the registration"
     );
 }
 
@@ -2136,6 +2345,35 @@ fn resource_listener_queries_use_the_actual_event_path() {
 }
 
 #[test]
+fn legacy_event_creation_initializes_and_dispatches_through_the_same_path() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "var event = document.createEvent('Event');\n\
+         event.initEvent('pym:marked-embedded', true, true);\n\
+         document.addEventListener('pym:marked-embedded', function (e) {\n\
+           console.log([e.type, e.bubbles, e.cancelable, e instanceof Event].join('|'));\n\
+           e.preventDefault();\n\
+         });\n\
+         console.log(document.dispatchEvent(event) + '|' + event.defaultPrevented);",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "pym:marked-embedded|true|true|true".to_string(),
+            },
+            Effect::Console {
+                level: ConsoleLevel::Log,
+                text: "false|true".to_string(),
+            },
+        ]
+    );
+}
+
+#[test]
 fn script_events_keep_their_detail_and_dispatch_to_elements() {
     let mut runtime = opened();
     let out = runtime.run(
@@ -2168,6 +2406,35 @@ fn script_events_keep_their_detail_and_dispatch_to_elements() {
         "false|true|true|true|true",
         "cancellation and the constructor prototypes survive dispatch"
     );
+}
+
+#[test]
+fn window_messages_are_message_events_on_a_later_task() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "window.messageSeen = 0;\n\
+         window.addEventListener('message', function (e) {\n\
+           window.messageSeen++;\n\
+           console.log([e.data, e.origin, e.source === window, e.target === window,\n\
+                        e.currentTarget === window, e instanceof MessageEvent].join('|'));\n\
+         });\n\
+         window.parent.postMessage('pymx-height', '*');",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    let id = match one(&out) {
+        Effect::Arm { id, .. } => *id,
+        other => panic!("expected a message timer, got {other:?}"),
+    };
+    assert_eq!(read(&mut runtime, "window.messageSeen"), "0");
+
+    let fired = fire(&mut runtime, id);
+    assert_eq!(fired.error, None, "{fired:?}");
+    assert!(fired.effects.contains(&Effect::Console {
+        level: ConsoleLevel::Log,
+        text: "pymx-height|https://example.test:8443|true|true|true|true".to_string(),
+    }));
+    assert_eq!(read(&mut runtime, "window.messageSeen"), "1");
 }
 
 #[test]
@@ -3882,37 +4149,709 @@ fn simple_tag_alternatives_keep_complex_matches_and_document_order() {
 }
 
 #[test]
-fn detached_rows_refresh_when_the_element_table_is_unchanged() {
-    let mut page = page();
-    page.node_rows = page.elements.clone();
-    page.node_rows.push(Element {
-        node: 20,
-        parent: NO_NODE,
-        tag: "div".into(),
-        kind: 1,
-        text: "before".into(),
+fn inner_html_writes_a_fragment_effect_for_the_engine_to_parse() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "document.body.innerHTML = '<svg><use href=\"sprite.svg#icon\"></use></svg>'",
+        &page(),
+    );
+    assert!(
+        out.effects.contains(&Effect::Html {
+            node: 3,
+            html: "<svg><use href=\"sprite.svg#icon\"></use></svg>".to_string(),
+        }),
+        "the fragment belongs to the engine: {out:?}"
+    );
+}
+
+#[test]
+fn a_custom_element_is_upgraded_and_connected() {
+    let mut elements = document();
+    elements[2].children.push(11);
+    elements.push(Element {
+        node: 11,
+        tag: "twk-icon".into(),
+        parent: 3,
+        attrs: vec![("name".into(), "fa-rss".into())],
         ..Default::default()
     });
+    let mut page = page();
+    page.elements = elements;
     let mut runtime = Runtime::new();
     runtime.open(&page);
+    let out = runtime.run(
+        "class Icon extends HTMLElement {\n\
+           connectedCallback() { this.innerHTML = '<svg><use href=\"sprite.svg#fa-rss\"></use></svg>'; }\n\
+         }\n\
+         customElements.define('twk-icon', Icon);",
+        &page,
+    );
+    assert!(
+        out.effects.contains(&Effect::Html {
+            node: 11,
+            html: "<svg><use href=\"sprite.svg#fa-rss\"></use></svg>".to_string(),
+        }),
+        "connectedCallback should write the icon: {out:?}"
+    );
+}
+
+#[test]
+fn dom_views_reflect_styles_attributes_and_owner_document() {
+    let mut runtime = opened();
     let out = runtime.evaluate(
-        r#"var observer = new MutationObserver(function () {});
-           observer.observe(document.body, { childList: true });
-           __fritsMutate([{
-             type: 'childList', target: 3, addedNodes: [], removedNodes: [20],
-             previousSibling: null, nextSibling: null, ancestors: [3],
-             attributeName: null, oldValue: null, tag: null
-           }]);
-           var records = observer.takeRecords();
-           globalThis.detached = records[0].removedNodes[0];
-           detached.textContent;"#,
+        r#"var link = document.querySelector('a'), style = link.style;
+           var initial = [link.ownerDocument === document, document.ownerDocument === null,
+               link.attributes === link.attributes, link.attributes.length,
+               link.attributes.item(0).name, link.attributes.href.nodeValue,
+               link.attributes.namedItem('HREF') === link.attributes.href].join('|');
+           style.cssText = 'display: none; color: red !important';
+           style.setProperty('background-color', 'blue');
+           style.height = '20px';
+           var removed = style.removeProperty('color');
+           link.attributes.href.nodeValue = '/next.html';
+           [initial, style.cssText, style.getPropertyValue('display'),
+            style.getPropertyPriority('background-color'), style.height, removed,
+            link.getAttribute('style'), link.getAttribute('href'),
+            link.attributes.href === link.attributes.href].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|true|true|2|href|/two.html|true|display: none; background-color: blue; height: 20px|none||20px|red|display: none; background-color: blue; height: 20px|/next.html|true"
+    );
+}
+
+#[test]
+fn document_and_file_constructors_are_available_to_feature_detecting_scripts() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var file = new File(['hello'], 'hello.txt',
+               { type: 'TEXT/PLAIN', lastModified: 7 });
+           [typeof Document, document instanceof Document, document instanceof Node,
+            Document.prototype instanceof Node, file instanceof File, file instanceof Blob,
+            file.name, file.type, file.size, file.lastModified].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "function|true|true|true|true|true|hello.txt|text/plain|5|7"
+    );
+}
+
+#[test]
+fn selector_negation_composes_with_scope_and_nested_not() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"[document.querySelectorAll('ul > li:not(.sel)').length,
+                document.querySelectorAll('ul > li:not(:not(.sel))').length,
+                document.querySelectorAll('[data-x=":not(.sel)"]').length].join('|')"#
+        ),
+        "1|1|0"
+    );
+}
+
+#[test]
+fn base64_functions_use_binary_strings_and_forgiving_decoding() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var decoded = atob(' gP8=\n');
+           [btoa('hello'), btoa('\x80\xff'), decoded.charCodeAt(0), decoded.charCodeAt(1),
+            atob('Y W\nJj'), atob('YR=='), btoa(atob('6Q==')), btoa()].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "aGVsbG8=|gP8=|128|255|abc|a|6Q==|dW5kZWZpbmVk");
+}
+
+#[test]
+fn base64_functions_reject_invalid_input_with_dom_exceptions() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var errors = [];
+           ['A', 'YQ=', 'AA=A', '====', '😀'].forEach(function (value) {
+             try { atob(value); errors.push('allowed'); }
+             catch (e) { errors.push(e.name + ':' + (e instanceof DOMException)); }
+           });
+           ['\u0100', '😀'].forEach(function (value) {
+             try { btoa(value); errors.push('allowed'); }
+             catch (e) { errors.push(e.name + ':' + (e instanceof DOMException)); }
+           });
+           errors.join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "InvalidCharacterError:true|InvalidCharacterError:true|InvalidCharacterError:true|InvalidCharacterError:true|InvalidCharacterError:true|InvalidCharacterError:true|InvalidCharacterError:true"
+    );
+}
+
+#[test]
+fn web_crypto_fills_typed_arrays_and_makes_rfc_uuids() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var bytes = new Uint8Array(16), returned = crypto.getRandomValues(bytes);
+           var uuid = crypto.randomUUID();
+           [returned === bytes, bytes.length, uuid.length,
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid)]
+            .join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "true|16|36|true");
+}
+
+#[test]
+fn media_query_listeners_follow_changes_without_duplicate_callbacks() {
+    let mut viewport_page = page();
+    viewport_page.viewport = [800.0, 600.0, 0.0, 0.0];
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&viewport_page).error, None);
+    let initial = runtime.evaluate(
+        r#"var mediaQuery = matchMedia('(max-width: 500px)');
+           window.mediaEvents = [];
+           window.modernMedia = function (event) {
+             mediaEvents.push('modern:' + event.matches + ':' + (event.target === mediaQuery));
+           };
+           window.legacyMedia = function (event) { mediaEvents.push('legacy:' + event.matches); };
+           mediaQuery.addEventListener('change', modernMedia);
+           mediaQuery.addListener(legacyMedia);
+           mediaQuery.addEventListener('change', modernMedia);
+           [mediaQuery.matches, typeof mediaQuery.addEventListener,
+            typeof mediaQuery.addListener, screen.width, screen.availHeight].join('|')"#,
+        &viewport_page,
+    );
+    assert_eq!(initial.error, None, "{initial:?}");
+    assert_eq!(initial.value, "false|function|function|800|600");
+
+    let mut narrow = viewport_page.clone();
+    narrow.media.width = 400.0;
+    narrow.viewport[0] = 400.0;
+    let changed = runtime.evaluate("__fritsTick(); mediaEvents.join('|')", &narrow);
+    assert_eq!(changed.error, None, "{changed:?}");
+    assert_eq!(changed.value, "modern:true:true|legacy:true");
+
+    let unchanged = runtime.evaluate("__fritsTick(); mediaEvents.join('|')", &narrow);
+    assert_eq!(
+        unchanged.value, changed.value,
+        "an unchanged query must not fire again"
+    );
+
+    let removed = runtime.evaluate(
+        "mediaQuery.removeEventListener('change', modernMedia); \
+         mediaQuery.removeListener(legacyMedia); __fritsTick(); mediaEvents.join('|')",
+        &viewport_page,
+    );
+    assert_eq!(removed.error, None, "{removed:?}");
+    assert_eq!(
+        removed.value, changed.value,
+        "removed listeners must stay silent"
+    );
+}
+
+#[test]
+fn web_crypto_hashes_utf8_and_array_views() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var encoded = new TextEncoder().encode('Aé😀');
+           var digestText = '';
+           crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then(function (buffer) {
+             var view = new DataView(buffer), words = [];
+             for (var i = 0; i < view.byteLength; i += 4) {
+               words.push(('00000000' + view.getUint32(i).toString(16)).slice(-8));
+             }
+             digestText = words.join('');
+           });"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let out = runtime.evaluate(
+        "[digestText, Array.from(encoded).join(',')].join('|')",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|65,195,169,240,159,152,128"
+    );
+}
+
+#[test]
+fn fetch_uses_the_xhr_transport_and_exposes_a_response() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let out = runtime.run_shared(
+        r#"var fetched = [];
+           var controller = new AbortController();
+           fetch('/data', { method: 'POST', body: 'hello',
+                            headers: { 'X-Test': 'yes' }, signal: controller.signal })
+             .then(function (response) {
+               fetched.push([response.ok, response.status, response.url,
+                             response.headers.get('X-Reply')].join('|'));
+               return response.json();
+             })
+             .then(function (value) {
+               fetched.push(String(value.ok));
+               console.log(fetched.join('|'));
+             })
+             .catch(function (error) { console.error('fetch error: ' + error); });"#,
         &page,
     );
     assert_eq!(out.error, None, "{out:?}");
-    assert_eq!(out.value, "before");
+    let (id, method, url, body, headers, credentials) = match one(&out) {
+        Effect::HttpRequest {
+            id,
+            method,
+            url,
+            body,
+            headers,
+            credentials,
+        } => (*id, method, url, body, headers, *credentials),
+        other => panic!("expected a fetch request, got {other:?}"),
+    };
+    assert_eq!(method, "POST");
+    assert_eq!(url, "https://example.test:8443/data");
+    assert_eq!(body, "hello");
+    assert_eq!(credentials, frits_js::HttpCredentials::SameOrigin);
+    assert!(
+        headers.contains(&("x-test".to_string(), "yes".to_string())),
+        "{headers:?}"
+    );
 
-    page.node_rows.last_mut().unwrap().text = "after".into();
-    let out = runtime.evaluate("detached.textContent", &page);
+    let completed = runtime.xhr_complete(
+        id,
+        XhrResponse {
+            status: 200,
+            body: "{\"ok\":true}".into(),
+            headers: "X-Reply: yes\r\nServer: test\r\n".into(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+    assert_eq!(
+        completed.effects,
+        vec![Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "true|200|https://example.test:8443/data|yes|true".to_string(),
+        }],
+        "{completed:?}"
+    );
+    let iterated = runtime.evaluate_shared(
+        "Array.from(new Headers([['X-Test', 'yes']])).map(function (pair) { return pair.join(':'); }).join('|');",
+        &page,
+    );
+    assert_eq!(iterated.error, None, "{iterated:?}");
+    assert_eq!(iterated.value, "x-test:yes");
+}
+
+#[test]
+fn fetch_resolves_http_errors_and_rejects_an_aborted_request() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let out = runtime.run_shared(
+        r#"fetch('/missing').then(function (response) {
+             console.log('status:' + response.ok + ':' + response.status);
+             return response.text();
+           }).then(function (body) { console.log('body:' + body); });"#,
+        &page,
+    );
     assert_eq!(out.error, None, "{out:?}");
-    assert_eq!(out.value, "after");
+    let id = match one(&out) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected a fetch request, got {other:?}"),
+    };
+    let completed = runtime.xhr_complete(
+        id,
+        XhrResponse {
+            status: 404,
+            body: "not found".into(),
+            headers: String::new(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+    assert!(
+        completed.effects.contains(&Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "status:false:404".to_string(),
+        }),
+        "{completed:?}"
+    );
+    assert!(
+        completed.effects.contains(&Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "body:not found".to_string(),
+        }),
+        "{completed:?}"
+    );
+
+    let aborted = runtime.run_shared(
+        r#"var controller = new AbortController();
+           fetch('/slow', { signal: controller.signal, credentials: 'omit' })
+             .then(function () { console.log('unexpected load'); })
+             .catch(function (error) { console.log('aborted:' + error.name); });
+           controller.abort();"#,
+        &page,
+    );
+    assert_eq!(aborted.error, None, "{aborted:?}");
+    assert!(
+        aborted.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::HttpRequest {
+                credentials: frits_js::HttpCredentials::Omit,
+                ..
+            }
+        )),
+        "the omitted request should have started before it was aborted: {aborted:?}"
+    );
+    assert!(
+        aborted.effects.contains(&Effect::Console {
+            level: ConsoleLevel::Log,
+            text: "aborted:AbortError".to_string(),
+        }),
+        "{aborted:?}"
+    );
+}
+
+#[test]
+fn xhr_event_listeners_receive_the_request_lifecycle() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let out = runtime.run_shared(
+        r#"var xhr = new XMLHttpRequest();
+           var events = [];
+           function loaded(event) {
+             events.push('load:' + event.type + ':' + (this === xhr) + ':' + (event.target === xhr));
+           }
+           function removed() { events.push('removed'); }
+           xhr.addEventListener('readystatechange', function (event) {
+             if (xhr.readyState === 4) events.push('state:' + event.type);
+           });
+           xhr.addEventListener('readystatechange', function () { events.push('once-state'); }, { once: true });
+           xhr.addEventListener('load', loaded);
+           xhr.addEventListener('load', loaded);
+           xhr.addEventListener('load', function () { events.push('once-load'); }, { once: true });
+           xhr.addEventListener('load', removed);
+           xhr.removeEventListener('load', removed);
+           xhr.addEventListener('loadend', function (event) { events.push('end:' + event.type); });
+           xhr.onload = function (event) { events.push('property:' + event.type); };
+           xhr.open('GET', '/data', true);
+           xhr.send();"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    let id = match one(&out) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected an XHR request, got {other:?}"),
+    };
+    let completed = runtime.xhr_complete(
+        id,
+        XhrResponse {
+            status: 200,
+            body: "ok".into(),
+            headers: String::new(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+    let events = runtime.evaluate_shared("events.join('|')", &page);
+    assert_eq!(events.error, None, "{events:?}");
+    assert_eq!(
+        events.value,
+        "once-state|state:readystatechange|load:load:true:true|once-load|property:load|end:loadend"
+    );
+}
+
+#[test]
+fn reopening_xhr_ignores_a_reply_from_the_previous_request() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let first = runtime.run_shared(
+        r#"var xhr = new XMLHttpRequest();
+           var events = [];
+           xhr.open('GET', '/first', true);
+           xhr.onload = function () { events.push('old:' + this.status + ':' + this.responseText); };
+           xhr.send();"#,
+        &page,
+    );
+    assert_eq!(first.error, None, "{first:?}");
+    let first_id = match one(&first) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected the first XHR request, got {other:?}"),
+    };
+
+    let second = runtime.run_shared(
+        r#"xhr.open('GET', '/second', true);
+           xhr.onload = function () { events.push('new:' + this.status + ':' + this.responseText); };
+           xhr.send();"#,
+        &page,
+    );
+    assert_eq!(second.error, None, "{second:?}");
+    let second_id = match one(&second) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected the second XHR request, got {other:?}"),
+    };
+    assert_ne!(first_id, second_id);
+
+    let completed = runtime.xhr_complete(
+        second_id,
+        XhrResponse {
+            status: 202,
+            body: "new".into(),
+            headers: "X-Reply: new\r\n".into(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+    // The old transport reply may still arrive. It must not touch the reopened request.
+    let stale = runtime.xhr_complete(
+        first_id,
+        XhrResponse {
+            status: 200,
+            body: "old".into(),
+            headers: "X-Reply: old\r\n".into(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(stale.error, None, "{stale:?}");
+
+    let state = runtime.evaluate_shared(
+        "[events.join('|'), xhr.status, xhr.responseText, xhr.responseURL, xhr.getResponseHeader('X-Reply')].join('|')",
+        &page,
+    );
+    assert_eq!(state.error, None, "{state:?}");
+    assert_eq!(
+        state.value,
+        "new:202:new|202|new|https://example.test:8443/second|new"
+    );
+}
+
+#[test]
+fn reopening_xhr_during_readystatechange_stops_the_old_completion() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let out = runtime.run_shared(
+        r#"var xhr = new XMLHttpRequest();
+           var events = [];
+           xhr.onreadystatechange = function () {
+             if (xhr.readyState === 4) {
+               events.push('done:' + xhr.status);
+               xhr.open('GET', '/replacement', true);
+             }
+           };
+           xhr.onload = function () { events.push('old-load'); };
+           xhr.onloadend = function () { events.push('old-end'); };
+           xhr.open('GET', '/original', true);
+           xhr.send();"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    let id = match one(&out) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected an XHR request, got {other:?}"),
+    };
+    let completed = runtime.xhr_complete(
+        id,
+        XhrResponse {
+            status: 200,
+            body: "old".into(),
+            headers: String::new(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+
+    let state = runtime.evaluate_shared(
+        "[events.join('|'), xhr.readyState, xhr.status, xhr.responseText, xhr.responseURL].join('|')",
+        &page,
+    );
+    assert_eq!(state.error, None, "{state:?}");
+    assert_eq!(state.value, "done:200|1|0||");
+}
+
+#[test]
+fn xhr_with_credentials_controls_cross_origin_credentials() {
+    let page = std::sync::Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+
+    let default = runtime.run_shared(
+        r#"var defaultXhr = new XMLHttpRequest();
+           defaultXhr.open('GET', 'https://other.test/data', true);
+           defaultXhr.send();"#,
+        &page,
+    );
+    assert_eq!(default.error, None, "{default:?}");
+    match one(&default) {
+        Effect::HttpRequest { credentials, .. } => assert_eq!(
+            *credentials,
+            frits_js::HttpCredentials::SameOrigin,
+            "cross-origin XHR must not send credentials by default"
+        ),
+        other => panic!("expected an XHR request, got {other:?}"),
+    }
+
+    let opted_in = runtime.run_shared(
+        r#"var optedInXhr = new XMLHttpRequest();
+           optedInXhr.withCredentials = true;
+           optedInXhr.open('GET', 'https://other.test/data', true);
+           optedInXhr.send();"#,
+        &page,
+    );
+    assert_eq!(opted_in.error, None, "{opted_in:?}");
+    match one(&opted_in) {
+        Effect::HttpRequest { credentials, .. } => assert_eq!(
+            *credentials,
+            frits_js::HttpCredentials::Include,
+            "withCredentials=true should opt into cross-origin credentials"
+        ),
+        other => panic!("expected an XHR request, got {other:?}"),
+    }
+}
+
+#[test]
+fn contextual_fragments_parse_and_insert_in_order() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var range = document.createRange();
+           range.selectNode(document.body);
+           var fragment = range.createContextualFragment('<p id="fresh">Hello <b>world</b></p><span>tail</span>');
+           var fresh = fragment.firstChild;
+           var before = [fragment.nodeType, fragment.childNodes.length, fresh.tagName,
+                         fragment.textContent, fresh === fragment.firstChild].join('|');
+           document.body.appendChild(fragment);
+           [before, document.body.lastChild.tagName, fragment.childNodes.length,
+            fresh.textContent].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "11|2|P|Hello worldtail|true|SPAN|0|Hello world",
+        "the fragment is parsed, readable, and emptied by insertion: {out:?}"
+    );
+}
+
+#[test]
+fn template_content_is_a_fragment_and_can_be_inserted() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var template = document.createElement('template');
+           template.innerHTML = '<div id="inside"><span>words</span></div>';
+           var content = template.content;
+           var before = [content.nodeType, content.childNodes.length,
+                         content.firstChild.tagName, content.textContent,
+                         content === template.content].join('|');
+           document.body.appendChild(content);
+           [before, content.childNodes.length, document.body.lastChild.tagName].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "11|1|DIV|words|true|0|DIV",
+        "template markup belongs to a stable content fragment: {out:?}"
+    );
+}
+
+#[test]
+fn text_node_value_updates_character_data() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var text = document.createTextNode('before');
+           text.nodeValue = 'after';
+           var detached = [text.nodeType, text.nodeValue, text.textContent].join('|');
+           document.body.appendChild(text);
+           [detached, text.nodeValue, document.body.lastChild.nodeValue].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "3|after|after|after|after", "{out:?}");
+}
+
+#[test]
+fn locale_time_options_use_the_requested_zone() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var date = new Date('2026-12-26T16:18:58Z'); \
+             [date.toLocaleTimeString('nl-NL', {timeZone: 'CET', hour: '2-digit', minute: '2-digit'}), \
+              date.toLocaleTimeString('nl-NL', {timeZone: 'UTC', hour: '2-digit', minute: '2-digit', second: '2-digit'})].join('|')"
+        ),
+        "17:18|16:18:58"
+    );
+}
+
+#[test]
+fn root_node_tracks_detached_and_connected_fragments() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var range = document.createRange(); range.selectNode(document.body); \
+             var fragment = range.createContextualFragment('<p>root</p>'); \
+             var child = fragment.firstChild; var detached = child.getRootNode() === fragment; \
+             document.body.appendChild(fragment); \
+             [detached, child.getRootNode() === document, document.getRootNode() === document].join('|')"
+        ),
+        "true|true|true"
+    );
+}
+
+#[test]
+fn mouse_event_constructor_preserves_mouse_fields() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var event = new MouseEvent('click', {clientX: 4, clientY: 5, button: 1, bubbles: true, ctrlKey: true}); \
+             [event instanceof Event, event instanceof MouseEvent, event.type, event.clientX, \
+              event.clientY, event.button, event.bubbles, event.ctrlKey].join('|')"
+        ),
+        "true|true|click|4|5|1|true|true"
+    );
+}
+
+#[test]
+fn document_fragment_factory_moves_a_live_node() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var fragment = document.createDocumentFragment(); \
+             var child = document.getElementById('headline'); fragment.appendChild(child); \
+             [fragment.nodeType, child.parentNode === fragment, fragment.firstChild === child, \
+              child.getRootNode() === fragment].join('|')"
+        ),
+        "11|true|true|true"
+    );
 }

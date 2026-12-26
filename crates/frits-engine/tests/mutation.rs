@@ -230,3 +230,73 @@ fn engine_journals_comment_character_data() {
     );
     std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
 }
+
+#[test]
+fn fragment_scripts_are_inert_but_dynamic_scripts_run() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("frits-fragment-scripts-{unique}"));
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
+    let page = dir.join("page.html");
+    std::fs::write(
+        &page,
+        r#"<!doctype html><html><body><div id="root"><span id="move">move</span></div><div id="other"></div><script>
+             window.runs = [];
+             var root = document.getElementById('root');
+             var moving = document.getElementById('move');
+             var holder = document.createDocumentFragment();
+             holder.appendChild(moving);
+             var range = document.createRange();
+             range.selectNode(root);
+             var fragment = range.createContextualFragment('<script>window.runs.push("fragment")<\/script><p id="parsed">ok</p>');
+             root.appendChild(fragment);
+             var other = document.getElementById('other');
+             other.innerHTML = '<script>window.runs.push("html")<\/script><span>html</span>';
+             var dynamic = document.createElement('script');
+             dynamic.textContent = 'window.runs.push("dynamic")';
+             root.appendChild(dynamic);
+           </script></body></html>"#,
+    )
+    .expect("write the fixture");
+    let url = format!("file://{}", page.display());
+    let mut engine = Engine::new();
+    engine
+        .load(&LoadRequest::new(&url, 800.0, 600.0))
+        .expect("load the fixture");
+    settle(&mut engine);
+
+    assert_eq!(
+        engine
+            .evaluate("window.runs.join('|')")
+            .expect("read script runs"),
+        "dynamic",
+        "only the dynamically created script is executable"
+    );
+    assert_eq!(
+        engine
+            .evaluate("document.getElementById('parsed').textContent")
+            .expect("read the parsed element"),
+        "ok"
+    );
+    assert_eq!(
+        engine
+            .evaluate("document.getElementById('move') === null")
+            .expect("check the detached live node"),
+        "true",
+        "moving a live node into an unused fragment detaches it from the document"
+    );
+    let html = engine
+        .evaluate("document.getElementById('other').innerHTML")
+        .expect("serialize the fragment");
+    assert!(
+        html.contains("<script>"),
+        "the inert script remains in the DOM: {html}"
+    );
+    assert!(
+        html.contains("<span>html</span>"),
+        "the other fragment node remains: {html}"
+    );
+    std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
+}

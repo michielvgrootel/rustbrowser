@@ -38,6 +38,7 @@
 use frits_core::dom::{Document, NodeId};
 use frits_core::geometry::Sz;
 use frits_css::{media_matches, MatchCtx, MediaCtx, Origin, StyleEngine, StyleStats, Stylesheet};
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 /// One stylesheet the page asked for, already resolved and already fetched.
@@ -275,15 +276,23 @@ impl StyleCache {
         }
         if keys != self.held || self.sheets_dirty {
             self.engine.clear_sheets();
-            for sheet in sheets {
-                // Author origin, tagged with where it came from: `url()` inside the
-                // sheet and the inspector's "which file is this rule in" both need
-                // the URL, and the origin is what loses to `!important` in the UA sheet.
-                self.engine.add_sheet(Stylesheet::with_origin(
-                    sheet.text,
-                    Origin::Author,
-                    Some(sheet.url),
-                ));
+            // Author origin, tagged with where it came from: `url()` inside the
+            // sheet and the inspector's "which file is this rule in" both need
+            // the URL, and the origin is what loses to `!important` in the UA sheet.
+            let parse = |sheet: &SheetRef| {
+                Stylesheet::with_origin(sheet.text, Origin::Author, Some(sheet.url))
+            };
+            // Parsing is independent for each sheet. Rayon's indexed `par_iter`
+            // collects in input order, so the cascade keeps document order even
+            // when a later sheet finishes parsing first. A single sheet stays on
+            // this thread rather than paying for a worker-pool dispatch.
+            let parsed: Vec<Stylesheet> = if sheets.len() > 1 {
+                sheets.par_iter().map(parse).collect()
+            } else {
+                sheets.iter().map(parse).collect()
+            };
+            for sheet in parsed {
+                self.engine.add_sheet(sheet);
             }
             self.held = keys;
             self.sheets_dirty = false;
@@ -356,6 +365,39 @@ mod tests {
             cache.restyle(&mut doc, &sheets).is_none(),
             "and it settled at once"
         );
+    }
+
+    #[test]
+    fn parallel_sheet_parsing_preserves_cascade_order() {
+        let mut doc = doc();
+        let sheets = [
+            SheetRef {
+                url: "https://o.test/first.css",
+                text: "a { color: rgb(1, 2, 3) }",
+            },
+            SheetRef {
+                url: "https://o.test/second.css",
+                text: "a { color: rgb(4, 5, 6) }",
+            },
+            SheetRef {
+                url: "https://o.test/third.css",
+                text: "a { color: rgb(7, 8, 9) }",
+            },
+        ];
+        let mut cache = StyleCache::new(MediaCtx::default());
+        assert!(cache.restyle(&mut doc, &sheets).is_some());
+
+        assert_eq!(
+            color(&doc, link(&doc)),
+            Color::rgb(7, 8, 9),
+            "the last sheet in document order must win, not the last to parse"
+        );
+        let held = cache.engine.sheets();
+        assert_eq!(held.len(), sheets.len() + 1, "the UA sheet comes first");
+        for (sheet, expected) in held.iter().skip(1).zip(&sheets) {
+            assert_eq!(sheet.origin, Origin::Author);
+            assert_eq!(sheet.base_url.as_deref(), Some(expected.url));
+        }
     }
 
     #[test]

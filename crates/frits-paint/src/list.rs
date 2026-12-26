@@ -1038,6 +1038,7 @@ fn paint_self(
                     rect,
                     bits: bits.clone(),
                     src,
+                    tint: bits.current_color.as_ref().map(|_| style.color),
                 }));
                 dl.push(PaintItem::PopClip);
             }
@@ -1045,6 +1046,7 @@ fn paint_self(
                 rect,
                 bits: bits.clone(),
                 src,
+                tint: bits.current_color.as_ref().map(|_| style.color),
             })),
         }
     }
@@ -1580,8 +1582,10 @@ mod tests {
             std::sync::Arc::new(ImageBits {
                 width: w,
                 height: h,
+                raster_scale: 1,
                 rgba: std::sync::Arc::new(vec![0; (w as usize) * (h as usize) * 4]),
                 src: src.to_string(),
+                current_color: None,
             }),
         );
         images

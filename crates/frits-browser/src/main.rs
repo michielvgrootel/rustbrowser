@@ -915,7 +915,14 @@ impl Browser {
                     self.new_tab(Some(&url));
                 }
                 NavEvent::Progress(_) | NavEvent::Started | NavEvent::History { .. } => {}
-                NavEvent::Audio(_) | NavEvent::Stage { .. } => {}
+                NavEvent::Audio(_) => {}
+                NavEvent::Stage { .. } => {
+                    // A pipeline pass can be the only thing that changed: an image arriving,
+                    // a stylesheet landing, or a script writing the DOM. The engine has already
+                    // rebuilt its display list, so the visible tab needs a frame now rather than
+                    // waiting for the next title, navigation, or input event.
+                    self.pages[at].dirty = true;
+                }
             }
         }
         // The strip is told once for the whole pass rather than once per event, because three

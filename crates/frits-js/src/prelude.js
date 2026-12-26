@@ -51,10 +51,47 @@
   // which is what a lazy-loading page waiting on one is actually asking for.
   globalThis.requestAnimationFrame = function (fn) { return schedule(fn, 16, false); };
   globalThis.cancelAnimationFrame = function (id) { dismiss(id); };
-  globalThis.queueMicrotask = function (fn) { Promise.resolve().then(function () { fn(); }); };
+  globalThis.queueMicrotask = function (fn) { __fritsQueueMicrotask(fn); };
 
   var t0 = Date.now();
   globalThis.performance = { now: function () { return Date.now() - t0; }, timeOrigin: t0 };
+
+  // Boa's Date has the clock operations but not the locale options used by page bundles. Keep the
+  // native answer for other zones and implement the unambiguous UTC/CET forms used by those bundles.
+  var native_to_locale_time_string = Date.prototype.toLocaleTimeString;
+  Date.prototype.toLocaleTimeString = function (locales, options) {
+    options = options || {};
+    var zone = options.timeZone;
+    var utc = zone === 'UTC' || zone === 'Etc/UTC';
+    var cet = zone === 'CET';
+    if (zone && !utc && !cet) {
+      return typeof native_to_locale_time_string === 'function'
+        ? native_to_locale_time_string.call(this, locales, options) : this.toString();
+    }
+    if (options.hour === undefined && options.minute === undefined && options.second === undefined) {
+      return typeof native_to_locale_time_string === 'function'
+        ? native_to_locale_time_string.call(this, locales, options) : this.toString();
+    }
+    var date = cet ? new Date(this.getTime() + 3600000) : this;
+    var hour = utc || cet ? date.getUTCHours() : date.getHours();
+    var minute = utc || cet ? date.getUTCMinutes() : date.getMinutes();
+    var second = utc || cet ? date.getUTCSeconds() : date.getSeconds();
+    var pad = function (value) { return String(value).padStart(2, '0'); };
+    var parts = [];
+    if (options.hour !== undefined) parts.push(options.hour === '2-digit' ? pad(hour) : String(hour));
+    if (options.minute !== undefined) parts.push(pad(minute));
+    if (options.second !== undefined) parts.push(pad(second));
+    var result = parts.join(':');
+    if (options.hour12) {
+      var suffix = hour >= 12 ? 'PM' : 'AM';
+      hour = hour % 12 || 12;
+      if (options.hour !== undefined) {
+        result = (options.hour === '2-digit' ? pad(hour) : String(hour)) + result.slice(result.indexOf(':'));
+      }
+      result += ' ' + suffix;
+    }
+    return result;
+  };
 
   // The window's dimensions and media queries belong to the page the engine is running, not to a
   // constant in this realm. Read them through the native on every access: a resize between two
@@ -69,12 +106,66 @@
     pageXOffset: { get: function () { return __fritsViewport().scrollX; }, enumerable: true },
     pageYOffset: { get: function () { return __fritsViewport().scrollY; }, enumerable: true }
   });
+  var media_queries = [];
+  var media_listen = function (list, type, fn, options) {
+    if (text(type) !== 'change' ||
+        (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function'))) return;
+    for (var i = 0; i < list.__listeners.length; i++) {
+      if (list.__listeners[i].fn === fn) return;
+    }
+    list.__listeners.push({ fn: fn, once: !!(options && options.once) });
+    refresh_intersection_watch();
+  };
+  var media_forget = function (list, type, fn) {
+    if (text(type) !== 'change') return;
+    for (var i = 0; i < list.__listeners.length; i++) {
+      if (list.__listeners[i].fn === fn) { list.__listeners.splice(i, 1); break; }
+    }
+    refresh_intersection_watch();
+  };
   globalThis.matchMedia = function (query) {
     var mediaQuery = text(query);
-    return {
+    var list = {
       media: mediaQuery,
-      get matches() { return __fritsMatchMedia(mediaQuery); }
+      __listeners: [],
+      __matches: __fritsMatchMedia(mediaQuery),
+      get matches() { return __fritsMatchMedia(mediaQuery); },
+      addEventListener: function (type, fn, options) { media_listen(list, type, fn, options); },
+      removeEventListener: function (type, fn) { media_forget(list, type, fn); },
+      addListener: function (fn) { media_listen(list, 'change', fn, false); },
+      removeListener: function (fn) { media_forget(list, 'change', fn); },
+      onchange: null
     };
+    media_queries.push(list);
+    return list;
+  };
+  // The engine already ticks for geometry observers. A media query joins that tick only while it
+  // has a listener; no timer or polling loop is needed, and a callback runs only on a real change.
+  var update_media_queries = function () {
+    for (var i = 0; i < media_queries.length; i++) {
+      var list = media_queries[i];
+      if (!list.__listeners.length) continue;
+      var matches = __fritsMatchMedia(list.media);
+      if (matches === list.__matches) continue;
+      list.__matches = matches;
+      var event = {
+        type: 'change', media: list.media, matches: matches,
+        target: list, currentTarget: list, bubbles: false, cancelable: false
+      };
+      var listeners = list.__listeners.slice();
+      for (var j = 0; j < listeners.length; j++) {
+        var held = listeners[j];
+        if (held.once) media_forget(list, 'change', held.fn);
+        try {
+          if (typeof held.fn === 'function') held.fn.call(list, event);
+          else held.fn.handleEvent(event);
+        } catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+      }
+      if (typeof list.onchange === 'function') {
+        try { list.onchange.call(list, event); }
+        catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+      }
+    }
   };
 
   // Boa has Error, but not the DOMException constructor that browser bundles use for feature
@@ -91,6 +182,11 @@
     DOMException.prototype.constructor = DOMException;
     globalThis.DOMException = DOMException;
   }
+
+  // Binary strings are sequences of bytes, not UTF-8 text. The native codec keeps that distinction
+  // explicit: atob returns one code point per decoded byte, and btoa accepts only code points 0–255.
+  globalThis.atob = function (value) { return __fritsAtob(value); };
+  globalThis.btoa = function (value) { return __fritsBtoa(value); };
 
   // Web Storage. The two global objects are stable for the life of the realm, while every method
   // reads the current origin's snapshot from the engine. Writes update that snapshot immediately
@@ -164,6 +260,14 @@
     this._propagationStopped = true;
     this._immediatePropagationStopped = true;
   };
+  Event.prototype.initEvent = function (type, bubbles, cancelable) {
+    this.type = String(type);
+    this.bubbles = !!bubbles;
+    this.cancelable = !!cancelable;
+    this.composed = false;
+    this._propagationStopped = false;
+    this._immediatePropagationStopped = false;
+  };
   var CustomEvent = function (type, init) {
     if (!(this instanceof CustomEvent)) return new CustomEvent(type, init);
     Event.call(this, type, init);
@@ -171,8 +275,42 @@
   };
   CustomEvent.prototype = Object.create(Event.prototype);
   CustomEvent.prototype.constructor = CustomEvent;
+  var MouseEvent = function (type, init) {
+    if (!(this instanceof MouseEvent)) return new MouseEvent(type, init);
+    init = init || {};
+    Event.call(this, type, init);
+    this.view = init.view === undefined ? null : init.view;
+    this.detail = init.detail === undefined ? 0 : Number(init.detail);
+    this.screenX = init.screenX === undefined ? 0 : Number(init.screenX);
+    this.screenY = init.screenY === undefined ? 0 : Number(init.screenY);
+    this.clientX = init.clientX === undefined ? 0 : Number(init.clientX);
+    this.clientY = init.clientY === undefined ? 0 : Number(init.clientY);
+    this.ctrlKey = !!init.ctrlKey;
+    this.shiftKey = !!init.shiftKey;
+    this.altKey = !!init.altKey;
+    this.metaKey = !!init.metaKey;
+    this.button = init.button === undefined ? 0 : Number(init.button);
+    this.buttons = init.buttons === undefined ? 0 : Number(init.buttons);
+    this.relatedTarget = init.relatedTarget === undefined ? null : init.relatedTarget;
+  };
+  MouseEvent.prototype = Object.create(Event.prototype);
+  MouseEvent.prototype.constructor = MouseEvent;
   globalThis.Event = Event;
+  globalThis.MouseEvent = MouseEvent;
   globalThis.CustomEvent = CustomEvent;
+  var MessageEvent = function (type, init) {
+    if (!(this instanceof MessageEvent)) return new MessageEvent(type, init);
+    init = init || {};
+    Event.call(this, type, init);
+    this.data = init.data === undefined ? null : init.data;
+    this.origin = init.origin === undefined ? '' : String(init.origin);
+    this.lastEventId = init.lastEventId === undefined ? '' : String(init.lastEventId);
+    this.source = init.source === undefined ? null : init.source;
+    this.ports = init.ports || [];
+  };
+  MessageEvent.prototype = Object.create(Event.prototype);
+  MessageEvent.prototype.constructor = MessageEvent;
+  globalThis.MessageEvent = MessageEvent;
 
   // --- What the page hears when something happens ----------------------------------------------
   //
@@ -180,9 +318,10 @@
   // those events and their target. A page can dispatch its own Event through the same path; everything
   // after that is settled in here, where a listener is still a function that can be called.
   //
-  // Listeners live by the node they were hung on. The document's own — which are also the window's, the
-  // two having never been told apart in this prelude — go in `listeners`, and the document is the last
-  // stop an event makes. An event goes down the tree first, outermost element first, because that is
+  // Listeners live by the node they were hung on. Document and window entries share `listeners` for
+  // dispatch order, but each entry keeps its owner so `currentTarget` and `this` still name the object
+  // it was registered on. The document is the last stop an event makes. An event goes down the tree
+  // first, outermost element first, because that is
   // where a capture listener belongs, and back up afterwards, which is where all the others are.
   //
   // The pointer gets all three of the tellings a button can have: the press, the release, and the click
@@ -214,7 +353,7 @@
   // not cancelable, and they do not travel — `focusin` and `focusout`, the pair that does travel, are not
   // dispatched, and a document that wants to watch the keyboard listens to these in the capture phase.
 
-  var listeners = {};           // the window's and the document's, together as they have always been
+  var listeners = {};           // shared dispatch order; entries carry their document/window owner
   var on_element = new Map();   // node id -> the same shape, for the elements the engine points at
   // `onload` and `onerror` are properties, rather than attributes. Keep the original handler and
   // the stable listener registered with the dispatcher so replacing one does not duplicate it.
@@ -238,7 +377,7 @@
     // here to keep smooth.
     return options === true ? name === 'capture' : !!(options && options[name]);
   };
-  var hear = function (node, type, fn, options) {
+  var hear = function (node, type, fn, options, owner) {
     if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
     var where;
     if (node === NO_NODE) where = listeners;
@@ -247,17 +386,24 @@
       if (!where) { where = {}; on_element.set(node, where); }
     }
     var list = where[text(type)] = where[text(type)] || [];
-    list.push({ fn: fn, capture: wants(options, 'capture'), once: wants(options, 'once') });
+    list.push({ fn: fn, capture: wants(options, 'capture'), once: wants(options, 'once'),
+      owner: owner || (node === NO_NODE ? 'document' : node) });
   };
-  var forget = function (node, type, fn) {
+  var forget = function (node, type, fn, owner) {
     var where = heard_by(node), list = where && where[text(type)];
     if (!list) return;
     for (var i = 0; i < list.length; i++) {
-      if (list[i].fn === fn) { list.splice(i, 1); return; }
+      if (list[i].fn === fn && (owner === undefined || list[i].owner === owner)) {
+        list.splice(i, 1); return;
+      }
     }
   };
-  var on = function (type, fn, options) { hear(NO_NODE, type, fn, options); };
-  var off = function (type, fn) { forget(NO_NODE, type, fn); };
+  var on = function (type, fn, options, owner) { hear(NO_NODE, type, fn, options, owner); };
+  var off = function (type, fn, owner) { forget(NO_NODE, type, fn, owner); };
+  var document_on = function (type, fn, options) { on(type, fn, options, 'document'); };
+  var document_off = function (type, fn) { off(type, fn, 'document'); };
+  var window_on = function (type, fn, options) { on(type, fn, options, 'window'); };
+  var window_off = function (type, fn) { off(type, fn, 'window'); };
   var handler_get = function (node, type) {
     var all = property_handlers.get(node), held = all && all[type];
     return held ? held.fn : null;
@@ -281,8 +427,12 @@
   };
   // Whose listeners are running — which is what `currentTarget` answers with — and which way past them
   // the event is travelling, which is what `eventPhase` answers with.
-  var upon = NO_NODE, down = false;
+  var upon = NO_NODE, upon_owner = 'document', down = false;
   var upon_target = function (node) { return node === NO_NODE ? globalThis : wrap(node); };
+  var current_target = function (node, owner) {
+    if (node !== NO_NODE) return wrap(node);
+    return owner === 'window' ? globalThis : globalThis.document;
+  };
 
   // The engine's way in. `row` is what happened as the engine could say it — a type, the node it
   // happened to, and the fields of that kind of happening — and what comes back is the one thing the
@@ -365,7 +515,7 @@
       type: type, target: upon_target(hit), relatedTarget: beside(row.relatedTarget),
       bubbles: travels, cancelable: cancel, composed: false, isTrusted: true,
       detail: num(row.detail), view: globalThis,
-      get currentTarget() { return upon_target(upon); },
+      get currentTarget() { return current_target(upon, upon_owner); },
       get eventPhase() { return upon === hit ? 2 : (down ? 1 : 3); },
       get defaultPrevented() { return going.refused; },
       // Taken once, here, rather than looked up again each time it is read: the moment a thing happened
@@ -388,7 +538,7 @@
       event.isTrusted = false;
       event.timeStamp = performance.now();
       Object.defineProperties(event, {
-        currentTarget: { configurable: true, get: function () { return upon_target(upon); } },
+        currentTarget: { configurable: true, get: function () { return current_target(upon, upon_owner); } },
         eventPhase: { configurable: true, get: function () { return upon === hit ? 2 : (down ? 1 : 3); } },
         defaultPrevented: { configurable: true, get: function () { return going.refused; } },
         preventDefault: { configurable: true, writable: true, value: function () { if (cancel) going.refused = true; } },
@@ -436,9 +586,10 @@
         if (!going.here) return;
         var held = round[i];
         if (held.capture !== capture) continue;
-        if (held.once) forget(node, type, held.fn);
+        if (held.once) forget(node, type, held.fn, held.owner);
+        upon_owner = held.owner || (node === NO_NODE ? 'document' : 'element');
         try {
-          if (typeof held.fn === 'function') held.fn.call(upon_target(node), event);
+          if (typeof held.fn === 'function') held.fn.call(current_target(node, held.owner), event);
           else held.fn.handleEvent(event);
         } catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
       }
@@ -486,10 +637,20 @@
     return !fire(event.type, event.cancelable, event, node);
   };
 
+  // A same-document History write is applied by the engine after the script returns. These three
+  // overrides make the write visible immediately to code in that script; __fritsForget clears them
+  // on the next request, when the engine's snapshot includes the applied entry.
+  var history_url_override = null;
+  var history_state_override = null;
+  var history_length_override = null;
+  var current_url = function () {
+    return history_url_override === null ? __fritsUrl() : history_url_override;
+  };
+
   // `location`, read out of the address the engine holds rather than stored anywhere, so it cannot
   // disagree with the document the next script belongs to.
   var split = function () {
-    var m = /^([a-zA-Z][a-zA-Z0-9+\-.]*:)?\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/.exec(__fritsUrl()) || [];
+    var m = /^([a-zA-Z][a-zA-Z0-9+\-.]*:)?\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/.exec(current_url()) || [];
     var auth = m[2] || '';
     var sign = auth.lastIndexOf('@');
     var host = sign < 0 ? auth : auth.slice(sign + 1);
@@ -504,7 +665,7 @@
   var go = function (patch) { var p = split(); patch(p); __fritsNavigate(rebuild(p)); };
   var origin_of = function (p) { return p.scheme + '//' + p.host + (p.port ? ':' + p.port : ''); };
   var location = {
-    get href() { return __fritsUrl(); },
+    get href() { return current_url(); },
     set href(v) { __fritsNavigate(text(v)); },
     get protocol() { return split().scheme; },
     set protocol(v) { go(function (p) { p.scheme = text(v); }); },
@@ -525,7 +686,7 @@
     assign: function (v) { __fritsNavigate(text(v)); },
     replace: function (v) { __fritsNavigate(text(v)); },
     reload: function () { __fritsReload(); },
-    toString: function () { return __fritsUrl(); }
+    toString: function () { return current_url(); }
   };
   // A getter, so that `location = "…"` is a navigation rather than the replacing of an object no
   // page is allowed to replace.
@@ -534,6 +695,46 @@
     set: function (v) { __fritsNavigate(text(v)); },
     enumerable: true
   });
+
+  // Session history for the one window in this realm. The engine owns the entries; this object
+  // owns only the optimistic view needed by code that writes and reads in the same script. State
+  // crosses the thread as JSON (the plain objects routers use), never as a Boa value.
+  var history_parse = function (raw) {
+    try { return JSON.parse(raw || 'null'); }
+    catch (e) { return null; }
+  };
+  var history_length_value = function () {
+    if (history_length_override !== null) return history_length_override;
+    return Math.max(1, Number(__fritsHistoryLength()) || 0);
+  };
+  var history_write = function (state, url, replace) {
+    var base = new URL(current_url());
+    var target = new URL(url === undefined || url === null ? base.href : String(url), base.href);
+    if (target.origin !== base.origin) {
+      throw new DOMException('A history state cannot cross origins.', 'SecurityError');
+    }
+    var json;
+    try { json = JSON.stringify(state); }
+    catch (e) { throw new DOMException('The history state could not be cloned.', 'DataCloneError'); }
+    if (json === undefined) json = 'null';
+    history_state_override = json;
+    history_url_override = target.href;
+    if (!replace) history_length_override = history_length_value() + 1;
+    __fritsHistoryNavigate(target.href, json, replace);
+  };
+  var history = {
+    get state() {
+      return history_parse(history_state_override === null ? __fritsHistoryState() : history_state_override);
+    },
+    get length() { return history_length_value(); },
+    scrollRestoration: 'auto',
+    pushState: function (state, title, url) { history_write(state, url, false); },
+    replaceState: function (state, title, url) { history_write(state, url, true); },
+    go: function (delta) { __fritsHistoryGo(Number(delta) || 0); },
+    back: function () { this.go(-1); },
+    forward: function () { this.go(1); }
+  };
+  Object.defineProperty(globalThis, 'history', { value: history, enumerable: true });
 
   // --- An address a page can hold in its hand ---------------------------------------------------
   //
@@ -1048,6 +1249,73 @@
   URLSearchParams.prototype[Symbol.iterator] = function () { return this.entries(); };
   URLSearchParams.prototype.toString = function () { return wrote_query(the_pairs(this)); };
 
+  // Form data is a small ordered collection of name/value pairs. The beacon API in this realm
+  // currently declines to send it, but scripts still use FormData to assemble that payload and
+  // other APIs may inspect it, so keep the collection real rather than hiding the constructor.
+  function FormData(form) {
+    if (!(this instanceof FormData)) throw new TypeError('FormData must be constructed with new');
+    this.__pairs = [];
+    if (form === undefined) return;
+    if (!form || form.nodeName !== 'FORM') throw new TypeError('FormData wants a form');
+    var controls = form.querySelectorAll('input,select,textarea');
+    for (var i = 0; i < controls.length; i++) {
+      var control = controls[i], name = control.getAttribute('name');
+      if (!name || control.hasAttribute('disabled')) continue;
+      var type = String(control.getAttribute('type') || '').toLowerCase();
+      if ((type === 'checkbox' || type === 'radio') && !control.checked) continue;
+      if (control.nodeName === 'SELECT') {
+        var options = control.options;
+        for (var j = 0; j < options.length; j++) {
+          if (options[j].selected) this.append(name, options[j].value);
+        }
+      } else {
+        this.append(name, control.value);
+      }
+    }
+  }
+  FormData.prototype.append = function (name, value) {
+    this.__pairs.push([String(name), String(value)]);
+  };
+  FormData.prototype.set = function (name, value) {
+    name = String(name);
+    this.delete(name);
+    this.append(name, value);
+  };
+  FormData.prototype.get = function (name) {
+    name = String(name);
+    for (var i = 0; i < this.__pairs.length; i++) {
+      if (this.__pairs[i][0] === name) return this.__pairs[i][1];
+    }
+    return null;
+  };
+  FormData.prototype.getAll = function (name) {
+    name = String(name);
+    var out = [];
+    for (var i = 0; i < this.__pairs.length; i++) {
+      if (this.__pairs[i][0] === name) out.push(this.__pairs[i][1]);
+    }
+    return out;
+  };
+  FormData.prototype.has = function (name) { return this.get(name) !== null; };
+  FormData.prototype.delete = function (name) {
+    name = String(name);
+    this.__pairs = this.__pairs.filter(function (pair) { return pair[0] !== name; });
+  };
+  FormData.prototype.entries = function () { return walked(this.__pairs.slice()); };
+  FormData.prototype.keys = function () {
+    return walked(this.__pairs.map(function (pair) { return pair[0]; }));
+  };
+  FormData.prototype.values = function () {
+    return walked(this.__pairs.map(function (pair) { return pair[1]; }));
+  };
+  FormData.prototype.forEach = function (callback, thisArg) {
+    for (var i = 0; i < this.__pairs.length; i++) {
+      callback.call(thisArg, this.__pairs[i][1], this.__pairs[i][0], this);
+    }
+  };
+  FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
+  globalThis.FormData = FormData;
+
   // --- The document, as far as a script can reach ---------------------------------------------
   //
   // The engine sends one row per element — tag, `id`, classes, attributes, text, and where the
@@ -1055,8 +1323,8 @@
   // rows are not the document; they are what the engine has to say about it. A page changes the
   // document by naming what it wants changed, and the change goes back to the engine as an effect
   // rather than being written into these rows, which is what keeps one answer to any question about
-  // what an element holds. There is no `innerHTML` here: that would mean a parser for a fragment,
-  // and a page reaching for one is told so rather than handed something that quietly does nothing.
+  // what an element holds. `innerHTML` writes go to the engine, which owns the fragment parser;
+  // unsupported APIs still fail explicitly rather than quietly doing nothing.
   //
   // The selector grammar read here is a tag, `#id`, `.class` and `[attr]`/`[attr="value"]` written
   // together as one compound (`a.big#main[href]`), compounds separated by a space to mean
@@ -1076,6 +1344,7 @@
   var known = null;  // lazily fetched all-node rows, including text and detached nodes
   var row_list = null; // the native element array behind rows
   var refresh = false, adopted_rows = false;
+  var html_writes = new Map(); // the last fragment written through innerHTML
 
   // Move every realm-side association when the engine assigns a real node id to a made element.
   // This is separate from reading the document because a script may insert an element and never
@@ -1104,12 +1373,29 @@
         property_handlers.set(now, held_handlers);
       }
       made.delete(was);
+      if (html_writes.has(was)) {
+        html_writes.set(now, html_writes.get(was));
+        html_writes.delete(was);
+      }
     }
+    // A fragment can outlive the adoption of its children. Rewrite every remaining temporary
+    // parent/child link, not just the wrapper held by the page, so its childNodes stay readable.
+    var renumber = new Map();
+    for (var i = 0; i < adopted.length; i += 2) renumber.set(adopted[i], adopted[i + 1]);
+    var remap = function (node) { return renumber.has(node) ? renumber.get(node) : node; };
+    made.forEach(function (description) {
+      if (description.parent !== undefined) description.parent = remap(description.parent);
+      for (var i = 0; i < description.kids.length; i++) {
+        description.kids[i] = remap(description.kids[i]);
+      }
+      if (description.words) description.words = remap(description.words);
+      if (description.content !== undefined) description.content = remap(description.content);
+    });
     if (observers) {
       for (var i = 0; i < observers.length; i++) {
         var observations = observers[i].__observations;
         for (var j = 0; j < observations.length; j++) {
-          if (observations[j].target === was) observations[j].target = now;
+          observations[j].target = remap(observations[j].target);
         }
       }
     }
@@ -1122,9 +1408,6 @@
     // different: node ids may have changed even when the rows themselves are identical.
     if (rows && list === row_list && !adopted_rows) {
       refresh = false;
-      // Detached rows can change while the element table stays identical, so their lazy
-      // entries must start fresh on this refresh rather than surviving in `known`.
-      known = new Map();
       return;
     }
     var changed = list.__fritsChanged;
@@ -1170,7 +1453,13 @@
   // callback, an event — because the engine may have written into the document since the last of them, and
   // a telling is not the only thing it does. A dispatch goes through it twice over, which costs nothing:
   // the rows are read again at the first element asked for, out of the same page either way.
-  globalThis.__fritsForget = function () { stale(); adopt(); };
+  globalThis.__fritsForget = function () {
+    stale();
+    adopt();
+    history_url_override = null;
+    history_state_override = null;
+    history_length_override = null;
+  };
   // What an element the page has made answers with, in the same shape the engine's own rows have.
   // Every getter below reads a row and never learns which of the two tables it came from, which is
   // the whole reason the made elements are given a row at all rather than a special case per getter.
@@ -1184,11 +1473,18 @@
   var made_row = function (node, m) {
     var classes = String(m.attrs['class'] || '').split(/\s+/)
       .filter(function (c) { return c !== ''; });
+    var elements = m.kids.filter(function (child) {
+      var child_made = made.get(child);
+      if (child_made) return (child_made.kind || 1) === 1;
+      var row = (rows && rows.get(child)) || known_row(child);
+      return !row || (row.kind || 1) === 1;
+    });
     return {
       node: node,
       tag: m.tag,
+      namespace: m.namespace,
       parent: m.parent === undefined ? NO_NODE : m.parent,
-      children: m.kids,
+      children: elements,
       childNodes: m.kids,
       kind: m.kind || 1,
       id: m.attrs['id'] || '',
@@ -1252,7 +1548,7 @@
   var absolute_url = function (raw) {
     var value = String(raw);
     if (value === '') return '';
-    try { return new URL(value, __fritsUrl()).href; }
+    try { return new URL(value, current_url()).href; }
     catch (e) { return value; }
   };
   var image_source = function (node) {
@@ -1343,10 +1639,11 @@
   // of one, which is why an element made and never put anywhere costs the document nothing.
   var build = function (node) {
     var m = made.get(node);
-    if (!m || m.built) return;
+    if (!m || m.built || m.kind === 11) return;
     m.built = true;
     __fritsBuild(node, m.kind === 3, m.tag, m.text, m.kind === 8);
     for (var name in m.attrs) __fritsMark(node, name, m.attrs[name]);
+    if (m.html !== undefined && m.tag !== 'template') __fritsHtml(node, m.html);
   };
 
   // A write is visible to the script that wrote it.
@@ -1475,10 +1772,37 @@
     __fritsWords(node, text);
   };
 
+  var write_html = function (node, html) {
+    html = String(html);
+    html_writes.set(node, html);
+    var m = made.get(node);
+    if (m && !m.built) {
+      m.html = html;
+      m.text = '';
+      m.kids = [];
+      if (m.kind === 11) {
+        parse_into_fragment(node, html, '');
+      } else if (m.tag === 'template') {
+        var content = m.content;
+        if (content === undefined) {
+          var fragment = make_fragment();
+          content = fragment.__node;
+          m.content = content;
+        }
+        parse_into_fragment(content, html, 'template');
+      }
+      return;
+    }
+    if (m) m.html = html;
+    __fritsHtml(node, html);
+  };
+
   var write_attr = function (node, name, value) {
     var m = made.get(node);
     if (m && !m.built) {
+      var old = holds(m.attrs, name) ? m.attrs[name] : null;
       m.attrs[name] = value;
+      custom_attribute(node, name, old, value);
       // A detached image still loads. Build it when its source arrives, rather than waiting for
       // an append that may never happen; `build` sends the other attributes with the creation.
       if (m.tag === 'img' && name === 'src') build(node);
@@ -1490,14 +1814,18 @@
       queue_local_mutation(tag, [local_row('attributes', node, [], [], null, null,
         mutation_ancestors_js(node), name, old, tag)]);
     }
+    var old = r && holds(r.attrs, name) ? r.attrs[name] : null;
     note_attr(node, name, value);
+    custom_attribute(node, name, old, value);
     __fritsMark(node, name, value);
   };
 
   var write_unattr = function (node, name) {
     var m = made.get(node);
     if (m && !m.built) {
+      var old = holds(m.attrs, name) ? m.attrs[name] : null;
       delete m.attrs[name];
+      custom_attribute(node, name, old, null);
       return;
     }
     var r = row_of(node), old = r && holds(r.attrs, name) ? r.attrs[name] : null,
@@ -1507,6 +1835,7 @@
         mutation_ancestors_js(node), name, old, tag)]);
     }
     forget_attr(node, name);
+    custom_attribute(node, name, old, null);
     __fritsUnmark(node, name);
   };
 
@@ -1561,10 +1890,55 @@
   // Put a node into a parent. `before` names the sibling it goes in front of, and is undefined for
   // an append. Both are built first, because a node the engine has never heard of cannot be linked
   // to one it has.
+  var unlink_local = function (parent, child) {
+    var row = row_of(child), old_parent = row ? row.parent : NO_NODE;
+    if (old_parent === NO_NODE || old_parent === parent) return;
+    var old_kids = kids_of(old_parent);
+    if (!old_kids) return;
+    var at = old_kids.indexOf(child);
+    if (at >= 0) old_kids.splice(at, 1);
+  };
   var put = function (parent, child, before) {
+    var parent_made = made.get(parent), child_made = made.get(child);
+    // A fragment is a container, not a node the engine can link. Inserting one moves its children
+    // into the destination in order and leaves the fragment empty. Doing this before building the
+    // destination also makes an empty fragment a genuine no-op.
+    if (child_made && child_made.kind === 11) {
+      var fragment_children = child_made.kids.slice();
+      child_made.kids = [];
+      for (var i = 0; i < fragment_children.length; i++) {
+        put(parent, fragment_children[i], before);
+      }
+      return;
+    }
+    if (parent_made && parent_made.kind === 11) {
+      // The children of a detached fragment become real nodes as they are added to it. There is
+      // no engine parent for the fragment itself, so only the local links are changed here.
+      // If the node came from a live parent, detach it there as well; otherwise it would reappear
+      // in the next document snapshot while the fragment is still detached.
+      var old_row = row_of(child), old_parent = old_row ? old_row.parent : NO_NODE;
+      if (old_parent !== NO_NODE && old_parent !== parent &&
+          (!child_made || child_made.built)) take(old_parent, child);
+      else unlink_local(parent, child);
+      build(child);
+      var fragment_kids = kids_of(parent);
+      if (fragment_kids) {
+        var fragment_at = fragment_kids.indexOf(child);
+        if (fragment_at >= 0) fragment_kids.splice(fragment_at, 1);
+        var fragment_where =
+          before === undefined || before === null ? -1 : fragment_kids.indexOf(before);
+        if (fragment_where < 0) fragment_kids.push(child);
+        else fragment_kids.splice(fragment_where, 0, child);
+      }
+      if (child_made) child_made.parent = parent;
+      var fragment_row = row_for(child);
+      if (fragment_row) fragment_row.parent = parent;
+      return;
+    }
     build(parent);
     build(child);
     journal_put(parent, child, before);
+    unlink_local(parent, child);
     __fritsPut(parent, child, before);
     var kids = kids_of(parent);
     if (kids) {
@@ -1579,11 +1953,21 @@
     if (own) own.parent = parent;
     var cr = row_for(child);
     if (cr) cr.parent = parent;
+    try { upgrade_custom(child, true); }
+    catch (e) { console.error(e); }
   };
 
   // Take a node out. A node the engine was never told of has nothing to take, and saying so is the
   // whole of it — there is no effect to carry and no child to splice out of a description.
   var take = function (parent, child) {
+    var parent_made = made.get(parent);
+    if (parent_made && parent_made.kind === 11) {
+      var fragment_kids = kids_of(parent) || [], fragment_at = fragment_kids.indexOf(child);
+      if (fragment_at >= 0) fragment_kids.splice(fragment_at, 1);
+      var fragment_child = made.get(child);
+      if (fragment_child) fragment_child.parent = undefined;
+      return;
+    }
     var m = made.get(child);
     if (m && !m.built) return;
     journal_take(parent, child);
@@ -1605,27 +1989,205 @@
 
   function Node(node) { this.__node = node; }
   Node.prototype.constructor = Node;
+  Node.prototype.getRootNode = function () {
+    var node = this.__node, row = row_of(node), guard = 0;
+    while (row && typeof row.parent === 'number' && row.parent !== NO_NODE && guard++ < 4096) {
+      node = row.parent;
+      row = row_of(node);
+    }
+    // Hand-written snapshots use NO_NODE for the outermost live element instead of node zero.
+    // It is still connected to the document; a made or detached root must remain its own root.
+    if (row && row.parent === NO_NODE && !made.has(node) && rows.has(node)) {
+      return globalThis.document;
+    }
+    return wrap(node) || globalThis.document;
+  };
+  Object.defineProperty(Node.prototype, 'ownerDocument', {
+    get: function () { return this.nodeType === 9 ? null : globalThis.document; }
+  });
+  function Document(node) {
+    // The page's document is the one object with the engine's node id zero. Returning it from the
+    // constructor keeps `new Document()` useful without creating a second, disconnected document.
+    if (node === undefined) return globalThis.document;
+    Node.call(this, node);
+    this.nodeType = 9;
+    this.nodeName = '#document';
+  }
+  Document.prototype = Object.create(Node.prototype);
+  Document.prototype.constructor = Document;
   function Element(node) { Node.call(this, node); }
   Element.prototype = Object.create(Node.prototype);
   Element.prototype.constructor = Element;
-  function HTMLElement(node) { Element.call(this, node); }
+  function DocumentFragment(node) { Element.call(this, node); }
+  DocumentFragment.prototype = Object.create(Element.prototype);
+  DocumentFragment.prototype.constructor = DocumentFragment;
+  function Range() { this.__node = null; }
+  Range.prototype.selectNode = function (node) {
+    if (!node || typeof node.__node !== 'number') {
+      throw new TypeError('selectNode wants a node of this document');
+    }
+    this.__node = node.__node;
+  };
+  Range.prototype.selectNodeContents = Range.prototype.selectNode;
+  Range.prototype.createContextualFragment = function (html) {
+    if (this.__node === null) {
+      throw new DOMException('The range has not been selected', 'InvalidStateError');
+    }
+    var row = row_of(this.__node);
+    var tag = row && row.tag ? row.tag : 'body';
+    var namespace = row && row.namespace ? row.namespace
+      : svg_row(row) ? SVG_NAMESPACE : null;
+    return parse_html_fragment(text(html), tag, namespace);
+  };
+  globalThis.Range = Range;
+  var constructing_node = null;
+  function HTMLElement(node) {
+    Element.call(this, node === undefined ? constructing_node : node);
+  }
   HTMLElement.prototype = Object.create(Element.prototype);
   HTMLElement.prototype.constructor = HTMLElement;
   function HTMLImageElement(node) { HTMLElement.call(this, node); }
   HTMLImageElement.prototype = Object.create(HTMLElement.prototype);
   HTMLImageElement.prototype.constructor = HTMLImageElement;
+  function SVGElement(node) { Element.call(this, node === undefined ? constructing_node : node); }
+  SVGElement.prototype = Object.create(Element.prototype);
+  SVGElement.prototype.constructor = SVGElement;
   globalThis.Node = Node;
+  globalThis.Document = Document;
   globalThis.Element = Element;
+  globalThis.DocumentFragment = DocumentFragment;
   globalThis.HTMLElement = HTMLElement;
   globalThis.HTMLImageElement = HTMLImageElement;
+  globalThis.SVGElement = SVGElement;
 
+  // Feature-detecting bundles often name these constructors even when they never instantiate
+  // them. Keep Blob and File as real objects with the usual inheritance and properties rather
+  // than leaving a ReferenceError at the first mention of either one.
+  var blob_part_size = function (part) {
+    if (typeof part === 'string') return new TextEncoder().encode(part).length;
+    if (part && typeof part.size === 'number') return part.size;
+    if (part && typeof part.byteLength === 'number') return part.byteLength;
+    return new TextEncoder().encode(String(part)).length;
+  };
+  function Blob(parts, options) {
+    this.__parts = parts === undefined || parts === null ? [] : Array.from(parts);
+    this.type = options && options.type !== undefined ? String(options.type).toLowerCase() : '';
+    this.size = 0;
+    for (var i = 0; i < this.__parts.length; i++) this.size += blob_part_size(this.__parts[i]);
+  }
+  Blob.prototype.constructor = Blob;
+  function File(parts, name, options) {
+    Blob.call(this, parts, options);
+    this.name = String(name);
+    this.lastModified = options && options.lastModified !== undefined
+      ? Number(options.lastModified) : Date.now();
+  }
+  File.prototype = Object.create(Blob.prototype);
+  File.prototype.constructor = File;
+  globalThis.Blob = Blob;
+  globalThis.File = File;
+
+  // Custom elements are the part of the DOM that turns a tag into behavior.
+  // The registry lives here, beside the element wrappers; the engine remains
+  // responsible for the actual fragment and attribute writes.
+  var custom_definitions = new Map();
+  var custom_upgraded = new Set();
+  var custom_connected = new Set();
+
+  var custom_attribute = function (node, name, oldValue, value) {
+    var object = given && given.get(node);
+    if (!object) return;
+    var C = object.constructor;
+    var observed = C && C.observedAttributes;
+    if (observed && observed.indexOf(name) !== -1 &&
+        typeof object.attributeChangedCallback === 'function') {
+      object.attributeChangedCallback(name, oldValue, value);
+    }
+  };
+
+  var construct_custom = function (C, node) {
+    var previous = constructing_node;
+    constructing_node = node;
+    try {
+      var object = new C(node);
+      // Base classes may call super() without arguments. The wrapper belongs
+      // to this node even when that constructor did not forward it.
+      object.__node = node;
+      return object;
+    } finally {
+      constructing_node = previous;
+    }
+  };
+
+  var upgrade_custom = function (node, connected) {
+    var r = row_of(node);
+    if (!r || (r.kind || 1) !== 1) return;
+    var C = custom_definitions.get(r.tag);
+    if (!C) return;
+    var object = given.get(node);
+    if (!custom_upgraded.has(node)) {
+      object = construct_custom(C, node);
+      given.set(node, object);
+      custom_upgraded.add(node);
+      var observed = C.observedAttributes || [];
+      for (var i = 0; i < observed.length; i++) {
+        var name = String(observed[i]).toLowerCase();
+        if (holds(r.attrs, name) && typeof object.attributeChangedCallback === 'function') {
+          object.attributeChangedCallback(name, null, r.attrs[name]);
+        }
+      }
+    }
+    if (connected && !custom_connected.has(node)) {
+      custom_connected.add(node);
+      if (typeof object.connectedCallback === 'function') object.connectedCallback();
+    }
+  };
+
+  globalThis.customElements = {
+    define: function (name, C) {
+      var tag = String(name).toLowerCase();
+      if (custom_definitions.has(tag)) throw new Error('custom element already defined: ' + tag);
+      if (typeof C !== 'function') throw new TypeError('custom element constructor must be a function');
+      custom_definitions.set(tag, C);
+      read();
+      for (var i = 0; i < order.length; i++) {
+        var r = rows.get(order[i]);
+        if (!r || r.tag !== tag) continue;
+        try { upgrade_custom(order[i], true); }
+        catch (e) { console.error(e); }
+      }
+    },
+    get: function (name) { return custom_definitions.get(String(name).toLowerCase()); },
+    whenDefined: function (name) { return Promise.resolve(this.get(name)); },
+    upgrade: function (node) { upgrade_custom(node.__node, true); }
+  };
+
+  // The HTML parser puts an <svg> subtree in the SVG namespace. The engine's rows do not carry a
+  // namespace field, so follow the row's ancestors to recover that fact for wrappers and Vue's
+  // `instanceof SVGElement` checks. HTML outside the subtree stays an HTMLElement.
+  var svg_row = function (row) {
+    var at = row;
+    while (at) {
+      if (at.namespace) return at.namespace === 'http://www.w3.org/2000/svg';
+      if (at.tag === 'svg') return true;
+      at = typeof at.parent === 'number' && at.parent !== NO_NODE ? row_of(at.parent) : null;
+    }
+    return false;
+  };
   var wrap = function (node) {
     if (node === 0) return globalThis.document || null;
     var row = row_of(node);
     if (!row) return null;
     var seen = given.get(node);
     if (seen) return seen;
-    var object = (row.kind || 1) !== 1 ? new Element(node)
+    var C = custom_definitions.get(row.tag);
+    if (C && !custom_upgraded.has(node)) {
+      upgrade_custom(node, true);
+      return given.get(node);
+    }
+    var object = (row.kind || 1) === 11 ? new DocumentFragment(node)
+      : (row.kind || 1) !== 1 ? new Element(node)
+      : svg_row(row) ? new SVGElement(node)
       : row.tag === 'img' ? new HTMLImageElement(node) : new HTMLElement(node);
     given.set(node, object);
     return object;
@@ -1647,7 +2209,42 @@
     return new SyntaxError('this engine cannot read the selector "' + selector + '"');
   };
   var compound = function (bit, selector) {
-    var c = { tag: '', any: false, id: '', class: [], attr: [] };
+    var c = { tag: '', any: false, id: '', class: [], attr: [], not: [] };
+    // Pull functional :not(...) compounds out at the top level before reading the ordinary pieces.
+    // Brackets and quotes are skipped so an attribute value containing that text is not a pseudo-class.
+    var rest = '', square = 0, quote = '';
+    for (var i = 0; i < bit.length;) {
+      var ch = bit.charAt(i);
+      if (quote) {
+        rest += ch;
+        if (ch === quote && bit.charAt(i - 1) !== '\\') quote = '';
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; rest += ch; i++; continue; }
+      if (ch === '[') square++;
+      else if (ch === ']' && square > 0) square--;
+      if (square === 0 && bit.substr(i, 5) === ':not(') {
+        var start = i + 5, depth = 1, inner_quote = '', j = start;
+        for (; j < bit.length && depth > 0; j++) {
+          var inner = bit.charAt(j);
+          if (inner_quote) {
+            if (inner === inner_quote && bit.charAt(j - 1) !== '\\') inner_quote = '';
+            continue;
+          }
+          if (inner === '"' || inner === "'") { inner_quote = inner; continue; }
+          if (inner === '(') depth++;
+          else if (inner === ')') depth--;
+        }
+        if (depth !== 0) { rest += bit.slice(i); break; }
+        c.not.push(compound(bit.slice(start, j - 1), selector));
+        i = j;
+        continue;
+      }
+      rest += ch;
+      i++;
+    }
+    bit = rest;
     PIECE.lastIndex = 0;
     var pos = 0, m;
     while ((m = PIECE.exec(bit))) {
@@ -1663,7 +2260,9 @@
       }
     }
     if (pos !== bit.length) throw unreadable(selector);
-    if (!c.any && !c.tag && !c.id && !c.class.length && !c.attr.length) throw unreadable(selector);
+    if (!c.any && !c.tag && !c.id && !c.class.length && !c.attr.length && !c.not.length) {
+      throw unreadable(selector);
+    }
     return c;
   };
   // Split alternatives without treating a comma in an attribute or a functional pseudo-class as
@@ -1802,7 +2401,7 @@
     if (chain.scoped || chain.length !== 1 || chain.combinators.length) return null;
     var compound = chain[0];
     if (!compound.tag || compound.any || compound.id || compound.class.length ||
-        compound.attr.length || (compound.not && compound.not.length)) return null;
+        compound.attr.length || compound.not.length) return null;
     return compound.tag;
   };
   var split_simple_tags = function (chains) {
@@ -1825,6 +2424,7 @@
       if (have === undefined) return false;
       if (want !== null && have !== want) return false;
     }
+    for (var k = 0; k < c.not.length; k++) if (hits(row, c.not[k])) return false;
     return true;
   };
   // Right to left, which is how a selector is really matched: the last compound has to describe the
@@ -2164,6 +2764,207 @@
     return view;
   };
 
+  // A live NamedNodeMap for the same attribute rows used by getAttribute and setAttribute. Named
+  // properties return stable Attr objects; their value and nodeValue remain linked to the element.
+  var attribute_views = new WeakMap();
+  var attribute_names = function (element) {
+    var row = row_of(element.__node);
+    return row ? Object.keys(row.attrs || {}) : [];
+  };
+  var attribute_object = function (element, name, cache) {
+    if (cache[name]) return cache[name];
+    var object = {
+      get name() { return name; },
+      get nodeName() { return name; },
+      get value() {
+        var row = row_of(element.__node);
+        return row && holds(row.attrs, name) ? String(row.attrs[name]) : '';
+      },
+      set value(value) { write_attr(element.__node, name, text(value)); },
+      get nodeValue() { return this.value; },
+      set nodeValue(value) { this.value = value; },
+      get ownerElement() { return element; },
+      get specified() { return true; }
+    };
+    cache[name] = object;
+    return object;
+  };
+  var attributes_of = function (element) {
+    var cached = attribute_views.get(element);
+    if (cached) return cached;
+    var cache = Object.create(null);
+    var target = {};
+    Object.defineProperties(target, {
+      length: { get: function () { return attribute_names(element).length; } },
+      item: { value: function (index) {
+        var name = attribute_names(element)[Number(index)];
+        return name === undefined ? null : attribute_object(element, name, cache);
+      } },
+      namedItem: { value: function (name) {
+        name = String(name).toLowerCase();
+        return attribute_names(element).indexOf(name) < 0 ? null : attribute_object(element, name, cache);
+      } },
+      toString: { value: function () { return '[object NamedNodeMap]'; } }
+    });
+    var view = new Proxy(target, {
+      get: function (_, key) {
+        if (typeof key !== 'string' || key in target) return target[key];
+        var name = key.toLowerCase();
+        return attribute_names(element).indexOf(name) < 0 ? undefined : attribute_object(element, name, cache);
+      },
+      has: function (_, key) {
+        return key in target || (typeof key === 'string' &&
+          attribute_names(element).indexOf(key.toLowerCase()) >= 0);
+      }
+    });
+    attribute_views.set(element, view);
+    return view;
+  };
+
+  // Inline styles are attributes in the engine's DOM, just like every other attribute. Keep a
+  // CSSStyleDeclaration-shaped view over that attribute rather than a second copy: a style read after
+  // setAttribute('style', …), or after the engine has applied another script's write, must see the new
+  // value. The proxy also gives the usual camelCase properties (height, backgroundColor, …) without
+  // maintaining a list of CSS names which would quickly become wrong.
+  var style_views = new WeakMap();
+  var style_name = function (name) {
+    name = String(name).trim();
+    if (name.indexOf('--') === 0) return name;
+    return name.replace(/[A-Z]/g, function (letter) { return '-' + letter.toLowerCase(); }).toLowerCase();
+  };
+  var parse_style = function (source) {
+    var text = String(source === undefined || source === null ? '' : source), out = [];
+    var start = 0, quote = '', depth = 0;
+    for (var i = 0; i <= text.length; i++) {
+      var ch = text.charAt(i);
+      if (quote) {
+        if (ch === quote && text.charAt(i - 1) !== '\\') quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')' && depth > 0) depth--;
+      if ((ch === ';' && depth === 0) || i === text.length) {
+        var part = text.slice(start, i), colon = part.indexOf(':');
+        start = i + 1;
+        if (colon < 0) continue;
+        var name = part.slice(0, colon).trim();
+        if (!name) continue;
+        var value = part.slice(colon + 1).trim(), priority = '';
+        var important = /\s*!important\s*$/i.exec(value);
+        if (important) {
+          priority = 'important';
+          value = value.slice(0, important.index).trim();
+        }
+        out.push({ name: style_name(name), value: value, priority: priority });
+      }
+    }
+    return out;
+  };
+  var declarations_of = function (element) {
+    var row = row_of(element.__node);
+    return parse_style(row && holds(row.attrs, 'style') ? row.attrs.style : '');
+  };
+  var style_text = function (declarations) {
+    var out = [];
+    for (var i = 0; i < declarations.length; i++) {
+      var d = declarations[i];
+      if (d.value !== '') out.push(d.name + ': ' + d.value + (d.priority ? ' !important' : ''));
+    }
+    return out.join('; ');
+  };
+  var write_style = function (element, declarations) {
+    var value = style_text(declarations), row = row_of(element.__node);
+    var old = row && holds(row.attrs, 'style') ? String(row.attrs.style) : '';
+    if (value !== old) write_attr(element.__node, 'style', value);
+  };
+  var style_value = function (element, name) {
+    name = style_name(name);
+    var declarations = declarations_of(element);
+    for (var i = 0; i < declarations.length; i++) {
+      if (declarations[i].name === name) return declarations[i].value;
+    }
+    return '';
+  };
+  var style_priority = function (element, name) {
+    name = style_name(name);
+    var declarations = declarations_of(element);
+    for (var i = 0; i < declarations.length; i++) {
+      if (declarations[i].name === name) return declarations[i].priority;
+    }
+    return '';
+  };
+  var set_style = function (element, name, value, priority) {
+    name = style_name(name);
+    value = text(value);
+    var declarations = declarations_of(element), kept = [], found = false;
+    for (var i = 0; i < declarations.length; i++) {
+      var d = declarations[i];
+      if (d.name !== name) { kept.push(d); continue; }
+      if (!found && value !== '') {
+        d.value = value;
+        d.priority = String(priority).toLowerCase() === 'important' ? 'important' : '';
+        kept.push(d);
+        found = true;
+      }
+    }
+    if (!found && value !== '') kept.push({ name: name, value: value,
+      priority: String(priority).toLowerCase() === 'important' ? 'important' : '' });
+    write_style(element, kept);
+  };
+  var remove_style = function (element, name) {
+    name = style_name(name);
+    var declarations = declarations_of(element), kept = [], old = '';
+    for (var i = 0; i < declarations.length; i++) {
+      var d = declarations[i];
+      if (d.name === name) { if (!old) old = d.value; }
+      else kept.push(d);
+    }
+    write_style(element, kept);
+    return old;
+  };
+
+  var style_of = function (element) {
+    var cached = style_views.get(element);
+    if (cached) return cached;
+    var target = {};
+    Object.defineProperties(target, {
+      cssText: {
+        get: function () { return style_text(declarations_of(element)); },
+        set: function (value) { write_style(element, parse_style(text(value))); }
+      },
+      length: { get: function () { return declarations_of(element).length; } },
+      item: { value: function (index) {
+        var d = declarations_of(element)[Number(index)];
+        return d ? d.name : '';
+      } },
+      getPropertyValue: { value: function (name) { return style_value(element, name); } },
+      getPropertyPriority: { value: function (name) { return style_priority(element, name); } },
+      setProperty: { value: function (name, value, priority) {
+        set_style(element, name, value, priority);
+      } },
+      removeProperty: { value: function (name) { return remove_style(element, name); } },
+      toString: { value: function () { return this.cssText; } }
+    });
+    var view = new Proxy(target, {
+      get: function (_, key) {
+        if (typeof key !== 'string' || key in target) return target[key];
+        return style_value(element, key);
+      },
+      set: function (_, key, value) {
+        if (typeof key !== 'string') { target[key] = value; return true; }
+        if (key in target) { target[key] = value; return true; }
+        set_style(element, key, value, '');
+        return true;
+      },
+      has: function (_, key) {
+        return key in target || (typeof key === 'string' && style_value(element, key) !== '');
+      }
+    });
+    style_views.set(element, view);
+    return view;
+  };
+
   // What one element will tell a script. Every one of these is read out of the row the engine sent
   // rather than stored, so there is nowhere for the two to disagree; and the ones a page would normally
   // write say what cannot be done instead of doing nothing.
@@ -2182,11 +2983,18 @@
       var r = row_of(this.__node);
       if (!r) return '';
       if ((r.kind || 1) === 1) return r.tag.toUpperCase();
-      return r.kind === 3 ? '#text' : r.kind === 8 ? '#comment' : r.kind === 9 ? '#document' : '#doctype';
+      return r.kind === 3 ? '#text' : r.kind === 8 ? '#comment' : r.kind === 9 ? '#document'
+        : r.kind === 11 ? '#document-fragment' : '#doctype';
     } },
     localName: { get: function () {
       var r = row_of(this.__node);
       return r && (r.kind || 1) === 1 ? r.tag : undefined;
+    } },
+    namespaceURI: { get: function () {
+      var r = row_of(this.__node);
+      if (!r || (r.kind || 1) !== 1) return null;
+      if (r.namespace) return r.namespace;
+      return svg_row(r) ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml';
     } },
     id: {
       get: function () { var r = row_of(this.__node); return r ? r.id : ''; },
@@ -2197,6 +3005,8 @@
       set: function (v) { write_attr(this.__node, 'class', text(v)); }
     },
     dataset: { get: function () { return dataset_of(this); } },
+    attributes: { get: function () { return attributes_of(this); } },
+    style: { get: function () { return style_of(this); } },
     // `src` is an attribute reflection, not a separate JavaScript property. In particular, assigning
     // it before a script is inserted must become the `src` attribute the engine later fetches.
     src: {
@@ -2211,7 +3021,7 @@
         var r = row_of(this.__node);
         if (!r || !holds(r.attrs, 'href')) return '';
         var raw = String(r.attrs.href);
-        try { return new URL(raw, __fritsUrl()).href; }
+        try { return new URL(raw, current_url()).href; }
         catch (e) { return raw; }
       },
       set: function (v) { write_attr(this.__node, 'href', text(v)); }
@@ -2234,6 +3044,41 @@
     textContent: {
       get: function () { var r = row_of(this.__node); return r ? r.text : ''; },
       set: function (v) { write_text(this.__node, text(v)); }
+    },
+    innerHTML: {
+      get: function () {
+        if (html_writes.has(this.__node)) return html_writes.get(this.__node);
+        if (made.has(this.__node)) return '';
+        return __fritsSerialize(this.__node, false);
+      },
+      set: function (v) { write_html(this.__node, text(v)); }
+    },
+    outerHTML: { get: function () {
+      if (made.has(this.__node)) return '';
+      return __fritsSerialize(this.__node, true);
+    } },
+    content: { get: function () {
+      var m = made.get(this.__node);
+      if (!m || m.tag !== 'template') return undefined;
+      if (m.content === undefined) {
+        var fragment = make_fragment();
+        m.content = fragment.__node;
+      }
+      return wrap(m.content);
+    } },
+    nodeValue: {
+      get: function () {
+        var r = row_of(this.__node), kind = r ? (r.kind || 1) : 1;
+        return kind === 3 || kind === 8 ? r.text : null;
+      },
+      set: function (v) {
+        var r = row_of(this.__node), kind = r ? (r.kind || 1) : 1;
+        if (kind === 3 || kind === 8) write_text(this.__node, text(v));
+      }
+    },
+    data: {
+      get: function () { return this.nodeValue; },
+      set: function (v) { this.nodeValue = text(v); }
     },
     // What a control holds, in the shape a page reaches for in an `input` or `change` handler. Only the
     // things a reader writes into or settles have one: on a paragraph, `value` is not a thing, and
@@ -2368,6 +3213,11 @@
     children: { get: function () { var r = row_of(this.__node); return some(r ? r.children : []); } },
     scrollWidth: { get: function () { return scroll_size_of(this.__node).width; } },
     scrollHeight: { get: function () { return scroll_size_of(this.__node).height; } },
+    // offsetWidth/offsetHeight describe the border box in CSS pixels, not the viewport-relative
+    // rectangle returned by getBoundingClientRect. The native rect already excludes scroll from
+    // its dimensions, so rounding it gives the integer layout size expected by older widgets.
+    offsetWidth: { get: function () { return Math.round(rect_of(this.__node).width); } },
+    offsetHeight: { get: function () { return Math.round(rect_of(this.__node).height); } },
     firstElementChild: { get: function () {
       var r = row_of(this.__node);
       return r && r.children.length ? wrap(r.children[0]) : null;
@@ -2377,7 +3227,11 @@
       return r && r.children.length ? wrap(r.children[r.children.length - 1]) : null;
     } },
     parentNode: { get: function () { var r = row_of(this.__node); return r ? wrap(r.parent) : null; } },
-    parentElement: { get: function () { var r = row_of(this.__node); return r ? wrap(r.parent) : null; } }
+    parentElement: { get: function () {
+      var r = row_of(this.__node);
+      if (!r || typeof r.parent !== 'number' || r.parent === 0 || r.parent === NO_NODE) return null;
+      return wrap(r.parent);
+    } }
   });
 
   Object.defineProperties(HTMLImageElement.prototype, {
@@ -2436,6 +3290,14 @@
       node = row.parent;
     }
   };
+  Element.prototype.getElementsByTagName = function (name) {
+    var wanted = text(name).toLowerCase(), list = below(this.__node), out = [];
+    for (var i = 0; i < list.length; i++) {
+      var row = row_of(list[i]);
+      if (row && (wanted === '*' || row.tag === wanted)) out.push(wrap(list[i]));
+    }
+    return out;
+  };
   // --- The tree, written ------------------------------------------------------------------------
   //
   // These are the four a page builds a document with. Each one takes the node or nodes it was given
@@ -2459,6 +3321,15 @@
       if (child && child.__node !== undefined) this.appendChild(child);
       else this.appendChild(globalThis.document.createTextNode(text(child)));
     }
+  };
+  Element.prototype.replaceChildren = function () {
+    var old = this.childNodes.slice();
+    for (var i = 0; i < old.length; i++) this.removeChild(old[i]);
+    // A made element's synthetic text node can be unbuilt; textContent is the one path that
+    // clears that description as well as the ordinary children removed above.
+    if (this.childNodes.length) this.textContent = '';
+    html_writes.delete(this.__node);
+    for (var j = 0; j < arguments.length; j++) this.append(as_node(arguments[j]));
   };
   /// A node put in front of `before`, which is how a page puts something at the head of a list.
   Element.prototype.insertBefore = function (child, before) {
@@ -2507,18 +3378,24 @@
     var row = row_of(this.__node);
     if (!row) return null;
     var kind = row.kind || 1, copy;
-    if (kind === 1) copy = globalThis.document.createElement(row.tag);
+    if (kind === 11) copy = make_fragment();
+    else if (kind === 1) copy = globalThis.document.createElement(row.tag);
     else if (kind === 3) copy = globalThis.document.createTextNode(row.text);
     else if (kind === 8) copy = globalThis.document.createComment(row.text);
     else return null;
     for (var name in (row.attrs || {})) copy.setAttribute(name, row.attrs[name]);
-    if (deep && kind === 1) {
-      var own = made.get(this.__node);
-      if (own && own.text !== '') copy.appendChild(globalThis.document.createTextNode(own.text));
+    if (deep && (kind === 1 || kind === 11)) {
+      if (kind === 1) {
+        var own = made.get(this.__node);
+        if (own && own.text !== '') copy.appendChild(globalThis.document.createTextNode(own.text));
+      }
       var children = direct_nodes(row);
       for (var i = 0; i < children.length; i++) {
         var child = wrap(children[i]);
-        if (child) copy.appendChild(child.cloneNode(true));
+        if (child) {
+          var cloned = child.cloneNode(true);
+          if (cloned) copy.appendChild(cloned);
+        }
       }
     }
     return copy;
@@ -2571,7 +3448,7 @@
     var r = row_of(this.__node);
     if (!r) return false;
     var kind = r.kind || 1;
-    if (kind !== 1 && kind !== 9) return false;
+    if (kind !== 1 && kind !== 9 && kind !== 11) return false;
     var direct = direct_nodes(r);
     if (direct.length > 0) return true;
     var m = made.get(this.__node);
@@ -2638,12 +3515,16 @@
   // the description starts. The number comes from the realm rather than from the document, because
   // the document's own node ids are the engine's to hand out and this side cannot know the next
   // one; what the element becomes, and when, is settled by `put` the first time anything places it.
-  var make = function (tag, kind) {
+  var make = function (tag, kind, namespace) {
     read();
     var node = __fritsMake();
+    var ns = kind === 1
+      ? namespace || (tag === 'svg' ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml')
+      : null;
     made.set(node, {
       tag: tag,
       kind: kind,
+      namespace: ns,
       text: '',
       attrs: {},
       kids: [],
@@ -2654,11 +3535,92 @@
     // is the same object the page was handed rather than a second one that happens to agree. Without
     // this, `el === document.querySelector(…)` would be false about an element the page is holding,
     // and `contains` would answer false about a node it had just been given.
-    var object = kind !== 1 ? new Element(node)
+    var C = custom_definitions.get(tag);
+    var object = kind === 11 ? new DocumentFragment(node)
+      : kind !== 1 ? new Element(node)
+      : C ? construct_custom(C, node) : ns === 'http://www.w3.org/2000/svg' ? new SVGElement(node)
       : tag === 'img' ? new HTMLImageElement(node) : new HTMLElement(node);
+    if (C) custom_upgraded.add(node);
     given.set(node, object);
     return object;
   };
+
+  var make_fragment = function () { return make('', 11, null); };
+  var HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+  var SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+  var MATH_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
+
+  var mark_parsed_script = function (node) {
+    if (node && node.tagName === 'SCRIPT') __fritsScriptSeen(node.__node);
+  };
+
+  // Turn one inert parser row into the same made-node description used by createElement. Children
+  // are appended while the tree is still detached, so their native identities and local links are
+  // built together. A template's children go into its separate content fragment instead.
+  var materialize_parsed = function (row, namespace) {
+    if (!row) return null;
+    var kind = Number(row.kind) || 1;
+    if (kind !== 1 && kind !== 3 && kind !== 8) return null;
+    var tag = kind === 1 ? String(row.tag || '').toLowerCase() : '';
+    var ns = kind === 1
+      ? tag === 'svg' ? SVG_NAMESPACE : tag === 'math' ? MATH_NAMESPACE
+      : namespace || HTML_NAMESPACE
+      : null;
+    var node = make(tag, kind, ns), description = made.get(node.__node);
+    if (kind === 1) {
+      var attrs = row.attrs || [];
+      for (var i = 0; i < attrs.length; i++) {
+        description.attrs[String(attrs[i][0]).toLowerCase()] = String(attrs[i][1]);
+      }
+    } else {
+      description.text = String(row.text || '');
+    }
+    var content = node;
+    if (kind === 1 && tag === 'template') {
+      content = make_fragment();
+      description.content = content.__node;
+    }
+    var children = row.children || [];
+    for (var j = 0; j < children.length; j++) {
+      var child = materialize_parsed(children[j], ns);
+      if (child) {
+        put(content.__node, child.__node, undefined);
+        mark_parsed_script(child);
+      }
+    }
+    return node;
+  };
+
+  var parse_into_fragment = function (fragment, html, context_tag, namespace) {
+    var description = made.get(fragment);
+    if (!description || description.kind !== 11) {
+      throw new TypeError('a fragment description is required');
+    }
+    for (var i = 0; i < description.kids.length; i++) {
+      var old = made.get(description.kids[i]);
+      if (old) old.parent = undefined;
+    }
+    description.kids = [];
+    html = String(html);
+    html_writes.set(fragment, html);
+    var rows = __fritsParseFragment(html, context_tag || '');
+    namespace = namespace || (context_tag === 'svg' ? SVG_NAMESPACE
+      : context_tag === 'math' ? MATH_NAMESPACE : HTML_NAMESPACE);
+    for (var j = 0; j < rows.length; j++) {
+      var child = materialize_parsed(rows[j], namespace);
+      if (child) {
+        put(fragment, child.__node, undefined);
+        mark_parsed_script(child);
+      }
+    }
+    return wrap(fragment);
+  };
+  var parse_html_fragment = function (html, context_tag, namespace) {
+    var fragment = make_fragment();
+    parse_into_fragment(fragment.__node, html, context_tag || '', namespace);
+    return fragment;
+  };
+
   // A tag, lowercased and trimmed the way HTML lowercases them, and refused if it is not one. An
   // empty tag would be an element with no name, which no page means and no engine can place.
   var tag_of = function (tag) {
@@ -2673,12 +3635,12 @@
     nodeName: '#document',
     get cookie() { return __fritsCookie(); },
     set cookie(v) { __fritsSetCookie(text(v)); },
-    get URL() { return __fritsUrl(); },
-    get documentURI() { return __fritsUrl(); },
+    get URL() { return current_url(); },
+    get documentURI() { return current_url(); },
     // The address a relative one is read against. There is no `<base>` handling here — the engine
     // resolves a document's own addresses against the document's own address, and this is the same
     // answer rather than a second one a page could be misled by.
-    get baseURI() { return __fritsUrl(); },
+    get baseURI() { return current_url(); },
     get title() { return __fritsTitle(); },
     set title(v) { __fritsSetTitle(text(v)); },
     get forms() { return named_items(by_tag('form')); },
@@ -2696,6 +3658,16 @@
     // puts it there, which is what lets a page build a whole subtree and throw most of it away
     // without the document ever hearing of the parts it did not keep.
     createElement: function (tag) { return make(tag_of(tag), 1); },
+    createDocumentFragment: function () { return make_fragment(); },
+    createElementNS: function (namespace, tag) {
+      var name = String(tag).trim();
+      if (name === '') throw new TypeError('createElementNS wants a tag name');
+      var ns = String(namespace);
+      // SVG tag names are case-sensitive (notably foreignObject); HTML names retain the usual
+      // lowercasing behavior of createElement.
+      if (ns !== 'http://www.w3.org/2000/svg') name = name.toLowerCase();
+      return make(name, 1, ns);
+    },
     // A run of words. `nodeType` is 3 rather than 1, and it has no children of its own — which is
     // the whole of what a text node is, and the reason `appendChild(document.createTextNode(x))` is
     // how a page puts words into an element it is building.
@@ -2704,11 +3676,21 @@
       node.textContent = text(words);
       return node;
     },
+    // Older bundles still create an Event and initialize it afterwards. Keep that path on the
+    // same constructors and dispatcher used by the modern event API.
+    createEvent: function (type) {
+      var kind = String(type).toLowerCase();
+      if (kind === 'event') return new Event('');
+      if (kind === 'customevent') return new CustomEvent('');
+      if (kind === 'messageevent') return new MessageEvent('');
+      throw new DOMException('The event type ' + type + ' is not supported.', 'NotSupportedError');
+    },
     createComment: function (words) {
       var node = make('', 8);
       node.textContent = text(words);
       return node;
     },
+    createRange: function () { return new Range(); },
     getElementById: function (id) { return by_id(text(id)); },
     getElementsByTagName: function (name) { return by_tag(text(name).toLowerCase()); },
     getElementsByClassName: function (names) { return by_class(text(names)); },
@@ -2716,13 +3698,13 @@
     querySelectorAll: function (selector) { return looked(undefined, parse(selector)); },
     referrer: '',
     hidden: false,
-    addEventListener: on,
-    removeEventListener: off,
+    addEventListener: document_on,
+    removeEventListener: document_off,
     dispatchEvent: function (event) { return dispatch(event, NO_NODE); },
     hasFocus: function () { return true; }
   };
 
-  Object.setPrototypeOf(globalThis.document, Node.prototype);
+  Object.setPrototypeOf(globalThis.document, Document.prototype);
 
   // The HTMLImageElement constructor is an img element with optional rendered dimensions. It is
   // deliberately the same object as document.createElement('img'), including its identity and
@@ -2937,6 +3919,11 @@
     if (!active) {
       for (var j = 0; j < resize_observers.length; j++) {
         if (resize_observers[j].__targets.length) { active = true; break; }
+      }
+    }
+    if (!active) {
+      for (var k = 0; k < media_queries.length; k++) {
+        if (media_queries[k].__listeners.length) { active = true; break; }
       }
     }
     watch_intersections(active);
@@ -3178,12 +4165,507 @@
   globalThis.ResizeObserver = ResizeObserver;
 
   globalThis.__fritsTick = function () {
+    update_media_queries();
     for (var i = 0; i < intersection_observers.length; i++) {
       if (intersection_observers[i].__targets.length) update_intersection(intersection_observers[i]);
     }
     for (var j = 0; j < resize_observers.length; j++) {
       if (resize_observers[j].__targets.length) update_resize(resize_observers[j]);
     }
+  };
+
+  // Boa has the typed-array primitives but not the Web text encoder. Implement the UTF-8 encoder
+  // here so pages can hash strings without a native dependency or a lossy Latin-1 conversion.
+  if (typeof globalThis.TextEncoder === 'undefined') {
+    globalThis.TextEncoder = function TextEncoder() {
+      if (!(this instanceof TextEncoder)) throw new TypeError('TextEncoder must be constructed with new');
+      this.encoding = 'utf-8';
+    };
+    globalThis.TextEncoder.prototype.encode = function (input) {
+      var value = input === undefined ? '' : String(input);
+      var bytes = [];
+      for (var i = 0; i < value.length; i++) {
+        var code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+          var low = value.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+            i++;
+          } else {
+            code = 0xfffd;
+          }
+        } else if (code >= 0xd800 && code <= 0xdfff) {
+          code = 0xfffd;
+        }
+        if (code <= 0x7f) {
+          bytes.push(code);
+        } else if (code <= 0x7ff) {
+          bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));
+        } else if (code <= 0xffff) {
+          bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+        } else {
+          bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63),
+            0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+        }
+      }
+      return new Uint8Array(bytes);
+    };
+  }
+
+  // The consent and advertising bundles use Web Crypto for element ids. The bytes come from the
+  // operating system through __fritsRandom, never from Math.random. Keep the Web Crypto byte limit
+  // here as well as in the native so a page cannot ask for an unbounded allocation.
+  var random_bytes = function (length) { return new Uint8Array(__fritsRandom(length)); };
+  var get_random_values = function (array) {
+    if (array === null || array === undefined || typeof array.length !== 'number') {
+      throw new TypeError('getRandomValues wants an array view');
+    }
+    var length = Number(array.length);
+    if (!isFinite(length) || length < 0 || Math.floor(length) !== length) {
+      throw new TypeError('getRandomValues wants a valid array length');
+    }
+    var width = Number(array.BYTES_PER_ELEMENT || 1);
+    if (width !== 1 && width !== 2 && width !== 4) {
+      throw new TypeError('getRandomValues wants an integer array view');
+    }
+    if ((typeof Float32Array !== 'undefined' && array instanceof Float32Array) ||
+        (typeof Float64Array !== 'undefined' && array instanceof Float64Array)) {
+      throw new TypeError('getRandomValues does not accept floating-point arrays');
+    }
+    if (length > 65536 / width) throw new TypeError('getRandomValues wants at most 65536 bytes');
+    var bytes = random_bytes(length * width);
+    for (var i = 0; i < length; i++) {
+      var value = 0, place = 1;
+      for (var j = 0; j < width; j++) {
+        value += bytes[i * width + j] * place;
+        place *= 256;
+      }
+      array[i] = value;
+    }
+    return array;
+  };
+  var subtle_digest = function (algorithm, data) {
+    if (String(algorithm).toUpperCase() !== 'SHA-256') {
+      return Promise.reject(new Error('only SHA-256 is supported by this engine'));
+    }
+    try {
+      var bytes;
+      if (data instanceof ArrayBuffer) {
+        bytes = new Uint8Array(data);
+      } else if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(data)) {
+        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      } else if (data && typeof data.length === 'number') {
+        bytes = new Uint8Array(data);
+      } else {
+        throw new TypeError('digest wants an ArrayBuffer or an array view');
+      }
+      var values = [];
+      for (var i = 0; i < bytes.length; i++) values.push(bytes[i]);
+      var digest = __fritsSha256(values);
+      return Promise.resolve(new Uint8Array(digest).buffer);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  globalThis.crypto = {
+    getRandomValues: get_random_values,
+    randomUUID: function () {
+      var bytes = random_bytes(16);
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      var hex = [];
+      for (var i = 0; i < bytes.length; i++) {
+        var digit = bytes[i].toString(16);
+        hex.push(digit.length === 1 ? '0' + digit : digit);
+      }
+      var value = hex.join('');
+      return value.slice(0, 8) + '-' + value.slice(8, 12) + '-' + value.slice(12, 16) + '-' +
+        value.slice(16, 20) + '-' + value.slice(20, 32);
+    },
+    subtle: { digest: subtle_digest }
+  };
+
+  // Asynchronous XMLHttpRequest. The native side only receives an effect; the engine performs the
+  // exchange on its fetch worker and calls __fritsXhrComplete when the reply is already available.
+  // Synchronous XHR would require blocking the engine pump and is deliberately rejected.
+  var xhr_requests = new Map();
+  var xhr_next_id = 1;
+  function XMLHttpRequest() {
+    if (!(this instanceof XMLHttpRequest)) throw new TypeError('XMLHttpRequest must be constructed with new');
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.response = '';
+    this.responseText = '';
+    this.responseURL = '';
+    this.responseType = '';
+    this.timeout = 0;
+    this.withCredentials = false;
+    this.__credentials = 'same-origin';
+    this.onreadystatechange = null;
+    this.onload = null;
+    this.onerror = null;
+    this.onabort = null;
+    this.onloadend = null;
+    this.__listeners = {};
+    this.__method = 'GET';
+    this.__url = '';
+    this.__headers = {};
+    this.__responseHeaders = '';
+    this.__id = 0;
+    this.__sent = false;
+    this.__aborted = false;
+  }
+  XMLHttpRequest.UNSENT = XMLHttpRequest.prototype.UNSENT = 0;
+  XMLHttpRequest.OPENED = XMLHttpRequest.prototype.OPENED = 1;
+  XMLHttpRequest.HEADERS_RECEIVED = XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.LOADING = XMLHttpRequest.prototype.LOADING = 3;
+  XMLHttpRequest.DONE = XMLHttpRequest.prototype.DONE = 4;
+
+  // XHR uses the same listener shape as the DOM, but its target is the request itself. Keep the
+  // registry on the instance: a request can be opened again without losing the listeners a page
+  // registered before calling open().
+  var xhr_capture = function (options) {
+    return options === true || !!(options && options.capture);
+  };
+  var xhr_listen = function (xhr, type, fn, options) {
+    if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
+    type = text(type);
+    var capture = xhr_capture(options);
+    var list = xhr.__listeners[type] = xhr.__listeners[type] || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].capture === capture) return;
+    }
+    list.push({ fn: fn, once: !!(options && options.once), capture: capture });
+  };
+  var xhr_forget = function (xhr, type, fn, capture) {
+    var list = xhr.__listeners[text(type)];
+    if (!list) return;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].capture === capture) {
+        list.splice(i, 1);
+        return;
+      }
+    }
+  };
+  var xhr_emit = function (xhr, type) {
+    var event = new Event(type);
+    event.target = xhr;
+    event.currentTarget = xhr;
+    event.eventPhase = 2;
+    event.timeStamp = performance.now();
+    var list = (xhr.__listeners[type] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+      var held = list[i];
+      if (held.once) xhr_forget(xhr, type, held.fn, held.capture);
+      try {
+        if (typeof held.fn === 'function') held.fn.call(xhr, event);
+        else held.fn.handleEvent(event);
+      } catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+    }
+    var handler = xhr['on' + type];
+    if (typeof handler === 'function') handler.call(xhr, event);
+  };
+  XMLHttpRequest.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  XMLHttpRequest.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+
+  XMLHttpRequest.prototype.open = function (method, url, async) {
+    if (async === false) throw new Error('synchronous XHR is not supported by this engine');
+    // Reopening an instance cancels its previous fetch. The transport cannot be
+    // cancelled here, but removing its id makes a late reply unobservable.
+    if (this.__id) xhr_requests.delete(this.__id);
+    this.__id = 0;
+    this.__method = String(method).toUpperCase();
+    this.__url = new URL(url, current_url()).href;
+    this.__headers = {};
+    this.__sent = false;
+    this.__aborted = false;
+    this.readyState = 1;
+    this.status = 0;
+    this.statusText = '';
+    this.response = '';
+    this.responseText = '';
+    this.responseURL = '';
+    this.__responseHeaders = '';
+    xhr_emit(this, 'readystatechange');
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (this.readyState !== 1 || this.__sent) throw new Error('XHR headers must be set after open and before send');
+    name = String(name);
+    value = String(value);
+    var previous = this.__headers[name];
+    this.__headers[name] = previous === undefined ? value : previous + ', ' + value;
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    if (this.readyState !== 1 || this.__sent) throw new Error('XHR send requires an opened request');
+    this.__sent = true;
+    this.__id = xhr_next_id++;
+    xhr_requests.set(this.__id, this);
+    var pairs = [];
+    for (var name in this.__headers) {
+      if (Object.prototype.hasOwnProperty.call(this.__headers, name)) {
+        pairs.push(name, this.__headers[name]);
+      }
+    }
+    // Fetch already records its explicit mode here. For XHR itself,
+    // withCredentials is the opt-in for cross-origin credentials.
+    var credentials = this.withCredentials ? 'include' : this.__credentials;
+    __fritsXhrSend(this.__id, this.__method, this.__url,
+      body === undefined || body === null ? '' : String(body), pairs, credentials);
+  };
+  XMLHttpRequest.prototype.abort = function () {
+    if (!this.__sent || this.readyState === 4) return;
+    this.__aborted = true;
+    xhr_requests.delete(this.__id);
+    this.__id = 0;
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.response = '';
+    this.responseText = '';
+    this.responseURL = '';
+    this.__responseHeaders = '';
+    xhr_emit(this, 'abort');
+    xhr_emit(this, 'loadend');
+  };
+  XMLHttpRequest.prototype.getAllResponseHeaders = function () { return this.__responseHeaders; };
+  XMLHttpRequest.prototype.getResponseHeader = function (name) {
+    name = String(name).toLowerCase();
+    var lines = this.__responseHeaders.split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var at = lines[i].indexOf(':');
+      if (at > 0 && lines[i].slice(0, at).trim().toLowerCase() === name) {
+        return lines[i].slice(at + 1).trim();
+      }
+    }
+    return null;
+  };
+  globalThis.XMLHttpRequest = XMLHttpRequest;
+  globalThis.__fritsXhrComplete = function (id, status, body, headers, error) {
+    var xhr = xhr_requests.get(id);
+    if (!xhr || xhr.__aborted) return;
+    xhr_requests.delete(id);
+    xhr.status = status;
+    xhr.statusText = '';
+    xhr.responseText = body;
+    xhr.response = body;
+    xhr.responseURL = xhr.__url;
+    xhr.__responseHeaders = headers;
+    xhr.readyState = 4;
+    xhr_emit(xhr, 'readystatechange');
+    // A readystatechange handler may reopen or abort this instance. In that
+    // case this reply has been superseded and must not emit another event.
+    if (xhr.__id !== id || xhr.__aborted) return;
+    if (error !== null && error !== undefined) {
+      xhr_emit(xhr, 'error');
+    } else {
+      xhr_emit(xhr, 'load');
+    }
+    if (xhr.__id !== id || xhr.__aborted) return;
+    xhr_emit(xhr, 'loadend');
+  };
+
+  // Fetch is a JavaScript façade over the same asynchronous transport as XHR. Keep the web API
+  // objects here, rather than adding another engine effect: the realm still owns promises and
+  // response callbacks, while the engine still owns the actual exchange. This is the text/JSON
+  // subset used by first-party bundles; streaming, binary bodies, Request objects and final
+  // redirect metadata are not implemented yet.
+  function Headers(init) {
+    if (!(this instanceof Headers)) return new Headers(init);
+    this.__items = [];
+    if (init === undefined || init === null) return;
+    if (init instanceof Headers) {
+      for (var i = 0; i < init.__items.length; i++) this.append(init.__items[i][0], init.__items[i][1]);
+    } else if (Array.isArray(init)) {
+      for (var j = 0; j < init.length; j++) {
+        if (!init[j] || init[j].length < 2) throw new TypeError('Headers must contain name/value pairs');
+        this.append(init[j][0], init[j][1]);
+      }
+    } else {
+      for (var name in init) {
+        if (Object.prototype.hasOwnProperty.call(init, name)) this.append(name, init[name]);
+      }
+    }
+  }
+  Headers.prototype.append = function (name, value) {
+    name = text(name).toLowerCase();
+    value = text(value);
+    for (var i = 0; i < this.__items.length; i++) {
+      if (this.__items[i][0] === name) {
+        this.__items[i][1] += ', ' + value;
+        return;
+      }
+    }
+    this.__items.push([name, value]);
+  };
+  Headers.prototype.delete = function (name) {
+    name = text(name).toLowerCase();
+    for (var i = 0; i < this.__items.length; i++) {
+      if (this.__items[i][0] === name) { this.__items.splice(i, 1); return; }
+    }
+  };
+  Headers.prototype.get = function (name) {
+    name = text(name).toLowerCase();
+    for (var i = 0; i < this.__items.length; i++) {
+      if (this.__items[i][0] === name) return this.__items[i][1];
+    }
+    return null;
+  };
+  Headers.prototype.has = function (name) { return this.get(name) !== null; };
+  Headers.prototype.set = function (name, value) {
+    this.delete(name);
+    this.append(name, value);
+  };
+  Headers.prototype.forEach = function (callback, thisArg) {
+    var items = this.__items.slice();
+    for (var i = 0; i < items.length; i++) callback.call(thisArg, items[i][1], items[i][0], this);
+  };
+  Headers.prototype.entries = function () { return walked(this.__items.slice()); };
+  Headers.prototype.keys = function () {
+    var keys = [];
+    for (var i = 0; i < this.__items.length; i++) keys.push(this.__items[i][0]);
+    return walked(keys);
+  };
+  Headers.prototype.values = function () {
+    var values = [];
+    for (var i = 0; i < this.__items.length; i++) values.push(this.__items[i][1]);
+    return walked(values);
+  };
+  Headers.prototype[Symbol.iterator] = Headers.prototype.entries;
+
+  function Response(body, init) {
+    if (!(this instanceof Response)) return new Response(body, init);
+    init = init || {};
+    this.__body = body === undefined || body === null ? '' : String(body);
+    this.__used = false;
+    this.status = init.status === undefined ? 200 : Number(init.status);
+    this.statusText = init.statusText === undefined ? '' : String(init.statusText);
+    this.url = init.url === undefined ? '' : String(init.url);
+    this.type = init.type || 'default';
+    this.headers = init.headers instanceof Headers ? init.headers : new Headers(init.headers);
+    this.ok = this.status >= 200 && this.status <= 299;
+  }
+  Object.defineProperty(Response.prototype, 'bodyUsed', { get: function () { return this.__used; } });
+  Response.prototype.text = function () {
+    if (this.__used) return Promise.reject(new TypeError('Response body has already been used'));
+    this.__used = true;
+    return Promise.resolve(this.__body);
+  };
+  Response.prototype.json = function () {
+    return this.text().then(function (body) { return JSON.parse(body); });
+  };
+  Response.prototype.clone = function () {
+    if (this.__used) throw new TypeError('Response body has already been used');
+    return new Response(this.__body, { status: this.status, statusText: this.statusText,
+      url: this.url, type: this.type, headers: this.headers });
+  };
+
+  function abort_error() { return new DOMException('The operation was aborted.', 'AbortError'); }
+  function AbortSignal() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    this.__listeners = [];
+  }
+  AbortSignal.prototype.addEventListener = function (type, fn) {
+    if (text(type) === 'abort' && typeof fn === 'function') this.__listeners.push(fn);
+  };
+  AbortSignal.prototype.removeEventListener = function (type, fn) {
+    if (text(type) !== 'abort') return;
+    for (var i = 0; i < this.__listeners.length; i++) {
+      if (this.__listeners[i] === fn) { this.__listeners.splice(i, 1); return; }
+    }
+  };
+  AbortSignal.prototype.throwIfAborted = function () { if (this.aborted) throw this.reason || abort_error(); };
+  function AbortController() { this.signal = new AbortSignal(); }
+  AbortController.prototype.abort = function (reason) {
+    if (this.signal.aborted) return;
+    this.signal.aborted = true;
+    this.signal.reason = reason === undefined ? abort_error() : reason;
+    var listeners = this.signal.__listeners.slice();
+    for (var i = 0; i < listeners.length; i++) {
+      try { listeners[i].call(this.signal, { type: 'abort', target: this.signal }); }
+      catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+    }
+    if (typeof this.signal.onabort === 'function') this.signal.onabort({ type: 'abort', target: this.signal });
+  };
+  globalThis.Headers = Headers;
+  globalThis.Response = Response;
+  globalThis.AbortSignal = AbortSignal;
+  globalThis.AbortController = AbortController;
+
+  function fetch_response_headers(raw) {
+    var headers = new Headers(), lines = String(raw || '').split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var at = lines[i].indexOf(':');
+      if (at > 0) headers.append(lines[i].slice(0, at).trim(), lines[i].slice(at + 1).trim());
+    }
+    return headers;
+  }
+
+  globalThis.fetch = function (input, init) {
+    init = init || {};
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      var signal = init.signal !== undefined ? init.signal : (input && input.signal);
+      var method = init.method || (input && input.method) || 'GET';
+      var url = input && input.url !== undefined ? input.url : input;
+      var body = init.body !== undefined ? init.body : (input && input.body);
+      var headers = new Headers(init.headers !== undefined ? init.headers : (input && input.headers));
+      var credentials = init.credentials !== undefined ? init.credentials :
+        (input && input.credentials !== undefined ? input.credentials : 'same-origin');
+      if (credentials !== 'include' && credentials !== 'same-origin' && credentials !== 'omit') {
+        throw new TypeError('Unsupported credentials mode: ' + credentials);
+      }
+      var settled = false, abort_listener = null;
+      var cleanup = function () {
+        if (signal && abort_listener) signal.removeEventListener('abort', abort_listener);
+      };
+      var fail = function (error) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      if (signal && signal.aborted) { fail(signal.reason || abort_error()); return; }
+      xhr.open(String(method).toUpperCase(), new URL(String(url), current_url()).href, true);
+      xhr.__credentials = credentials;
+      xhr.withCredentials = credentials === 'include';
+      headers.forEach(function (value, name) { xhr.setRequestHeader(name, value); });
+      xhr.onload = function () {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(new Response(xhr.responseText, {
+          status: xhr.status, statusText: xhr.statusText, url: xhr.responseURL,
+          type: 'basic', headers: fetch_response_headers(xhr.getAllResponseHeaders())
+        }));
+      };
+      xhr.onerror = function () { fail(new TypeError('Failed to fetch')); };
+      xhr.onabort = function () { fail((signal && signal.reason) || abort_error()); };
+      if (signal) {
+        abort_listener = function () { xhr.abort(); fail(signal.reason || abort_error()); };
+        signal.addEventListener('abort', abort_listener);
+        if (signal.aborted) { abort_listener(); return; }
+      }
+      xhr.send(body === undefined || body === null ? '' : String(body));
+    });
+  };
+
+  // The engine has a viewport rather than a separate physical display. Expose its dimensions as
+  // the screen values scripts commonly read for feature detection and layout measurements.
+  globalThis.screen = {
+    get width() { return __fritsViewport().width; },
+    get height() { return __fritsViewport().height; },
+    get availWidth() { return __fritsViewport().width; },
+    get availHeight() { return __fritsViewport().height; },
+    colorDepth: 24,
+    pixelDepth: 24
   };
 
   globalThis.navigator = {
@@ -3195,13 +4677,23 @@
     javaEnabled: function () { return false; }
   };
 
-  globalThis.addEventListener = on;
-  globalThis.removeEventListener = off;
+  globalThis.addEventListener = window_on;
+  globalThis.removeEventListener = window_off;
   // A page can send an event of its own to the window, document or an element. The same dispatcher
   // settles its listeners and answers whether anybody objected; script-created events are not
   // trusted, and a cancelable one can be refused just like an engine-generated one.
   globalThis.dispatchEvent = function (event) {
     return dispatch(event, NO_NODE);
+  };
+  // This realm has one window, and parent/self/top all alias it. Keep the message on a later task,
+  // as a browser does, rather than running a posted handler in the middle of the sending script.
+  globalThis.postMessage = function (data, targetOrigin) {
+    if (targetOrigin && targetOrigin !== '*' && String(targetOrigin) !== location.origin) return;
+    var event = new MessageEvent('message', {
+      data: data, origin: location.origin, source: globalThis,
+      bubbles: false, cancelable: false
+    });
+    setTimeout(function () { dispatch(event, NO_NODE); }, 0);
   };
   // The engine runs these at the two moments they mean: the first when the document's own scripts
   // have all run, the second when everything the document named has come back. Split in two

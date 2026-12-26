@@ -69,6 +69,8 @@ use frits_core::paint::{
     Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, MaskQuad, PaintItem, TextRun,
 };
 use frits_core::style::{BgRepeat, BorderStyle, Corners, DecoStyle, RepeatAxis, ShadowPx};
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 /// Samples per axis inside one device pixel.
 const SUB: usize = 4;
@@ -122,6 +124,7 @@ pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scal
         clips: Vec::new(),
         masks: Vec::new(),
         atlas: dl.atlas.as_deref(),
+        tinted: FxHashMap::default(),
         origin,
         pinned: false,
         scale,
@@ -144,6 +147,8 @@ struct Painter<'a> {
     /// out for the price of one `is_empty` — see [`Painter::mask_cov`].
     masks: Vec<Mask>,
     atlas: Option<&'a Atlas>,
+    /// Tinted SVG sheets are shared by all placements of the same image and colour in this frame.
+    tinted: FxHashMap<(usize, Color), Arc<Vec<u8>>>,
     /// The CSS-space point this frame's top left sits on.
     origin: Pt,
     /// Whether what is being drawn now was measured from the frame rather than from the page. The
@@ -1250,15 +1255,23 @@ impl<'a> Painter<'a> {
         let tint = run.color.to_premul_f32();
         for q in &run.quads {
             let GlyphQuad { dst, src } = *q;
-            self.blit(atlas.width, atlas.height, &atlas.rgba, src, dst, move |p| {
-                let coverage = p[3] as f32 / 255.0;
-                [
-                    tint[0] * coverage,
-                    tint[1] * coverage,
-                    tint[2] * coverage,
-                    tint[3] * coverage,
-                ]
-            });
+            self.blit(
+                atlas.width,
+                atlas.height,
+                &atlas.rgba,
+                src,
+                dst,
+                move |p| {
+                    let coverage = p[3] as f32 / 255.0;
+                    [
+                        tint[0] * coverage,
+                        tint[1] * coverage,
+                        tint[2] * coverage,
+                        tint[3] * coverage,
+                    ]
+                },
+                false,
+            );
         }
     }
 
@@ -1344,12 +1357,35 @@ impl<'a> Painter<'a> {
     /// A decoded image into its box: `rect` is how much of the box it was given and
     /// `src` the part of the sheet that survives the `object-fit` the box asked for.
     /// The two are unrelated rectangles — one part of the sheet spread over whatever
-    /// room it keeps. Sampled nearest-texel: filtering an upscaled image is a choice
-    /// this rasteriser has not made yet.
+    /// room it keeps. Ordinary pictures take the nearest texel; supersampled SVG
+    /// pictures use area averaging so their extra detail survives display downscaling.
     fn paint_image(&mut self, img: &ImageInstance) {
         let bits = &img.bits;
-        let (rect, src) = (img.rect, img.src);
-        self.blit(bits.width, bits.height, &bits.rgba, src, rect, image_ink);
+        let (rect, src) = (img.rect, bits.raster_source(img.src));
+        let (width, height) = (bits.raster_width(), bits.raster_height());
+        let filtered = bits.raster_scale > 1;
+        if let (Some(current), Some(tint)) = (&bits.current_color, img.tint) {
+            // The same decoded sheet is often placed dozens of times with one computed colour.
+            // Tint once per image/colour pair in this frame instead of reallocating and walking
+            // every supersampled texel for every placement.
+            let key = (Arc::as_ptr(bits) as usize, tint);
+            let tinted = self
+                .tinted
+                .entry(key)
+                .or_insert_with(|| Arc::new(tint_current(&bits.rgba, current, tint)))
+                .clone();
+            self.blit(
+                width,
+                height,
+                tinted.as_slice(),
+                src,
+                rect,
+                image_ink,
+                filtered,
+            );
+        } else {
+            self.blit(width, height, &bits.rgba, src, rect, image_ink, filtered);
+        }
     }
 
     /// A background picture copied over its box as often as the box will hold — the
@@ -1398,7 +1434,8 @@ impl<'a> Painter<'a> {
         // settles back to the plain subtraction it was in that case on its own. Asked of the
         // copy as it is finally drawn, which is the size the page gave it everywhere but along
         // an axis that was rounded to fit, where the drawing and the stride went together.
-        let (sx, sy) = (bits.width as f32 / x.copy, bits.height as f32 / y.copy);
+        let (width, height) = (bits.raster_width(), bits.raster_height());
+        let (sx, sy) = (width as f32 / x.copy, height as f32 / y.copy);
         let mut row = 0;
         let mut top = y.first;
         while top < area.bottom() && row < y.copies {
@@ -1416,7 +1453,15 @@ impl<'a> Painter<'a> {
                         part.w * sx,
                         part.h * sy,
                     );
-                    self.blit(bits.width, bits.height, &bits.rgba, src, part, image_ink);
+                    self.blit(
+                        width,
+                        height,
+                        &bits.rgba,
+                        src,
+                        part,
+                        image_ink,
+                        bits.raster_scale > 1,
+                    );
                 }
                 left += x.pitch;
                 col += 1;
@@ -1428,8 +1473,9 @@ impl<'a> Painter<'a> {
 
     /// Blit `src` of a `width × height` RGBA8 sheet into `dst`, a CSS-space box. The
     /// sheet's pixels are already what they are — glyph coverage, image colour — so
-    /// `ink` only decides what one texel contributes and the pixel takes a straight
-    /// sample: no subsampling, because the sheet carries its own antialiasing.
+    /// `ink` only decides what one texel contributes. Ordinary sheets take a straight
+    /// sample; `filtered` area-averages a supersampled vector picture instead, so its
+    /// extra resolution survives reduction to the display grid.
     fn blit(
         &mut self,
         width: u32,
@@ -1438,6 +1484,7 @@ impl<'a> Painter<'a> {
         src: Rect,
         dst: Rect,
         ink: impl Fn([u8; 4]) -> [f32; 4],
+        filtered: bool,
     ) {
         if width == 0
             || height == 0
@@ -1456,18 +1503,22 @@ impl<'a> Painter<'a> {
             None => return,
         };
         for y in y0..y1 {
-            let fy = (y as f32 + 0.5 - d.y) / d.h;
-            let tv =
-                ((s.y + fy * s.h).clamp(0.0, s.bottom() - 1e-3).max(0.0) as u32).min(height - 1);
             for x in x0..x1 {
                 if !self.inside(x as f32 + 0.5, y as f32 + 0.5) {
                     continue;
                 }
-                let fx = (x as f32 + 0.5 - d.x) / d.w;
-                let tu =
-                    ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32).min(width - 1);
-                let i = ((tv * width + tu) * 4) as usize;
-                let mut px = ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                let mut px = if filtered {
+                    area_sample(rgba, width, height, s, d, x, y, &ink)
+                } else {
+                    let fx = (x as f32 + 0.5 - d.x) / d.w;
+                    let fy = (y as f32 + 0.5 - d.y) / d.h;
+                    let tu = ((s.x + fx * s.w).clamp(0.0, s.right() - 1e-3).max(0.0) as u32)
+                        .min(width - 1);
+                    let tv = ((s.y + fy * s.h).clamp(0.0, s.bottom() - 1e-3).max(0.0) as u32)
+                        .min(height - 1);
+                    let i = ((tv * width + tu) * 4) as usize;
+                    ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]])
+                };
                 // A sampled blit has no sample grid for a coverage to sit on, so the letters' byte
                 // for the pixel stands in for the whole of it — the same reading the word itself is
                 // drawn with, which is why a background cut to letters and the letters antialias into
@@ -1594,6 +1645,99 @@ fn tile_axis(
 /// premultiplied by the picture's own alpha, because that is the only space in which the
 /// blending here works. A glyph asks the same question of its coverage — see
 /// [`Painter::paint_text`].
+/// Replace only the SVG `currentColor` component of a decoded picture.
+///
+/// The decoder stores that component as white and keeps its effective coverage
+/// beside the image. Work in premultiplied space so fixed-colour paths underneath
+/// or above it keep their own colour and alpha.
+fn tint_current(rgba: &[u8], current: &[u8], tint: Color) -> Vec<u8> {
+    let mut out = vec![0u8; rgba.len()];
+    let tint_a = tint.a as f32 / 255.0;
+    for i in 0..current.len().min(rgba.len() / 4) {
+        let at = i * 4;
+        let a = rgba[at + 3] as f32 / 255.0;
+        let current_a = (current[i] as f32 / 255.0).min(a);
+        let out_a = (a - current_a + current_a * tint_a).clamp(0.0, 1.0);
+        for channel in 0..3 {
+            let base = rgba[at + channel] as f32 / 255.0 * a;
+            let colour = match channel {
+                0 => tint.r,
+                1 => tint.g,
+                _ => tint.b,
+            } as f32
+                / 255.0;
+            let premultiplied = (base - current_a + current_a * colour * tint_a).clamp(0.0, out_a);
+            out[at + channel] = if out_a > 0.0 {
+                (premultiplied / out_a * 255.0).round() as u8
+            } else {
+                0
+            };
+        }
+        out[at + 3] = (out_a * 255.0).round() as u8;
+    }
+    out
+}
+
+/// Average the part of a source picture covered by one destination device pixel.
+/// `ink` has already converted each straight RGBA texel to premultiplied floats,
+/// so colours and coverage are averaged in the same space as the destination.
+fn area_sample(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    src: Rect,
+    dst: Rect,
+    x: u32,
+    y: u32,
+    ink: &impl Fn([u8; 4]) -> [f32; 4],
+) -> [f32; 4] {
+    let left = (x as f32).max(dst.x);
+    let right = ((x as f32) + 1.0).min(dst.right());
+    let top = (y as f32).max(dst.y);
+    let bottom = ((y as f32) + 1.0).min(dst.bottom());
+    if left >= right || top >= bottom {
+        return [0.0; 4];
+    }
+    let sx0 = (src.x + (left - dst.x) / dst.w * src.w).clamp(0.0, width as f32);
+    let sx1 = (src.x + (right - dst.x) / dst.w * src.w).clamp(0.0, width as f32);
+    let sy0 = (src.y + (top - dst.y) / dst.h * src.h).clamp(0.0, height as f32);
+    let sy1 = (src.y + (bottom - dst.y) / dst.h * src.h).clamp(0.0, height as f32);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return [0.0; 4];
+    }
+    let tx0 = sx0.floor() as i64;
+    let tx1 = (sx1.ceil() as i64 - 1).max(tx0);
+    let ty0 = sy0.floor() as i64;
+    let ty1 = (sy1.ceil() as i64 - 1).max(ty0);
+    let mut acc = [0.0f32; 4];
+    let mut total = 0.0f32;
+    for ty in ty0..=ty1 {
+        let oy = ((ty as f32 + 1.0).min(sy1) - (ty as f32).max(sy0)).max(0.0);
+        if oy <= 0.0 {
+            continue;
+        }
+        for tx in tx0..=tx1 {
+            let ox = ((tx as f32 + 1.0).min(sx1) - (tx as f32).max(sx0)).max(0.0);
+            let weight = ox * oy;
+            if weight <= 0.0 {
+                continue;
+            }
+            let i = ((ty as u32 * width + tx as u32) * 4) as usize;
+            let pixel = ink([rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+            for channel in 0..4 {
+                acc[channel] += pixel[channel] * weight;
+            }
+            total += weight;
+        }
+    }
+    if total > 0.0 {
+        for channel in &mut acc {
+            *channel /= total;
+        }
+    }
+    acc
+}
+
 fn image_ink(p: [u8; 4]) -> [f32; 4] {
     let a = p[3] as f32 / 255.0;
     [
@@ -2464,8 +2608,10 @@ mod tests {
         let bits = Arc::new(ImageBits {
             width: 1,
             height: 1,
+            raster_scale: 1,
             rgba: Arc::new(vec![255, 0, 0, 255]),
             src: "test.png".to_string(),
+            current_color: None,
         });
         let mut dl = list(vec![
             PaintItem::PushTextClip(vec![MaskQuad {
@@ -2479,6 +2625,7 @@ mod tests {
                 rect: Rect::new(0.0, 0.0, 2.0, 1.0),
                 bits,
                 src: Rect::new(0.0, 0.0, 1.0, 1.0),
+                tint: None,
             }),
             PaintItem::PopTextClip,
         ]);
@@ -2500,22 +2647,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn svg_current_color_is_tinted_without_recolouring_fixed_paths() {
+        let bits = Arc::new(ImageBits {
+            width: 2,
+            height: 1,
+            raster_scale: 1,
+            rgba: Arc::new(vec![255, 0, 0, 255, 255, 255, 255, 255]),
+            src: "icon.svg".to_string(),
+            current_color: Some(Arc::new(vec![0, 255])),
+        });
+        let dl = list(vec![PaintItem::Image(ImageInstance {
+            rect: Rect::new(0.0, 0.0, 2.0, 1.0),
+            bits,
+            src: Rect::new(0.0, 0.0, 2.0, 1.0),
+            tint: Some(Color::rgb(0, 0, 255)),
+        })]);
+        let f = render(&dl, 2, 1);
+        assert_eq!(f.pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(f.pixel(1, 0), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn supersampled_images_are_sampled_in_raster_coordinates() {
+        // Two intrinsic pixels become four raster pixels. The left half is red
+        // and the right half green, so a source rectangle left unscaled would
+        // paint the whole destination red.
+        let row: [u8; 16] = [
+            255, 0, 0, 255, 255, 0, 0, 255, //
+            0, 255, 0, 255, 0, 255, 0, 255,
+        ];
+        let bits = Arc::new(ImageBits {
+            width: 2,
+            height: 1,
+            raster_scale: 2,
+            rgba: Arc::new(row.repeat(2)),
+            src: "icon.svg".to_string(),
+            current_color: None,
+        });
+        let dl = list(vec![PaintItem::Image(ImageInstance {
+            rect: Rect::new(0.0, 0.0, 4.0, 2.0),
+            bits: bits.clone(),
+            src: Rect::new(0.0, 0.0, 2.0, 1.0),
+            tint: None,
+        })]);
+        let f = render(&dl, 4, 2);
+        for y in 0..2u32 {
+            assert_eq!(f.pixel(0, y), [255, 0, 0, 255]);
+            assert_eq!(f.pixel(1, y), [255, 0, 0, 255]);
+            assert_eq!(f.pixel(2, y), [0, 255, 0, 255]);
+            assert_eq!(f.pixel(3, y), [0, 255, 0, 255]);
+        }
+
+        // Reducing that same picture to one pixel must average its coverage,
+        // rather than throwing away the supersampled detail with a nearest texel.
+        let dl = list(vec![PaintItem::Image(ImageInstance {
+            rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            bits,
+            src: Rect::new(0.0, 0.0, 2.0, 1.0),
+            tint: None,
+        })]);
+        let f = render(&dl, 1, 1);
+        assert_eq!(f.pixel(0, 0), [128, 128, 0, 255]);
+    }
+
     /// An image takes the part of itself `object-fit` kept, stretched over its box.
     #[test]
     fn an_image_is_sampled_from_the_part_of_it_it_keeps() {
         let bits = Arc::new(ImageBits {
             width: 2,
             height: 2,
+            raster_scale: 1,
             rgba: Arc::new(vec![
                 255, 0, 0, 255, 0, 255, 0, 255, //
                 0, 0, 255, 255, 255, 255, 255, 255,
             ]),
             src: "test.png".to_string(),
+            current_color: None,
         });
         let dl = list(vec![PaintItem::Image(ImageInstance {
             rect: Rect::new(0.0, 0.0, 4.0, 4.0),
             bits: bits.clone(),
             src: Rect::new(0.0, 0.0, 2.0, 2.0),
+            tint: None,
         })]);
         let f = render(&dl, 4, 4);
         assert_eq!(f.pixel(0, 0), [255, 0, 0, 255]);
@@ -2528,6 +2742,7 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 4.0, 4.0),
             bits,
             src: Rect::new(0.0, 0.0, 1.0, 1.0),
+            tint: None,
         })]);
         let f = render(&dl, 4, 4);
         assert!(
@@ -2542,11 +2757,13 @@ mod tests {
         Arc::new(ImageBits {
             width: 2,
             height: 2,
+            raster_scale: 1,
             rgba: Arc::new(vec![
                 255, 0, 0, 255, 0, 255, 0, 255, //
                 0, 0, 255, 255, 255, 255, 255, 255,
             ]),
             src: "tile.png".to_string(),
+            current_color: None,
         })
     }
 

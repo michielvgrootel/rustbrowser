@@ -17,4 +17,5 @@ rayon.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 image.workspace = true
+zeno.workspace = true
 tokio.workspace = true

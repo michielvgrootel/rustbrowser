@@ -44,12 +44,10 @@ pub fn callback_to(doc: &Document, url: &Url) -> Option<String> {
         let Some(raw) = href.and_then(|name| doc.attr(id, name)) else {
             continue;
         };
-        if !raw.contains("privacygate-confirm") {
+        let Some(target) = callback_target(raw, url) else {
             continue;
-        }
-        if let Ok(target) = Url::parse_relative(raw, Some(url)) {
-            return Some(target.serialize());
-        }
+        };
+        return Some(target.serialize());
     }
     for id in doc.descendants(root) {
         if tag_of(doc, id) != "script" {
@@ -58,7 +56,7 @@ pub fn callback_to(doc: &Document, url: &Url) -> Option<String> {
         let Some(found) = encoded_call(&doc.text_content(id)) else {
             continue;
         };
-        if found.contains("privacygate-confirm") {
+        if callback_target(&found, url).is_some() {
             return Some(found);
         }
     }
@@ -67,6 +65,21 @@ pub fn callback_to(doc: &Document, url: &Url) -> Option<String> {
 
 /// The address inside the first `decodeURIComponent('…')` in `text`, decoded.
 ///
+/// Read a callback only when it names one of the two addresses a privacy gate actually uses.
+/// Checking the parsed path, rather than searching the whole string, keeps a lookalike such as
+/// `/privacy-gate/acceptance` or a callback mentioned in an unrelated query from being walked.
+fn callback_target(raw: &str, base: &Url) -> Option<Url> {
+    let target = Url::parse_relative(raw, Some(base)).ok()?;
+    if target.user.is_some()
+        || target.password.is_some()
+        || !matches!(target.scheme.as_str(), "http" | "https" | "file")
+    {
+        return None;
+    }
+    let path = target.path.as_str();
+    (path == "/privacy-gate/accept" || path.contains("privacygate-confirm")).then_some(target)
+}
+
 /// A gate hands its callback over percent-encoded and lets the page decode it, which is how the
 /// address is written down rather than how it is meant to be read.
 fn encoded_call(text: &str) -> Option<String> {
@@ -229,5 +242,35 @@ mod tests {
     #[test]
     fn a_gate_with_no_callback_in_it_is_left_standing() {
         assert_eq!(at_gate(BARE), None);
+    }
+    /// NU.nl's current gate does not use the old `privacygate-confirm` spelling. Its script
+    /// decodes an absolute callback and keeps the receiver's encoded query as part of the URL.
+    #[test]
+    fn nu_gate_callback_is_read_with_its_query() {
+        const NU: &str = r#"<!doctype html><title>Privacygate</title>
+            <script>const callbackUrl = new URL(decodeURIComponent('https%3A%2F%2Fwww.nu.nl%2Fprivacy-gate%2Faccept%3FredirectUri%3D%252F%26authId%3D1b1bc1b3-1ac1-4e41-97f5-b43b55bad70c'))</script>"#;
+        assert_eq!(
+            at_gate(NU).as_deref(),
+            Some("https://www.nu.nl/privacy-gate/accept?redirectUri=%2F&authId=1b1bc1b3-1ac1-4e41-97f5-b43b55bad70c")
+        );
+    }
+
+    /// The endpoint match is deliberately exact for the new spelling. A longer path, a non-HTTP
+    /// scheme, or credentials in the URL is not a callback that should be followed automatically.
+    #[test]
+    fn callback_lookalikes_and_malformed_targets_are_not_followed() {
+        for raw in [
+            "https://www.nu.nl/privacy-gate/acceptance?authId=x",
+            "https://www.nu.nl/privacy-gate/accept.evil?authId=x",
+            "https://user@www.nu.nl/privacy-gate/accept?authId=x",
+            "javascript:https://www.nu.nl/privacy-gate/accept?authId=x",
+        ] {
+            let encoded = raw
+                .bytes()
+                .map(|byte| format!("%{byte:02X}"))
+                .collect::<String>();
+            let html = format!("<!doctype html><script>decodeURIComponent('{encoded}')</script>");
+            assert_eq!(at_gate(&html), None, "{raw} must not be followed");
+        }
     }
 }

@@ -431,6 +431,18 @@ impl Destination {
     }
 }
 
+/// Whether a request may send and receive the browser's cookies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Credentials {
+    /// Send cookies for every origin and accept `Set-Cookie` from every response.
+    #[default]
+    Include,
+    /// Send and accept cookies only when the request and initiator have the same origin.
+    SameOrigin,
+    /// Do not send cookies or accept `Set-Cookie` from the response.
+    Omit,
+}
+
 /// An outgoing HTTP request.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -443,6 +455,8 @@ pub struct Request {
     pub is_xmlhttp: bool,
     /// The document that started this request; `None` for typed-in addresses.
     pub initiator: Option<Url>,
+    /// Whether cookies may travel with this request and its responses.
+    pub credentials: Credentials,
 }
 
 impl Request {
@@ -455,6 +469,7 @@ impl Request {
             destination: Destination::Document,
             is_xmlhttp: false,
             initiator: None,
+            credentials: Credentials::Include,
         }
     }
 

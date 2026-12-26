@@ -25,6 +25,9 @@ pub struct Entry {
     pub title: String,
     /// Scroll offset to restore, in CSS pixels.
     pub scroll_y: f32,
+    /// JSON state written by `history.pushState`/`replaceState`, or `null` for an ordinary entry.
+    /// It is data rather than a JavaScript value so it can cross the realm thread safely.
+    pub state: String,
 }
 
 impl Entry {
@@ -33,6 +36,7 @@ impl Entry {
             url: url.into(),
             title: String::new(),
             scroll_y: 0.0,
+            state: "null".into(),
         }
     }
 }
@@ -122,6 +126,19 @@ impl History {
         Some(self.entries[i + 1].clone())
     }
 
+    /// Move by an arbitrary number of entries, leaving the cursor untouched when the destination
+    /// is outside the list. `history.go` uses this rather than repeatedly moving and risking a
+    /// partial traversal when the requested delta is too large.
+    pub fn go(&mut self, delta: isize) -> Option<Entry> {
+        let current = self.index? as isize;
+        let target = current.checked_add(delta)?;
+        if target < 0 || target >= self.entries.len() as isize {
+            return None;
+        }
+        self.index = Some(target as usize);
+        Some(self.entries[target as usize].clone())
+    }
+
     /// Remember where the reader was before we leave this entry.
     pub fn set_scroll(&mut self, y: f32) {
         if let Some(i) = self.index {
@@ -192,6 +209,21 @@ mod tests {
         assert!(h.back().is_none());
         assert_eq!(h.forward().unwrap().url, "b");
         assert!(h.forward().is_none());
+    }
+
+    #[test]
+    fn go_validates_the_whole_delta_before_moving() {
+        let mut h = History::new();
+        h.push(Entry::new("a"));
+        h.push(Entry::new("b"));
+        h.push(Entry::new("c"));
+        assert_eq!(h.back().unwrap().url, "b");
+        assert_eq!(h.go(1).unwrap().url, "c");
+        assert!(h.go(2).is_none());
+        assert_eq!(h.current().unwrap().url, "c");
+        assert_eq!(h.go(-2).unwrap().url, "a");
+        assert!(h.go(-1).is_none());
+        assert_eq!(h.current().unwrap().url, "a");
     }
 
     #[test]

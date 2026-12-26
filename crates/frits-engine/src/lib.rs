@@ -53,6 +53,7 @@ pub mod history;
 pub mod input;
 pub mod resource;
 pub mod style;
+mod svg;
 pub mod timers;
 
 pub use engine::{Engine, LoadState, Page};

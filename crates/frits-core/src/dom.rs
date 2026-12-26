@@ -554,6 +554,46 @@ impl Document {
         out
     }
 
+    /// The image address a replaced element paints, if it has one.
+    ///
+    /// HTML images use `src`. An inline SVG icon uses the first `<use>` below it;
+    /// its `href` names the SVG resource and, optionally, the symbol fragment.
+    /// Keeping this read beside the DOM means extraction and layout cannot
+    /// disagree about which resource a replaced box asked for.
+    pub fn replaced_image_source(&self, id: NodeId) -> Option<String> {
+        let tag = self.tag_of(id).map(|atom| self.atom(atom))?;
+        let attribute = |name: &str| {
+            self.node(id)?
+                .attrs
+                .iter()
+                .find(|(atom, _)| self.atom(*atom).eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        if tag == "img" {
+            return attribute("src");
+        }
+        if tag != "svg" {
+            return None;
+        }
+        for descendant in self.descendants(id) {
+            if descendant == id
+                || self
+                    .tag_of(descendant)
+                    .is_none_or(|atom| self.atom(atom) != "use")
+            {
+                continue;
+            }
+            let node = self.node(descendant)?;
+            for (atom, value) in &node.attrs {
+                let name = self.atom(*atom);
+                if name.eq_ignore_ascii_case("href") || name.eq_ignore_ascii_case("xlink:href") {
+                    return Some(value.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// Pre-order walk of every node at or below `root`.
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();

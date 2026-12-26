@@ -124,8 +124,8 @@ impl Script {
     /// HTML says a `type` of nothing at all is JavaScript, and so is a MIME type that names it;
     /// everything else — `application/json`, `importmap` — is data that merely lives in a
     /// `<script>`, and running it would be worse than not running it. A `module` is JavaScript
-    /// but not *this* JavaScript: it wants an import graph, so it is [`Script::is_module`]'s to
-    /// answer for and the engine's to say something about.
+    /// with a separate grammar and import graph, so [`Script::is_module`] routes it to the module
+    /// pipeline rather than the classic-script evaluator.
     pub fn is_javascript(&self) -> bool {
         let typ = match self {
             Script::Inline { typ, .. } | Script::External { typ, .. } => typ,
@@ -143,9 +143,9 @@ impl Script {
             )
     }
 
-    /// `<script type=module>` is a script this engine has no runner for: modules are parsed
-    /// differently (`import` is a syntax error to a classic script), so it cannot even be
-    /// attempted as a fallback.
+    /// `<script type=module>` uses the module grammar rather than the classic-script grammar
+    /// (`import` is a syntax error in a classic script). The engine uses this bit to route the
+    /// element to its module loader instead of trying it as a classic fallback.
     pub fn is_module(&self) -> bool {
         match self {
             Script::Inline { typ, .. } | Script::External { typ, .. } => {
@@ -207,6 +207,7 @@ struct Names {
     style: Option<frits_core::Atom>,
     script: Option<frits_core::Atom>,
     img: Option<frits_core::Atom>,
+    svg: Option<frits_core::Atom>,
     base: Option<frits_core::Atom>,
     a: Option<frits_core::Atom>,
     input: Option<frits_core::Atom>,
@@ -232,6 +233,7 @@ impl Names {
             style: doc.lookup("style"),
             script: doc.lookup("script"),
             img: doc.lookup("img"),
+            svg: doc.lookup("svg"),
             base: doc.lookup("base"),
             a: doc.lookup("a"),
             input: doc.lookup("input"),
@@ -345,10 +347,10 @@ pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScr
                     }));
                 }
             }
-        } else if is(n.img) {
-            if let Some(s) = attr(doc, id, n.src) {
-                out.images.push(s.to_string());
-                out.image_nodes.push((id, s.to_string()));
+        } else if is(n.img) || is(n.svg) {
+            if let Some(s) = doc.replaced_image_source(id) {
+                out.images.push(s.clone());
+                out.image_nodes.push((id, s));
             }
         }
 

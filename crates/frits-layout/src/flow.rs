@@ -319,9 +319,6 @@ struct Flow<'a> {
     /// The pictures that have arrived, for the replaced boxes that size themselves
     /// from one.
     images: &'a Images,
-    /// The interned `src`, looked up once per pass: a document with no `src` anywhere
-    /// in it has no image to find, and asking the interner is cheaper than interning.
-    attr_src: Option<frits_core::Atom>,
     /// The border widths §17.6.2 gives every box of every collapsing table of the page, keyed by
     /// box-tree id and worked out before a word is measured ([`collapse_borders`](Self::collapse_
     /// borders)).
@@ -397,7 +394,6 @@ pub fn layout_flow_with_images(
         icb,
         root_font,
         images,
-        attr_src: doc.lookup("src"),
         collapse: FxHashMap::default(),
         subgrids: FxHashMap::default(),
         measure_cache: FxHashMap::default(),
@@ -1921,8 +1917,9 @@ impl Flow<'_> {
         if !node.replaced {
             return None;
         }
-        let (src, atom) = (node.node?, self.attr_src?);
-        let raw = self.doc.attr(src, atom)?.trim();
+        let src = node.node?;
+        let raw = self.doc.replaced_image_source(src)?;
+        let raw = raw.trim();
         if raw.is_empty() {
             return None;
         }
@@ -11163,8 +11160,10 @@ mod tests {
             Arc::new(ImageBits {
                 width: w,
                 height: h,
+                raster_scale: 1,
                 rgba: Arc::new(vec![0; (w as usize) * (h as usize) * 4]),
                 src: "p.png".to_string(),
+                current_color: None,
             }),
         );
         images

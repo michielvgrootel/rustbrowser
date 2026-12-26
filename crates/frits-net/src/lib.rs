@@ -17,7 +17,7 @@ pub use client::{Client, Config as ClientConfig, NetError, Stats};
 pub use cookies::{Cookie, Jar as CookieJar, SameSite};
 pub use http::{
     decode_body, format_http_date, now_unix, parse_http_date, sniff_meta_charset, CacheControl,
-    ContentType, Destination, Headers, Method, Origin, Request, Response,
+    ContentType, Credentials, Destination, Headers, Method, Origin, Request, Response,
 };
 pub use storage::WebStorage;
 pub use url::{Url, UrlError};

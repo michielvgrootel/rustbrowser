@@ -46,7 +46,8 @@ use thiserror::Error;
 use crate::cache::{CacheAction, CacheEntry, HttpCache, DEFAULT_BUDGET};
 use crate::cookies::{same_site, Jar};
 use crate::http::{
-    format_http_date, now_unix, Destination, Headers, Method, Origin, Request, Response,
+    format_http_date, now_unix, Credentials, Destination, Headers, Method, Origin, Request,
+    Response,
 };
 use crate::storage::WebStorage;
 use crate::url::{Url, UrlError};
@@ -324,12 +325,24 @@ impl Client {
     /// The whole pipeline: cache, cookies, conditional revalidation, redirects.
     pub async fn fetch(&self, req: Request) -> Result<Response, NetError> {
         let mut req = req;
-        let mut visited = vec![req.url.without_fragment()];
+        // Fragments are not sent on the wire, but they are part of the URL a
+        // redirect produces. Keep them in the history so `#one` -> `#two` is a
+        // real navigation rather than a false loop, while an exact repeat is
+        // still caught immediately.
+        let mut visited = vec![req.url.serialize()];
         loop {
-            let res = self.fetch_one(&req).await?;
-            // Every hop gets to set cookies, including a redirect that never
-            // reaches the caller.
-            self.store_cookies(&res);
+            let mut res = self.fetch_one(&req).await?;
+            // reqwest has already removed the fragment from the socket URL;
+            // put the request's fragment back for the caller and cookie jar.
+            res.url = req.url.clone();
+            // Every hop gets to set cookies when its credential mode allows them,
+            // including a redirect that never reaches the caller.
+            if credentials_allow(&req, &res.url) {
+                self.store_cookies(&res);
+            }
+            if !res.is_redirect() {
+                return Ok(res);
+            }
             let Some(loc) = res.location().map(|s| s.trim().to_string()) else {
                 return Ok(res);
             };
@@ -339,12 +352,17 @@ impl Client {
             if visited.len() > self.config.max_redirects {
                 return Err(NetError::TooManyRedirects(self.config.max_redirects));
             }
-            let next = Url::parse_relative(&loc, Some(&req.url))
+            let mut next = Url::parse_relative(&loc, Some(&req.url))
                 .map_err(|_| NetError::BadLocation(loc.clone()))?;
             if !is_http(&next) {
                 return Err(NetError::BadLocation(next.serialize()));
             }
-            let key = next.without_fragment();
+            // Fetch inherits the request fragment when Location has none of
+            // its own; only an explicit `#…` replaces it.
+            if next.fragment.is_none() {
+                next.fragment = req.url.fragment.clone();
+            }
+            let key = next.serialize();
             if visited.contains(&key) {
                 return Err(NetError::RedirectLoop(key));
             }
@@ -368,7 +386,12 @@ impl Client {
         let now = now_unix();
         // A reload sends `Cache-Control: no-cache`, a hard reload `no-store`.
         let req_cc = req.headers.cache_control();
-        let bypass = req_cc.no_cache || req_cc.no_store || req_cc.max_age == Some(0);
+        // The cache key does not include credentials. A response cached under one
+        // mode must not be replayed to another, so non-include modes go to the wire.
+        let bypass = req_cc.no_cache
+            || req_cc.no_store
+            || req_cc.max_age == Some(0)
+            || req.credentials != Credentials::Include;
         let action = if bypass {
             CacheAction::Miss
         } else {
@@ -414,8 +437,10 @@ impl Client {
         let mut cache = lock(&self.cache);
         if res.is_not_modified() {
             // A `304` may still refresh a cookie, and its header block never
-            // reaches the caller, so credit it here instead.
-            self.store_cookies_from(&res.url, &res.headers);
+            // reaches the caller, so credit it here instead when credentials allow it.
+            if credentials_allow(req, &res.url) {
+                self.store_cookies_from(&res.url, &res.headers);
+            }
             let Some(old) = stale else {
                 // A `304` for something we never stored is meaningless; hand it
                 // back as-is and let the caller decide what it means.
@@ -428,7 +453,10 @@ impl Client {
             return response_from_entry(&folded, Origin::Revalidated);
         }
         // `no-store` skips storing, but a write still purges what it broke.
-        if !no_store || !req.method.is_safe() {
+        // Non-include modes also skip storing: their responses may differ by cookie.
+        if !req.method.is_safe() {
+            cache.record_at(req, &res, now_unix());
+        } else if !no_store && req.credentials == Credentials::Include {
             cache.record_at(req, &res, now_unix());
         }
         res
@@ -490,7 +518,10 @@ impl Client {
         if req.destination.mode() == "cors" || !req.method.is_safe() {
             set_if_absent(&mut h, "origin", &req.url.origin());
         }
-        if !h.contains("cookie") {
+        if !credentials_allow(req, &req.url) {
+            // A script cannot override the credential mode by supplying Cookie itself.
+            h.remove("cookie");
+        } else if !h.contains("cookie") {
             let top_level = match req.destination {
                 Destination::Document => Some(req.url.clone()),
                 _ => initiator.cloned(),
@@ -514,9 +545,15 @@ impl Client {
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
+        // Blocking callers already provide one thread per exchange. These workers
+        // drive the shared async connection pool, so use the available cores
+        // without turning a large machine into an unbounded thread farm.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(2);
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(workers)
             .build()
             .expect("tokio runtime")
     })
@@ -528,6 +565,18 @@ fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 
 fn is_http(url: &Url) -> bool {
     url.scheme == "http" || url.scheme == "https"
+}
+
+/// Whether this request's credential mode permits cookies for `url`.
+fn credentials_allow(req: &Request, url: &Url) -> bool {
+    match req.credentials {
+        Credentials::Include => true,
+        Credentials::Omit => false,
+        Credentials::SameOrigin => req
+            .initiator
+            .as_ref()
+            .is_some_and(|from| from.is_same_origin(url)),
+    }
 }
 
 /// Only set what the caller left out.
@@ -989,6 +1038,88 @@ mod tests {
     }
 
     #[test]
+    fn fetch_credentials_control_cookie_sending_and_storage() {
+        let server = TestServer::start(|_, head| {
+            let body = if head.to_ascii_lowercase().contains("cookie: sid=42") {
+                "credentialed"
+            } else {
+                "anonymous"
+            };
+            response(
+                "200 OK",
+                &[
+                    "Content-Type: text/plain",
+                    "Cache-Control: no-store",
+                    "Set-Cookie: sid=99; Path=/",
+                ],
+                body.as_bytes(),
+            )
+        });
+        let client = test_client();
+        let url = Url::parse(&server.url("/profile")).expect("URL");
+        client
+            .jar()
+            .set_from_response(&url, "sid=42; Path=/", true, now_unix());
+        let mut request = Request::get(url.clone());
+        request.destination = Destination::Fetch;
+        request.initiator = Some(url.clone());
+        request.credentials = Credentials::Omit;
+
+        let omitted = client.fetch_blocking(request.clone()).expect("omit");
+        assert_eq!(omitted.body_text(), "anonymous");
+        assert!(!server.request(1).to_ascii_lowercase().contains("cookie:"));
+        assert_eq!(
+            client.jar().get(&url, "sid", now_unix()).unwrap().value,
+            "42"
+        );
+
+        request.credentials = Credentials::Include;
+        let included = client.fetch_blocking(request).expect("include");
+        assert_eq!(included.body_text(), "credentialed");
+        assert!(server
+            .request(2)
+            .to_ascii_lowercase()
+            .contains("cookie: sid=42"));
+        assert_eq!(
+            client.jar().get(&url, "sid", now_unix()).unwrap().value,
+            "99"
+        );
+    }
+
+    #[test]
+    fn non_include_fetch_responses_do_not_share_the_credentialed_cache() {
+        let server = TestServer::start(|n, _| {
+            response(
+                "200 OK",
+                &["Content-Type: text/plain", "Cache-Control: max-age=600"],
+                format!("visit {n}").as_bytes(),
+            )
+        });
+        let client = test_client();
+        let url = Url::parse(&server.url("/profile")).expect("URL");
+        let mut included = Request::get(url);
+        included.destination = Destination::Fetch;
+        assert_eq!(
+            client.fetch_blocking(included.clone()).unwrap().body_text(),
+            "visit 1"
+        );
+
+        let mut omitted = included.clone();
+        omitted.credentials = Credentials::Omit;
+        assert_eq!(
+            client.fetch_blocking(omitted).unwrap().body_text(),
+            "visit 2"
+        );
+        assert_eq!(server.hits(), 2, "omit must not read the include entry");
+        assert_eq!(
+            client.fetch_blocking(included).unwrap().body_text(),
+            "visit 1",
+            "omit must not overwrite the include entry"
+        );
+        assert_eq!(server.hits(), 2, "the include entry remains reusable");
+    }
+
+    #[test]
     fn navigation_headers_go_on_the_wire() {
         let server =
             TestServer::start(|_, _| response("200 OK", &["Content-Type: text/plain"], b"ok"));
@@ -1207,6 +1338,77 @@ mod tests {
             3,
             "two hops are allowed, the third is refused"
         );
+    }
+
+    #[test]
+    fn a_location_on_a_non_redirect_is_not_followed() {
+        let server = TestServer::start(|n, _| {
+            if n == 1 {
+                response(
+                    "200 OK",
+                    &[
+                        "Content-Type: text/plain",
+                        "Location: /elsewhere",
+                        "Cache-Control: no-store",
+                    ],
+                    b"the actual response",
+                )
+            } else {
+                response("200 OK", &["Content-Type: text/plain"], b"wrong page")
+            }
+        });
+        let client = test_client();
+        let res = client
+            .get_blocking(&server.url("/start"))
+            .expect("a 200 response is returned");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body_text(), "the actual response");
+        assert_eq!(server.hits(), 1, "Location alone does not redirect");
+    }
+
+    #[test]
+    fn fragment_only_redirects_are_followed_without_losing_the_fragment() {
+        let server = TestServer::start(|n, _| match n {
+            1 => response(
+                "302 Found",
+                &["Location: /next", "Cache-Control: no-store"],
+                b"",
+            ),
+            2 => response(
+                "302 Found",
+                &["Location: #section", "Cache-Control: no-store"],
+                b"",
+            ),
+            _ => response(
+                "200 OK",
+                &["Content-Type: text/plain", "Cache-Control: no-store"],
+                b"arrived",
+            ),
+        });
+        let client = test_client();
+        let res = client
+            .get_blocking(&server.url("/start#old"))
+            .expect("fragment redirects are not a loop");
+        assert_eq!(res.url.serialize(), server.url("/next#section"));
+        assert_eq!(res.body_text(), "arrived");
+        assert_eq!(server.hits(), 3);
+    }
+
+    #[test]
+    fn a_same_url_redirect_with_an_inherited_fragment_is_caught() {
+        let server = TestServer::start(|_, _| {
+            response(
+                "302 Found",
+                &["Location: /start", "Cache-Control: no-store"],
+                b"",
+            )
+        });
+        let client = test_client();
+        let err = client
+            .get_blocking(&server.url("/start#old"))
+            .expect_err("the inherited fragment makes this an exact loop");
+        assert!(matches!(err, NetError::RedirectLoop(_)), "{err}");
+        assert_eq!(server.hits(), 1);
     }
 
     #[test]

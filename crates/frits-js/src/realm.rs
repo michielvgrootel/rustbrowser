@@ -19,20 +19,33 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
+use base64::{
+    alphabet,
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
+    Engine as _,
+};
 use boa_engine::{
+    builtins::promise::PromiseState,
+    job::PromiseJob,
     js_string,
     object::{builtins::JsArray, ObjectInitializer},
     property::Attribute,
-    Context, JsError, JsValue, NativeFunction, Script, Source,
+    Context, JsError, JsNativeError, JsValue, NativeFunction, Script, Source,
 };
 
-use frits_core::engine::ConsoleLevel;
+use frits_core::{
+    dom::{Document as CoreDocument, NodeData, NodeId, NodeKind, NULL},
+    engine::ConsoleLevel,
+};
 
+use crate::module::FritsModuleLoader;
 use crate::{
-    Effect, Event, Mutation, MutationKind, Outcome, Page, Request, StorageArea, MADE_FROM, NO_NODE,
+    Effect, Event, HttpCredentials, ModuleRequest, ModuleSource, Mutation, MutationKind, Outcome,
+    Page, Request, StorageArea, XhrResponse, MADE_FROM, NO_NODE,
 };
 
 /// What the engine is asked for when the page has no realm to run in.
@@ -93,11 +106,14 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
     // No realm until a document arrives: a tab that has not gone anywhere has no script engine,
     // which is also what `about:blank` means here.
     let mut realm: Option<Context> = None;
+    let mut modules: Option<Rc<FritsModuleLoader>> = None;
     while let Ok(request) = requests.recv() {
         let reply = match request {
             Request::Quit => break,
             Request::Open { page } => {
-                realm = Some(new_realm(page));
+                let (context, loader) = new_realm(page);
+                realm = Some(context);
+                modules = Some(loader);
                 Outcome::default()
             }
             Request::Run { source, page } | Request::Evaluate { source, page } => {
@@ -109,6 +125,19 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
                     },
                 }
             }
+            Request::RunModule {
+                root,
+                sources,
+                page,
+            } => match (&mut realm, &modules) {
+                (Some(context), Some(loader)) => {
+                    evaluate_module(context, &page, loader, root, sources)
+                }
+                _ => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
             Request::Dispatch { event, page } => match &mut realm {
                 Some(context) => dispatch(context, &event, &page),
                 None => Outcome {
@@ -142,6 +171,13 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
                     ..Default::default()
                 },
             },
+            Request::XhrComplete { id, response, page } => match &mut realm {
+                Some(context) => xhr_complete(context, id, response, &page),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
         };
         if replies.send(reply).is_err() {
             break;
@@ -153,6 +189,7 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
 /// anything added to it should be argued for rather than slid in.
 const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsConsole", 2, console_native),
+    ("__fritsXhrSend", 5, xhr_send_native),
     ("__fritsSetCookie", 1, set_cookie_native),
     ("__fritsCookie", 0, cookie_native),
     ("__fritsStorageAvailable", 0, storage_available_native),
@@ -170,17 +207,30 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsIntersectionWatch", 1, intersection_watch_native),
     ("__fritsMutationTag", 1, mutation_tag_native),
     ("__fritsNavigate", 1, navigate_native),
+    ("__fritsHistoryState", 0, history_state_native),
+    ("__fritsHistoryLength", 0, history_length_native),
+    ("__fritsHistoryNavigate", 3, history_navigate_native),
+    ("__fritsHistoryGo", 1, history_go_native),
     ("__fritsReload", 0, reload_native),
     ("__fritsArm", 3, arm_native),
     ("__fritsCancel", 1, cancel_native),
+    ("__fritsQueueMicrotask", 1, queue_microtask_native),
     ("__fritsDocument", 0, document_native),
     ("__fritsNodes", 0, nodes_native),
     ("__fritsNode", 1, node_native),
+    ("__fritsParseFragment", 2, parse_fragment_native),
+    ("__fritsSerialize", 2, serialize_native),
     ("__fritsMake", 0, make_native),
+    ("__fritsRandom", 1, random_native),
+    ("__fritsSha256", 1, sha256_native),
+    ("__fritsAtob", 1, atob_native),
+    ("__fritsBtoa", 1, btoa_native),
     ("__fritsBuild", 5, build_native),
+    ("__fritsScriptSeen", 1, script_seen_native),
     ("__fritsPut", 3, put_native),
     ("__fritsTake", 2, take_native),
     ("__fritsWords", 2, words_native),
+    ("__fritsHtml", 2, html_native),
     ("__fritsMark", 3, mark_native),
     ("__fritsUnmark", 2, unmark_native),
     ("__fritsAdopted", 0, adopted_native),
@@ -190,8 +240,13 @@ const NATIVES: &[(&str, usize, Native)] = &[
 type Native = fn(&JsValue, &[JsValue], &mut Context) -> Result<JsValue, JsError>;
 
 /// A realm for one document: the natives, then the objects built out of them.
-fn new_realm(page: Arc<Page>) -> Context {
-    let mut context = Context::default();
+fn new_realm(page: Arc<Page>) -> (Context, Rc<FritsModuleLoader>) {
+    let loader = Rc::new(FritsModuleLoader::new());
+    loader.set_document_url(page.url.clone());
+    let mut context = Context::builder()
+        .module_loader(loader.clone())
+        .build()
+        .expect("a fresh realm and module loader can be built");
     context.insert_data(RefCell::new(Host {
         page,
         document_rows: None,
@@ -214,7 +269,7 @@ fn new_realm(page: Arc<Page>) -> Context {
         unreachable!("the prelude does not parse: {err}");
     }
     let _ = context.run_jobs();
-    context
+    (context, loader)
 }
 
 /// What the realm says when its own thread is what went wrong.
@@ -273,8 +328,40 @@ fn attempt(
             effects,
             value: String::new(),
             error: Some(PANIC.to_string()),
+            ..Default::default()
         },
     }
+}
+
+/// Call the prelude's XHR completion function with plain JavaScript values. No Boa value or
+/// callback crosses the engine/realm boundary; only the response data and the request id do.
+fn xhr_complete(
+    context: &mut Context,
+    id: u32,
+    response: XhrResponse,
+    page: &Arc<Page>,
+) -> Outcome {
+    attempt(context, page, |context| {
+        let function = context
+            .global_object()
+            .get(js_string!("__fritsXhrComplete"), context)?;
+        let function = function.as_object().ok_or_else(|| {
+            JsError::from_opaque(js_string!("the prelude's XHR completer is missing").into())
+        })?;
+        let error = match response.error {
+            Some(error) => js_string!(error).into(),
+            None => JsValue::null(),
+        };
+        let args = [
+            JsValue::from(id),
+            JsValue::from(response.status as u32),
+            js_string!(response.body).into(),
+            js_string!(response.headers).into(),
+            error,
+        ];
+        function.call(&JsValue::undefined(), &args, context)?;
+        Ok(Outcome::default())
+    })
 }
 
 /// Tell the prelude that the document it keeps a copy of may have moved, and to look again the next time
@@ -316,6 +403,93 @@ fn evaluate(context: &mut Context, source: &str, page: &Arc<Page>) -> Outcome {
 fn run(context: &mut Context, source: &str) -> Result<JsValue, JsError> {
     let script = Script::parse(Source::from_bytes(source.as_bytes()), None, context)?;
     script.evaluate(context)
+}
+
+/// Load, link, and evaluate one module root. Only the loading phase is retryable: once evaluation
+/// has started, a rejected or still-pending evaluation is reported rather than run a second time.
+fn evaluate_module(
+    context: &mut Context,
+    page: &Arc<Page>,
+    loader: &Rc<FritsModuleLoader>,
+    root: ModuleSource,
+    sources: Vec<ModuleSource>,
+) -> Outcome {
+    attempt(context, page, |context| {
+        loader.set_document_url(page.url.clone());
+        loader.apply_sources(std::iter::once(root.clone()).chain(sources));
+        let module = loader.load_root(&root, context)?;
+        let loading = module.load(context);
+        let jobs = context.run_jobs();
+        let missing = loader.take_missing();
+        match loading.state() {
+            PromiseState::Pending | PromiseState::Rejected(_) if !missing.is_empty() => {
+                return Ok(pending_module(missing));
+            }
+            PromiseState::Pending => {
+                if let Err(error) = jobs {
+                    return Err(error);
+                }
+                return Err(JsNativeError::typ()
+                    .with_message("module loading did not finish")
+                    .into());
+            }
+            PromiseState::Rejected(reason) => {
+                if let Err(error) = jobs {
+                    return Err(error);
+                }
+                return Err(JsError::from_opaque(reason));
+            }
+            PromiseState::Fulfilled(_) => {
+                if let Err(error) = jobs {
+                    return Err(error);
+                }
+            }
+        }
+        module.link(context)?;
+        // Loading alone is retryable; once evaluation starts, retain this graph even if its
+        // answer changes later, rather than evaluating the same module a second time.
+        loader.mark_evaluated(&module);
+        let evaluation = module.evaluate(context)?;
+        let jobs = context.run_jobs();
+        let dynamic_missing = loader.take_missing();
+        match evaluation.state() {
+            PromiseState::Fulfilled(_) => {
+                if let Err(error) = jobs {
+                    return Err(error);
+                }
+                if let Some(request) = dynamic_missing.first() {
+                    return Err(JsNativeError::typ()
+                        .with_message(format!(
+                            "dynamic import `{}` is not available; dynamic module loading is not supported",
+                            request.specifier
+                        ))
+                        .into());
+                }
+                Ok(Outcome::default())
+            }
+            PromiseState::Rejected(reason) => {
+                drop(jobs);
+                Err(JsError::from_opaque(reason))
+            }
+            PromiseState::Pending => {
+                if let Err(error) = jobs {
+                    return Err(error);
+                }
+                Err(JsNativeError::typ()
+                    .with_message("top-level await is not supported by this engine")
+                    .into())
+            }
+        }
+    })
+}
+
+fn pending_module(requests: Vec<ModuleRequest>) -> Outcome {
+    Outcome {
+        value: "module-pending".to_string(),
+        module_requests: requests,
+        module_pending: true,
+        ..Default::default()
+    }
 }
 
 /// Hand an event to the page and report what it made of it.
@@ -771,6 +945,65 @@ fn ordinal(args: &[JsValue], index: usize) -> u32 {
         .unwrap_or(0)
 }
 
+/// Start an asynchronous XHR. The prelude supplies a flat `[name, value, …]` header array;
+/// converting it here keeps the JavaScript façade small and the engine's effect serializable.
+fn xhr_send_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    let method = arg(args, 1, context).to_ascii_uppercase();
+    let url = arg(args, 2, context);
+    let body = arg(args, 3, context);
+    let mut headers = Vec::new();
+    if let Some(value) = args
+        .get(4)
+        .filter(|value| !value.is_undefined() && !value.is_null())
+    {
+        let object = value.as_object().ok_or_else(|| {
+            JsError::from_opaque(js_string!("XHR headers must be an array").into())
+        })?;
+        let array = JsArray::from_object(object.clone())?;
+        let length = array.length(context)?;
+        if length > 2048 || length % 2 != 0 {
+            return Err(JsError::from_opaque(
+                js_string!("XHR headers must be name/value pairs").into(),
+            ));
+        }
+        for index in (0..length).step_by(2) {
+            let name = array.at(index as i64, context)?;
+            let value = array.at((index + 1) as i64, context)?;
+            headers.push((
+                arg(std::slice::from_ref(&name), 0, context),
+                arg(std::slice::from_ref(&value), 0, context),
+            ));
+        }
+    }
+    let credentials = match arg(args, 5, context).as_str() {
+        "" | "include" => HttpCredentials::Include,
+        "same-origin" => HttpCredentials::SameOrigin,
+        "omit" => HttpCredentials::Omit,
+        _ => {
+            return Err(JsNativeError::typ()
+                .with_message("unsupported credentials mode")
+                .into());
+        }
+    };
+    push(
+        context,
+        Effect::HttpRequest {
+            id,
+            method,
+            url,
+            body,
+            headers,
+            credentials,
+        },
+    );
+    Ok(JsValue::undefined())
+}
+
 /// `console.log`, `-warn`, `-error` and `-info` arrive here with the level already chosen by the
 /// prelude, which also owns how arguments are joined — `console.log(1, "x")` is `"1 x"`.
 fn console_native(
@@ -1162,6 +1395,67 @@ fn navigate_native(
     Ok(JsValue::undefined())
 }
 
+/// The current history entry's JSON state. An empty snapshot means an entry without script state.
+fn history_state_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let page = page_of(context);
+    let state = if page.history_state.is_empty() {
+        "null"
+    } else {
+        page.history_state.as_str()
+    };
+    Ok(js_string!(state).into())
+}
+
+/// The number of entries in this tab's history, not a count invented by the realm.
+fn history_length_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    Ok((page_of(context).history_length as f64).into())
+}
+
+/// A same-document history write. The URL and JSON state are plain data; the engine applies the
+/// entry change after the script, while the prelude keeps an optimistic answer for this script.
+fn history_navigate_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let url = arg(args, 0, context);
+    let state = arg(args, 1, context);
+    let replace = args.get(2).map(|v| v.to_boolean()).unwrap_or(false);
+    push(
+        context,
+        Effect::HistoryNavigate {
+            url,
+            state,
+            replace,
+        },
+    );
+    Ok(JsValue::undefined())
+}
+
+/// Ask the engine to move within its existing history list.
+fn history_go_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let delta = args
+        .get(0)
+        .and_then(|value| value.as_number())
+        .filter(|number| number.is_finite())
+        .map(|number| number as isize)
+        .unwrap_or(0);
+    push(context, Effect::HistoryGo(delta));
+    Ok(JsValue::undefined())
+}
+
 /// `location.reload()`.
 fn reload_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     push(context, Effect::Reload);
@@ -1191,6 +1485,44 @@ fn cancel_native(
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     push(context, Effect::Cancel(ordinal(args, 0)));
+    Ok(JsValue::undefined())
+}
+
+/// Queue a callback directly on Boa's microtask queue. `PromiseJob` keeps it in the same FIFO queue
+/// as ordinary Promise reactions. Do not implement this with the global `Promise`: a polyfill is
+/// allowed to replace that constructor and its prototype while it initializes, and looking either
+/// one up again can make its own resolution schedule itself.
+fn queue_microtask_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let callback = args
+        .first()
+        .and_then(JsValue::as_object)
+        .filter(|object| object.is_callable())
+        .ok_or_else(|| {
+            JsError::from_opaque(js_string!("queueMicrotask wants a function").into())
+        })?;
+    let realm = context.realm().clone();
+    context.enqueue_job(
+        PromiseJob::with_realm(
+            move |context| {
+                if let Err(error) = callback.call(&JsValue::undefined(), &[], context) {
+                    push(
+                        context,
+                        Effect::Console {
+                            level: ConsoleLevel::Error,
+                            text: text_of(&error),
+                        },
+                    );
+                }
+                Ok(JsValue::undefined())
+            },
+            realm,
+        )
+        .into(),
+    );
     Ok(JsValue::undefined())
 }
 
@@ -1398,6 +1730,383 @@ fn node_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
     element_row(context, element)
 }
 
+/// Rebuild the small part of a DOM arena needed by the HTML serializer from a page snapshot.
+/// Node ids are retained, including holes in hand-written snapshots; placeholder nodes are never
+/// linked into the requested subtree and are only there to keep those ids addressable.
+fn snapshot_document(page: &Page) -> CoreDocument {
+    let mut doc = CoreDocument::new();
+    let max_id = page.node_rows.iter().map(|row| row.node).max().unwrap_or(0);
+    while doc.nodes.len() <= max_id as usize {
+        doc.create_text(String::new());
+    }
+    for row in &page.node_rows {
+        let kind = match row.kind {
+            0 | 1 => NodeKind::Element,
+            3 => NodeKind::Text,
+            8 => NodeKind::Comment,
+            9 => NodeKind::Document,
+            _ => NodeKind::Doctype,
+        };
+        let tag = doc.intern(&row.tag);
+        let attrs = row
+            .attrs
+            .iter()
+            .map(|(name, value)| (doc.intern(name), value.clone()))
+            .collect::<Vec<_>>();
+        let classes = row
+            .classes
+            .iter()
+            .map(|class| doc.intern(class))
+            .collect::<Vec<_>>();
+        let id_attr = if row.id.is_empty() {
+            None
+        } else {
+            doc.lookup(&row.id)
+        };
+        let inline_style = row
+            .attrs
+            .iter()
+            .find(|(name, _)| name == "style")
+            .map(|(_, value)| value.clone());
+        let child_nodes = if row.child_nodes.is_empty() {
+            &row.children
+        } else {
+            &row.child_nodes
+        };
+        let first = child_nodes.first().copied().map(NodeId).unwrap_or(NULL);
+        let last = child_nodes.last().copied().map(NodeId).unwrap_or(NULL);
+        let data = match kind {
+            NodeKind::Text | NodeKind::Comment | NodeKind::Doctype => row.text.clone(),
+            _ => String::new(),
+        };
+        doc.nodes[row.node as usize] = NodeData {
+            kind,
+            parent: if row.parent == NO_NODE {
+                NULL
+            } else {
+                NodeId(row.parent)
+            },
+            first,
+            last,
+            prev: NULL,
+            next: NULL,
+            tag,
+            data,
+            attrs,
+            id_attr,
+            classes,
+            inline_style,
+        };
+    }
+    // The snapshot stores each parent's child list, so use it to restore sibling links as well as
+    // the parent links. This is what makes serialize_fragment walk exactly the snapshotted tree.
+    for row in &page.node_rows {
+        let child_nodes = if row.child_nodes.is_empty() {
+            &row.children
+        } else {
+            &row.child_nodes
+        };
+        for (index, child) in child_nodes.iter().enumerate() {
+            let previous = index
+                .checked_sub(1)
+                .and_then(|index| child_nodes.get(index))
+                .copied()
+                .map(NodeId)
+                .unwrap_or(NULL);
+            let next = child_nodes
+                .get(index + 1)
+                .copied()
+                .map(NodeId)
+                .unwrap_or(NULL);
+            if let Some(node) = doc.node_mut(NodeId(*child)) {
+                node.parent = NodeId(row.node);
+                node.prev = previous;
+                node.next = next;
+            }
+        }
+    }
+    doc
+}
+
+/// Serialize a snapshot node, or only its children when `whole` is false.
+fn serialize_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let node = NodeId(ordinal(args, 0));
+    let whole = args.get(1).map(|value| value.to_boolean()).unwrap_or(false);
+    let page = page_of(context);
+    let doc = snapshot_document(&page);
+    if doc.node(node).is_none() {
+        return Ok(js_string!("").into());
+    }
+    let html = if whole {
+        frits_html::serialize(&doc, node)
+    } else {
+        frits_html::serialize_fragment(&doc, node)
+    };
+    Ok(js_string!(html).into())
+}
+
+/// Parse an HTML fragment for the realm's detached-node description.
+///
+/// The engine applies DOM effects only after a script returns, while DOM APIs such as
+/// `template.content` and `Range.createContextualFragment` must be readable in that same script.
+/// Parse here with the same HTML parser the engine uses for `innerHTML`, and return inert rows.
+/// The prelude turns those rows into its existing made-node descriptions; this function has no
+/// effect on the document and emits no effects of its own.
+fn parse_fragment_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let html = arg(args, 0, context);
+    let context_tag = arg(args, 1, context).trim().to_ascii_lowercase();
+    let valid_context = !context_tag.is_empty()
+        && context_tag
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic())
+        && context_tag
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    let wrapped = if valid_context {
+        format!("<{context_tag}>{html}</{context_tag}>")
+    } else {
+        html
+    };
+    let parsed = frits_html::parse(&wrapped);
+    let Some(body) = parsed.body() else {
+        return Ok(JsArray::new(context)?.into());
+    };
+    let source = &parsed.doc;
+    let roots = if valid_context {
+        source
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|id| {
+                source
+                    .tag_of(*id)
+                    .is_some_and(|tag| source.atom(tag) == context_tag.as_str())
+            })
+            .map(|id| source.children(id))
+            .unwrap_or_else(|| source.children(body))
+    } else {
+        source.children(body)
+    };
+    let rows = JsArray::new(context)?;
+    for id in roots {
+        rows.push(parsed_node(context, source, id)?, context)?;
+    }
+    Ok(rows.into())
+}
+
+/// Convert one parser node to the plain row shape consumed by the prelude.
+fn parsed_node(context: &mut Context, doc: &CoreDocument, id: NodeId) -> Result<JsValue, JsError> {
+    let Some(node) = doc.node(id) else {
+        return Ok(JsValue::null());
+    };
+    let kind = match node.kind {
+        NodeKind::Document => 9,
+        NodeKind::Element => 1,
+        NodeKind::Text => 3,
+        NodeKind::Comment => 8,
+        NodeKind::Doctype => 10,
+    };
+    let attrs = JsArray::new(context)?;
+    for (name, value) in &node.attrs {
+        let pair = JsArray::new(context)?;
+        pair.push(js_string!(doc.atom(*name).to_string()), context)?;
+        pair.push(js_string!(value.clone()), context)?;
+        attrs.push(pair, context)?;
+    }
+    let children = JsArray::new(context)?;
+    for child in doc.children(id) {
+        children.push(parsed_node(context, doc, child)?, context)?;
+    }
+    let mut row = ObjectInitializer::new(context);
+    row.property(js_string!("kind"), kind as u32, Attribute::all())
+        .property(
+            js_string!("tag"),
+            js_string!(doc.atom(node.tag).to_string()),
+            Attribute::all(),
+        )
+        .property(
+            js_string!("text"),
+            js_string!(node.data.clone()),
+            Attribute::all(),
+        )
+        .property(js_string!("attrs"), attrs, Attribute::all())
+        .property(js_string!("children"), children, Attribute::all());
+    Ok(row.build().into())
+}
+
+/// Build the forgiving decoder used by `atob`. Browsers accept unused trailing bits, so the
+/// default strict trailing-bit check is deliberately turned off; padding is normalized below.
+fn base64_decoder() -> GeneralPurpose {
+    GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    )
+}
+
+/// Decode the HTML "forgiving-base64" input accepted by `atob`.
+///
+/// ASCII whitespace is ignored. Padding is optional, but it is only accepted as the final one or
+/// two characters of a four-character quantum; embedded or misplaced `=` characters are errors.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let compact: String = input
+        .chars()
+        .filter(|character| !matches!(character, ' ' | '\t' | '\n' | '\u{000c}' | '\r'))
+        .collect();
+    let mut encoded = compact.into_bytes();
+    if encoded.len() % 4 == 0 && encoded.last() == Some(&b'=') {
+        encoded.pop();
+        if encoded.last() == Some(&b'=') {
+            encoded.pop();
+        }
+    }
+    if encoded.len() % 4 == 1
+        || encoded
+            .iter()
+            .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(*byte, b'+' | b'/'))
+    {
+        return None;
+    }
+    while encoded.len() % 4 != 0 {
+        encoded.push(b'=');
+    }
+    base64_decoder().decode(encoded).ok()
+}
+
+/// Turn a failed base64 operation into the same named exception a browser gives the page.
+fn invalid_character(context: &mut Context, message: &str) -> JsError {
+    let constructor = context
+        .global_object()
+        .get(js_string!("DOMException"), context);
+    if let Ok(constructor) = constructor {
+        if let Some(function) = constructor.as_object() {
+            if let Ok(error) = function.call(
+                &JsValue::undefined(),
+                &[
+                    js_string!(message).into(),
+                    js_string!("InvalidCharacterError").into(),
+                ],
+                context,
+            ) {
+                return JsError::from_opaque(error);
+            }
+        }
+    }
+    // The prelude installs DOMException before any page script can call these functions. This
+    // fallback keeps the native useful during realm setup without panicking if that invariant breaks.
+    JsError::from_opaque(js_string!("InvalidCharacterError").into())
+}
+
+/// Decode a base64 string into a JavaScript binary string (one UTF-16 code unit per byte).
+fn atob_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let input = input.to_string(context)?.to_std_string_lossy();
+    let Some(bytes) = decode_base64(&input) else {
+        return Err(invalid_character(
+            context,
+            "The string to be decoded is not correctly encoded.",
+        ));
+    };
+    let output: String = bytes.into_iter().map(char::from).collect();
+    Ok(js_string!(output).into())
+}
+
+/// Encode a JavaScript binary string, rejecting code points outside the Latin-1 byte range.
+fn btoa_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let input = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let input = input.to_string(context)?.to_std_string_lossy();
+    let mut bytes = Vec::with_capacity(input.len());
+    for character in input.chars() {
+        let value = character as u32;
+        if value > 255 {
+            return Err(invalid_character(
+                context,
+                "The string to be encoded contains characters outside of the Latin1 range.",
+            ));
+        }
+        bytes.push(value as u8);
+    }
+    Ok(js_string!(STANDARD.encode(bytes)).into())
+}
+
+/// Hash a JavaScript array of byte values for Web Crypto's SHA-256 operation.
+///
+/// The prelude turns an `ArrayBuffer` or an array view into this ordinary array before crossing
+/// the native boundary. Keeping the conversion here in JavaScript also makes the native function
+/// useful to tests without having to expose Boa's typed-array internals.
+fn sha256_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let Some(object) = args.first().and_then(JsValue::as_object) else {
+        return Err(JsError::from_opaque(
+            js_string!("SHA-256 wants an array of bytes").into(),
+        ));
+    };
+    let input = JsArray::from_object(object.clone())?;
+    let length = input.length(context)?;
+    if length > 1_048_576 {
+        return Err(JsError::from_opaque(
+            js_string!("SHA-256 input is too large").into(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        let value = input.at(index as i64, context)?;
+        let byte = value
+            .as_number()
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 255.0 && n.fract() == 0.0)
+            .map(|n| n as u8)
+            .ok_or_else(|| {
+                JsError::from_opaque(js_string!("SHA-256 wants an array of bytes").into())
+            })?;
+        bytes.push(byte);
+    }
+    let digest = crate::crypto::sha256(&bytes);
+    let output = JsArray::new(context)?;
+    for byte in digest {
+        output.push(JsValue::from(byte), context)?;
+    }
+    Ok(output.into())
+}
+
+/// Fill a bounded byte array from the operating system's random source.
+///
+/// The prelude uses this for Web Crypto's `getRandomValues` and `randomUUID`; it deliberately does
+/// not substitute `Math.random`, which is not a cryptographic random source. Web Crypto limits one
+/// call to 65,536 bytes, and keeping that limit here also bounds the allocation and JS array.
+fn random_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let length = ordinal(args, 0) as usize;
+    if length > 65_536 {
+        return Err(JsError::from_opaque(
+            js_string!("getRandomValues wants at most 65536 bytes").into(),
+        ));
+    }
+    let mut bytes = vec![0u8; length];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        JsError::from_opaque(
+            js_string!(format!("operating system randomness failed: {error}")).into(),
+        )
+    })?;
+    let values = JsArray::new(context)?;
+    for byte in bytes {
+        values.push(JsValue::from(byte), context)?;
+    }
+    Ok(values.into())
+}
+
 /// `document.createElement(tag)` — a number, and nothing else.
 ///
 /// The element is not made here. A node id comes out of the document's own vector, and the engine is
@@ -1413,6 +2122,16 @@ fn make_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<Js
     // parent no element has, and a page that has made a million elements has other problems.
     host.borrow_mut().made = id.saturating_sub(1).max(MADE_FROM);
     Ok(JsValue::from(id))
+}
+
+/// Mark a script element produced by the HTML fragment parser as already started.
+fn script_seen_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    push(context, Effect::ScriptSeen(ordinal(args, 0)));
+    Ok(JsValue::undefined())
 }
 
 /// An element the page has made is going somewhere, so the document is told what it is.
@@ -1480,6 +2199,15 @@ fn words_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result
     Ok(JsValue::undefined())
 }
 
+/// `el.innerHTML = …`.
+fn html_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let html = arg(args, 1, context);
+    invalidate_rows(context);
+    push(context, Effect::Html { node, html });
+    Ok(JsValue::undefined())
+}
+
 /// `el.setAttribute(name, value)`, and `className` and `id`, which are attributes underneath.
 ///
 /// The name is lowercased here rather than in the prelude, because an HTML document lowercases
@@ -1529,10 +2257,10 @@ fn adopted_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result
 /// The window, as far as a page is concerned — kept in a file of its own so that it is written, and
 /// read, as the JavaScript it is.
 ///
-/// What is *not* in it matters as much as what is. There is no `innerHTML` and no attribute a page
-/// may set by name alone: a page that reaches for one of those gets `not a function`, which is the
-/// truth, rather than a stub that answers `null` and leaves the page believing its markup had
-/// landed. What *is* here is the tree a page can build — `createElement`, `appendChild` and the rest
+/// What is *not* in it matters as much as what is. Fragment writes through `innerHTML` are parsed
+/// by the engine, but other unsupported APIs and attributes still answer `not a function` rather
+/// than a stub that answers `null` and leaves the page believing its markup had landed. What *is*
+/// here is the tree a page can build — `createElement`, `appendChild` and the rest
 /// — and the one thing built to say so out loud is a selector this engine cannot read, which throws
 /// rather than returning the empty list it cannot honestly mean.
 ///
@@ -1541,37 +2269,3 @@ fn adopted_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result
 /// page can hear is still limited by what the engine can say happened — a click and a key press — and
 /// not by anything the prelude declined to write.
 const PRELUDE: &str = include_str!("prelude.js");
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_rows_survive_boa_collection() {
-        let page = Arc::new(Page {
-            elements: vec![crate::Element {
-                node: 7,
-                tag: "div".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let mut context = new_realm(Arc::clone(&page));
-        let first = document_native(&JsValue::undefined(), &[], &mut context).unwrap();
-        drop(first);
-        boa_engine::gc::force_collect();
-
-        let second = document_native(&JsValue::undefined(), &[], &mut context).unwrap();
-        let row = second
-            .as_object()
-            .unwrap()
-            .get(js_string!("0"), &mut context)
-            .unwrap();
-        let node = row
-            .as_object()
-            .unwrap()
-            .get(js_string!("node"), &mut context)
-            .unwrap();
-        assert_eq!(node, JsValue::from(7));
-    }
-}

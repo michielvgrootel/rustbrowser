@@ -3,8 +3,8 @@
 //! A page's `<script>` runs here, in a [Boa](boa_engine) realm with the objects a script reaches
 //! for first — `console`, `location`, `URL`, `URLSearchParams`, `document.cookie`, `setTimeout`, and the
 //! document's own elements to read *and write* — and nothing else. What is not here answers for itself:
-//! a script that reaches for `innerHTML` gets `not a function` back as a console line rather than a
-//! broken page, because *this page wanted something this engine does not have* is a fact worth
+//! a script that reaches for an unsupported API gets `not a function` back as a console line rather
+//! than a broken page, because *this page wanted something this engine does not have* is a fact worth
 //! reporting, and silently doing nothing is how a page ends up blank with no explanation anywhere.
 //!
 //! ## What a script can do to the document
@@ -76,6 +76,8 @@ use std::thread::{self, JoinHandle};
 use frits_core::engine::{ConsoleLevel, Modifiers};
 use frits_css::MediaCtx;
 
+mod crypto;
+mod module;
 mod realm;
 
 /// Which Web Storage area a mutation belongs to.
@@ -112,11 +114,94 @@ pub struct Mutation {
     pub old_value: Option<String>,
 }
 
+/// One imported module specifier, with the address of the module that requested it.
+///
+/// The engine resolves `referrer` and `specifier` before fetching anything. Keeping the raw pair
+/// here means the realm never needs a URL parser or a network client.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleRequest {
+    pub referrer: String,
+    pub specifier: String,
+    /// Import attributes, sorted by key as Boa supplies them.
+    pub attributes: Vec<(String, String)>,
+}
+
+/// A source answer for one module URL, optionally answering one raw import request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleSource {
+    pub url: String,
+    pub text: String,
+    /// A transport, HTTP, or URL failure. `None` means the text is a successful answer.
+    pub error: Option<String>,
+    /// The import request this answer resolves, or `None` for a script's root module.
+    pub request: Option<ModuleRequest>,
+}
+
+impl ModuleSource {
+    pub fn new(
+        url: impl Into<String>,
+        text: impl Into<String>,
+        request: Option<ModuleRequest>,
+    ) -> Self {
+        ModuleSource {
+            url: url.into(),
+            text: text.into(),
+            error: None,
+            request,
+        }
+    }
+
+    pub fn failure(
+        url: impl Into<String>,
+        error: impl Into<String>,
+        request: Option<ModuleRequest>,
+    ) -> Self {
+        ModuleSource {
+            url: url.into(),
+            text: String::new(),
+            error: Some(error.into()),
+            request,
+        }
+    }
+}
+
+/// The result of one asynchronous `XMLHttpRequest` or `fetch`, rendered for the realm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XhrResponse {
+    pub status: u16,
+    pub body: String,
+    /// HTTP response headers in their wire-like `name: value` form.
+    pub headers: String,
+    /// A transport or URL error; an HTTP error status is not a transport error.
+    pub error: Option<String>,
+}
+
+/// The credential mode attached to an asynchronous HTTP request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HttpCredentials {
+    /// Send and accept cookies for every origin.
+    #[default]
+    Include,
+    /// Send and accept cookies only for the initiator's origin.
+    SameOrigin,
+    /// Send no cookies and accept no response cookies.
+    Omit,
+}
+
 /// What the page asked the world to do, as data the engine can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// `console.log` and friends, already rendered to text.
     Console { level: ConsoleLevel, text: String },
+    /// An asynchronous `XMLHttpRequest` or `fetch`: the engine performs it on its fetch worker.
+    HttpRequest {
+        id: u32,
+        method: String,
+        url: String,
+        body: String,
+        headers: Vec<(String, String)>,
+        credentials: HttpCredentials,
+    },
     /// `document.cookie = "…"`, the string as the page wrote it. The jar decides what it means.
     Cookie(String),
     /// `Storage.setItem`: store a string under a key in one Web Storage area.
@@ -132,6 +217,15 @@ pub enum Effect {
     /// `location.href = …`, `assign`, `replace`, or `location = …`. The address is **raw**: the
     /// engine resolves it against the document, because that is where the base URL lives.
     Navigate(String),
+    /// A same-document `history.pushState` or `history.replaceState`. `state` is JSON so it can
+    /// cross the realm thread without carrying a Boa value; the engine stores it with the entry.
+    HistoryNavigate {
+        url: String,
+        state: String,
+        replace: bool,
+    },
+    /// `history.go`, `back`, or `forward`; the engine moves its existing per-tab list.
+    HistoryGo(isize),
     /// `location.reload()`.
     Reload,
     /// Tag the next DOM effect so the realm can acknowledge its synchronous journal entry.
@@ -183,6 +277,11 @@ pub enum Effect {
         /// an element went anywhere. Empty means nothing was written.
         text: String,
     },
+    /// Mark a script element created by an HTML fragment parser as already started.
+    ///
+    /// Scripts written by `innerHTML` or `createContextualFragment` are inert when inserted;
+    /// dynamically created script elements do not take this path.
+    ScriptSeen(u32),
     /// `parent.appendChild(child)`, `insertBefore` and `replaceChild`: put a node into a parent.
     ///
     /// `before` is `None` for an append and names the sibling an insert goes in front of. Every
@@ -201,6 +300,8 @@ pub enum Effect {
     /// place. Writing the empty string leaves the element with nothing inside it rather than with
     /// an empty text node, which is what makes `el.textContent = ''` a way to empty an element.
     Text { node: u32, text: String },
+    /// `el.innerHTML = …`: parse a fragment and replace the element's children.
+    Html { node: u32, html: String },
     /// `el.setAttribute(name, value)`, and the `className` and `id` that are attributes underneath
     /// all along.
     SetAttr {
@@ -547,6 +648,10 @@ pub struct Page {
     pub user_agent: String,
     /// The tab's name, which is what `document.title` reads.
     pub title: String,
+    /// The current history entry's JSON state and the tab's entry count. The realm keeps the
+    /// values optimistic within one script and refreshes them from this snapshot next time.
+    pub history_state: String,
+    pub history_length: usize,
     /// The viewport and media preferences the current page was laid out with. `matchMedia` and the
     /// window's dimensions are answers about this state, not values invented by the realm.
     pub media: MediaCtx,
@@ -601,6 +706,11 @@ pub struct Outcome {
     /// The script's own failure — a syntax error, a thrown value. A page does not end here: the
     /// engine reports it and carries on with the document that parsed.
     pub error: Option<String>,
+    /// Raw imports whose source has not been supplied yet. The engine fetches these and asks the
+    /// realm to retry the module's loading phase.
+    pub module_requests: Vec<ModuleRequest>,
+    /// Whether module loading is waiting for those requests rather than failing.
+    pub module_pending: bool,
 }
 
 impl Outcome {
@@ -610,6 +720,7 @@ impl Outcome {
             effects: Vec::new(),
             value: String::new(),
             error: Some("the script engine is gone".to_string()),
+            ..Default::default()
         }
     }
 }
@@ -621,6 +732,12 @@ pub enum Request {
     Open { page: Arc<Page> },
     /// Run a `<script>` body. The source a timer armed comes back the same way.
     Run { source: String, page: Arc<Page> },
+    /// Load, link, and evaluate a module root, supplying any newly arrived source answers.
+    RunModule {
+        root: ModuleSource,
+        sources: Vec<ModuleSource>,
+        page: Arc<Page>,
+    },
     /// Run source and keep its value, for the shell's console and for tests.
     Evaluate { source: String, page: Arc<Page> },
     /// Something happened to the document. The realm decides which listeners hear it and in what
@@ -644,6 +761,12 @@ pub enum Request {
     /// document snapshot has been updated.
     Mutate {
         mutations: Vec<Mutation>,
+        page: Arc<Page>,
+    },
+    /// A network reply for an asynchronous `XMLHttpRequest` or `fetch`.
+    XhrComplete {
+        id: u32,
+        response: XhrResponse,
         page: Arc<Page>,
     },
     /// Close the thread.
@@ -704,6 +827,30 @@ impl Runtime {
     pub fn run_shared(&mut self, source: &str, page: &Arc<Page>) -> Outcome {
         self.ask(Request::Run {
             source: source.to_string(),
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Load and evaluate a module, returning any imports the engine still needs to fetch.
+    pub fn run_module(
+        &mut self,
+        root: ModuleSource,
+        sources: Vec<ModuleSource>,
+        page: &Page,
+    ) -> Outcome {
+        self.run_module_shared(root, sources, &Arc::new(page.clone()))
+    }
+
+    /// Module evaluation with an already shared snapshot.
+    pub fn run_module_shared(
+        &mut self,
+        root: ModuleSource,
+        sources: Vec<ModuleSource>,
+        page: &Arc<Page>,
+    ) -> Outcome {
+        self.ask(Request::RunModule {
+            root,
+            sources,
             page: Arc::clone(page),
         })
     }
@@ -780,6 +927,15 @@ impl Runtime {
     pub fn mutate_shared(&mut self, mutations: &[Mutation], page: &Arc<Page>) -> Outcome {
         self.ask(Request::Mutate {
             mutations: mutations.to_vec(),
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Deliver an asynchronous XHR reply to the realm that requested it.
+    pub fn xhr_complete(&mut self, id: u32, response: XhrResponse, page: &Arc<Page>) -> Outcome {
+        self.ask(Request::XhrComplete {
+            id,
+            response,
             page: Arc::clone(page),
         })
     }

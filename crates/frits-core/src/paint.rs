@@ -37,11 +37,39 @@ impl Atlas {
 /// An image that layout already decoded and scaled.
 #[derive(Debug)]
 pub struct ImageBits {
+    /// Intrinsic width in CSS pixels. For a raster image this is also its decoded
+    /// pixel width; a supersampled SVG keeps its viewBox size here.
     pub width: u32,
+    /// Intrinsic height in CSS pixels, with the same meaning as `width`.
     pub height: u32,
+    /// Raster texels per intrinsic CSS pixel. Vector pictures use this to retain
+    /// detail when they are painted at a larger size or on a high-DPI display.
+    pub raster_scale: u32,
     pub rgba: Arc<Vec<u8>>,
     /// Source URL, kept for the `images loaded` stat.
     pub src: String,
+    /// Coverage belonging to SVG `currentColor` paths. The RGBA image stores those
+    /// paths as white; painting can replace just this component with the element's
+    /// computed colour without changing fixed-colour paths in the same picture.
+    pub current_color: Option<Arc<Vec<u8>>>,
+}
+
+impl ImageBits {
+    #[inline]
+    pub fn raster_width(&self) -> u32 {
+        self.width.saturating_mul(self.raster_scale.max(1))
+    }
+
+    #[inline]
+    pub fn raster_height(&self) -> u32 {
+        self.height.saturating_mul(self.raster_scale.max(1))
+    }
+
+    /// Convert a rectangle in intrinsic picture coordinates to raster texels.
+    pub fn raster_source(&self, src: Rect) -> Rect {
+        let scale = self.raster_scale.max(1) as f32;
+        Rect::new(src.x * scale, src.y * scale, src.w * scale, src.h * scale)
+    }
 }
 
 /// The page's fetched background pictures, keyed by [`crate::style::BgImage::key`] — the
@@ -91,9 +119,12 @@ pub struct TextRun {
 pub struct ImageInstance {
     pub rect: Rect,
     pub bits: Arc<ImageBits>,
-    /// The part of the picture this instance shows, in texels: whatever `object-fit`
-    /// gave up — the box's spare room or the picture's spare pixels — is out of it.
+    /// The part of the picture this instance shows, in intrinsic picture units:
+    /// whatever `object-fit` gave up — the box's spare room or the picture's spare
+    /// pixels — is out of it. The painter scales this to the raster's texels.
     pub src: Rect,
+    /// Colour for an SVG picture's `currentColor` component, if it has one.
+    pub tint: Option<Color>,
 }
 
 /// A clip region: content pushed inside is intersected with `rect` (rounded
