@@ -325,9 +325,7 @@ impl<'a> Glyphs<'a> {
         let raster = self.sheet.swash.get_image(&mut *self.fonts, key);
         // Read out what is needed before the sheet is written to: `swash` owns the image the
         // reference points into, and the atlas is not its to hand out.
-        let Some(image) = raster.as_ref() else {
-            return None;
-        };
+        let image = raster.as_ref()?;
         let (width, height) = (image.placement.width, image.placement.height);
         let (left, top) = (image.placement.left, image.placement.top);
         let mask = matches!(image.content, SwashContent::Mask);

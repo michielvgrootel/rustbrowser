@@ -359,8 +359,9 @@ pub enum Align {
 }
 
 /// A `<length>` / `<percentage>` / keyword combo as stored in computed style.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Length {
+    #[default]
     Auto,
     Px(f32),
     /// 0..1 fraction of the reference size (`resolve` multiplies).
@@ -590,12 +591,6 @@ pub struct GridTemplateAreas {
     pub row_count: u16,
     /// The number of columns the template wrote — one per cell.
     pub column_count: u16,
-}
-
-impl Default for Length {
-    fn default() -> Self {
-        Length::Auto
-    }
 }
 
 /// Everything a length can be relative to at resolution time.
@@ -1842,6 +1837,9 @@ pub struct ComputedStyle {
     pub white_space: WhiteSpace,
     /// `text-wrap`: `nowrap` keeps this box's text on a single line.
     pub text_wrap: TextWrap,
+    /// `-webkit-line-clamp`: the maximum number of lines a legacy
+    /// `-webkit-box` container may generate. `None` is the initial value.
+    pub line_clamp: Option<usize>,
     /// `overflow-wrap`: whether a word no line will hold breaks mid-word (§CSS-TEXT-3 §5.4).
     pub overflow_wrap: OverflowWrap,
     /// `word-break`: whether lines may break between any two characters within a word
@@ -2085,6 +2083,7 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
             text_wrap: TextWrap::Wrap,
+            line_clamp: None,
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
             // §6.3.1's initial value: the soft hyphen is honoured, the dictionary is not.
@@ -2481,11 +2480,16 @@ mod tests {
 
     #[test]
     fn inheritance_copies_text_props_only() {
-        let mut parent = ComputedStyle::default();
-        parent.color = Color::rgb(1, 2, 3);
-        parent.font.size = 13.0;
-        parent.text_align = TextAlign::Center;
-        parent.margin = Sides::all(Length::Px(8.0));
+        let parent = ComputedStyle {
+            color: Color::rgb(1, 2, 3),
+            font: FontSpec {
+                size: 13.0,
+                ..FontSpec::default()
+            },
+            text_align: TextAlign::Center,
+            margin: Sides::all(Length::Px(8.0)),
+            ..ComputedStyle::default()
+        };
         let mut child = ComputedStyle::default();
         child.inherit_from(&parent);
         assert_eq!(child.color, Color::rgb(1, 2, 3));
@@ -2609,14 +2613,19 @@ mod tests {
     /// figure the cascade left behind, so the same written ring grows with the box it rings.
     #[test]
     fn a_ring_weighs_its_em_by_the_box_it_rings() {
-        let mut s = ComputedStyle::default();
-        s.outline_style = BorderStyle::Solid;
-        s.outline_width = Length::Calc {
-            px: 2.0,
-            em: 0.5,
-            percent: 0.0,
+        let mut s = ComputedStyle {
+            outline_style: BorderStyle::Solid,
+            outline_width: Length::Calc {
+                px: 2.0,
+                em: 0.5,
+                percent: 0.0,
+            },
+            font: FontSpec {
+                size: 20.0,
+                ..FontSpec::default()
+            },
+            ..ComputedStyle::default()
         };
-        s.font.size = 20.0;
         assert_eq!(
             s.outline().expect("a ring").width,
             12.0,

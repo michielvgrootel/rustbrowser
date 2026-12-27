@@ -95,6 +95,10 @@ use crate::resource::{decode_image, Resources};
 use crate::style::{SheetRef, StyleCache};
 use crate::timers::{Task, Timers};
 
+type JsRectRow = (u32, [f64; 4]);
+type JsScrollRow = (u32, [f64; 2]);
+type JsGeometry = (Vec<JsRectRow>, Vec<JsRectRow>, Vec<JsScrollRow>);
+
 /// How many exchanges may be out at once. Keep the queue bounded: independent
 /// stylesheets and images should be able to overlap without creating a thread per
 /// resource on a page that names hundreds of them.
@@ -1225,7 +1229,7 @@ impl Engine {
     /// which is a networking fact this half of the engine owns. What never arrives —
     /// refused, unresolved, still on the wire — is simply not in the map, which is the
     /// same answer as "no image" and the one a box can be sized from.
-    fn page_images(&self) -> Images {
+    fn page_images(&mut self) -> Images {
         let mut out = Images::default();
         for raw in self.page.extracted.images.iter() {
             if out.contains_key(raw) {
@@ -1236,6 +1240,43 @@ impl Engine {
             };
             if let Some(bits) = self.resources.image(&url.serialize()) {
                 out.insert(raw.clone(), bits);
+            }
+        }
+        // A direct inline SVG has no `src` or `<use>` for extraction to fetch.
+        // Serialize and decode it once, under the same node key the formatter
+        // uses, so icons made of paths participate in layout and paint too.
+        let inline = self
+            .page
+            .doc
+            .descendants(NodeId::ROOT)
+            .into_iter()
+            .filter_map(|id| {
+                let is_svg = self
+                    .page
+                    .doc
+                    .tag_of(id)
+                    .is_some_and(|tag| self.page.doc.atom(tag) == "svg");
+                (is_svg && self.page.doc.replaced_image_source(id).is_none())
+                    .then(|| (id, frits_html::serialize(&self.page.doc, id)))
+            })
+            .collect::<Vec<_>>();
+        for (id, source) in inline {
+            // The document pointer keeps a cached icon from being reused by a
+            // later document whose node numbers happen to match.
+            let key = format!("inline-svg:{:p}:{}", &self.page.doc, id.0);
+            if self.resources.image_failed(&key) {
+                continue;
+            }
+            if let Some(bits) = self.resources.image(&key) {
+                out.insert(key, bits);
+                continue;
+            }
+            match crate::svg::decode(source.as_bytes(), &key) {
+                Ok(bits) => {
+                    self.resources.put_image(bits.clone());
+                    out.insert(key, bits);
+                }
+                Err(_) => self.resources.fail_image(&key),
             }
         }
         out
@@ -3208,13 +3249,7 @@ impl Engine {
     /// box belonging to an element. The realm subtracts the viewport scroll when it answers
     /// `getBoundingClientRect` or computes an intersection, so all three views use the same layout
     /// as painting and hit testing. One walk supplies all of them to each realm snapshot.
-    fn js_geometry(
-        &self,
-    ) -> (
-        Vec<(u32, [f64; 4])>,
-        Vec<(u32, [f64; 4])>,
-        Vec<(u32, [f64; 2])>,
-    ) {
+    fn js_geometry(&self) -> JsGeometry {
         fn union(out: &mut FxHashMap<NodeId, Rect>, id: NodeId, rect: Rect) {
             out.entry(id)
                 .and_modify(|bounds| {
@@ -5715,11 +5750,7 @@ mod tests {
             .expect("a CPU buffer")
             .rgba;
         assert!(
-            frame
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| *pixel == [10, 20, 30, 255]),
+            frame.as_chunks::<4>().0.contains(&[10, 20, 30, 255]),
             "the sheet the two pages share was applied to the one that just arrived"
         );
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
@@ -11640,6 +11671,12 @@ mod tests {
                     }
                     Err(error) => panic!("accept loopback request: {error}"),
                 };
+                // The listener is nonblocking so the accept loop can observe its deadline.
+                // Accepted streams may inherit that mode on macOS; request headers need a
+                // blocking read with a timeout rather than a spurious WouldBlock panic.
+                stream
+                    .set_nonblocking(false)
+                    .expect("blocking request stream");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("request read timeout");
@@ -12050,6 +12087,22 @@ mod tests {
             !lines.iter().any(|line| line.contains("fetch error")),
             "{lines:?}"
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn direct_inline_svg_is_decoded_for_layout_without_a_fetch() {
+        let page = r#"<!doctype html><svg width="26" height="26" viewBox="0 0 26 26"><path d="M0 0h26v26H0z"/></svg>"#;
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, _events) = open(&address(&dir, "page.html"));
+        let images = engine.page_images();
+        assert!(
+            images
+                .values()
+                .any(|bits| bits.width == 26 && bits.height == 26),
+            "the inline paths must become a picture layout can size and paint"
+        );
+        assert_eq!(engine.page.requests, 1, "inline SVG needs no image request");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

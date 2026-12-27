@@ -190,6 +190,10 @@ impl<'a> Tokenizer<'a> {
 
     /// The next token. Tokens the spec says to drop are dropped here, so the
     /// tree builder never has to think about them.
+    ///
+    /// This is an event API rather than an `Iterator`: EOF is a token and callers
+    /// may continue polling after it.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Token {
         loop {
             if let Some(raw) = self.raw {

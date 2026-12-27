@@ -900,10 +900,7 @@ impl<'a> Parser<'a> {
             return;
         }
         let mut i = start;
-        loop {
-            let Some(Afe::El(old)) = self.afe.get(i).copied() else {
-                break;
-            };
+        while let Some(Afe::El(old)) = self.afe.get(i).copied() {
             let tag = self.afe_tag(Afe::El(old)).unwrap_or("").to_string();
             self.afe.remove(i);
             // A formatting element that was foster-parented out of a table is

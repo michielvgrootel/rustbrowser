@@ -19,7 +19,7 @@ const MAX_SVG_RASTER_PIXELS: u64 = 4_000_000;
 /// Is this an SVG payload rather than a raster image?
 pub fn is_svg(bytes: &[u8], src: &str) -> bool {
     let path = src
-        .split(|c| c == '?' || c == '#')
+        .split(['?', '#'])
         .next()
         .unwrap_or(src)
         .to_ascii_lowercase();
@@ -106,10 +106,10 @@ impl Canvas {
             let dst_a = self.rgba[at + 3] as f32 / 255.0;
             let out_a = alpha + dst_a * (1.0 - alpha);
             if out_a > 0.0 {
-                for channel in 0..3 {
-                    let dst = self.rgba[at + channel] as f32 / 255.0;
-                    let value = (src[channel] * alpha + dst * dst_a * (1.0 - alpha)) / out_a;
-                    self.rgba[at + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                for (dst, source) in self.rgba[at..at + 3].iter_mut().zip(src.iter()) {
+                    let old = *dst as f32 / 255.0;
+                    let value = (*source * alpha + old * dst_a * (1.0 - alpha)) / out_a;
+                    *dst = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
                 self.rgba[at + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
@@ -420,11 +420,11 @@ fn shape_path(doc: &Document, id: NodeId, tag: &str) -> Option<String> {
                 .filter(|part| !part.is_empty())
                 .map(number)
                 .collect::<Option<_>>()?;
-            if values.len() < 4 || values.len() % 2 != 0 {
+            if values.len() < 4 || !values.len().is_multiple_of(2) {
                 return None;
             }
             let mut path = format!("M{} {}", values[0], values[1]);
-            for pair in values.chunks_exact(2).skip(1) {
+            for pair in values.as_chunks::<2>().0.iter().skip(1) {
                 path.push_str(&format!("L{} {}", pair[0], pair[1]));
             }
             if tag == "polygon" {
@@ -470,11 +470,11 @@ fn render_node(
     let tag = doc.atom(node.tag);
     match tag {
         "defs" | "clippath" | "mask" | "pattern" | "marker" | "title" | "desc" | "metadata"
-        | "style" => return Ok(()),
-        "symbol" => return Ok(()),
+        | "style" => Ok(()),
+        "symbol" => Ok(()),
         "g" | "svg" => {
             let style = inherited(doc, id, parent);
-            return render_children(doc, id, &style, canvas, transform, depth);
+            render_children(doc, id, &style, canvas, transform, depth)
         }
         "path" => {
             let style = inherited(doc, id, parent);
@@ -484,14 +484,14 @@ fn render_node(
             // The HTML tree builder can leave a self-closing foreign path open
             // when another path follows it. Those are parser siblings in SVG
             // terms, so walk the nested nodes instead of dropping them.
-            return render_children(doc, id, parent, canvas, transform, depth);
+            render_children(doc, id, parent, canvas, transform, depth)
         }
         "rect" | "circle" | "ellipse" | "polygon" | "polyline" => {
             let style = inherited(doc, id, parent);
             if let Some(data) = shape_path(doc, id, tag) {
                 render_path(canvas, &data, transform, &style)?;
             }
-            return render_children(doc, id, parent, canvas, transform, depth);
+            render_children(doc, id, parent, canvas, transform, depth)
         }
         "use" => {
             let href = attr(doc, id, "href")
@@ -511,15 +511,13 @@ fn render_node(
             if matches!(target_tag, "symbol" | "g" | "svg") {
                 return render_children(doc, target, &target_style, canvas, transform, depth);
             }
-            return render_node(doc, target, &style, canvas, transform, depth);
+            render_node(doc, target, &style, canvas, transform, depth)
         }
-        "text" | "image" | "foreignobject" => {
-            return Err(format!("SVG <{tag}> is not supported"));
-        }
-        "line" => return Ok(()),
+        "text" | "image" | "foreignobject" => Err(format!("SVG <{tag}> is not supported")),
+        "line" => Ok(()),
         _ => {
             let style = inherited(doc, id, parent);
-            return render_children(doc, id, &style, canvas, transform, depth);
+            render_children(doc, id, &style, canvas, transform, depth)
         }
     }
 }
@@ -611,8 +609,10 @@ mod tests {
         assert_eq!(image.rgba.len(), 8 * 4 * 4);
         assert!(image
             .rgba
-            .chunks_exact(4)
-            .all(|pixel| pixel == [255, 255, 255, 255]));
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [255, 255, 255, 255]));
         let current = image.current_color.as_ref().unwrap();
         assert_eq!(current.len(), 8 * 4);
         assert!(current.iter().all(|coverage| *coverage == 255));

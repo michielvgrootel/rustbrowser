@@ -552,15 +552,12 @@ impl SelParser {
         let mut quote: Option<char> = None;
         while let Some(c) = self.peek() {
             self.i += 1;
-            match quote {
-                Some(q) => {
-                    out.push(c);
-                    if c == q {
-                        quote = None;
-                    }
-                    continue;
+            if let Some(q) = quote {
+                out.push(c);
+                if c == q {
+                    quote = None;
                 }
-                None => {}
+                continue;
             }
             match c {
                 '(' => {
@@ -891,7 +888,7 @@ fn attr_match(doc: &Document, node: NodeId, name: &str, op: AttrOp, want: &str, 
     }
 }
 
-fn tag<'a>(doc: &'a Document, node: NodeId) -> &'a str {
+fn tag(doc: &Document, node: NodeId) -> &str {
     doc.tag_of(node).map(|a| doc.atom(a)).unwrap_or("")
 }
 
@@ -934,7 +931,7 @@ fn elements_after_type(doc: &Document, node: NodeId) -> usize {
 }
 
 /// `a[href]`/`area[href]`/`link[href]` — the link-ish elements.
-fn link_href<'a>(doc: &'a Document, node: NodeId) -> Option<&'a str> {
+fn link_href(doc: &Document, node: NodeId) -> Option<&str> {
     match tag(doc, node) {
         "a" | "area" | "link" => attr(doc, node, "href"),
         _ => None,
@@ -1322,11 +1319,13 @@ mod tests {
         let d = doc(PAGE);
         let inputs = all(&d, "input");
         let links = all(&d, "a");
-        let mut ctx = MatchCtx::default();
-        ctx.hover = MatchCtx::hover_chain(&d, links[0]);
-        ctx.focus = Some(links[1]);
-        ctx.visited.insert("/y".into());
-        ctx.target = Some("inside".into());
+        let ctx = MatchCtx {
+            hover: MatchCtx::hover_chain(&d, links[0]),
+            focus: Some(links[1]),
+            target: Some("inside".into()),
+            visited: ["/y".to_string()].into_iter().collect(),
+            ..MatchCtx::default()
+        };
         let m = |s: &str, n: NodeId| matches(&d, &sel(s), n, &ctx);
 
         assert!(m("a:hover", links[0]));

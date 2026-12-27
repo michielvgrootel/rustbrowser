@@ -174,7 +174,7 @@ impl Extracted {
 }
 
 /// `attr` of `id`, through a name that may never have been interned.
-fn attr<'a>(doc: &'a Document, id: NodeId, name: Option<frits_core::Atom>) -> Option<&'a str> {
+fn attr(doc: &Document, id: NodeId, name: Option<frits_core::Atom>) -> Option<&str> {
     doc.attr(id, name?).map(str::trim).filter(|v| !v.is_empty())
 }
 

@@ -579,9 +579,11 @@ mod tests {
 
     #[test]
     fn stats_and_caps_helpers() {
-        let mut s = EngineStats::default();
-        s.parse_ms = 1.0;
-        s.layout_ms = 2.5;
+        let s = EngineStats {
+            parse_ms: 1.0,
+            layout_ms: 2.5,
+            ..EngineStats::default()
+        };
         assert!((s.render_ms() - 3.5).abs() < 1e-9);
         assert_eq!(s.timings().len(), 7);
         assert_eq!(s.layout_stats().micro, 2500);

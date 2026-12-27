@@ -90,7 +90,7 @@ pub fn hit_test(tree: &LayoutTree, doc: &Document, x: f32, y: f32) -> Option<Hit
 /// float, an inline broken across lines — have no single right answer to hand back
 /// anyway. This serves scrolling a focus change into view, where any of its boxes
 /// will do.
-pub fn box_of<'a>(root: &'a LayoutBox, node: NodeId) -> Option<&'a LayoutBox> {
+pub fn box_of(root: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
     if root.node == Some(node) {
         return Some(root);
     }

@@ -53,8 +53,7 @@ fn dump_boxes() {
     let url = std::env::var("TW_FILE").unwrap_or_else(|_| "file:///tmp/tw-c-b2.html".to_string());
     // A diagnostic for a capture that lives in /tmp, not a suite test: on a machine
     // without it there is nothing to dump and nothing to fail.
-    if url.starts_with("file://") {
-        let path = &url["file://".len()..];
+    if let Some(path) = url.strip_prefix("file://") {
         if !std::path::Path::new(path).exists() {
             println!("no capture at {url}; set TW_FILE to one to dump it");
             return;

@@ -391,10 +391,7 @@ pub fn parse_length(s: &str) -> Option<Length> {
 fn eval_minmax(inner: &str, want_min: bool, r: &LengthRef) -> Option<Length> {
     let mut acc: Option<f32> = None;
     for p in split_top(inner, ',') {
-        let v = match parse_length_at(p, r)?.px() {
-            Some(v) => v,
-            None => return None,
-        };
+        let v = parse_length_at(p, r)?.px()?;
         acc = Some(match acc {
             None => v,
             Some(c) if want_min => c.min(v),

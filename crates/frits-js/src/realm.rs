@@ -426,23 +426,17 @@ fn evaluate_module(
                 return Ok(pending_module(missing));
             }
             PromiseState::Pending => {
-                if let Err(error) = jobs {
-                    return Err(error);
-                }
+                jobs?;
                 return Err(JsNativeError::typ()
                     .with_message("module loading did not finish")
                     .into());
             }
             PromiseState::Rejected(reason) => {
-                if let Err(error) = jobs {
-                    return Err(error);
-                }
+                jobs?;
                 return Err(JsError::from_opaque(reason));
             }
             PromiseState::Fulfilled(_) => {
-                if let Err(error) = jobs {
-                    return Err(error);
-                }
+                jobs?;
             }
         }
         module.link(context)?;
@@ -454,9 +448,7 @@ fn evaluate_module(
         let dynamic_missing = loader.take_missing();
         match evaluation.state() {
             PromiseState::Fulfilled(_) => {
-                if let Err(error) = jobs {
-                    return Err(error);
-                }
+                jobs?;
                 if let Some(request) = dynamic_missing.first() {
                     return Err(JsNativeError::typ()
                         .with_message(format!(
@@ -472,9 +464,7 @@ fn evaluate_module(
                 Err(JsError::from_opaque(reason))
             }
             PromiseState::Pending => {
-                if let Err(error) = jobs {
-                    return Err(error);
-                }
+                jobs?;
                 Err(JsNativeError::typ()
                     .with_message("top-level await is not supported by this engine")
                     .into())
@@ -1379,7 +1369,7 @@ fn intersection_watch_native(
 ) -> Result<JsValue, JsError> {
     push(
         context,
-        Effect::IntersectionWatch(args.get(0).map(|v| v.to_boolean()).unwrap_or(false)),
+        Effect::IntersectionWatch(args.first().map(|v| v.to_boolean()).unwrap_or(false)),
     );
     Ok(JsValue::undefined())
 }
@@ -1447,7 +1437,7 @@ fn history_go_native(
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     let delta = args
-        .get(0)
+        .first()
         .and_then(|value| value.as_number())
         .filter(|number| number.is_finite())
         .map(|number| number as isize)
@@ -1961,7 +1951,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         .filter(|character| !matches!(character, ' ' | '\t' | '\n' | '\u{000c}' | '\r'))
         .collect();
     let mut encoded = compact.into_bytes();
-    if encoded.len() % 4 == 0 && encoded.last() == Some(&b'=') {
+    if encoded.len().is_multiple_of(4) && encoded.last() == Some(&b'=') {
         encoded.pop();
         if encoded.last() == Some(&b'=') {
             encoded.pop();
@@ -1974,7 +1964,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    while encoded.len() % 4 != 0 {
+    while !encoded.len().is_multiple_of(4) {
         encoded.push(b'=');
     }
     base64_decoder().decode(encoded).ok()

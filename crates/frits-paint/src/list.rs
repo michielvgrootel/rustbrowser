@@ -4694,7 +4694,7 @@ mod glyph_tests {
             "which is a solid rule until the page says otherwise"
         );
         assert!(
-            plain_w >= 1.0 && plain_w < 6.0,
+            (1.0..6.0).contains(&plain_w),
             "the font's own weight at 24px: {plain_w}"
         );
     }

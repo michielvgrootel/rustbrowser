@@ -4,7 +4,6 @@
 //! network replies; this file only translates between raw import requests and parsed modules.
 
 use std::cell::RefCell;
-use std::future::Future;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -219,70 +218,68 @@ impl FritsModuleLoader {
 }
 
 impl ModuleLoader for FritsModuleLoader {
-    fn load_imported_module(
+    async fn load_imported_module(
         self: Rc<Self>,
         referrer: Referrer,
         request: boa_engine::module::ModuleRequest,
         context: &RefCell<&mut Context>,
-    ) -> impl Future<Output = JsResult<Module>> {
-        async move {
-            if !matches!(&referrer, Referrer::Module(_)) {
-                if let Some(fallback) = self.fallback.clone() {
-                    return fallback
-                        .load_imported_module(referrer, request, context)
-                        .await;
-                }
-                return Err(JsNativeError::typ()
-                    .with_message("module resolution is disabled for this context")
-                    .into());
+    ) -> JsResult<Module> {
+        if !matches!(&referrer, Referrer::Module(_)) {
+            if let Some(fallback) = self.fallback.clone() {
+                return fallback
+                    .load_imported_module(referrer, request, context)
+                    .await;
             }
-            let result = (|| {
-                let referrer_url = match &referrer {
-                    Referrer::Module(module) => self.state.borrow().urls.get(module).cloned(),
-                    // A dynamic import from a classic script starts at the document address.
-                    _ => Some(self.state.borrow().document_url.clone()),
-                };
-                let Some(referrer_url) = referrer_url else {
-                    return Err(JsNativeError::typ()
-                        .with_message("the importing module has no engine address")
-                        .into());
-                };
-                let request = ModuleRequest {
-                    referrer: referrer_url,
-                    specifier: request.specifier().to_std_string_escaped(),
-                    attributes: request
-                        .attributes()
-                        .iter()
-                        .map(|attribute| {
-                            (
-                                attribute.key().to_std_string_escaped(),
-                                attribute.value().to_std_string_escaped(),
-                            )
-                        })
-                        .collect(),
-                };
-                let url = self.state.borrow().aliases.get(&request).cloned();
-                let Some(url) = url else {
-                    self.record_missing(request.clone());
-                    return Err(JsNativeError::typ()
-                        .with_message(format!(
-                            "module source was not supplied for `{}`",
-                            request.specifier
-                        ))
-                        .into());
-                };
-                let module = self.load_url(&url, Some(request), &mut context.borrow_mut())?;
-                if let Referrer::Module(referrer) = referrer {
-                    let mut state = self.state.borrow_mut();
-                    let imports = state.imports.entry(referrer).or_default();
-                    if !imports.contains(&module) {
-                        imports.push(module.clone());
-                    }
-                }
-                Ok(module)
-            })();
-            result
+            return Err(JsNativeError::typ()
+                .with_message("module resolution is disabled for this context")
+                .into());
         }
+        let result = (|| {
+            let referrer_url = match &referrer {
+                Referrer::Module(module) => self.state.borrow().urls.get(module).cloned(),
+                // A dynamic import from a classic script starts at the document address.
+                _ => Some(self.state.borrow().document_url.clone()),
+            };
+            let Some(referrer_url) = referrer_url else {
+                return Err(JsNativeError::typ()
+                    .with_message("the importing module has no engine address")
+                    .into());
+            };
+            let request = ModuleRequest {
+                referrer: referrer_url,
+                specifier: request.specifier().to_std_string_escaped(),
+                attributes: request
+                    .attributes()
+                    .iter()
+                    .map(|attribute| {
+                        (
+                            attribute.key().to_std_string_escaped(),
+                            attribute.value().to_std_string_escaped(),
+                        )
+                    })
+                    .collect(),
+            };
+            let url = self.state.borrow().aliases.get(&request).cloned();
+            let Some(url) = url else {
+                self.record_missing(request.clone());
+                return Err(JsNativeError::typ()
+                    .with_message(format!(
+                        "module source was not supplied for `{}`",
+                        request.specifier
+                    ))
+                    .into());
+            };
+            let module = self.load_url(&url, Some(request), &mut context.borrow_mut())?;
+            if let Referrer::Module(referrer) = referrer {
+                let mut state = self.state.borrow_mut();
+                let imports = state.imports.entry(referrer).or_default();
+                if !imports.contains(&module) {
+                    imports.push(module.clone());
+                }
+            }
+            Ok(module)
+        })();
+        result
     }
 
     fn init_import_meta(

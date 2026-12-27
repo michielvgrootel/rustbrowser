@@ -79,9 +79,9 @@ use frits_core::geometry::{Edges, Pt, Rect, Sz};
 use frits_core::layout::{BoxKind, CollapsedBorders, LayoutBox, LineBox};
 use frits_core::paint::ImageBits;
 use frits_core::style::{
-    BorderCollapse, BorderStyle, Clear, ComputedStyle, Display, Float as CssFloat, FontSpec,
-    GridTemplate, GridTrack, Length, OverflowWrap, Position, ResolveCtx, TableLayout, TextAlign,
-    TextWrap, VerticalAlign, Visibility, WhiteSpace, WordBreak,
+    BorderCollapse, BorderStyle, Clear, ComputedStyle, Display, FlexDirection, Float as CssFloat,
+    FontSpec, GridTemplate, GridTrack, Length, OverflowWrap, Position, ResolveCtx, TableLayout,
+    TextAlign, TextWrap, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use frits_core::Color;
 use rustc_hash::FxHashMap;
@@ -945,35 +945,44 @@ impl Flow<'_> {
             }),
             _ => None,
         };
-        let content_w = match spec_w {
-            Some(w) if border_box => (w - h_extra).max(0.0),
-            Some(w) => w.max(0.0),
-            // Both edges resolved: the width the caller solved out of them, and
-            // its decorations are already inside that figure.
-            None if fill_w => (solved.0.unwrap_or(0.0) - h_extra).max(0.0),
-            // A box with a picture in hand takes its width from the picture rather than
-            // from the line it fills or the content it wraps (§10.3.2) — the figure
-            // shrink-to-fit reaches through `content_widths`, arrived at directly
-            // because a settled height has to come into it here. Nothing clamps it: an
-            // image wider than the block it was written in overflows that block, which
-            // is what CSS does with one and what `max-width: 100%` is for.
-            None if picture_w.is_some() => picture_w.unwrap_or(0.0),
-            // A table whose width the page left `auto` is sized by its columns rather
-            // than by the block it was written in: §17.5 asks for the same figure
-            // §10.3.5 works out for a float — as wide as its columns want, no wider
-            // than the space it has, and never narrower than the words inside it. The
-            // measure comes from `content_widths`, which answers for a table, so one
-            // column pass covers a table in the flow, in a float, in an atomic inline
-            // and inside another table's cell.
-            None if self.is_table(id) => {
-                (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail)
+        let content_w = if fill_w && fill_h {
+            // Flex and grid have already solved both axes. Their result is the
+            // item's used size; a percentage width on the item must not resolve
+            // against the whole container and throw that result away.
+            (solved.0.unwrap_or(0.0) - h_extra).max(0.0)
+        } else {
+            match spec_w {
+                Some(w) if border_box => (w - h_extra).max(0.0),
+                Some(w) => w.max(0.0),
+                // Both edges resolved: the width the caller solved out of them, and
+                // its decorations are already inside that figure.
+                None if fill_w => (solved.0.unwrap_or(0.0) - h_extra).max(0.0),
+                // A box with a picture in hand takes its width from the picture rather than
+                // from the line it fills or the content it wraps (§10.3.2) — the figure
+                // shrink-to-fit reaches through `content_widths`, arrived at directly
+                // because a settled height has to come into it here. Nothing clamps it: an
+                // image wider than the block it was written in overflows that block, which
+                // is what CSS does with one and what `max-width: 100%` is for.
+                None if picture_w.is_some() => picture_w.unwrap_or(0.0),
+                // A table whose width the page left `auto` is sized by its columns rather
+                // than by the block it was written in: §17.5 asks for the same figure
+                // §10.3.5 works out for a float — as wide as its columns want, no wider
+                // than the space it has, and never narrower than the words inside it. The
+                // measure comes from `content_widths`, which answers for a table, so one
+                // column pass covers a table in the flow, in a float, in an atomic inline
+                // and inside another table's cell.
+                None if self.is_table(id) => {
+                    (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail)
+                }
+                // Shrink-to-fit (§10.3.5): floats, atomic inlines and absolutely
+                // positioned boxes wrap their content instead of filling the line.
+                None if atomic => {
+                    (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail)
+                }
+                // §10.3.3: `width: auto` on a block fills the containing block
+                // *after* its own border and padding have taken their share.
+                None => (avail - h_extra).max(0.0),
             }
-            // Shrink-to-fit (§10.3.5): floats, atomic inlines and absolutely
-            // positioned boxes wrap their content instead of filling the line.
-            None if atomic => (self.intrinsic_width(text, id, avail) - h_extra).clamp(0.0, avail),
-            // §10.3.3: `width: auto` on a block fills the containing block
-            // *after* its own border and padding have taken their share.
-            None => (avail - h_extra).max(0.0),
         };
         // `min-width`/`max-width` bracket the same dimension `width` was written
         // against, so under `box-sizing: border-box` they come down to the content
@@ -996,19 +1005,23 @@ impl Flow<'_> {
 
         // --- height ----------------------------------------------------------
         // `NAN` marks an auto height, settled by the children once they are in.
-        let mut content_h = match fixed_h {
-            Some(h) => h,
-            // `top` and `bottom` both resolved with `height: auto`: the caller
-            // solved the height out of them, decorations included (§10.6.5).
-            None if fill_h => (solved.1.unwrap_or(0.0) - v_extra).max(0.0),
-            // Neither dimension the page fixed, or only the width: `aspect_ratio`
-            // answers with the declared ratio and, for a replaced box, with the
-            // picture's own (§10.3.2) — which is how an `<img>` gets the height its
-            // width implies.
-            None => match self.aspect_ratio(id) {
-                Some(ratio) if ratio > 0.0 => content_w / ratio,
-                _ => f32::NAN,
-            },
+        let mut content_h = if fill_w && fill_h {
+            (solved.1.unwrap_or(0.0) - v_extra).max(0.0)
+        } else {
+            match fixed_h {
+                Some(h) => h,
+                // `top` and `bottom` both resolved with `height: auto`: the caller
+                // solved the height out of them, decorations included (§10.6.5).
+                None if fill_h => (solved.1.unwrap_or(0.0) - v_extra).max(0.0),
+                // Neither dimension the page fixed, or only the width: `aspect_ratio`
+                // answers with the declared ratio and, for a replaced box, with the
+                // picture's own (§10.3.2) — which is how an `<img>` gets the height its
+                // width implies.
+                None => match self.aspect_ratio(id) {
+                    Some(ratio) if ratio > 0.0 => content_w / ratio,
+                    _ => f32::NAN,
+                },
+            }
         };
 
         let child_cb = CB {
@@ -1215,22 +1228,28 @@ impl Flow<'_> {
         // A known dimension is the item's own `width`/`height`, already
         // settled; what is left is the space the delegate offers, and an
         // intrinsic request asks the item's content for its size.
+        let deco = {
+            let node = self.tree.node(item);
+            let cb = CB {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: None,
+            };
+            self.used_padding(item, &node.style, cb).horizontal()
+                + self.used_borders(item, &node.style).horizontal()
+        };
         let cw = match input.known_dimensions.width {
             Some(w) => w,
             None => match input.available_space.width {
                 AvailableSpace::Definite(w) => w,
-                // An intrinsic query asks the item's content for its size, and a
-                // content measured against a definite width answers with that
-                // width's percentages — a `width: 100%` grandchild would report
-                // the container's whole width as the item's min-content and
-                // clamp the item past its basis (§Flexbox §7.1). The measure is
-                // of an indefinite containing block, and the engine's marker for
-                // one is a zero available width: `Length::resolve` reads a zero
-                // containing width as indefinite and lets the percentage fall
-                // back to `auto`, the way the delegate's own contribution rules
-                // (css-sizing §5.3) read it.
-                AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1,
-                AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0,
+                // `content_widths` answers in the content box, while `block_box`
+                // takes a containing-block width. Add the frame back for an
+                // intrinsic query, or padding would be subtracted a second time.
+                // An intrinsic query also uses a zero containing width so
+                // percentages behave as indefinite, as css-sizing §5.3 requires.
+                AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1 + deco,
+                AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0 + deco,
             },
         };
         let key = (item, cw.to_bits(), self.delegate_depth);
@@ -1541,10 +1560,7 @@ impl Flow<'_> {
                     static_pt: Pt::new(child_cb.x, child_cb.y),
                 });
             }
-            let empty_h = match child_cb.h {
-                Some(h) => h,
-                None => 0.0,
-            };
+            let empty_h = child_cb.h.unwrap_or(0.0);
             return Run {
                 boxes: Vec::new(),
                 lines: Vec::new(),
@@ -1616,10 +1632,7 @@ impl Flow<'_> {
                     root_style.gap.width = LengthPercentage::length(g);
                 }
             }
-            match tree.new_with_children(root_style, &nodes) {
-                Ok(r) => Some(r),
-                Err(_) => None,
-            }
+            tree.new_with_children(root_style, &nodes).ok()
         } else {
             None
         };
@@ -1676,7 +1689,7 @@ impl Flow<'_> {
                            _style: &::taffy::Style|
          -> LayoutOutput { self.measure_delegate_item(text, input, ctx) };
         if tree
-            .compute_layout_with_measure(root, available.clone(), &mut measure)
+            .compute_layout_with_measure(root, available, &mut measure)
             .is_err()
         {
             return self.block_children(text, container, child_cb, child_cb.w, floats, pending);
@@ -1918,7 +1931,17 @@ impl Flow<'_> {
             return None;
         }
         let src = node.node?;
-        let raw = self.doc.replaced_image_source(src)?;
+        let raw = match self.doc.replaced_image_source(src) {
+            Some(raw) => raw,
+            None if self
+                .doc
+                .tag_of(src)
+                .is_some_and(|tag| self.doc.atom(tag) == "svg") =>
+            {
+                format!("inline-svg:{:p}:{}", self.doc, src.0)
+            }
+            _ => return None,
+        };
         let raw = raw.trim();
         if raw.is_empty() {
             return None;
@@ -2099,6 +2122,9 @@ enum Atom {
     /// A box that behaves like a glyph but has its own formatting context:
     /// `inline-block`, `inline-flex`, `inline-grid`, or a replaced element.
     Atomic { owner: usize, chain: Vec<usize> },
+    /// A block-level box nested in a plain inline. It ends the inline run and
+    /// is laid out by the block formatter before the run resumes.
+    Block(usize),
     /// A float written inside inline content. §9.7 blockifies it wherever it
     /// appears, so it does not ride the line: the block container that owns this
     /// run places it as soon as the line breaker reaches it.
@@ -2167,7 +2193,9 @@ impl Flow<'_> {
             out.push(Atom::Float(id));
         } else if node.out_of_flow {
             out.push(Atom::Oof(id));
-        } else if !node.is_block_level() {
+        } else if node.is_block_level() {
+            out.push(Atom::Block(id));
+        } else {
             out.push(Atom::Atomic {
                 owner: id,
                 chain: chain.clone(),
@@ -2420,7 +2448,7 @@ fn chain_of(a: &Atom) -> &[usize] {
         Atom::Word { chain, .. } | Atom::Atomic { chain, .. } => chain,
         // Neither of these stays on the line, so the inline chain they were
         // written in closes before them.
-        Atom::Space { .. } | Atom::Break | Atom::Float(_) | Atom::Oof(_) => &[],
+        Atom::Space { .. } | Atom::Break | Atom::Block(_) | Atom::Float(_) | Atom::Oof(_) => &[],
     }
 }
 
@@ -2767,6 +2795,7 @@ impl Flow<'_> {
         // `white-space: nowrap` is one refusal of the breaker; `text-wrap: nowrap`
         // is the other, and either leaves the run a single line however narrow the box.
         let wraps = st.white_space.wraps() && st.text_wrap == TextWrap::Wrap;
+        let line_clamp = st.line_clamp;
         // `overflow-wrap`: whether a word too wide for its line may be cut, and at what point.
         let breaks = st.overflow_wrap;
         // `word-break`: whether lines may break between any two characters whatever the word
@@ -2804,6 +2833,7 @@ impl Flow<'_> {
         }
 
         while i < atoms.len() {
+            let mut placed_block = false;
             // The probe height is the strut's: the line can grow past it, but a
             // float only narrows the span it actually overlaps. `left`/`right` and
             // the line geometry go mutable because a float lifted out of this very
@@ -3042,6 +3072,24 @@ impl Flow<'_> {
                         x += w;
                         i += 1;
                     }
+                    Atom::Block(owner) => {
+                        let owner = *owner;
+                        if !frags.is_empty() {
+                            // Finish this inline run first. The block remains at
+                            // the same atom and is placed on the next pass.
+                            break;
+                        }
+                        cursor += self.collapsed_top(owner, cb.w);
+                        let placed =
+                            self.block_box(text, owner, cb, UNSOLVED, cursor, floats, pending);
+                        cursor = placed.rect.bottom() + self.collapsed_bottom(owner, cb.w);
+                        max_bottom = max_bottom.max(placed.max_bottom);
+                        max_right = max_right.max(placed.max_right);
+                        boxes.push(placed.node);
+                        i += 1;
+                        placed_block = true;
+                        break;
+                    }
                     Atom::Float(id) => {
                         let id = *id;
                         i += 1;
@@ -3086,6 +3134,11 @@ impl Flow<'_> {
                         i += 1;
                     }
                 }
+            }
+            if placed_block {
+                // The block owns the vertical space; do not manufacture an
+                // empty strut line around it.
+                continue;
             }
             if i >= atoms.len() {
                 consumed_all = true;
@@ -3206,6 +3259,11 @@ impl Flow<'_> {
             }
             cursor += line_h;
             line_no += 1;
+            if line_clamp.is_some_and(|max| line_no >= max) {
+                // The legacy clamp drops the remaining inline atoms, rather
+                // than letting them overflow the fixed-height title.
+                break;
+            }
             if consumed_all {
                 break;
             }
@@ -3870,15 +3928,19 @@ impl Flow<'_> {
             );
         }
         if self.delegate_depth < MAX_DELEGATE_DEPTH
-            && matches!(
-                node.style.display,
-                Display::InlineFlex | Display::InlineGrid
-            )
+            && node.delegated
+            && (node.style.display.is_grid()
+                || !matches!(
+                    node.style.flex_direction,
+                    FlexDirection::Column | FlexDirection::ColumnReverse
+                ))
         {
-            // An inline flex or grid container's children do not stack like ordinary
-            // block content. Ask the delegate for its intrinsic contribution instead
-            // of measuring those children as a vertical stack. The probe owns any
-            // subgrid answers it writes, so the real layout walk is untouched.
+            // Row flex and grid children do not stack like ordinary block
+            // content. Ask the delegate for their intrinsic contribution. A
+            // column flex container already has the right cross-axis answer in
+            // the ordinary walk, and delegating it would collapse its width to
+            // the widest word instead of the available row width. The probe
+            // owns any subgrid answers it writes, so the real walk is untouched.
             let mut probe = (*self).clone();
             probe.delegate_depth += 1;
             if let Some(widths) = probe.measure_delegated_content_widths(text, id, avail) {
@@ -5142,6 +5204,7 @@ impl Flow<'_> {
     /// above that hole has no box to hand its half to. Such a line stays whole on the side that has
     /// a box, which is what a browser draws, and what keeps a cell of a short last row from painting
     /// away half the border the page asked it to.
+    #[allow(clippy::needless_range_loop)] // row/column indices are the grid's coordinates
     fn collapse_borders(&self, table: usize, out: &mut FxHashMap<usize, Lines>) {
         let parts = self.table_parts(table);
         let slots = self.table_slots(&parts);
@@ -5552,6 +5615,7 @@ impl Flow<'_> {
     /// short of the bottom it grew to. A row settled here therefore says so on its
     /// [`RowTally`](RowTally::grown), the pass that places it having no use for a growth the row has
     /// been grown for twice.
+    #[allow(clippy::too_many_arguments)] // row measurement needs the table and row context together
     fn tally_rows(
         &mut self,
         text: &mut TextMeasurer,
@@ -6007,7 +6071,7 @@ impl Flow<'_> {
                 // The grid grows to whatever this cell reaches, each new column starting at the width
                 // the layer told it; the cell's own measure then makes of the column what §17.5.2.2
                 // asks — the larger of the two, floor and ceiling alike.
-                grid.grow_to(slot.col + slot.w, &layer);
+                grid.grow_to(slot.col + slot.w, layer);
                 if slot.w == 1 {
                     grid.min[slot.col] = grid.min[slot.col].max(mn);
                     grid.max[slot.col] = grid.max[slot.col].max(mx);
@@ -6033,7 +6097,7 @@ impl Flow<'_> {
         // the table's width in columns for the `<col>` elements by the time it reads a row, so they
         // are columns of this table whatever its rows say, and a width written on one of them is
         // room the table has to find with nothing standing in it.
-        grid.grow_to(layer.widths.len(), &layer);
+        grid.grow_to(layer.widths.len(), layer);
         // The gaps belong to the room a spanning cell has to work with, since its box reaches
         // across them; they are the table's own §17.6.1 gap, which is what it was measured at.
         grid.widen_spans(border_spacing(&self.tree.node(id).style).0);
@@ -6275,6 +6339,7 @@ impl Flow<'_> {
     /// inside `table_children` — a table the page told how tall to be is stacked once to find out
     /// how tall its rows want to be, and again with every standing row grown by its share of what
     /// the first stacking left over.
+    #[allow(clippy::too_many_arguments)] // stacking needs the table, row, and placement context together
     fn stack_parts(
         &mut self,
         text: &mut TextMeasurer,
@@ -6393,6 +6458,7 @@ impl Flow<'_> {
     /// row's own `height`, or its share of a table told to be taller than its rows want to be — and
     /// it is handed to [`tally_rows`](Flow::tally_rows) rather than applied here, since a row grown
     /// out of nothing changes what a cell reaching across it is short of.
+    #[allow(clippy::too_many_arguments)] // group placement needs the row and table context together
     fn place_group(
         &mut self,
         text: &mut TextMeasurer,
@@ -10157,6 +10223,37 @@ mod tests {
         );
         assert!(i.rect.w < 60.0, "{:?}", i.rect);
         assert_eq!(line_owner(d).expect("line boxes").lines.len(), 1);
+    }
+
+    #[test]
+    fn a_block_inside_a_plain_inline_is_not_lost() {
+        let (doc, root, _) = layout(
+            "<div id=c>before<span id=s>inline<div id=b>block</div>after</span>end</div>",
+            "#c{width:400px;line-height:20px}#b{height:40px}",
+            400.0,
+        );
+        let shown = shown(&root, &doc, "c");
+        for word in ["before", "inline", "block", "after", "end"] {
+            assert!(shown.contains(word), "missing {word} in {shown:?}");
+        }
+        assert!(by_id(&root, &doc, "b").rect.y >= 20.0);
+        assert_eq!(by_id(&root, &doc, "b").rect.h, 40.0);
+    }
+
+    #[test]
+    fn webkit_line_clamp_limits_the_lines_it_generates() {
+        let (doc, root, _) = layout(
+            "<div id=c><span id=t>one two three four</span></div>",
+            "#c{width:30px;line-height:20px}#t{display:-webkit-box;-webkit-line-clamp:2;overflow:hidden}",
+            400.0,
+        );
+        let title = by_id(&root, &doc, "t");
+        assert_eq!(line_owner(title).expect("clamped lines").lines.len(), 2);
+        let shown = shown(&root, &doc, "t");
+        assert!(
+            !shown.contains("four"),
+            "text beyond the clamp was laid out: {shown:?}"
+        );
     }
 
     #[test]
@@ -16438,6 +16535,64 @@ mod tests {
         assert_eq!(
             a.rect.w, 100.0,
             "the basis survives the percentage's claim on the container"
+        );
+    }
+
+    #[test]
+    fn a_column_flex_item_uses_the_available_row_width() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=p><div id=t><span>one two three four five six one two three four five six one two three four five six</span></div></div></div>",
+            "#c{display:flex;width:400px}#p{display:flex;width:300px}#t{display:flex;flex-direction:column;min-width:0}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "t").rect.w,
+            300.0,
+            "a column item must not shrink to its widest word"
+        );
+    }
+
+    #[test]
+    fn a_padded_grid_item_keeps_its_intrinsic_frame() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=n><div id=i></div></div></div>",
+            "#c{display:grid;grid-template-columns:auto 1fr}#n{display:flex;width:fit-content;padding:8px}#i{width:26px;height:26px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "n").rect.w,
+            42.0,
+            "the intrinsic content and its padding must both survive measurement"
+        );
+    }
+
+    #[test]
+    fn a_block_flex_container_measures_its_row_for_an_auto_width_parent() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=n><div id=u><div id=a></div><div id=b></div></div></div></div>",
+            "#c{display:flex;width:400px}#u{display:flex;flex-wrap:wrap}#a,#b{width:100px;height:20px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "n").rect.w,
+            200.0,
+            "the auto-width flex item must see both items on its row"
+        );
+    }
+
+    #[test]
+    fn a_flex_item_keeps_the_delegate_size_when_it_has_percentage_width() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a><div id=child></div></div><div id=b></div></div>",
+            "#c{display:flex;width:400px}#a{flex-grow:0;flex-shrink:0;flex-basis:100px;width:100%;height:20px}#child{width:100%;height:10px}#b{height:20px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        let child = by_id(&root, &doc, "child");
+        assert_eq!(a.rect.w, 100.0, "the flex basis remains the used width");
+        assert_eq!(
+            child.rect.w, 100.0,
+            "a percentage child resolves against the item, not the whole flex container"
         );
     }
 

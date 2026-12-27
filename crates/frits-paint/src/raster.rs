@@ -1476,6 +1476,7 @@ impl<'a> Painter<'a> {
     /// `ink` only decides what one texel contributes. Ordinary sheets take a straight
     /// sample; `filtered` area-averages a supersampled vector picture instead, so its
     /// extra resolution survives reduction to the display grid.
+    #[allow(clippy::too_many_arguments)] // source geometry, destination, ink, and filtering travel together
     fn blit(
         &mut self,
         width: u32,
@@ -1653,10 +1654,10 @@ fn tile_axis(
 fn tint_current(rgba: &[u8], current: &[u8], tint: Color) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len()];
     let tint_a = tint.a as f32 / 255.0;
-    for i in 0..current.len().min(rgba.len() / 4) {
+    for (i, &coverage) in current.iter().enumerate().take(rgba.len() / 4) {
         let at = i * 4;
         let a = rgba[at + 3] as f32 / 255.0;
-        let current_a = (current[i] as f32 / 255.0).min(a);
+        let current_a = (coverage as f32 / 255.0).min(a);
         let out_a = (a - current_a + current_a * tint_a).clamp(0.0, 1.0);
         for channel in 0..3 {
             let base = rgba[at + channel] as f32 / 255.0 * a;
@@ -1681,6 +1682,7 @@ fn tint_current(rgba: &[u8], current: &[u8], tint: Color) -> Vec<u8> {
 /// Average the part of a source picture covered by one destination device pixel.
 /// `ink` has already converted each straight RGBA texel to premultiplied floats,
 /// so colours and coverage are averaged in the same space as the destination.
+#[allow(clippy::too_many_arguments)] // source geometry, destination pixel, and ink form one sampling context
 fn area_sample(
     rgba: &[u8],
     width: u32,

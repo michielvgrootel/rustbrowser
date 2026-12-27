@@ -858,11 +858,65 @@ fn is_range_op(tok: &str) -> bool {
     RANGE_OPS.contains(&tok)
 }
 
+/// Put whitespace around range operators without touching quoted text. The
+/// tokenizer below deliberately works on whitespace-delimited tokens; this is
+/// the small amount of normalization needed for CSS's optional whitespace.
+fn pad_range_operators(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut quote = None;
+    let mut i = 0;
+    while i < input.len() {
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        if let Some(delimiter) = quote {
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < input.len() {
+                let Some(escaped) = input[i..].chars().next() else {
+                    break;
+                };
+                out.push(escaped);
+                i += escaped.len_utf8();
+            } else if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if matches!(ch, '>' | '<') {
+            let len = if input[i + 1..].starts_with('=') {
+                2
+            } else {
+                1
+            };
+            out.push(' ');
+            out.push_str(&input[i..i + len]);
+            out.push(' ');
+            i += len;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Media Queries Level 4 range syntax: `<feature> <op> <value>` and the two-sided
 /// `<value> <op> <feature> <op> <value>`. `None` when the inside is not one, so
 /// anything else — the colon form, a bare feature — keeps its own path.
 fn range_query(inner: &str, ctx: &MediaCtx) -> Option<bool> {
-    let toks: Vec<&str> = inner.split_whitespace().collect();
+    // CSS allows the comparison operators to touch either side of a range:
+    // `(width>=62rem)` and `(100px<=width<=200px)` are valid alongside the
+    // more readable spaced spelling. Pad the operators before tokenizing so
+    // both forms take the same path.
+    let padded = pad_range_operators(inner);
+    let toks: Vec<&str> = padded.split_whitespace().collect();
     match toks.as_slice() {
         [name, op, value] if is_range_op(op) => {
             let have = feature_value(name, ctx)?;
@@ -1035,7 +1089,7 @@ fn dppx(s: &str) -> Option<f32> {
     Some(match unit {
         "" | "dppx" => n,
         "dpi" => n / 96.0,
-        "dpcm" => n / 37.795275590551,
+        "dpcm" => n * 2.54 / 96.0,
         _ => return None,
     })
 }
@@ -1099,7 +1153,7 @@ fn split_logic<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
                         if rest
                             .as_bytes()
                             .first()
-                            .map_or(true, |c| c.is_ascii_whitespace())
+                            .is_none_or(|c| c.is_ascii_whitespace())
                         {
                             return Some((s[..i].trim(), rest.trim_start()));
                         }
@@ -1288,6 +1342,11 @@ mod tests {
         assert!(!media_matches("(width <= 1000px)", &mid));
         assert!(media_matches("(height >= 800px)", &mid));
         assert!(!media_matches("(height > 800px)", &mid));
+        // NU.nl and other current sheets often omit the optional whitespace.
+        assert!(media_matches("(width>=1160px)", &mid));
+        assert!(!media_matches("(width>1280px)", &mid));
+        assert!(media_matches("only screen and (width>=992px)", &mid));
+        assert!(media_matches("screen and (width>=62rem)", &mid));
         // Two-sided ranges.
         let narrow = MediaCtx {
             width: 150.0,
@@ -1299,6 +1358,9 @@ mod tests {
         };
         assert!(media_matches("(100px <= width <= 200px)", &narrow));
         assert!(!media_matches("(100px <= width <= 200px)", &wide));
+        assert!(media_matches("(100px<=width<=200px)", &narrow));
+        assert!(!media_matches("(100px<=width<=200px)", &wide));
+        assert!(media_matches("(100px <=width<= 200px)", &narrow));
         // Ranges compose with the rest of a query, and group like the colon form.
         assert!(media_matches(
             "(width >= 1000px) and (width < 1500px)",

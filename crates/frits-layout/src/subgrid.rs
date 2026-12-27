@@ -250,6 +250,8 @@ fn axis(
     })
 }
 
+type ParentAxis<'a> = (&'a [GridTrack], &'a [Vec<String>], ResolveCtx);
+
 /// The parent's tracks and names for one axis: the ones a resolved subgrid
 /// parent adopted — a subgrid of a subgrid spans the tracks its parent took,
 /// not the sheet's — or the sheet's own list where the parent stands alone.
@@ -261,7 +263,7 @@ fn parent_axis<'a>(
     parent_resolved: Option<&'a Resolved>,
     columns: bool,
     parent_ctx: ResolveCtx,
-) -> Option<(&'a [GridTrack], &'a [Vec<String>], ResolveCtx)> {
+) -> Option<ParentAxis<'a>> {
     if let Some(r) = parent_resolved {
         let axis = if columns {
             r.columns.as_ref()?

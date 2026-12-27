@@ -73,11 +73,11 @@ impl History {
     }
 
     pub fn can_back(&self) -> bool {
-        self.index.map_or(false, |i| i > 0)
+        self.index.is_some_and(|i| i > 0)
     }
 
     pub fn can_forward(&self) -> bool {
-        self.index.map_or(false, |i| i + 1 < self.entries.len())
+        self.index.is_some_and(|i| i + 1 < self.entries.len())
     }
 
     /// A new destination: everything after the live entry dies.

@@ -470,6 +470,7 @@ fn copy(style: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
             };
         }
         "text-align" => style.text_align = src.text_align,
+        "-webkit-line-clamp" => style.line_clamp = src.line_clamp,
         "white-space" => style.white_space = src.white_space,
         // `word-wrap` is the name the draft gave the property, and pages still write it.
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = src.overflow_wrap,
@@ -740,6 +741,7 @@ const KNOWN: &[&str] = &[
     "letter-spacing",
     "word-spacing",
     "text-align",
+    "-webkit-line-clamp",
     "white-space",
     "overflow-wrap",
     "word-break",
@@ -936,6 +938,9 @@ const DISPLAY: &[(&str, Display)] = &[
     ("inline-flex", Display::InlineFlex),
     ("grid", Display::Grid),
     ("inline-grid", Display::InlineGrid),
+    // The legacy `-webkit-box` used by line-clamped titles is a block-level
+    // container in the pages this engine renders.
+    ("-webkit-box", Display::Block),
     ("contents", Display::Contents),
     // `list-item` and the table family each generate their own box kind.
     ("list-item", Display::ListItem),
@@ -2769,6 +2774,19 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         },
         "font" => return Some(font_shorthand(style, v, ctx)),
         "text-align" => kw_into(t, TEXT_ALIGN, |a| style.text_align = a),
+        "-webkit-line-clamp" => match t {
+            "none" => {
+                style.line_clamp = None;
+                true
+            }
+            _ => match values::parse_int(t) {
+                Some(n) if n >= 0 => {
+                    style.line_clamp = Some(n as usize);
+                    true
+                }
+                _ => false,
+            },
+        },
         "white-space" => kw_into(t, WHITE_SPACE, |w| style.white_space = w),
         "text-wrap" => kw_into(t, TEXT_WRAP, |w| style.text_wrap = w),
         "overflow-wrap" | "word-wrap" => kw_into(t, OVERFLOW_WRAP, |w| style.overflow_wrap = w),
@@ -2831,7 +2849,7 @@ fn set_text(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
         "text-decoration-skip-ink" => kw_into(t, SKIP_INK, |s| style.text_decoration_skip_ink = s),
         "list-style" | "list-style-type" => {
             // Only the marker on/off distinction is modelled.
-            style.list_marker = !values::split_ws(t).iter().any(|p| *p == "none");
+            style.list_marker = !values::split_ws(t).contains(&"none");
             true
         }
         "list-style-image" => {
@@ -2913,6 +2931,27 @@ fn line_height(style: &mut ComputedStyle, t: &str, ctx: &ValueCtx) -> bool {
         }
         style.font.line_height = LineHeight::Number(n);
         return true;
+    }
+    // A calc whose terms are all unitless numbers is still a ratio, not a
+    // pixel length. Check the source for units before the length parser folds
+    // `1.2` and `1.2px` into the same representation.
+    if let Some(inner) = values::strip_func(t, "calc") {
+        if !inner.chars().any(|c| c.is_alphabetic() || c == '%') {
+            if let Some(c) = values::parse_calc(inner) {
+                if c.percent == 0.0
+                    && c.em == 0.0
+                    && c.rem == 0.0
+                    && c.vw == 0.0
+                    && c.vh == 0.0
+                    && c.vmin == 0.0
+                    && c.vmax == 0.0
+                    && c.px.is_finite()
+                {
+                    style.font.line_height = LineHeight::Number(c.px);
+                    return true;
+                }
+            }
+        }
     }
     // A length or a percentage: [`font_relative`] keeps the font's terms unmeasured, folds the
     // `rem` and viewport terms whose references are already settled, and — new here, since §10.8
@@ -2998,7 +3037,7 @@ fn font_shorthand(style: &mut ComputedStyle, raw: &str, ctx: &ValueCtx) -> bool 
     let mut j = i + 1;
     let mut lh = inline_lh;
     // `14px / 1.5` writes the slash as its own token.
-    if lh.is_none() && parts.get(j).map(|p| *p) == Some("/") {
+    if lh.is_none() && parts.get(j).copied() == Some("/") {
         lh = parts.get(j + 1).map(|s| s.to_string());
         j += 2;
     }
@@ -3683,7 +3722,7 @@ fn grid_tracks(ctx: &ValueCtx, t: &str) -> Option<(GridTemplate, Vec<Vec<String>
     // the subgrid's lines with, and a value that wears it anywhere else —
     // beside a track, twice over — is no form of the grammar's, so any term
     // wearing it sends the whole value to the form that reads it.
-    if parts.iter().any(|part| *part == "subgrid") {
+    if parts.contains(&"subgrid") {
         let names = grid_subgrid(&parts)?;
         return Some((GridTemplate::Subgrid(names), Vec::new()));
     }
@@ -4070,9 +4109,7 @@ fn grid_template_rows_side(
         false => Some(grid_template_areas(&areas.join(" "))?),
     };
     let (template, names) = if tracks.is_empty() {
-        if areas.is_none() {
-            return None;
-        }
+        areas.as_ref()?;
         (GridTemplate::Standalone(Vec::new()), Vec::new())
     } else {
         let lower = tracks.join(" ").to_ascii_lowercase();
@@ -4089,8 +4126,7 @@ fn split_template_slash(t: &str) -> Option<(&str, &str)> {
     let b = t.as_bytes();
     let (mut depth, mut quote) = (0usize, None);
     let mut found = None::<usize>;
-    for i in 0..b.len() {
-        let c = b[i];
+    for (i, &c) in b.iter().enumerate() {
         match quote {
             Some(q) => {
                 if c == q {
@@ -4229,7 +4265,7 @@ fn grid_ident(t: &str) -> Option<String> {
     if t.is_empty() || t.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    if t.contains(|c: char| matches!(c, '[' | ']' | '(' | ')')) {
+    if t.contains(['[', ']', '(', ')']) {
         return None;
     }
     match t {
@@ -4582,10 +4618,8 @@ fn grid_line(t: &str) -> Option<GridLine> {
 fn grid_line_two(a: &str, b: &str) -> Option<GridLine> {
     let (n, name) = if let Some(n) = values::parse_int(a) {
         (n, b)
-    } else if let Some(n) = values::parse_int(b) {
-        (n, a)
     } else {
-        return None;
+        (values::parse_int(b)?, a)
     };
     if n == 0 {
         return None;
@@ -4600,10 +4634,8 @@ fn grid_line_two(a: &str, b: &str) -> Option<GridLine> {
 fn grid_span_two(a: &str, b: &str) -> Option<GridLine> {
     let (n, name) = if let Some(n) = values::parse_int(a) {
         (n, b)
-    } else if let Some(n) = values::parse_int(b) {
-        (n, a)
     } else {
-        return None;
+        (values::parse_int(b)?, a)
     };
     if n < 1 {
         return None;
@@ -5187,6 +5219,15 @@ mod tests {
         for (text, want) in [
             ("line-height: 1.5", LineHeight::Number(1.5)),
             ("line-height: 0", LineHeight::Number(0.0)),
+            ("line-height: calc(1.2)", LineHeight::Number(1.2)),
+            (
+                "line-height: calc(14 / 11)",
+                LineHeight::Number(14.0 / 11.0),
+            ),
+            (
+                "line-height: calc(1.2px)",
+                LineHeight::Length(Length::Px(1.2)),
+            ),
             ("line-height: 20px", LineHeight::Length(Length::Px(20.0))),
             ("line-height: 2em", LineHeight::Length(Length::Em(2.0))),
             // A share is a value of this property and used to be refused outright, because the

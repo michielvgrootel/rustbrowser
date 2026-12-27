@@ -231,7 +231,7 @@ impl Resources {
 fn png(w: u32, h: u32) -> Vec<u8> {
     use image::ImageEncoder;
     let mut out = Vec::new();
-    let pixels = vec![10u8, 20, 30, 255].repeat((w * h) as usize);
+    let pixels = [10u8, 20, 30, 255].repeat((w * h) as usize);
     image::codecs::png::PngEncoder::new(&mut out)
         .write_image(&pixels, w, h, image::ColorType::Rgba8.into())
         .expect("encoding a buffer we control");

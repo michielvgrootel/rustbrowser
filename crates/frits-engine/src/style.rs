@@ -443,8 +443,10 @@ mod tests {
             !cache.set_media(MediaCtx::default()),
             "the same viewport changes nothing"
         );
-        let mut no_hover = MediaCtx::default();
-        no_hover.hover_possible = false;
+        let no_hover = MediaCtx {
+            hover_possible: false,
+            ..MediaCtx::default()
+        };
         assert!(
             cache.set_media(no_hover),
             "hover: none is a query a page can test"

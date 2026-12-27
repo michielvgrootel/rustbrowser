@@ -454,9 +454,7 @@ impl Client {
         }
         // `no-store` skips storing, but a write still purges what it broke.
         // Non-include modes also skip storing: their responses may differ by cookie.
-        if !req.method.is_safe() {
-            cache.record_at(req, &res, now_unix());
-        } else if !no_store && req.credentials == Credentials::Include {
+        if !req.method.is_safe() || (!no_store && req.credentials == Credentials::Include) {
             cache.record_at(req, &res, now_unix());
         }
         res
