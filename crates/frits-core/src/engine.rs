@@ -285,10 +285,11 @@ pub enum FrameTarget {
     /// CPU buffer (headless, `frits-cli render`, tests).
     Cpu(PixelVec),
     /// An existing `CAMetalLayer`, passed as an opaque pointer so this stays
-    /// `Send + Debug`. The Metal renderer wraps it with
-    /// `wgpu::SurfaceTargetUnsafe::CARawLayer`.
+    /// `Send + Debug`. The native Metal renderer wraps it with
+    /// `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer`.
     MetalLayer {
-        /// `*mut c_void` as `usize`; must outlive the call.
+        /// `*mut c_void` as `usize`; must remain valid until the engine's Metal
+        /// surface is dropped (the browser retains it for each tab worker).
         layer: usize,
         width: u32,
         height: u32,
@@ -483,9 +484,9 @@ pub struct PageInfo {
 
 /// The one trait a rendering backend must satisfy.
 ///
-/// Object-safe and `Send`: the shell holds a `Box<dyn EngineBackend>` per tab
-/// and drives it from the main thread, calling [`EngineBackend::pump`] from an
-/// AppKit timer.
+/// Object-safe and `Send`: a shell can own a backend directly (as the CLI does)
+/// or move it to a dedicated engine thread (as the AppKit browser does). The
+/// browser's worker calls [`EngineBackend::pump`] without blocking AppKit.
 pub trait EngineBackend: Send {
     fn kind(&self) -> crate::EngineKind;
 

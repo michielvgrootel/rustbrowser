@@ -3,9 +3,10 @@
 //!
 //! * [`list`] — the producer. Walks the layout tree in CSS paint order and emits
 //!   `PaintItem`s into a `DisplayList`: no GPU, no fonts, no state.
-//! * [`raster`] — a consumer. Walks the list in order and blends it into an RGBA
-//!   frame, which is what makes the ordering testable and the page visible without a
-//!   GPU in sight.
+//! * [`raster`] — the reference CPU consumer. Walks the list in order and blends
+//!   it into an RGBA frame, which makes the ordering testable without a GPU.
+//! * [`gpu`] — the accelerated consumer for flat fills, gradients, glyphs and
+//!   images, with direct Metal presentation and the same CPU fallback contract.
 //!
 //! The list is the hand-off the renderer hangs on, so its one promise matters more
 //! than anything else in the crate: an item appears after another item *if and only
@@ -17,6 +18,7 @@
 //! background — which is what keeps the box a click lands on and the box drawn last
 //! over that spot the same box.
 
+pub mod gpu;
 pub mod list;
 pub mod raster;
 

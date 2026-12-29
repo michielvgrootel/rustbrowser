@@ -2,8 +2,9 @@
 //!
 //! [`Engine`] owns a tab's whole world — the document, its styles, its boxes, the
 //! subresources still arriving, the back list, the timers, and a realm for its scripts —
-//! and speaks nothing to the shell but [`EngineBackend`]. All of it runs on one thread,
-//! the shell's, driven by [`EngineBackend::pump`]. Two things happen elsewhere: *waiting
+//! and speaks nothing to the shell but [`EngineBackend`]. It is `Send` and is
+//! driven by [`EngineBackend::pump`] on whichever thread owns it: directly in the
+//! CLI, or on a dedicated worker in the browser window. Two things happen elsewhere: *waiting
 //! for bytes*, which is a worker thread blocking on a socket precisely so that the pump
 //! never has to, and *running a script*, which [`frits_js`] does on a thread of its own
 //! because a garbage collector is not something a tab may be moved between. The realm
@@ -25,7 +26,7 @@
 //!        v
 //!   each reply  Resources -> StyleCache::restyle -> layout_flow -> DisplayList
 //!        v
-//!   snapshot()  render_scaled(list, tree.scroll) -> RGBA
+//!   snapshot()  GPU Metal frame, or render_scaled(list, tree.scroll) -> RGBA
 //! ```
 //!
 //! A stylesheet that lands ten seconds late is the normal case rather than an edge
@@ -85,10 +86,11 @@ use frits_js::{
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{decode_body, Client, Credentials, Destination, Method, Request, Url, WebStorage};
-use frits_paint::{display_list_with_glyphs, render_scaled};
+use frits_paint::{display_list_with_glyphs, gpu::GpuError, render_scaled};
 
 use crate::extract::{extract_with_scripts, Css, Extracted, Loading, LocatedScript, Script};
 use crate::form;
+use crate::gpu_worker::GpuRendererWorker;
 use crate::history::{Entry, History};
 use crate::input::{box_of, hit_test, move_focus, FocusDirection, Hit};
 use crate::resource::{decode_image, Resources};
@@ -616,7 +618,16 @@ pub struct Engine {
     need_list: bool,
     /// The last display list. Kept because scrolling is a raster offset rather than a
     /// relayout, and because building one is most of what `snapshot` would redo.
-    list: Option<DisplayList>,
+    list: Option<Arc<DisplayList>>,
+    /// GPU raster is initialized lazily on a dedicated thread. A failed adapter or
+    /// a stuck driver is remembered so a machine without usable GPU support does
+    /// not pay initialization cost on every frame. This field precedes the
+    /// keepalive so engine destruction reaches the worker first.
+    gpu: Option<GpuRendererWorker>,
+    /// AppKit objects which must remain alive until the GPU worker's renderer is
+    /// destroyed. They are opaque here; the browser owns their actual type.
+    gpu_keepalive: Option<Box<dyn Send>>,
+    gpu_unavailable: bool,
     /// Whatever has happened since the shell last asked.
     events: Vec<NavEvent>,
     focus: Option<NodeId>,
@@ -750,6 +761,9 @@ impl Engine {
             need_layout: true,
             need_list: true,
             list: None,
+            gpu: None,
+            gpu_keepalive: None,
+            gpu_unavailable: false,
             events: Vec::new(),
             focus: None,
             caret: None,
@@ -764,6 +778,20 @@ impl Engine {
         engine.run_pipeline();
         engine.events.clear();
         engine
+    }
+
+    /// Keep opaque native objects alive for the GPU worker.
+    ///
+    /// A native shell uses this for the `CAMetalLayer` delegate and layer pair.
+    /// The objects are type-erased deliberately: `frits-engine` must not depend
+    /// on AppKit, and no `NSWindow` or `NSScreen` is sent to the GPU thread.
+    /// Call this before the first Metal snapshot; lazy initialization transfers
+    /// the owner to the GPU worker.
+    pub fn set_gpu_keepalive<T>(&mut self, keepalive: T)
+    where
+        T: Send + 'static,
+    {
+        self.gpu_keepalive = Some(Box::new(keepalive));
     }
 }
 
@@ -1509,7 +1537,7 @@ impl Engine {
             under_the_words(&mut list.items, choice.area, choice.fills);
         }
         let micro = elapsed_micro(started);
-        self.list = Some(list);
+        self.list = Some(Arc::new(list));
         self.page.paint_ms = micro as f64 / 1000.0;
         self.need_list = false;
         self.emit(NavEvent::Stage {
@@ -5084,7 +5112,9 @@ impl EngineBackend for Engine {
             // which is also why a page that needs them is left where it was rather than sent off with its
             // words missing.
             forms: true,
-            gpu_raster: false,
+            // Metal targets use direct GPU raster; unsupported effects and
+            // machines without an adapter retain the CPU fallback.
+            gpu_raster: true,
             notes: NOTES,
             ..EngineCapabilities::native()
         }
@@ -5259,26 +5289,117 @@ impl EngineBackend for Engine {
     /// different device size is met with the canvas colour past its edge rather than a
     /// relayout — the shell asks for frames at the size it already told us about.
     fn snapshot(&mut self, target: FrameTarget) -> EngineResult<FrameInfo> {
-        let FrameTarget::Cpu(px) = target else {
-            // There is no Core Animation layer here to hand a pointer into. `frits-webkit`
-            // answers this target; a CPU copy is the other engine's fallback as well.
-            return Err(EngineError::Unimplemented("Metal layer target"));
+        let (width, height, scale, metal_layer) = match target {
+            FrameTarget::Cpu(px) => (
+                px.width,
+                px.height,
+                if px.scale.is_finite() && px.scale > 0.0 {
+                    px.scale
+                } else {
+                    1.0
+                },
+                None,
+            ),
+            FrameTarget::MetalLayer {
+                layer,
+                width,
+                height,
+                scale,
+            } => (
+                width,
+                height,
+                if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                },
+                Some(layer),
+            ),
         };
-        let (width, height) = (px.width, px.height);
         if width == 0 || height == 0 {
             return Err(EngineError::Init("frame target has no size".into()));
         }
-        let scale = if px.scale.is_finite() && px.scale > 0.0 {
-            px.scale
-        } else {
-            1.0
-        };
         let started = Instant::now();
         // No list at all is a document that has never been through the pipeline. A blank
         // viewport is the honest answer to that; a black one would be a bug report.
-        let empty = DisplayList::new();
-        let list = self.list.as_ref().unwrap_or(&empty);
-        let frame = render_scaled(list, self.page.scroll, width, height, scale);
+        let list = self
+            .list
+            .clone()
+            .unwrap_or_else(|| Arc::new(DisplayList::new()));
+        if let Some(layer) = metal_layer {
+            if layer == 0 {
+                return Err(EngineError::Init("invalid Metal frame target".into()));
+            }
+            if self.gpu_unavailable {
+                return Err(EngineError::Unimplemented("GPU raster unavailable"));
+            }
+            if self.gpu.is_none() {
+                match GpuRendererWorker::new(self.gpu_keepalive.take()) {
+                    Ok(worker) => self.gpu = Some(worker),
+                    Err(_) => {
+                        self.gpu_unavailable = true;
+                        return Err(EngineError::Unimplemented("GPU raster unavailable"));
+                    }
+                }
+            }
+            let Some(renderer) = self.gpu.as_mut() else {
+                return Err(EngineError::Unimplemented("GPU raster unavailable"));
+            };
+            return match renderer.render_metal(
+                Arc::clone(&list),
+                self.page.scroll,
+                width,
+                height,
+                scale,
+                layer,
+            ) {
+                Ok(()) => Ok(FrameInfo {
+                    width,
+                    height,
+                    scale,
+                    micro: elapsed_micro(started),
+                    pixels: None,
+                }),
+                Err(error @ GpuError::Unsupported(_)) => {
+                    // Unsupported paint semantics and temporary surface
+                    // unavailability are not permanent device failures. The
+                    // shell uses CPU for this frame and can retry GPU later.
+                    Err(EngineError::Init(error.to_string()))
+                }
+                Err(error) => {
+                    // A timed-out or panicked worker may still own GPU objects.
+                    // Never issue another call on it; the shell uses CPU raster.
+                    self.gpu_unavailable = true;
+                    Err(EngineError::Init(error.to_string()))
+                }
+            };
+        }
+        // Once Metal has initialized the tab's renderer, screenshots use its
+        // readback path too. Before that point (and after any GPU failure) the
+        // reference CPU rasterizer remains the fallback.
+        if !self.gpu_unavailable {
+            if let Some(renderer) = self.gpu.as_mut() {
+                match renderer.render(Arc::clone(&list), self.page.scroll, width, height, scale) {
+                    Ok(frame) => {
+                        return Ok(FrameInfo {
+                            width,
+                            height,
+                            scale,
+                            micro: elapsed_micro(started),
+                            pixels: Some(PixelVec {
+                                width,
+                                height,
+                                scale,
+                                rgba: frame.rgba,
+                            }),
+                        });
+                    }
+                    Err(GpuError::Unsupported(_)) => {}
+                    Err(_) => self.gpu_unavailable = true,
+                }
+            }
+        }
+        let frame = render_scaled(&list, self.page.scroll, width, height, scale);
         Ok(FrameInfo {
             width,
             height,
@@ -8643,8 +8764,8 @@ mod tests {
             before, moved,
             "a page scrolled a hundred pixels does not paint the same frame"
         );
-        // A target this engine has no way of filling is refused out loud rather than answered
-        // with a blank frame that looks like a page.
+        // A null layer is refused out loud rather than answered with a blank frame
+        // that looks like a page. A real layer uses the direct GPU path.
         let target = FrameTarget::MetalLayer {
             layer: 0,
             width: 800,
@@ -8652,10 +8773,7 @@ mod tests {
             scale: 1.0,
         };
         let metal = engine.snapshot(target);
-        assert!(
-            matches!(metal, Err(EngineError::Unimplemented(_))),
-            "no Core Animation here"
-        );
+        assert!(metal.is_err(), "a null Metal layer must be refused");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -9147,7 +9265,7 @@ mod tests {
             caps.dom_events,
             "and what happens to the page reaches the page"
         );
-        assert!(!caps.gpu_raster, "every frame here is a CPU raster");
+        assert!(caps.gpu_raster, "native has GPU raster with a CPU fallback");
         assert!(
             caps.images,
             "a picture is fetched, decoded, sized and painted"

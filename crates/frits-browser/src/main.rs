@@ -1,11 +1,11 @@
 //! `frits` — the browser window.
 //!
-//! The engine never blocks and never runs by itself: [`Engine::load`] asks, [`Engine::pump`]
-//! answers, and nothing on screen moves unless someone keeps asking. This binary is that someone.
-//! One window, several tabs, one loop that takes what AppKit has queued, hands it to the tab that is
-//! showing, and paints what that engine painted. Each tab has an engine of its own, and they all
-//! share one [`Client`], so the cookie jar and the HTTP cache are one browsing context however many
-//! tabs are open — which is what [`Engine::with_client`] is for.
+//! Each tab owns an engine on a worker thread: [`Engine::load`] asks and the
+//! worker's [`Engine::pump`] answers. AppKit's loop takes queued events, mirrors
+//! plain-data state, and installs the frames that workers paint. Each tab has
+//! an engine of its own, and they all share one [`Client`], so the cookie jar
+//! and the HTTP cache are one browsing context however many tabs are open —
+//! which is what [`Engine::with_client`](frits_engine::Engine::with_client) is for.
 //!
 //! It is a front-end and not a second engine: everything on screen came back through
 //! [`frits_core::engine::EngineBackend`], and the pixels the window shows are the same pixels
@@ -52,40 +52,47 @@
 //! large — and is drawn at the pixels the smaller viewport has, which is the price of zooming a
 //! raster that paints one pixel to a CSS pixel.
 //!
-//! Raster is on the CPU because that is what this build has: `capabilities()` answers
-//! `gpu_raster: false`, so a frame becomes a `CGImage` in an `NSImage` and AppKit puts it in the
-//! page view, rather than being drawn into a Metal layer. The frame is asked for in CSS pixels at
-//! the display's own scale, which the raster reads as how finely to draw before averaging down:
-//! the scale is an antialiasing choice, and the picture is the size of the window whatever it is.
+//! Supported frames are rasterised by the tab's GPU renderer directly into its
+//! `CAMetalLayer`; unsupported effects and machines without an adapter use the
+//! existing CPU `NSImage` path. Screenshots always request CPU pixels. Both paths
+//! use the display's scale, so the picture fills the window without changing layout.
 //!
 //! [`Engine::load`]: frits_core::engine::EngineBackend::load
 //! [`Engine::pump`]: frits_core::engine::EngineBackend::pump
 
+mod page_worker;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 
 use frits_core::engine::{
-    EngineBackend, FrameTarget, InputEvent, InputOutcome, LoadRequest, Modifiers, NavEvent,
-    PageInfo, PixelVec,
+    EngineStats, InputEvent, InputOutcome, LoadRequest, Modifiers, NavEvent, PageInfo,
 };
-use frits_engine::Engine;
 use frits_net::Client;
+use page_worker::{Gate, KeyScroll, PageWorker, RenderedFrame, WorkerUpdate};
 
 use objc2::rc::Retained;
-use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2::{
+    define_class, msg_send, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+    Message,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBox, NSBoxType, NSButton,
     NSCellImagePosition, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
-    NSImage, NSImageScaling, NSImageView, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSImage, NSImageScaling, NSImageView, NSTextField, NSView, NSWindow, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFData, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSObjectProtocol, NSString};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSString};
+use objc2_metal::MTLPixelFormat;
+use objc2_quartz_core::CAMetalLayer;
 
 /// The strip the address bar sits in, in points. The page gets the rest of the window.
 const BAR: CGFloat = 40.0;
@@ -347,16 +354,122 @@ fn bookmarks_file() -> Option<PathBuf> {
     }
     Some(Path::new(&home).join("Library/Application Support/frits/bookmarks"))
 }
+/// wgpu asks a Metal layer's delegate for a window before acquiring a drawable.
+/// Returning an AppKit window from a page worker would violate AppKit's thread
+/// rules, so this Foundation object answers those queries itself. Only the
+/// visibility bit crosses from AppKit; no `NSWindow` or `NSScreen` is retained
+/// or messaged by a worker.
+struct FritsMetalDelegateIvars {
+    visible: AtomicBool,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing invariants beyond those provided by
+    // `define_class!`; all ivars are thread-safe and no Drop implementation is
+    // added to this Rust type.
+    #[unsafe(super(NSObject))]
+    #[ivars = FritsMetalDelegateIvars]
+    struct FritsMetalDelegate;
+
+    impl FritsMetalDelegate {
+        /// wgpu expects an object which can answer `occlusionState`. Returning
+        /// the delegate itself avoids crossing into NSWindow from a worker.
+        #[unsafe(method_id(window))]
+        fn window(&self) -> Retained<NSObject> {
+            Retained::into_super(self.retain())
+        }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize {
+            if self.ivars().visible.load(Ordering::Acquire) {
+                1 << 1 // NSWindowOcclusionStateVisible
+            } else {
+                0
+            }
+        }
+    }
+
+    unsafe impl NSObjectProtocol for FritsMetalDelegate {}
+);
+
+impl FritsMetalDelegate {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(FritsMetalDelegateIvars {
+            visible: AtomicBool::new(false),
+        });
+        // SAFETY: `this` is allocated with the correct ivars and NSObject's
+        // initializer returns a retained instance of the same custom class.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// Copy the main thread's observation and return the previous value.
+    fn update(&self, visible: bool) -> bool {
+        self.ivars().visible.swap(visible, Ordering::AcqRel)
+    }
+}
+
 /// One tab's own world: an engine, and everything that belongs to that page rather than to the
 /// window it happens to be in.
+/// The identity and dimensions of one in-flight render. The request ID rejects
+/// late answers; the target also prevents a frame from an old viewport being
+/// installed after a resize or a tab switch.
+#[derive(Clone, Copy, Debug)]
+struct PendingFrame {
+    id: u64,
+    width: f32,
+    height: f32,
+    scale: f32,
+}
+
+impl PendingFrame {
+    fn matches(&self, viewport: (f32, f32), scale: f32) -> bool {
+        self.width == viewport.0 && self.height == viewport.1 && self.scale == scale.max(1.0)
+    }
+}
+
+/// A Metal frame is visible only after its matching request has completed.
+/// Keeping it below the CPU image (or hidden) while a request is in flight also
+/// masks pixels presented by a driver which returned after that request timed out.
+fn metal_frame_visible(ready: bool, pending: Option<PendingFrame>) -> bool {
+    ready && pending.is_none()
+}
+
 ///
-/// The engine is held here rather than on a thread of its own because the contract says a shell
-/// drives it from the main thread, and because every answer it gives ends up in a layer, which is
-/// main-thread work anyway. What lives here and not on the window is what makes switching tabs a
-/// change of page and not a change of picture: the history, the scroll, the zoom and the pointer's
-/// business are this page's, and the window keeps none of them.
+/// The engine is owned by [`PageWorker`] on this tab's thread. The window keeps
+/// only plain-data mirrors of its state, so AppKit never waits for a pump or a
+/// raster. What lives here and not on the window is what makes switching tabs a
+/// change of page and not a change of picture: the history, the scroll, the zoom
+/// and the pointer's business are this page's, and the window keeps none of them.
 struct PageState {
-    engine: Engine,
+    /// Stable identity for ownership across tab removals and index shifts.
+    tab_id: u64,
+    /// The engine lives on this tab's worker, never on AppKit's thread.
+    worker: PageWorker,
+    /// Each tab has its own layer, so a late frame from a background tab can
+    /// never overwrite the tab that is currently visible.
+    metal_layer: Retained<CAMetalLayer>,
+    /// Foundation-only delegate retained for the worker as well as this page.
+    metal_delegate: Retained<FritsMetalDelegate>,
+    /// Whether this tab has a completed Metal frame to show.
+    metal_ready: bool,
+    /// Whether the shared image view has this tab's CPU picture.
+    cpu_ready: bool,
+    /// The last completed CPU frame, kept per tab for a fast switch back and
+    /// for a screenshot deadline that cannot wait for another raster.
+    last_frame: Option<RenderedFrame>,
+    /// Render requests are independently numbered within this tab. A late
+    /// answer for an older request must not finish a newer pending request.
+    next_render: u64,
+    /// The last state sent by that worker, mirrored for cheap GUI queries.
+    info: PageInfo,
+    stats: EngineStats,
+    pending: bool,
+    /// The identity and target of an in-flight frame request; another one waits for its answer.
+    frame_pending: Option<PendingFrame>,
+    /// Whether the in-flight request is the window's screenshot request.
+    shot_pending: Option<u64>,
+    /// A consent gate found with the last `Finished` event, if there was one.
+    gate: Option<Gate>,
     /// The link under the pointer, which the address shown stands aside for while it lasts.
     hover: Option<String>,
     /// The last key this page was told about, kept as AppKit counts keys because that is what a
@@ -397,14 +510,33 @@ impl PageState {
     /// No frame is set on either button. Every piece of chrome in this window is put where it
     /// belongs by [`Browser::layout`], and a constructor that also set a frame would be a second
     /// opinion about where a tab is.
-    fn new(mtm: MainThreadMarker, url: &str, client: Client, zoom: f32) -> Self {
-        let engine = Engine::with_client(client);
+    fn new(mtm: MainThreadMarker, url: &str, client: Client, zoom: f32) -> Result<Self, String> {
+        let metal_layer = CAMetalLayer::new();
+        metal_layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        let metal_delegate = FritsMetalDelegate::new();
+        // The layer's delegate is weak. The page and its worker both retain the
+        // proxy, so an outstanding render cannot outlive it.
+        let _: () = unsafe { msg_send![&*metal_layer, setDelegate: &*metal_delegate] };
+        let worker = PageWorker::new(client, Some((metal_layer.clone(), metal_delegate.clone())))?;
         // A tab with nothing in it is still called something, and the cross is the same button as a
         // tab's with a smaller name on it.
         let tab = strip_button(mtm, "", "This tab");
         let cross = strip_button(mtm, "✕", "Close this tab");
         let mut page = Self {
-            engine,
+            tab_id: 0,
+            worker,
+            metal_layer,
+            metal_delegate,
+            metal_ready: false,
+            cpu_ready: false,
+            last_frame: None,
+            next_render: 0,
+            info: PageInfo::default(),
+            stats: EngineStats::default(),
+            pending: true,
+            frame_pending: None,
+            shot_pending: None,
+            gate: None,
             hover: None,
             keyed: None,
             viewport: (0.0, 0.0),
@@ -419,7 +551,7 @@ impl PageState {
         if !url.is_empty() {
             page.label = url.to_string();
         }
-        page
+        Ok(page)
     }
 
     /// Where this tab is, and nothing at all before it has been told.
@@ -427,7 +559,7 @@ impl PageState {
     /// Empty rather than `about:blank`, because an empty address is the one a reload falls back on
     /// and a blank page dressed up as an address is an address that goes nowhere.
     fn url(&self) -> String {
-        self.engine.page_info().url
+        self.info.url.clone()
     }
 }
 
@@ -448,6 +580,11 @@ struct Browser {
     /// for what it is, because [`Browser::page`] is the tab being drawn and the two would otherwise
     /// be the same word doing two jobs.
     canvas: Retained<NSImageView>,
+    /// A separate layer-backed view for GPU frames. Keeping it beside the image
+    /// view lets a CPU fallback appear without rebuilding the window.
+    metal_canvas: Retained<NSView>,
+    /// Whether the Metal view is currently above the CPU image.
+    metal_above_canvas: bool,
     /// The address bar, held so typing in it can be told apart from typing at the page.
     bar: Retained<NSTextField>,
     /// The back button beside it, held so a press on it can be told apart from a press on the page.
@@ -498,6 +635,13 @@ struct Browser {
     zoom: f32,
     /// Where `--shot` asks for the one frame, until it has been written.
     shot: Option<PathBuf>,
+    /// The tab that owns the outstanding screenshot request. A frame from a
+    /// background tab, or from a tab abandoned by a switch, cannot write it.
+    shot_tab: Option<u64>,
+    /// The tab whose picture is currently installed in the shared AppKit views.
+    visible_tab: Option<u64>,
+    /// The next stable identity to assign to a tab.
+    next_tab_id: u64,
     /// Consent gates are stepped past, unless `--stop-at-gates` said to leave them.
     gates: bool,
     /// The saved pages, where they are kept, and whether the bar is showing. With no `HOME` there
@@ -584,10 +728,9 @@ impl Browser {
             .contentView()
             .ok_or("the window has no content view")?;
 
-        // The page is an image view rather than a layer someone hands a pointer to, because the
-        // raster this build has is on the CPU: the engine paints a buffer and AppKit puts it on
-        // screen, orientation and all. It is not flipped, so the CSS y of a pointer is the view's
-        // height minus the AppKit one.
+        // The CPU fallback is an image view; the sibling Metal view is added
+        // above it for direct GPU frames. Neither is flipped, so the CSS y of a
+        // pointer is the view's height minus the AppKit one.
         //
         // Every view below is built where it will not be seen and then put where it belongs by
         // [`Browser::layout`], which runs once before the window is shown and once every pass round
@@ -600,6 +743,15 @@ impl Browser {
                 CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height)),
             );
             view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+            view
+        };
+        let metal_canvas: Retained<NSView> = {
+            let view = NSView::initWithFrame(
+                NSView::alloc(mtm),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, height)),
+            );
+            view.setWantsLayer(true);
+            view.setHidden(true);
             view
         };
         // The bar keeps its height and its place at the top as the window is dragged — which in
@@ -658,6 +810,11 @@ impl Browser {
         // The strips are laid down above the page in the order a reader's eye expects to meet them:
         // tabs at the top, then the address bar, then the saved pages.
         root.addSubview(&canvas);
+        root.addSubview_positioned_relativeTo(
+            &metal_canvas,
+            NSWindowOrderingMode::Below,
+            Some(&canvas),
+        );
         root.addSubview(&rail_x);
         root.addSubview(&rail);
         root.addSubview(&marks);
@@ -682,11 +839,18 @@ impl Browser {
         // first, and a window that opens on its third tab has decided something a reader did not ask
         // it to decide.
         let mut pages: Vec<PageState> = Vec::with_capacity(cli.urls.len().max(1));
+        let mut next_tab_id = 0;
         for url in &cli.urls {
-            pages.push(PageState::new(mtm, url, client.clone(), cli.zoom));
+            let mut page = PageState::new(mtm, url, client.clone(), cli.zoom)?;
+            page.tab_id = next_tab_id;
+            next_tab_id += 1;
+            pages.push(page);
         }
         if pages.is_empty() {
-            pages.push(PageState::new(mtm, "", client.clone(), cli.zoom));
+            let mut page = PageState::new(mtm, "", client.clone(), cli.zoom)?;
+            page.tab_id = next_tab_id;
+            next_tab_id += 1;
+            pages.push(page);
         }
         // The tabs and the crosses on them go on the window with everything else, and are put where
         // they belong by [`Browser::layout`] like every other piece of chrome.
@@ -700,6 +864,8 @@ impl Browser {
             app,
             window,
             canvas,
+            metal_canvas,
+            metal_above_canvas: false,
             bar,
             back,
             reload,
@@ -720,6 +886,9 @@ impl Browser {
             forced: (cli.scale > 0.0).then_some(cli.scale),
             zoom: cli.zoom,
             shot: cli.shot.clone(),
+            shot_tab: None,
+            visible_tab: None,
+            next_tab_id,
             gates: !cli.stop_at_gates,
             bookmarks,
             marks_path: cli.bookmarks.clone().or_else(bookmarks_file),
@@ -770,7 +939,7 @@ impl Browser {
         browser.run(cli)
     }
 
-    /// The loop: take AppKit's events, run every tab's engine, paint.
+    /// The loop: take AppKit's events, collect every worker's answers, paint.
     ///
     /// There is no timer here. `nextEventMatchingMask…` with a short deadline *is* the frame clock,
     /// and it is shorter while any engine still has work outstanding — which is the same patience
@@ -787,7 +956,10 @@ impl Browser {
             None
         };
         while !self.quit {
-            let busy = self.pages.iter().any(|page| page.engine.has_pending_work());
+            // Workers run independently of AppKit. Drain their plain-data
+            // answers before deciding what the window needs to do next.
+            self.receive();
+            let busy = self.pages.iter().any(|page| page.pending);
             let deadline = NSDate::dateWithTimeIntervalSinceNow(if busy { 0.001 } else { 0.016 });
             while let Some(event) = unsafe {
                 self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
@@ -804,56 +976,298 @@ impl Browser {
             // the page view is one of the things laid out here and the page's own idea of its size
             // is what the engine is told.
             self.layout();
-            // The window may have been dragged to a new size, or dragged to a display with a
-            // different scale, and either is a new viewport as far as the page is concerned. It has
-            // to be told *before* the engines work for this frame rather than after: the layout a
-            // resize asks for is the layout the frame is painted from, so a resize told about
-            // afterwards paints the old layout into the new frame — and a `--shot` taken on the
-            // first iteration would keep it.
+            // A resize is a command to the worker, not a synchronous engine
+            // call. The next frame request is queued after it on that worker.
             self.sync_viewport();
-            self.pump();
-            if self.page().dirty {
-                self.paint(false);
-            }
-            // `--shot` normally wants the page as it settled, not a frame from halfway there.
-            // Only this paint may write the file: asking for an address makes the next frame dirty
-            // too, and the frame it paints is an empty document. A requested run deadline is the
-            // exception: intervals keep an engine busy forever, so closing without writing would
-            // silently discard the screenshot that was asked for. Write whatever has arrived then.
+            self.receive();
+            // `--shot` normally wants the page as it settled, not a frame from
+            // halfway there. A due shot takes priority over another dirty
+            // frame so continuous timers cannot postpone it forever.
             let timed_out = closes.is_some_and(|t| Instant::now() >= t);
-            let pending = self.page().engine.has_pending_work();
-            if shot_due(self.shot.is_some(), pending, timed_out) {
-                if pending {
-                    eprintln!(
-                        "frits: run deadline reached with work pending; writing current frame"
-                    );
+            if timed_out {
+                if self.shot.is_some() {
+                    if self.page().pending {
+                        eprintln!(
+                            "frits: run deadline reached with work pending; writing current frame"
+                        );
+                    }
+                    self.finish_shot_deadline();
+                } else {
+                    self.quit = true;
                 }
-                self.paint(true);
-                self.quit = true;
+                continue;
             }
-            if !self.window.isVisible() || timed_out {
+            let pending = self.page().pending;
+            let shot_ready = shot_due(self.shot.is_some(), pending, false)
+                && self.page().frame_pending.is_none();
+            if self.page().dirty && !shot_ready {
+                self.request_paint(false);
+            }
+            if shot_ready {
+                self.request_paint(true);
+            }
+            if !self.window.isVisible() {
                 self.quit = true;
             }
         }
         Ok(())
     }
 
-    /// Run every engine one step and believe what it says.
-    fn pump(&mut self) {
-        for at in 0..self.pages.len() {
-            self.pump_tab(at);
+    /// Receive every tab's answers without waiting for any worker.
+    fn receive(&mut self) {
+        let count = self.pages.len();
+        for at in 0..count {
+            self.receive_tab(at);
         }
     }
 
-    /// Run one tab's engine and believe what it says.
-    ///
-    /// The events a background tab produces are facts about that tab rather than about the one on
-    /// screen, so they are allowed to change its own strip entry and nothing else: what a tab nobody
-    /// is looking at cannot do is take the window's attention with it.
-    fn pump_tab(&mut self, at: usize) {
-        // Pumped into a name of its own rather than held in a borrow of the tab, because believing
-        // what an event says means loading the engine and the engine is what is being borrowed.
-        let events = self.pages[at].engine.pump();
+    /// Apply one tab's messages in their original order. In particular, a
+    /// `State` is installed before its events are handled, so `Finished` sees
+    /// the same page information that produced it.
+    fn receive_tab(&mut self, at: usize) {
+        let updates = self.pages[at].worker.poll();
+        for update in updates {
+            match update {
+                WorkerUpdate::State {
+                    info,
+                    stats,
+                    pending,
+                    events,
+                    gate,
+                } => {
+                    {
+                        let page = &mut self.pages[at];
+                        page.info = info;
+                        page.stats = *stats;
+                        page.pending = pending;
+                        page.gate = gate;
+                    }
+                    self.handle_events(at, events);
+                }
+                WorkerUpdate::Input { outcome } => self.input_answered(at, outcome),
+                WorkerUpdate::LoadResult { url, error } => {
+                    if let Some(error) = error {
+                        eprintln!("frits: {url}: {error}");
+                    }
+                    if let Some(page) = self.pages.get_mut(at) {
+                        page.dirty = true;
+                    }
+                }
+                WorkerUpdate::History { changed } => {
+                    if let Some(page) = self.pages.get_mut(at) {
+                        page.dirty |= changed;
+                    }
+                }
+                WorkerUpdate::Frame { id, frame, shot } => self.frame_arrived(at, id, frame, shot),
+                WorkerUpdate::MetalFrame { id } => self.metal_frame_arrived(at, id),
+                WorkerUpdate::FrameError { id, message, shot } => {
+                    self.frame_error(at, id, message, shot)
+                }
+                WorkerUpdate::Disconnected => self.worker_disconnected(at),
+            }
+        }
+    }
+
+    /// Follow an input answer on the tab that originated it. A tab switch
+    /// while a script is running must not redirect that answer to the new tab.
+    fn input_answered(&mut self, at: usize, outcome: InputOutcome) {
+        match outcome {
+            InputOutcome::Navigate(url) => self.load_in(at, &url),
+            InputOutcome::Consumed => {
+                if let Some(page) = self.pages.get_mut(at) {
+                    page.dirty = true;
+                }
+            }
+            InputOutcome::Ignored => {
+                // The worker has already applied the window's fallback scroll
+                // against this exact engine state. The answer only updates the
+                // AppKit mirror; it must not issue a second, stale-scroll move.
+            }
+        }
+    }
+
+    /// A direct Metal frame is already in this tab's layer. Only the
+    /// lightweight completion state belongs on AppKit's thread, and only the
+    /// request that is still pending may complete it.
+    fn metal_frame_arrived(&mut self, at: usize, id: u64) {
+        let current = if let Some(page) = self.pages.get_mut(at) {
+            let Some(pending) = page.frame_pending else {
+                return;
+            };
+            if pending.id != id {
+                return;
+            }
+            let target_is_current = pending.matches(page.viewport, page.scale);
+            page.frame_pending = None;
+            page.shot_pending = None;
+            page.metal_ready = target_is_current;
+            if !target_is_current {
+                // The layer now contains a frame for the old target. Do not
+                // expose it as the current viewport's picture; the dirty bit
+                // schedules a replacement after the worker has finished.
+                page.dirty = true;
+            }
+            true
+        } else {
+            false
+        };
+        if current && at == self.active {
+            self.sync_metal_view();
+            self.sync_chrome();
+        }
+    }
+
+    /// Install a worker-produced frame, or finish a requested screenshot.
+    fn frame_arrived(&mut self, at: usize, id: u64, frame: RenderedFrame, shot: bool) {
+        let (tab_id, target_is_current) = if let Some(page) = self.pages.get(at) {
+            let Some(pending) = page.frame_pending else {
+                return;
+            };
+            if pending.id != id {
+                // In particular, do not let an old frame clear a newer render
+                // or replace the picture for a tab that has moved on.
+                return;
+            }
+            (page.tab_id, pending.matches(page.viewport, page.scale))
+        } else {
+            return;
+        };
+
+        if !target_is_current {
+            // A resize or tab switch changed the target while this CPU frame
+            // was being prepared. Keep the previous good CPU picture, but do
+            // not install this stale one or write it as a screenshot. Leaving
+            // `shot` in place lets the next settled pass request a new one.
+            if let Some(page) = self.pages.get_mut(at) {
+                page.frame_pending = None;
+                page.shot_pending = None;
+                page.metal_ready = false;
+                page.cpu_ready = page.last_frame.is_some();
+                page.dirty = true;
+            }
+            if at == self.active {
+                self.sync_metal_view();
+            }
+            return;
+        }
+
+        // A screenshot belongs to the tab and the visible generation that
+        // requested it. Switching tabs cancels that ownership in
+        // `sync_metal_view`; a late background answer must leave the request
+        // available for the newly visible tab instead of writing this picture.
+        let owns_shot =
+            shot && at == self.active && self.shot_tab == Some(tab_id) && self.shot.is_some();
+        let path = if owns_shot { self.shot.take() } else { None };
+        if let Some(path) = path {
+            match write_png(&frame, &path) {
+                Ok(()) => println!("frits: wrote {}", path.display()),
+                Err(error) => eprintln!("frits: {error}"),
+            }
+            self.quit = true;
+        }
+
+        let active = at == self.active;
+        let image = active.then(|| {
+            let size = CGSize::new(frame.css_width as CGFloat, frame.css_height as CGFloat);
+            picture(&frame, size)
+        });
+        let image_ready = matches!(&image, Some(Some(_)));
+        if let Some(page) = self.pages.get_mut(at) {
+            page.frame_pending = None;
+            page.shot_pending = None;
+            page.metal_ready = false;
+            page.cpu_ready = if active { image_ready } else { true };
+            page.last_frame = Some(frame);
+        }
+        if active {
+            match image {
+                Some(Some(image)) => self.canvas.setImage(Some(&image)),
+                Some(None) => {
+                    self.canvas.setImage(None);
+                    eprintln!("frits: a frame came back that will not become a picture");
+                }
+                None => unreachable!("an active frame always has an image attempt"),
+            }
+            self.sync_metal_view();
+            self.sync_chrome();
+        }
+    }
+
+    /// A failed render completes only its own pending request. An abandoned
+    /// screenshot remains queued for the newly visible tab; an owned one is a
+    /// failed screenshot and terminates the run as before.
+    fn frame_error(&mut self, at: usize, id: u64, message: String, shot: bool) {
+        let (tab_id, target_is_current) = if let Some(page) = self.pages.get(at) {
+            let Some(pending) = page.frame_pending else {
+                return;
+            };
+            if pending.id != id {
+                return;
+            }
+            (page.tab_id, pending.matches(page.viewport, page.scale))
+        } else {
+            return;
+        };
+        if !target_is_current {
+            if let Some(page) = self.pages.get_mut(at) {
+                page.frame_pending = None;
+                page.shot_pending = None;
+                page.metal_ready = false;
+                page.dirty = true;
+            }
+            if at == self.active {
+                self.sync_metal_view();
+            }
+            return;
+        }
+        let owned_shot = if let Some(page) = self.pages.get_mut(at) {
+            page.frame_pending = None;
+            page.metal_ready = false;
+            let was_shot = page.shot_pending.take().is_some() || shot;
+            was_shot && at == self.active && self.shot_tab == Some(tab_id) && self.shot.is_some()
+        } else {
+            false
+        };
+        if at == self.active {
+            self.sync_metal_view();
+        }
+        eprintln!("frits: cannot paint: {message}");
+        if owned_shot {
+            self.shot.take();
+            self.quit = true;
+        }
+    }
+
+    fn worker_disconnected(&mut self, at: usize) {
+        let tab_id = self.pages.get(at).map(|page| page.tab_id);
+        let owned_shot = if let Some(page) = self.pages.get_mut(at) {
+            page.pending = false;
+            page.frame_pending = None;
+            page.metal_ready = false;
+            let was_shot = page.shot_pending.take().is_some();
+            was_shot
+                && at == self.active
+                && tab_id.is_some()
+                && self.shot_tab == tab_id
+                && self.shot.is_some()
+        } else {
+            false
+        };
+        if at == self.active {
+            self.sync_metal_view();
+        }
+        eprintln!("frits: a page worker stopped");
+        if owned_shot {
+            self.shot.take();
+            self.quit = true;
+        }
+    }
+
+    /// Handle navigation and other engine events on AppKit's thread.
+    fn handle_events(&mut self, at: usize, events: Vec<NavEvent>) {
+        if events.is_empty() {
+            return;
+        }
         for event in events {
             match event {
                 NavEvent::Title(title) => {
@@ -875,8 +1289,8 @@ impl Browser {
                         continue;
                     }
                     let page = &mut self.pages[at];
-                    let info = page.engine.page_info();
-                    let stats = page.engine.stats();
+                    let info = page.info.clone();
+                    let stats = page.stats.clone();
                     // Borrowed rather than moved: the line below says what the page is called too,
                     // and a title given away here is a title borrowed there.
                     page.label = label(&info.title, &info.url);
@@ -948,27 +1362,15 @@ impl Browser {
         if !self.gates {
             return false;
         }
-        // Read the document and let the borrow of the engine end before the address is asked for:
-        // asking loads the engine, and both halves of the gate are owned things by then.
-        let gate = {
-            let page = self.pages[at].engine.page();
-            // The document's own address, which is where the page ended up after every redirect
-            // rather than where it was asked for.
-            let here = page.url.serialize();
-            if frits_gates::gate_of(&here).is_none() || self.pages[at].stepped.contains(&here) {
-                return false;
-            }
-            let Some(callback) = frits_gates::callback_to(&page.doc, &page.url) else {
-                // A gate with no callback in it cannot be walked through, and the gate is what
-                // there is — it is reported like any other page rather than left blank.
-                return false;
-            };
-            Some((here, callback))
-        };
-        let Some((gate, callback)) = gate else {
+        // The worker read the document and sent only the gate and callback.
+        // Taking the answer ends the borrow before the follow-up load is sent.
+        let Some(Gate { url, callback }) = self.pages[at].gate.take() else {
             return false;
         };
-        self.pages[at].stepped.push(gate);
+        if self.pages[at].stepped.contains(&url) {
+            return false;
+        }
+        self.pages[at].stepped.push(url);
         println!("frits: stepping past the gate by asking {callback}");
         self.load_in(at, &callback);
         true
@@ -995,12 +1397,11 @@ impl Browser {
         };
         let mut request = LoadRequest::new(address.clone(), page.viewport.0, page.viewport.1);
         request.scale = page.scale;
-        match page.engine.load(&request) {
-            Ok(()) => {
-                page.hover = None;
-                page.dirty = true;
-            }
-            Err(error) => eprintln!("frits: {address}: {error}"),
+        if page.worker.load(request) {
+            page.hover = None;
+            page.dirty = true;
+        } else {
+            eprintln!("frits: the page worker for {address} stopped");
         }
     }
 
@@ -1089,7 +1490,7 @@ impl Browser {
             }
             if let Some((x, y)) = self.on_page(event) {
                 let page = &mut self.pages[self.active];
-                page.engine.handle_input(&InputEvent::PointerMove { x, y });
+                page.worker.input(InputEvent::PointerMove { x, y }, None);
             }
         }
         self.app.sendEvent(event);
@@ -1134,13 +1535,8 @@ impl Browser {
         let dx = event.scrollingDeltaX() as f32 * unit;
         let dy = event.scrollingDeltaY() as f32 * unit;
         let page = &mut self.pages[self.active];
-        if page
-            .engine
-            .handle_input(&InputEvent::Wheel { x, y, dx, dy: -dy })
-            == InputOutcome::Consumed
-        {
-            page.dirty = true;
-        }
+        page.worker
+            .input(InputEvent::Wheel { x, y, dx, dy: -dy }, None);
         true
     }
 
@@ -1160,29 +1556,20 @@ impl Browser {
             button,
             click_count: count,
         };
-        self.sent(&down)
+        self.sent(down)
     }
 
     fn release(&mut self, event: &NSEvent) -> bool {
         let Some((x, y)) = self.on_page(event) else {
             return false;
         };
-        self.sent(&InputEvent::PointerUp { x, y, button: 0 })
+        self.sent(InputEvent::PointerUp { x, y, button: 0 })
     }
 
     /// Hand an input to the engine, and follow a page that answers by navigating.
-    fn sent(&mut self, event: &InputEvent) -> bool {
+    fn sent(&mut self, event: InputEvent) -> bool {
         let page = &mut self.pages[self.active];
-        match page.engine.handle_input(event) {
-            InputOutcome::Navigate(url) => {
-                // The tab that was clicked is the one that goes, whether or not it is the one on
-                // screen: a page that navigates itself is answering for itself.
-                let active = self.active;
-                self.load_in(active, &url);
-            }
-            InputOutcome::Consumed => page.dirty = true,
-            InputOutcome::Ignored => {}
-        }
+        page.worker.input(event, None);
         true
     }
 
@@ -1236,12 +1623,11 @@ impl Browser {
                 }
                 Some(']') => {
                     let active = self.active;
-                    let forward = self.pages[active].engine.forward();
-                    self.pages[active].dirty |= forward;
+                    self.pages[active].worker.forward();
                     true
                 }
                 Some('.') => {
-                    self.page_mut().engine.stop();
+                    self.page_mut().worker.stop();
                     true
                 }
                 Some('q') => {
@@ -1310,42 +1696,22 @@ impl Browser {
         // browser whose page has nothing to type into.
         let chars = event.characters().map(|chars| chars.to_string());
         if let Some((key, physical)) = key_names(event.keyCode(), chars.as_deref()) {
-            // The page is being told about this press, so the release that follows it is the page's to hear
-            // as well — which is what [`PageState::keyed`] is for.
-            self.page_mut().keyed = Some(code);
+            // The worker answers asynchronously. If it ignores a scrolling
+            // key, it performs the window's fallback against its own current
+            // engine state; the answer only updates AppKit's mirror.
+            let scroll = self.scroll_key(self.active, code);
+            let page = self.page_mut();
+            page.keyed = Some(code);
             let key = InputEvent::Key {
                 key,
                 chars,
                 code: physical,
                 mods: modifiers(event),
             };
-            match self.page_mut().engine.handle_input(&key) {
-                InputOutcome::Navigate(url) => {
-                    self.load(&url);
-                    return true;
-                }
-                // The page refused the key, and that is a change a reader may well be able to see: the
-                // focus that would have moved stays put, the scroll that would have happened doesn't.
-                InputOutcome::Consumed => {
-                    self.page_mut().dirty = true;
-                    return true;
-                }
-                // The key is the window's again, and the scroll is the window's answer to it.
-                InputOutcome::Ignored => {}
-            }
+            page.worker.input(key, scroll);
+            return true;
         }
-        let page = self.page().viewport.1 * 0.9;
-        let steps = match code {
-            KEY_UP => -LINE,
-            KEY_DOWN => LINE,
-            KEY_PAGE_UP => -page,
-            KEY_PAGE_DOWN | KEY_SPACE => page,
-            KEY_HOME => f32::MIN,
-            KEY_END => f32::MAX,
-            _ => return false,
-        };
-        self.scroll(steps);
-        true
+        false
     }
 
     /// A key let go. True means the page took the release; false sends it back to AppKit, which is where
@@ -1375,16 +1741,14 @@ impl Browser {
         };
         // Nothing on a release is the window's to answer for the page — no scroll, no caret — so a release
         // the page said nothing about carries straight back to AppKit, and one it took stops here.
-        matches!(
-            self.page_mut().engine.handle_input(&release),
-            InputOutcome::Consumed
-        )
+        self.page_mut().worker.input(release, None);
+        true
     }
 
     /// The reload the keys ask for. `⇧⌘R` is the one that does not trust the cache.
     fn reload(&mut self, ignoring_cache: bool) {
         if !ignoring_cache {
-            self.page_mut().engine.reload();
+            self.page_mut().worker.reload();
             self.page_mut().dirty = true;
             return;
         }
@@ -1398,21 +1762,25 @@ impl Browser {
         let mut request = LoadRequest::new(url, width, height);
         request.scale = scale;
         request.no_cache = true;
-        if self.pages[active].engine.load(&request).is_err() {
-            self.pages[active].engine.reload();
-        }
+        self.pages[active].worker.load_no_cache(request);
         self.pages[active].dirty = true;
     }
 
-    /// The scroll a key asks for, clamped to where the page actually ends.
-    fn scroll(&mut self, dy: f32) {
-        let page = &mut self.pages[self.active];
-        let here = page.engine.page_info();
-        let to = (here.scroll_y + dy).clamp(0.0, here.scroll_max.max(0.0));
-        if (to - here.scroll_y).abs() > 0.01 {
-            page.engine.scroll_to(0.0, to);
-            page.dirty = true;
-        }
+    /// Describe the window's fallback for a key. The delta is based on the
+    /// viewport, while Home and End are deliberately left for the worker to
+    /// resolve from its authoritative scroll extent.
+    fn scroll_key(&self, at: usize, code: u16) -> Option<KeyScroll> {
+        let page = self.pages.get(at)?;
+        let page_height = page.viewport.1 * 0.9;
+        Some(match code {
+            KEY_UP => KeyScroll::Delta(-LINE),
+            KEY_DOWN => KeyScroll::Delta(LINE),
+            KEY_PAGE_UP => KeyScroll::Delta(-page_height),
+            KEY_PAGE_DOWN | KEY_SPACE => KeyScroll::Delta(page_height),
+            KEY_HOME => KeyScroll::Home,
+            KEY_END => KeyScroll::End,
+            _ => return None,
+        })
     }
 
     /// Which piece of chrome a pointer is over, if it is over one.
@@ -1540,7 +1908,7 @@ impl Browser {
     /// and how much of it the viewport shows.
     fn travel(&self, which: Grab) -> (f32, f32, f32) {
         let page = self.page();
-        let info = page.engine.page_info();
+        let info = &page.info;
         match which {
             Grab::Vertical => (info.scroll_y, info.scroll_max, page.viewport.1),
             Grab::Horizontal => (info.scroll_x, info.scroll_max_x, page.viewport.0),
@@ -1597,19 +1965,19 @@ impl Browser {
         }
         let to = scroll_at(start, view, max, track);
         let page = &mut self.pages[self.active];
-        let info = page.engine.page_info();
+        let info = page.info.clone();
         let (x, y) = match which {
             Grab::Vertical => (info.scroll_x, to),
             Grab::Horizontal => (to, info.scroll_y),
         };
-        page.engine.scroll_to(x, y);
+        page.worker.scroll_to(x, y);
         page.dirty = true;
     }
 
     /// Back one step, which is what the button and `⌘[` are both asking for.
     fn go_back(&mut self) {
         let page = &mut self.pages[self.active];
-        page.dirty = page.engine.back();
+        page.worker.back();
     }
 
     /// The tab showing, which is the one every gesture that does not name a tab is for.
@@ -1676,55 +2044,98 @@ impl Browser {
         {
             page.viewport = (width, height);
             page.scale = scale;
-            page.engine.resize(width, height, scale);
+            page.worker.resize(width, height, scale);
             page.dirty = true;
         }
+        self.sync_metal_view();
     }
 
-    /// Paint the frame into the page view, and the page's own words into the title.
+    /// Write the best completed frame at the run deadline without waiting for
+    /// an outstanding worker render. If there is no completed frame, fail
+    /// honestly rather than waiting past the deadline or writing another tab's
+    /// picture.
+    fn finish_shot_deadline(&mut self) {
+        let Some(path) = self.shot.take() else {
+            self.quit = true;
+            return;
+        };
+        let frame = self.page_mut().last_frame.take();
+        if let Some(frame) = frame {
+            match write_png(&frame, &path) {
+                Ok(()) => println!("frits: wrote {}", path.display()),
+                Err(error) => eprintln!("frits: {error}"),
+            }
+        } else {
+            eprintln!(
+                "frits: run deadline reached before a frame was available; no screenshot written"
+            );
+        }
+        self.quit = true;
+    }
+
+    /// Ask the active tab's worker for a frame. The frame answer installs it in
+    /// the page view and updates the page's own words in the title.
     ///
     /// `write_shot` says this is the frame `--shot` asked for, and only it may write the file.
     ///
     /// Only the tab showing is painted. A background tab's engine still runs and still owes frames,
     /// and its frames are asked for when it is looked at — a window that painted every tab every
     /// pass would be doing the work of a compositor for pages nobody is reading.
-    fn paint(&mut self, write_shot: bool) {
-        let page = &mut self.pages[self.active];
-        page.dirty = false;
-        let (width, height) = page.viewport;
-        let scale = page.scale.max(1.0);
-        // The frame is asked for in CSS pixels, which is the unit `render_scaled` measures it in:
-        // the scale says how finely to draw before averaging down, and is not a magnification.
-        // Multiplying the two here asked for a frame `scale` times too wide in both directions,
-        // and a page laid out for `width` CSS pixels landed in its top left corner at one device
-        // pixel to the CSS pixel — which is also why nothing could ever be zoomed.
-        let buffer = PixelVec::blank(
-            width.max(1.0).round() as u32,
-            height.max(1.0).round() as u32,
-            scale,
-        );
-        let frame = match page.engine.snapshot(FrameTarget::Cpu(buffer)) {
-            Ok(frame) => frame,
-            Err(error) => {
-                eprintln!("frits: cannot paint: {error}");
-                return;
-            }
+    fn request_paint(&mut self, write_shot: bool) {
+        if self.page().frame_pending.is_some() {
+            return;
+        }
+        // Prepare the layer while the previous frame is still the visible one.
+        // This also notices an active-tab change and invalidates an abandoned
+        // screenshot before the new request claims ownership.
+        self.sync_metal_view();
+        let at = self.active;
+        let tab_id = self.page().tab_id;
+        if write_shot && self.shot.is_some() {
+            self.shot_tab = Some(tab_id);
+        }
+        let (id, width, height, scale, metal_layer) = {
+            let page = &mut self.pages[at];
+            let (width, height) = page.viewport;
+            let scale = page.scale.max(1.0);
+            let id = page.next_render;
+            page.next_render = page.next_render.wrapping_add(1);
+            page.dirty = false;
+            page.frame_pending = Some(PendingFrame {
+                id,
+                width,
+                height,
+                scale,
+            });
+            page.shot_pending = write_shot.then_some(id);
+            // The worker presents directly to this tab's layer when possible. A
+            // screenshot always asks for CPU pixels so the PNG path stays identical.
+            let metal_layer = if write_shot {
+                None
+            } else {
+                Some(Retained::as_ptr(&page.metal_layer) as usize)
+            };
+            (id, width, height, scale, metal_layer)
         };
-        let Some(pixels) = frame.pixels else { return };
-        if write_shot {
-            if let Some(path) = self.shot.take() {
-                match write_png(&pixels, &path) {
-                    Ok(()) => println!("frits: wrote {}", path.display()),
-                    Err(error) => eprintln!("frits: {error}"),
-                }
+        // Do not leave the old Metal frame above the CPU image while this request
+        // is in flight. If a stuck driver later presents, that late frame remains
+        // below the fallback (or hidden) until a matching completion authorizes it.
+        self.sync_metal_view();
+        let page = &mut self.pages[at];
+        if !page
+            .worker
+            .request_render(id, width, height, scale, write_shot, metal_layer)
+        {
+            page.frame_pending = None;
+            page.shot_pending = None;
+            page.metal_ready = false;
+            eprintln!("frits: the page worker stopped before painting");
+            if write_shot && self.shot_tab == Some(tab_id) {
+                self.shot.take();
+                self.quit = true;
             }
+            self.sync_metal_view();
         }
-        let size = CGSize::new(width as CGFloat, height as CGFloat);
-        match picture(&pixels, size) {
-            Some(image) => self.canvas.setImage(Some(&image)),
-            None => eprintln!("frits: a frame came back that will not become a picture"),
-        }
-        self.sync_chrome();
     }
 
     /// The window's words: what the page is called, where it is, and what the pointer is over.
@@ -1734,7 +2145,7 @@ impl Browser {
     /// whichever tab it was not showing.
     fn sync_chrome(&mut self) {
         let page = &self.pages[self.active];
-        let info = page.engine.page_info();
+        let info = page.info.clone();
         let shown = match &page.hover {
             Some(link) => link.clone(),
             None => info.url.clone(),
@@ -1778,19 +2189,95 @@ impl Browser {
         self.sync_bars(&info);
     }
 
-    /// Put every piece of chrome where it belongs, and the page in what is left of the window.
-    ///
-    /// One function decides where all of it is, and it runs once before the window is shown and
-    /// once every pass round the loop. The bookmarks bar appearing above the page moves the tabs,
-    /// the address bar and the page together, and a rule written twice is a rule one of them
-    /// forgets — which is why nothing else here sets a frame.
-    ///
-    /// AppKit counts a window from its bottom left, so the three strips are laid out from the top
-    /// down and each one's `y` is what is left under the ones above it.
-    ///
-    /// A window nothing has changed is a window already laid out, and laying it out again sets a
-    /// hundred frames AppKit has already been told about — so the thing the layout is decided by is
-    /// compared first, and only a window that has moved, gained a tab, or shown its bar is laid out.
+    /// Point the Metal view at the active tab's own layer and keep its drawable
+    /// size in device pixels. Background tabs keep their layers alive but are not
+    /// allowed to become visible merely because a late frame arrived.
+    fn sync_metal_view(&mut self) {
+        // The image view and Metal view are shared by all tabs. A switch must
+        // therefore install the new tab's own last CPU picture (or no picture)
+        // before any late worker answer can be allowed to update the view.
+        let active_id = self.page().tab_id;
+        if self.visible_tab != Some(active_id) {
+            // Keep each tab's in-flight request and sequence number intact.
+            // A late answer still belongs to its originating tab and target;
+            // clearing it here could make a later request overlook the worker's
+            // already-queued render. Only screenshot ownership is window-local.
+            for page in &mut self.pages {
+                page.shot_pending = None;
+            }
+            self.visible_tab = Some(active_id);
+            // A screenshot belongs to the stable tab identity that requested
+            // it, not merely to whichever tab happens to be active on reply.
+            self.shot_tab = None;
+            let restored = {
+                let page = &mut self.pages[self.active];
+                page.metal_ready = false;
+                let picture = page.last_frame.as_ref().and_then(|frame| {
+                    picture(
+                        frame,
+                        CGSize::new(frame.css_width as CGFloat, frame.css_height as CGFloat),
+                    )
+                });
+                page.cpu_ready = picture.is_some();
+                picture
+            };
+            self.canvas.setImage(restored.as_deref());
+        }
+        let Some(root) = self.window.contentView() else {
+            return;
+        };
+        let bounds = self.canvas.bounds();
+        let display = self.window.backingScaleFactor() as f32;
+        let window_visible = self
+            .window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+        // AppKit's window access stays here on the main thread. The worker
+        // receives only the custom delegate's plain atomic visibility value;
+        // it never receives an NSWindow or NSScreen.
+        let active = self.active;
+        for (index, page) in self.pages.iter_mut().enumerate() {
+            // A background layer is not hosting a visible window, even if its
+            // delegate was visible before the tab was switched away. Otherwise
+            // wgpu can acquire and present drawables for pages nobody sees.
+            page.metal_delegate
+                .update(window_visible && index == active);
+        }
+        let page = &mut self.pages[self.active];
+        let metal_visible = metal_frame_visible(page.metal_ready, page.frame_pending);
+        if page.frame_pending.is_none() {
+            let frame = CGRect::new(CGPoint::ZERO, bounds.size);
+            // Catch up geometry deferred by `layout` after the last render has
+            // completed. Do not change the view or layer while a render is in
+            // flight: either operation can implicitly resize the Metal layer.
+            self.metal_canvas.setFrame(frame);
+            page.metal_layer.setFrame(frame);
+            page.metal_layer.setContentsScale(display as CGFloat);
+            // wgpu disables this during configure. Re-enable it between frames so
+            // an occluded window returns a timeout instead of blocking a worker.
+            // The drawable size itself belongs to `surface.configure`.
+            page.metal_layer.setAllowsNextDrawableTimeout(true);
+        }
+        self.metal_canvas.setLayer(Some(&page.metal_layer));
+        // Keep the layer in the view hierarchy so it can acquire a drawable,
+        // but only a completed, non-pending Metal frame may be above the CPU
+        // image. An in-flight or late driver frame therefore cannot replace the
+        // last good picture.
+        let above = metal_visible;
+        if self.metal_above_canvas != above {
+            let ordering = if above {
+                NSWindowOrderingMode::Above
+            } else {
+                NSWindowOrderingMode::Below
+            };
+            root.addSubview_positioned_relativeTo(&self.metal_canvas, ordering, Some(&self.canvas));
+            self.metal_above_canvas = above;
+        }
+        self.metal_canvas
+            .setHidden(!(metal_visible || page.cpu_ready));
+    }
+
+    /// Put every piece of chrome where it belongs, including the active Metal layer.
     fn layout(&mut self) {
         let Some(root) = self.window.contentView() else {
             return;
@@ -1800,6 +2287,10 @@ impl Browser {
         if self.laid_out == Some(decided) {
             return;
         }
+        // Resizing the shared NSView can implicitly resize its CAMetalLayer.
+        // Do that only between renders; wgpu's next configure sets the actual
+        // drawable size after the worker has finished with the old one.
+        let metal_frame_pending = self.page().frame_pending.is_some();
         self.laid_out = Some(decided);
         let width = size.width.max(0.0);
         let height = size.height.max(0.0);
@@ -1898,6 +2389,12 @@ impl Browser {
             CGPoint::new(0.0, 0.0),
             CGSize::new(width, page),
         ));
+        if !metal_frame_pending {
+            self.metal_canvas.setFrame(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width, page),
+            ));
+        }
         self.rail.setFrame(CGRect::new(
             CGPoint::new(width - SCROLL_W - TRACK_INSET, TRACK_INSET),
             CGSize::new(SCROLL_W, (page - TRACK_INSET * 2.0).max(0.0)),
@@ -1906,6 +2403,7 @@ impl Browser {
             CGPoint::new(TRACK_INSET, TRACK_INSET),
             CGSize::new((width - TRACK_INSET * 2.0 - SCROLL_W).max(0.0), SCROLL_W),
         ));
+        self.sync_metal_view();
     }
     /// Say to every tab what it is called, and which one of them is showing.
     ///
@@ -1920,7 +2418,7 @@ impl Browser {
     /// walked away from.
     fn sync_tabs(&mut self) {
         for (at, page) in self.pages.iter_mut().enumerate() {
-            let info = page.engine.page_info();
+            let info = page.info.clone();
             let name = if info.url.is_empty() && info.title.is_empty() {
                 "New tab".to_string()
             } else {
@@ -1969,7 +2467,16 @@ impl Browser {
     /// zero pixels wide is a page that has to be laid out again before it can be read, and the
     /// window's size is known here, so the engine is told at once.
     fn new_tab(&mut self, url: Option<&str>) {
-        let mut page = PageState::new(self.mtm, url.unwrap_or(""), self.client.clone(), self.zoom);
+        let mut page =
+            match PageState::new(self.mtm, url.unwrap_or(""), self.client.clone(), self.zoom) {
+                Ok(page) => page,
+                Err(error) => {
+                    eprintln!("frits: {error}");
+                    return;
+                }
+            };
+        page.tab_id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
         let bounds = self.canvas.bounds();
         let display = self.window.backingScaleFactor() as f32;
         let (width, height, scale) = laid_out(
@@ -1980,13 +2487,18 @@ impl Browser {
         );
         page.viewport = (width, height);
         page.scale = scale;
-        page.engine.resize(width, height, scale);
+        page.worker.resize(width, height, scale);
         if let Some(root) = self.window.contentView() {
             root.addSubview(&page.tab);
             root.addSubview(&page.cross);
         }
         self.pages.push(page);
         self.active = self.pages.len() - 1;
+        // The shared views still contain the old tab. Force the next sync to
+        // restore this tab's cache (or clear the views) before it is shown.
+        self.visible_tab = None;
+        self.shot_tab = None;
+        self.sync_metal_view();
         self.sync_tabs();
         match url {
             Some(url) => self.load_in(self.active, url),
@@ -2019,6 +2531,10 @@ impl Browser {
         }
         let was = at;
         self.pages.remove(at);
+        // Closing the active tab can keep the same numeric index while changing
+        // the tab itself, so index-only change detection is not enough here.
+        self.visible_tab = None;
+        self.shot_tab = None;
         // The tab that was beside the one gone is the one that shows when the one showing was the
         // one gone: a reader who closes the tab they are reading means to go on to the next. A tab
         // gone from behind leaves the showing where it was, which is the whole point of closing a
@@ -2048,6 +2564,7 @@ impl Browser {
         // The window's size is the size of every tab's viewport, and a tab that went behind while
         // the window was being dragged comes back to the size the window is now.
         self.sync_viewport();
+        self.sync_metal_view();
         self.page_mut().dirty = true;
         self.sync_tabs();
         self.sync_chrome();
@@ -2083,7 +2600,7 @@ impl Browser {
         // and a way back with no name on it is a place the reader has to remember. What the page
         // calls itself is the name it is saved under, and not the name this shell would have made up.
         let (url, title) = {
-            let info = self.page().engine.page_info();
+            let info = self.page().info.clone();
             (info.url.trim().to_string(), label(&info.title, &info.url))
         };
         if url.is_empty() {
@@ -2427,11 +2944,11 @@ fn laid_out(
 
 /// A frame as something a layer can hold.
 ///
-/// The engine's buffer is premultiplied RGBA laid on a canvas that may be transparent, so it goes
-/// onto white (`PixelVec::onto_white`) and its alpha byte is then dropped rather than applied twice.
-fn picture(frame: &PixelVec, size: CGSize) -> Option<Retained<NSImage>> {
+/// The worker has already laid the engine's premultiplied buffer onto white and
+/// prepared opaque RGBA bytes, so AppKit only wraps them in a picture.
+fn picture(frame: &RenderedFrame, size: CGSize) -> Option<Retained<NSImage>> {
     let (width, height) = (frame.width as usize, frame.height as usize);
-    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&frame.onto_white())))?;
+    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&frame.rgba)))?;
     let space = CGColorSpace::new_device_rgb()?;
     let image = unsafe {
         CGImage::new(
@@ -2465,11 +2982,11 @@ fn shot_due(requested: bool, pending: bool, timed_out: bool) -> bool {
     requested && (!pending || timed_out)
 }
 
-/// One frame as a PNG, which is how a window gets reviewed by someone not looking at it.
-fn write_png(frame: &PixelVec, path: &Path) -> Result<(), String> {
+/// One prepared frame as a PNG, which is how a window gets reviewed by someone not looking at it.
+fn write_png(frame: &RenderedFrame, path: &Path) -> Result<(), String> {
     image::save_buffer(
         path,
-        &frame.onto_white(),
+        &frame.rgba,
         frame.width,
         frame.height,
         image::ColorType::Rgba8,
@@ -2480,6 +2997,25 @@ fn write_png(frame: &PixelVec, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_delegate_is_thread_safe() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Retained<FritsMetalDelegate>>();
+    }
+
+    #[test]
+    fn a_late_metal_frame_cannot_be_visible_while_its_request_is_pending() {
+        let pending = PendingFrame {
+            id: 7,
+            width: 320.0,
+            height: 200.0,
+            scale: 2.0,
+        };
+        assert!(!metal_frame_visible(true, Some(pending)));
+        assert!(metal_frame_visible(true, None));
+        assert!(!metal_frame_visible(false, None));
+    }
 
     /// A key is named for the piece of the keyboard it was struck on where it has a name, and for the
     /// character the layout made of it where it has none — and a key that is neither is not mentioned to

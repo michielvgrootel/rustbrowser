@@ -49,6 +49,7 @@
 pub mod engine;
 pub mod extract;
 pub mod form;
+mod gpu_worker;
 pub mod history;
 pub mod input;
 pub mod resource;
