@@ -103,6 +103,19 @@ pub fn render(dl: &DisplayList, width: u32, height: u32) -> Frame {
     render_scaled(dl, Pt::ZERO, width, height, 1.0)
 }
 
+/// Paint the region of `dl`'s layer that starts at `origin` — in CSS pixels — at
+/// `scale` device pixels per CSS pixel, without averaging the result down.
+///
+/// The returned frame is `ceil(width * scale)` by `ceil(height * scale)`. This is
+/// the representation a high-DPI view needs: its logical CSS size can be kept
+/// separately while every device pixel remains available to AppKit.
+pub fn render_device(dl: &DisplayList, origin: Pt, width: u32, height: u32, scale: f32) -> Frame {
+    let (buffer, device_width, device_height, _) = paint_device(dl, origin, width, height, scale);
+    // The buffer is already on the device grid. A scale of one makes the final
+    // conversion straighten alpha without combining neighbouring pixels.
+    buffer.into_frame(device_width, device_height, 1.0)
+}
+
 /// Paint the region of `dl`'s layer that starts at `origin` — in CSS pixels — and
 /// measures `width` × `height` of them, at `scale` device pixels per CSS pixel.
 ///
@@ -112,6 +125,20 @@ pub fn render(dl: &DisplayList, width: u32, height: u32) -> Frame {
 /// scroll offset — the list is written in layer space, so scrolling is decided here
 /// and nowhere earlier.
 pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scale: f32) -> Frame {
+    let (buffer, _, _, scale) = paint_device(dl, origin, width, height, scale);
+    buffer.into_frame(width, height, scale)
+}
+
+/// Rasterise once on the device grid and return the buffer before either
+/// representation is chosen. Keeping this shared prevents the CPU fallback and
+/// the CSS-sized snapshot path from drifting into different paint semantics.
+fn paint_device(
+    dl: &DisplayList,
+    origin: Pt,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> (Buf, u32, u32, f32) {
     let scale = if scale.is_finite() {
         scale.clamp(0.01, 16.0)
     } else {
@@ -133,7 +160,7 @@ pub fn render_scaled(dl: &DisplayList, origin: Pt, width: u32, height: u32, scal
     // backdrop is what the layer sits on, not an item on the layer.
     p.buf.clear(dl.backdrop.to_premul_f32());
     p.run(&dl.items);
-    p.buf.into_frame(width, height, scale)
+    (p.buf, dw, dh, scale)
 }
 
 /// The walk: the buffer being drawn into, the clip stack it is being drawn through,
@@ -3402,6 +3429,21 @@ mod tests {
             [255, 0, 0, 255],
             "and the page's own keeps its own place"
         );
+    }
+
+    /// A device-resolution frame keeps the fine grid instead of averaging it
+    /// back to one CSS pixel before a high-DPI view stretches it.
+    #[test]
+    fn a_device_frame_keeps_the_fine_grid() {
+        let dl = list(vec![fill(0.0, 0.0, 0.5, 1.0, BLACK)]);
+        let device = render_device(&dl, Pt::ZERO, 1, 1, 2.0);
+        assert_eq!((device.width, device.height), (2, 2));
+        assert_eq!(device.pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(device.pixel(1, 0), WHITE);
+
+        let css = render_scaled(&dl, Pt::ZERO, 1, 1, 2.0);
+        assert_eq!((css.width, css.height), (1, 1));
+        assert!((110..=145).contains(&css.pixel(0, 0)[0]));
     }
 
     /// A half-covered column stays half-covered at either scale — the finer grid

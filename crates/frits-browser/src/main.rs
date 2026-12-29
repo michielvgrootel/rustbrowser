@@ -46,16 +46,17 @@
 //! tabs swaps all three and repaints: what comes back is the page as that tab left it, not the page
 //! as the window last drew.
 //!
-//! Zoom folds into the viewport rather than into the picture: the page is laid out for a window
-//! `zoom` times smaller, and the frame that comes back is that smaller viewport, which the page
-//! view stretches across the window. So 200% shows half as much of a page as 100% did, twice as
-//! large — and is drawn at the pixels the smaller viewport has, which is the price of zooming a
-//! raster that paints one pixel to a CSS pixel.
+//! Zoom folds into the viewport rather than into the logical picture: the page is laid out for a
+//! window `zoom` times smaller, and its logical frame is that smaller viewport, which the page view
+//! stretches across the window. So 200% shows half as much of a page as 100% did, twice as large.
+//! The browser keeps the frame on the device grid, so this stretch does not throw away the detail
+//! used for high-DPI displays.
 //!
 //! Supported frames are rasterised by the tab's GPU renderer directly into its
 //! `CAMetalLayer`; unsupported effects and machines without an adapter use the
-//! existing CPU `NSImage` path. Screenshots always request CPU pixels. Both paths
-//! use the display's scale, so the picture fills the window without changing layout.
+//! existing CPU `NSImage` path. Screenshots use pixel readback rather than direct layer
+//! presentation. Both paths use the display's scale, and the browser retains device-resolution
+//! pixels for AppKit and PNG output without changing the page's logical layout.
 //!
 //! [`Engine::load`]: frits_core::engine::EngineBackend::load
 //! [`Engine::pump`]: frits_core::engine::EngineBackend::pump
@@ -171,7 +172,7 @@ struct Cli {
     /// Viewport height in CSS pixels.
     #[arg(long, default_value_t = 800.0, value_name = "PX")]
     height: f32,
-    /// How finely the frame is drawn before it is averaged down. 0 follows the window's display.
+    /// Raster scale before page zoom; 0 follows the window's display.
     #[arg(long, default_value_t = 0.0, value_name = "X")]
     scale: f32,
     /// How far the page is zoomed when it opens. 1 is the page's own idea of its size.
@@ -423,7 +424,9 @@ struct PendingFrame {
 
 impl PendingFrame {
     fn matches(&self, viewport: (f32, f32), scale: f32) -> bool {
-        self.width == viewport.0 && self.height == viewport.1 && self.scale == scale.max(1.0)
+        self.width == viewport.0
+            && self.height == viewport.1
+            && self.scale == normalize_scale(scale)
     }
 }
 
@@ -2097,7 +2100,7 @@ impl Browser {
         let (id, width, height, scale, metal_layer) = {
             let page = &mut self.pages[at];
             let (width, height) = page.viewport;
-            let scale = page.scale.max(1.0);
+            let scale = normalize_scale(page.scale);
             let id = page.next_render;
             page.next_render = page.next_render.wrapping_add(1);
             page.dirty = false;
@@ -2109,7 +2112,7 @@ impl Browser {
             });
             page.shot_pending = write_shot.then_some(id);
             // The worker presents directly to this tab's layer when possible. A
-            // screenshot always asks for CPU pixels so the PNG path stays identical.
+            // screenshot skips direct layer presentation so the PNG stays pixel-based.
             let metal_layer = if write_shot {
                 None
             } else {
@@ -2227,7 +2230,6 @@ impl Browser {
             return;
         };
         let bounds = self.canvas.bounds();
-        let display = self.window.backingScaleFactor() as f32;
         let window_visible = self
             .window
             .occlusionState()
@@ -2252,7 +2254,8 @@ impl Browser {
             // flight: either operation can implicitly resize the Metal layer.
             self.metal_canvas.setFrame(frame);
             page.metal_layer.setFrame(frame);
-            page.metal_layer.setContentsScale(display as CGFloat);
+            let contents_scale = layer_contents_scale(page.scale, page.zoom);
+            page.metal_layer.setContentsScale(contents_scale as CGFloat);
             // wgpu disables this during configure. Re-enable it between frames so
             // an occluded window returns a timeout instead of blocking a worker.
             // The drawable size itself belongs to `surface.configure`.
@@ -2921,6 +2924,21 @@ fn zoom_step(zoom: f32, up: bool) -> f32 {
     ZOOMS[next]
 }
 
+fn normalize_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.01, 16.0)
+    } else {
+        1.0
+    }
+}
+
+/// The layer's points-to-pixels ratio for a viewport laid out at `zoom`.
+/// `page.scale` already contains that zoom, so dividing it back out gives the
+/// ratio which makes the layer drawable match the renderer's device grid.
+fn layer_contents_scale(scale: f32, zoom: f32) -> f32 {
+    normalize_scale(scale) / zoom.max(0.01)
+}
+
 /// What the engine is told for a page view of this size: the viewport in CSS pixels and the scale
 /// the frame is drawn at, once the zoom is folded in.
 ///
@@ -2929,9 +2947,10 @@ fn zoom_step(zoom: f32, up: bool) -> f32 {
 /// so 200% shows half as much of a page as 100% did and twice as large.
 ///
 /// The scale rides along so the raster is drawn at the resolution the stretched frame will end up
-/// at — the window's own device pixels — and is then averaged down to the viewport. It is an
-/// antialiasing choice and not a magnification: the raster measures the frame it is handed in CSS
-/// pixels whatever the scale, which is why multiplying the two together here cannot zoom anything.
+/// at — the window's own device pixels. It is not a magnification: the raster measures the frame
+/// it is handed in CSS pixels whatever the scale, which is why multiplying the two together here
+/// cannot zoom anything. The browser keeps those device pixels; the CLI's CSS-sized snapshot API
+/// remains responsible for any averaging down.
 fn laid_out(
     view: (CGFloat, CGFloat),
     display: f32,
@@ -2945,7 +2964,9 @@ fn laid_out(
 /// A frame as something a layer can hold.
 ///
 /// The worker has already laid the engine's premultiplied buffer onto white and
-/// prepared opaque RGBA bytes, so AppKit only wraps them in a picture.
+/// prepared opaque RGBA bytes, so AppKit only wraps them in a picture. `frame.width` and
+/// `frame.height` are device pixels while `size` is the logical CSS size; keeping those units
+/// separate lets AppKit display a high-DPI frame without resampling a smaller image first.
 fn picture(frame: &RenderedFrame, size: CGSize) -> Option<Retained<NSImage>> {
     let (width, height) = (frame.width as usize, frame.height as usize);
     let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&frame.rgba)))?;
@@ -3086,6 +3107,30 @@ mod tests {
         }
         // A forced scale outranks the display, and the zoom still folds into it.
         assert_eq!(laid_out(view, 2.0, Some(1.0), 2.0), (640.0, 400.0, 2.0));
+    }
+
+    #[test]
+    fn metal_layer_scale_matches_the_device_grid_at_every_zoom() {
+        let view = (1280.0, 800.0);
+        for (display, forced, zoom) in [
+            (2.0, None, 1.0),
+            (2.0, Some(1.0), 1.0),
+            (1.0, None, 0.5),
+            (2.0, None, 0.5),
+            (2.0, None, 2.0),
+            (2.0, Some(1.0), 2.0),
+        ] {
+            let (width, _, scale) = laid_out(view, display, forced, zoom);
+            let base = forced.unwrap_or(display).max(1.0);
+            assert!(
+                (layer_contents_scale(scale, zoom) - base).abs() < 0.001,
+                "layer scale at display {display}, forced {forced:?}, zoom {zoom}"
+            );
+            assert!(
+                (width * normalize_scale(scale) - view.0 as f32 * base).abs() < 0.01,
+                "device width at display {display}, forced {forced:?}, zoom {zoom}"
+            );
+        }
     }
 
     /// The ladder is walked a rung at a time, stops at its ends, and walks from the rung beside it

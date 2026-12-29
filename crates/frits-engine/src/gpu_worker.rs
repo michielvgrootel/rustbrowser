@@ -27,6 +27,7 @@ struct RenderRequest {
     width: u32,
     height: u32,
     scale: f32,
+    device: bool,
     metal_layer: Option<usize>,
 }
 
@@ -87,6 +88,16 @@ impl GpuOperations for OwnedOperations<GpuRenderer> {
                     layer,
                 )
                 .map(|()| GpuOutput::Metal)
+        } else if request.device {
+            renderer
+                .render_device(
+                    &request.list,
+                    request.origin,
+                    request.width,
+                    request.height,
+                    request.scale,
+                )
+                .map(GpuOutput::Cpu)
         } else {
             renderer
                 .render(
@@ -277,6 +288,29 @@ impl GpuRendererWorker {
         height: u32,
         scale: f32,
     ) -> Result<Frame, GpuError> {
+        self.render_with_device(list, origin, width, height, scale, false)
+    }
+
+    pub(crate) fn render_device(
+        &mut self,
+        list: Arc<DisplayList>,
+        origin: Pt,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Frame, GpuError> {
+        self.render_with_device(list, origin, width, height, scale, true)
+    }
+
+    fn render_with_device(
+        &mut self,
+        list: Arc<DisplayList>,
+        origin: Pt,
+        width: u32,
+        height: u32,
+        scale: f32,
+        device: bool,
+    ) -> Result<Frame, GpuError> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         match self.call(RenderRequest {
@@ -286,6 +320,7 @@ impl GpuRendererWorker {
             width,
             height,
             scale,
+            device,
             metal_layer: None,
         })? {
             GpuOutput::Cpu(frame) => Ok(frame),
@@ -316,6 +351,7 @@ impl GpuRendererWorker {
             width,
             height,
             scale,
+            device: false,
             metal_layer: Some(layer),
         })? {
             GpuOutput::Metal => Ok(()),

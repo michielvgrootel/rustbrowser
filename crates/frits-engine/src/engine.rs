@@ -86,7 +86,7 @@ use frits_js::{
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{decode_body, Client, Credentials, Destination, Method, Request, Url, WebStorage};
-use frits_paint::{display_list_with_glyphs, gpu::GpuError, render_scaled};
+use frits_paint::{display_list_with_glyphs, gpu::GpuError, render_device, render_scaled};
 
 use crate::extract::{extract_with_scripts, Css, Extracted, Loading, LocatedScript, Script};
 use crate::form;
@@ -792,6 +792,69 @@ impl Engine {
         T: Send + 'static,
     {
         self.gpu_keepalive = Some(Box::new(keepalive));
+    }
+
+    /// Paint a device-resolution pixel buffer for a native view.
+    ///
+    /// `EngineBackend::snapshot` deliberately returns CSS-sized pixels for the
+    /// CLI and other snapshot callers. AppKit instead needs the device grid:
+    /// giving it an already-downsampled image makes a Retina view enlarge that
+    /// image again. This native-only entry point keeps the two contracts apart.
+    pub fn snapshot_device(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> EngineResult<FrameInfo> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::Init("frame target has no size".into()));
+        }
+        let scale = if scale.is_finite() {
+            scale.clamp(0.01, 16.0)
+        } else {
+            1.0
+        };
+        let started = Instant::now();
+        let list = self
+            .list
+            .clone()
+            .unwrap_or_else(|| Arc::new(DisplayList::new()));
+        if !self.gpu_unavailable {
+            if let Some(renderer) = self.gpu.as_mut() {
+                match renderer.render_device(
+                    Arc::clone(&list),
+                    self.page.scroll,
+                    width,
+                    height,
+                    scale,
+                ) {
+                    Ok(frame) => return Ok(Self::device_frame_info(frame, started)),
+                    Err(GpuError::Unsupported(_)) => {}
+                    Err(_) => self.gpu_unavailable = true,
+                }
+            }
+        }
+        let frame = render_device(&list, self.page.scroll, width, height, scale);
+        Ok(Self::device_frame_info(frame, started))
+    }
+
+    fn device_frame_info(frame: frits_paint::Frame, started: Instant) -> FrameInfo {
+        let width = frame.width;
+        let height = frame.height;
+        FrameInfo {
+            width,
+            height,
+            // The buffer is already on the device grid; the caller separately
+            // retains the CSS size for AppKit's logical image representation.
+            scale: 1.0,
+            micro: elapsed_micro(started),
+            pixels: Some(PixelVec {
+                width,
+                height,
+                scale: 1.0,
+                rgba: frame.rgba,
+            }),
+        }
     }
 }
 

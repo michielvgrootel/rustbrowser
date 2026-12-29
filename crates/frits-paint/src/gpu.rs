@@ -969,8 +969,9 @@ impl RenderBatch {
 }
 
 impl GpuRenderer {
-    /// Render a display list into a straight-alpha RGBA frame. The GPU works in
-    /// premultiplied alpha; readback is converted back just like `Buf::into_frame`.
+    /// Render a display list into a straight-alpha RGBA frame at the requested
+    /// CSS-pixel dimensions. The GPU works in premultiplied alpha; readback is
+    /// converted back just like `Buf::into_frame`.
     pub fn render(
         &mut self,
         list: &DisplayList,
@@ -979,6 +980,49 @@ impl GpuRenderer {
         height: u32,
         scale: f32,
     ) -> Result<Frame, GpuError> {
+        let (pixels, device_width, device_height, scale) =
+            self.render_raw(list, origin, width, height, scale)?;
+        Ok(into_frame(
+            &pixels,
+            device_width,
+            device_height,
+            width,
+            height,
+            scale,
+        ))
+    }
+
+    /// Render at the device resolution instead of averaging back to CSS pixels.
+    /// A high-DPI view can keep its logical size separately without throwing
+    /// away the detail that the GPU just rasterised.
+    pub fn render_device(
+        &mut self,
+        list: &DisplayList,
+        origin: Pt,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Frame, GpuError> {
+        let (pixels, device_width, device_height, _) =
+            self.render_raw(list, origin, width, height, scale)?;
+        Ok(into_frame(
+            &pixels,
+            device_width,
+            device_height,
+            device_width,
+            device_height,
+            1.0,
+        ))
+    }
+
+    fn render_raw(
+        &mut self,
+        list: &DisplayList,
+        origin: Pt,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<(Vec<u8>, u32, u32, f32), GpuError> {
         if width == 0 || height == 0 {
             return Err(GpuError::Failed("frame target has no size".into()));
         }
@@ -1059,14 +1103,7 @@ impl GpuRenderer {
             device_height,
             submission,
         )?;
-        Ok(into_frame(
-            &pixels,
-            device_width,
-            device_height,
-            width,
-            height,
-            scale,
-        ))
+        Ok((pixels, device_width, device_height, scale))
     }
 }
 
@@ -1498,6 +1535,22 @@ mod tests {
         assert_eq!(actual.width, expected.width);
         assert_eq!(actual.height, expected.height);
         assert_eq!(actual.rgba, expected.rgba);
+
+        let expected = crate::raster::render_device(&list, Pt::ZERO, 16, 8, 2.0);
+        let actual = renderer
+            .render_device(&list, Pt::ZERO, 16, 8, 2.0)
+            .expect("GPU device-resolution smoke frame");
+        assert_eq!((actual.width, actual.height), (32, 16));
+        assert_eq!(actual.width, expected.width);
+        assert_eq!(actual.height, expected.height);
+        let difference = expected
+            .rgba
+            .iter()
+            .zip(actual.rgba.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(difference <= 3, "GPU device frame differs by {difference}");
     }
 
     #[test]

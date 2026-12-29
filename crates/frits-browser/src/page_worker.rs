@@ -6,14 +6,14 @@
 //! side waits for the worker: queries are mirrored in `PageState`, and input and
 //! frame answers arrive as messages.
 
-use super::FritsMetalDelegate;
+use super::{normalize_scale, FritsMetalDelegate};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use frits_core::engine::{
     EngineBackend, EngineStats, FrameTarget, InputEvent, InputOutcome, LoadRequest, NavEvent,
-    PageInfo, PixelVec,
+    PageInfo,
 };
 use frits_engine::Engine;
 use frits_net::Client;
@@ -92,8 +92,10 @@ struct RenderRequest {
 /// A completed frame, prepared for AppKit or PNG output on the worker.
 #[derive(Debug)]
 pub(crate) struct RenderedFrame {
+    /// Device-pixel dimensions of `rgba`.
     pub width: u32,
     pub height: u32,
+    /// Logical CSS dimensions used for AppKit's image representation and zoom.
     pub css_width: f32,
     pub css_height: f32,
     /// Opaque RGBA bytes. `onto_white` is deliberately done here, not while
@@ -527,7 +529,7 @@ fn gate_for(engine: &Engine, events: &[NavEvent]) -> Option<Gate> {
 fn render(engine: &mut Engine, request: RenderRequest, updates: &Sender<WorkerUpdate>) -> bool {
     let width = request.width.max(1.0).round() as u32;
     let height = request.height.max(1.0).round() as u32;
-    let scale = request.scale.max(1.0);
+    let scale = normalize_scale(request.scale);
     if !request.shot {
         if let Some(layer) = request.metal_layer {
             match engine.snapshot(FrameTarget::MetalLayer {
@@ -548,8 +550,10 @@ fn render(engine: &mut Engine, request: RenderRequest, updates: &Sender<WorkerUp
             }
         }
     }
-    let buffer = PixelVec::blank(width, height, scale);
-    match engine.snapshot(FrameTarget::Cpu(buffer)) {
+    // AppKit needs the device-grid pixels for both the visible fallback and a
+    // PNG. `css_width`/`css_height` below retain the logical size separately;
+    // the CLI's CSS-sized `EngineBackend::snapshot` contract is untouched.
+    match engine.snapshot_device(width, height, scale) {
         Ok(frame) => {
             let Some(pixels) = frame.pixels else {
                 return updates
@@ -760,9 +764,9 @@ mod tests {
         let client = Client::default_client().expect("network client");
         let mut worker = PageWorker::new(client, None).expect("page worker");
         let mut request = LoadRequest::new(url, 120.0, 80.0);
-        request.scale = 1.0;
+        request.scale = 2.0;
         assert!(worker.load(request));
-        assert!(worker.resize(120.0, 80.0, 1.0));
+        assert!(worker.resize(120.0, 80.0, 2.0));
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut finished = false;
@@ -787,7 +791,7 @@ mod tests {
         assert!(finished, "the local document did not finish loading");
 
         assert!(worker.scroll_to(0.0, 100.0));
-        assert!(worker.request_render(1, 120.0, 80.0, 1.0, false, None));
+        assert!(worker.request_render(1, 120.0, 80.0, 2.0, false, None));
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut scrolled = false;
         let mut framed = false;
@@ -798,9 +802,9 @@ mod tests {
                         scrolled |= info.scroll_y >= 100.0;
                     }
                     WorkerUpdate::Frame { frame, .. } => {
-                        assert_eq!((frame.width, frame.height), (120, 80));
+                        assert_eq!((frame.width, frame.height), (240, 160));
                         assert_eq!((frame.css_width, frame.css_height), (120.0, 80.0));
-                        assert_eq!(frame.rgba.len(), 120 * 80 * 4);
+                        assert_eq!(frame.rgba.len(), 240 * 160 * 4);
                         assert!(frame
                             .rgba
                             .as_chunks::<4>()
