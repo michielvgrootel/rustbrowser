@@ -159,7 +159,9 @@ fn paint_device(
     // The frame is cleared to the canvas colour rather than painted with it: the
     // backdrop is what the layer sits on, not an item on the layer.
     p.buf.clear(dl.backdrop.to_premul_f32());
-    p.run(&dl.items);
+    let viewport = Rect::new(origin.x, origin.y, width as f32, height as f32);
+    let visible = dl.visible(&viewport);
+    p.run(&visible);
     (p.buf, dw, dh, scale)
 }
 
@@ -190,7 +192,7 @@ impl<'a> Painter<'a> {
     /// Draw `items` in order. A `Push…` takes everything up to its matching `Pop…`
     /// with it: the clip stack grows for the duration, or the drawing is redirected
     /// into a group buffer that is composited back when the scope closes.
-    fn run(&mut self, items: &[PaintItem]) {
+    fn run(&mut self, items: &[&PaintItem]) {
         let mut i = 0;
         while i < items.len() {
             match &items[i] {
@@ -292,7 +294,9 @@ impl<'a> Painter<'a> {
                     self.paint_rect(r, *color);
                 } else {
                     let radii = self.dev_radii(*radii);
-                    self.paint(r, *color, move |x, y| f32::from(inside(x, y, r, radii)));
+                    if !self.paint_rounded_fill(r, *color, radii) {
+                        self.paint(r, *color, move |x, y| f32::from(inside(x, y, r, radii)));
+                    }
                 }
             }
             PaintItem::Gradient {
@@ -654,6 +658,14 @@ impl<'a> Painter<'a> {
             None => return,
         };
         let src = color.to_premul_f32();
+        if self.masks.is_empty() && self.clips.is_empty() {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    self.paint_samples(x, y, src, &mask);
+                }
+            }
+            return;
+        }
         let step = 1.0 / SUB as f32;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -678,6 +690,14 @@ impl<'a> Painter<'a> {
                 }
             }
         }
+    }
+
+    /// Sample one otherwise unclipped pixel. The full-coverage fast paths use
+    /// this only at their edges, so their interior costs one blend rather than
+    /// sixteen evaluations of the same shape.
+    #[inline]
+    fn paint_samples(&mut self, x: u32, y: u32, src: [f32; 4], mask: impl Fn(f32, f32) -> f32) {
+        paint_samples_into(&mut self.buf.px, self.buf.w, x, y, y, src, mask);
     }
 
     /// The path a square fill under square clips takes: coverage is the area of the
@@ -711,6 +731,30 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// A rounded fill whose interior is already known to be fully covered.
+    /// Only pixels touching an edge or corner go through the original sampler;
+    /// clipped and letter-masked fills keep the general path.
+    fn paint_rounded_fill(&mut self, device: Rect, color: Color, radii: Corners) -> bool {
+        if color.a == 0 || !self.masks.is_empty() || !self.clips.is_empty() {
+            return false;
+        }
+        let r = device.norm();
+        let Some((x0, y0, x1, y1)) = self.span(r) else {
+            return true;
+        };
+        let src = color.to_premul_f32();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if pixel_inside(x, y, r, radii) {
+                    self.buf.blend(x, y, src);
+                } else {
+                    self.paint_samples(x, y, src, |px, py| f32::from(inside(px, py, r, radii)));
+                }
+            }
+        }
+        true
+    }
+
     /// Every covered pixel gets a colour of its own — the shape a gradient needs,
     /// where the colour is the per-pixel part and the mask only says where it goes.
     fn paint_shaded(
@@ -724,6 +768,7 @@ impl<'a> Painter<'a> {
             None => return,
         };
         let step = 1.0 / SUB as f32;
+        let unclipped = self.masks.is_empty() && self.clips.is_empty();
         for y in y0..y1 {
             for x in x0..x1 {
                 let mut cov = 0.0f32;
@@ -735,8 +780,12 @@ impl<'a> Painter<'a> {
                         // A background cut to letters keeps the colour the gradient has at the point
                         // and loses the part of itself the letters do not stand on, so the letter's
                         // own coverage weighs the sample rather than deciding it yes or no.
-                        let ink = self.mask_cov(px, py);
-                        if ink > 0.0 && mask(px, py) && self.inside(px, py) {
+                        let ink = if unclipped {
+                            1.0
+                        } else {
+                            self.mask_cov(px, py)
+                        };
+                        if ink > 0.0 && mask(px, py) && (unclipped || self.inside(px, py)) {
                             let s = shade(px, py);
                             acc[0] += s[0] * ink;
                             acc[1] += s[1] * ink;
@@ -810,7 +859,7 @@ impl Mask {
 /// The first index past the scope opened at `at`. Clips, letter masks and opacity groups share one
 /// depth counter because the producer brackets them so: no scope is left open across
 /// a close of the other kind.
-fn scope_end(items: &[PaintItem], at: usize) -> usize {
+fn scope_end(items: &[&PaintItem], at: usize) -> usize {
     let mut depth = 0usize;
     let mut i = at;
     while i < items.len() {
@@ -855,7 +904,41 @@ fn inside(x: f32, y: f32, r: Rect, c: Corners) -> bool {
     if c == Corners::ZERO {
         return true;
     }
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return radius_distance(x, y, r, c) <= 0.0;
+    }
+    // Only the four corner squares need a distance test. Every other point in
+    // the rectangle is on a straight edge or in its interior, so testing the
+    // corner squares first avoids a square root for the overwhelming majority
+    // of samples without changing the rounded shape.
+    let hw = (r.w * 0.5).max(0.0);
+    let hh = (r.h * 0.5).max(0.0);
+    let clamp = |v: f32| v.min(hw).min(hh).max(0.0);
+    let tl = clamp(c.tl);
+    let tr = clamp(c.tr);
+    let br = clamp(c.br);
+    let bl = clamp(c.bl);
+    let corner = (x < r.x + tl && y < r.y + tl)
+        || (x > r.right() - tr && y < r.y + tr)
+        || (x > r.right() - br && y > r.bottom() - br)
+        || (x < r.x + bl && y > r.bottom() - bl);
+    if !corner {
+        return true;
+    }
     radius_distance(x, y, r, c) <= 0.0
+}
+
+/// Whether every sample in a device pixel is inside a shape. The four corners
+/// are a conservative test: if one is outside, the caller simply takes the
+/// original sample path rather than risking a coverage change.
+#[inline]
+fn pixel_inside(x: u32, y: u32, r: Rect, c: Corners) -> bool {
+    let (left, top) = (x as f32, y as f32);
+    let (right, bottom) = (left + 1.0, top + 1.0);
+    inside(left, top, r, c)
+        && inside(right, top, r, c)
+        && inside(left, bottom, r, c)
+        && inside(right, bottom, r, c)
 }
 
 /// How far the device point is from a rounded rectangle: negative inside, positive
@@ -888,6 +971,51 @@ fn radius_distance(x: f32, y: f32, r: Rect, c: Corners) -> f32 {
     let outside = (dx.max(0.0) * dx.max(0.0) + dy.max(0.0) * dy.max(0.0)).sqrt();
     let within = dx.min(dy.max(0.0)).min(0.0);
     outside + within - radius
+}
+
+/// The square case of [`radius_distance`], with the same arithmetic and no
+/// per-sample corner selection. Keeping this separate lets the shadow walker
+/// choose it once per item rather than once per sample.
+#[inline]
+fn square_radius_distance(x: f32, y: f32, r: Rect) -> f32 {
+    let hw = (r.w * 0.5).max(0.0);
+    let hh = (r.h * 0.5).max(0.0);
+    let cx = r.x + hw;
+    let cy = r.y + hh;
+    let dx = (x - cx).abs() - hw;
+    let dy = (y - cy).abs() - hh;
+    let outside = (dx.max(0.0) * dx.max(0.0) + dy.max(0.0) * dy.max(0.0)).sqrt();
+    let within = dx.min(dy.max(0.0)).min(0.0);
+    outside + within
+}
+
+/// The coverage of one shadow sample. The early returns are the same clamps as
+/// the original expression, but avoid a division for fully covered and fully
+/// transparent samples.
+#[inline]
+fn shadow_coverage(x: f32, y: f32, d: f32, r: Rect, radii: Corners, inset: bool, blur: f32) -> f32 {
+    if inset {
+        if !inside(x, y, r, radii) {
+            return 0.0;
+        }
+        if blur <= 0.0 {
+            f32::from(d > 0.0)
+        } else if d <= -blur {
+            0.0
+        } else if d >= blur {
+            1.0
+        } else {
+            (0.5 + 0.5 * d / blur).clamp(0.0, 1.0)
+        }
+    } else if blur <= 0.0 {
+        f32::from(d <= 0.0)
+    } else if d <= 0.0 {
+        1.0
+    } else if d >= blur {
+        0.0
+    } else {
+        1.0 - d / blur
+    }
 }
 
 /// Distance from a device point to the segment `a`–`b`, for rules of a given width.
@@ -1062,6 +1190,89 @@ impl<'a> Painter<'a> {
         });
     }
 
+    /// An unclipped shadow can use the same full-coverage partition as a rounded
+    /// fill. Only an outset shadow has a fully covered interior to exploit;
+    /// inset shadows keep sampling every pixel because their coverage varies
+    /// with depth as well as with the outline.
+    #[allow(clippy::too_many_arguments)] // shape, source box, and blur are one paint context
+    fn paint_shadow_unclipped(
+        &mut self,
+        bounds: Rect,
+        colour: Color,
+        r: Rect,
+        radii: Corners,
+        shape: Rect,
+        shape_radii: Corners,
+        inset: bool,
+        blur: f32,
+    ) {
+        if colour.a == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.span(bounds) else {
+            return;
+        };
+        let src = colour.to_premul_f32();
+        let rows = y1 - y0;
+        let columns = x1 - x0;
+        let workers = if rows >= 16 && u64::from(columns) * u64::from(rows) >= 32_768 {
+            std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(2, 8)
+                .min(rows as usize)
+        } else {
+            1
+        };
+        let width = self.buf.w;
+        let first = (y0 * width) as usize;
+        let len = rows as usize * width as usize;
+        if workers == 1 {
+            paint_shadow_rows(
+                &mut self.buf.px[first..first + len],
+                width,
+                x0,
+                x1,
+                y0,
+                y1,
+                src,
+                r,
+                radii,
+                shape,
+                shape_radii,
+                inset,
+                blur,
+            );
+            return;
+        }
+        let chunk_rows = rows.div_ceil(workers as u32);
+        std::thread::scope(|scope| {
+            for (index, chunk) in self.buf.px[first..first + len]
+                .chunks_mut(chunk_rows as usize * width as usize)
+                .enumerate()
+            {
+                let chunk_y = y0 + index as u32 * chunk_rows;
+                let chunk_end = (chunk_y + chunk_rows).min(y1);
+                scope.spawn(move || {
+                    paint_shadow_rows(
+                        chunk,
+                        width,
+                        x0,
+                        x1,
+                        chunk_y,
+                        chunk_end,
+                        src,
+                        r,
+                        radii,
+                        shape,
+                        shape_radii,
+                        inset,
+                        blur,
+                    );
+                });
+            }
+        });
+    }
+
     /// One `box-shadow`, its four distances already measured by the font of the box that casts
     /// it. Its shape is the box shifted by the offsets and grown by the
     /// spread: an outset shadow lands where that shape sits outside the box, an inset
@@ -1104,26 +1315,140 @@ impl<'a> Painter<'a> {
             )
         };
         let (inset, colour) = (shadow.inset, shadow.color);
-        self.paint(bounds, colour, move |x, y| {
-            let d = radius_distance(x, y, shape, shape_radii);
-            if inset {
-                if !inside(x, y, r, radii) {
-                    return 0.0;
-                }
-                if blur <= 0.0 {
-                    f32::from(d > 0.0)
-                } else {
-                    // Half coverage exactly on the shape's outline — a blurred edge
-                    // covers half of itself — dying away over one blur's width inward
-                    // and reaching full strength over the same width outward.
-                    (0.5 + 0.5 * d / blur).clamp(0.0, 1.0)
-                }
-            } else if blur <= 0.0 {
-                f32::from(d <= 0.0)
-            } else {
-                (1.0 - d / blur).clamp(0.0, 1.0)
+        if self.masks.is_empty() && self.clips.is_empty() {
+            self.paint_shadow_unclipped(bounds, colour, r, radii, shape, shape_radii, inset, blur);
+            return;
+        }
+        if shape_radii == Corners::ZERO {
+            self.paint(bounds, colour, move |x, y| {
+                let d = square_radius_distance(x, y, shape);
+                shadow_coverage(x, y, d, r, radii, inset, blur)
+            });
+        } else {
+            self.paint(bounds, colour, move |x, y| {
+                let d = radius_distance(x, y, shape, shape_radii);
+                shadow_coverage(x, y, d, r, radii, inset, blur)
+            });
+        }
+    }
+
+    /// Paint the common square, solid border without walking every border pixel
+    /// through the general bevel sampler. Edge bands are analytic rectangles;
+    /// uniform four-edge corners keep the original normalized-distance sampler.
+    /// The alignment and clip checks make the partition exact at pixel boundaries.
+    fn paint_square_border(
+        &mut self,
+        outer: Rect,
+        inner: Rect,
+        widths: [f32; 4],
+        styles: [BorderStyle; 4],
+        colors: [Color; 4],
+        style_at: impl Fn(f32, f32) -> Option<Color> + Copy,
+    ) -> bool {
+        if inner.w < 0.0
+            || inner.h < 0.0
+            || widths.iter().any(|width| *width < 0.0)
+            || !self.masks.is_empty()
+            || !self.clips.iter().all(|clip| {
+                clip.radii == Corners::ZERO
+                    && [
+                        clip.rect.x,
+                        clip.rect.y,
+                        clip.rect.right(),
+                        clip.rect.bottom(),
+                    ]
+                    .into_iter()
+                    .all(|v| (v - v.round()).abs() < 0.0001)
+            })
+        {
+            return false;
+        }
+        let aligned = |v: f32| (v - v.round()).abs() < 0.0001;
+        if ![outer.x, outer.y, outer.right(), outer.bottom()]
+            .into_iter()
+            .chain(widths)
+            .all(aligned)
+            || !styles
+                .iter()
+                .enumerate()
+                .all(|(edge, style)| widths[edge] <= 0.0 || *style == BorderStyle::Solid)
+        {
+            return false;
+        }
+        let mut active = [0usize; 4];
+        let mut active_count = 0usize;
+        for (edge, width) in widths.iter().enumerate() {
+            if *width > 0.0 {
+                active[active_count] = edge;
+                active_count += 1;
             }
-        });
+        }
+        if active_count == 1 {
+            let edge = active[0];
+            let band = match edge {
+                0 => Rect::from_ltrb(outer.x, outer.y, outer.right(), outer.y + widths[0]),
+                1 => Rect::from_ltrb(
+                    outer.right() - widths[1],
+                    outer.y,
+                    outer.right(),
+                    outer.bottom(),
+                ),
+                2 => Rect::from_ltrb(
+                    outer.x,
+                    outer.bottom() - widths[2],
+                    outer.right(),
+                    outer.bottom(),
+                ),
+                3 => Rect::from_ltrb(outer.x, outer.y, outer.x + widths[3], outer.bottom()),
+                _ => return false,
+            };
+            self.paint_rect(band, colors[edge]);
+            return true;
+        }
+        let width = widths[0];
+        if active_count != 4
+            || width <= 0.0
+            || widths.iter().any(|w| *w != width)
+            || inner.w == 0.0
+            || inner.h == 0.0
+        {
+            return false;
+        }
+        let x0 = outer.x + width;
+        let x1 = outer.right() - width;
+        let y0 = outer.y + width;
+        let y1 = outer.bottom() - width;
+        for (band, color) in [
+            (Rect::from_ltrb(x0, outer.y, x1, outer.y + width), colors[0]),
+            (
+                Rect::from_ltrb(outer.right() - width, y0, outer.right(), y1),
+                colors[1],
+            ),
+            (
+                Rect::from_ltrb(x0, outer.bottom() - width, x1, outer.bottom()),
+                colors[2],
+            ),
+            (Rect::from_ltrb(outer.x, y0, outer.x + width, y1), colors[3]),
+        ] {
+            self.paint_rect(band, color);
+        }
+        for corner in [
+            Rect::from_ltrb(outer.x, outer.y, x0, y0),
+            Rect::from_ltrb(x1, outer.y, outer.right(), y0),
+            Rect::from_ltrb(x1, y1, outer.right(), outer.bottom()),
+            Rect::from_ltrb(outer.x, y1, x0, outer.bottom()),
+        ] {
+            self.paint_shaded(
+                corner,
+                move |x, y| {
+                    inside(x, y, outer, Corners::ZERO)
+                        && !inside(x, y, inner, Corners::ZERO)
+                        && style_at(x, y).is_some()
+                },
+                move |x, y| style_at(x, y).map_or([0.0; 4], |color| color.to_premul_f32()),
+            );
+        }
+        true
     }
 
     /// A border: the band between the box's outer edge and its padding edge, every
@@ -1228,6 +1553,11 @@ impl<'a> Painter<'a> {
                 None
             }
         };
+        if radii == Corners::ZERO
+            && self.paint_square_border(outer, inner, w, styles, colors, style_at)
+        {
+            return;
+        }
         self.paint_shaded(
             outer,
             move |x, y| {
@@ -1678,7 +2008,7 @@ fn tile_axis(
 /// The decoder stores that component as white and keeps its effective coverage
 /// beside the image. Work in premultiplied space so fixed-colour paths underneath
 /// or above it keep their own colour and alpha.
-fn tint_current(rgba: &[u8], current: &[u8], tint: Color) -> Vec<u8> {
+pub(crate) fn tint_current(rgba: &[u8], current: &[u8], tint: Color) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len()];
     let tint_a = tint.a as f32 / 255.0;
     for (i, &coverage) in current.iter().enumerate().take(rgba.len() / 4) {
@@ -1777,6 +2107,97 @@ fn image_ink(p: [u8; 4]) -> [f32; 4] {
     ]
 }
 
+/// Blend one pixel in a row slice. Keeping this independent of `Buf` lets a
+/// scoped worker paint a disjoint row range without sharing mutable state.
+#[inline]
+fn blend_pixel(pixels: &mut [[f32; 4]], width: u32, x: u32, row: u32, s: [f32; 4]) {
+    let d = &mut pixels[(row * width + x) as usize];
+    if s[3] == 1.0 {
+        *d = s;
+        return;
+    }
+    let keep = 1.0 - s[3];
+    d[0] = s[0] + d[0] * keep;
+    d[1] = s[1] + d[1] * keep;
+    d[2] = s[2] + d[2] * keep;
+    d[3] = s[3] + d[3] * keep;
+}
+
+/// The unclipped counterpart of [`Painter::paint_samples`], operating on a
+/// mutable row slice so it can also be used by scoped raster workers.
+#[inline]
+fn paint_samples_into(
+    pixels: &mut [[f32; 4]],
+    width: u32,
+    x: u32,
+    row: u32,
+    sample_y: u32,
+    src: [f32; 4],
+    mask: impl Fn(f32, f32) -> f32,
+) {
+    let step = 1.0 / SUB as f32;
+    let mut cov = 0.0f32;
+    for sy in 0..SUB {
+        let py = sample_y as f32 + (sy as f32 + 0.5) * step;
+        for sx in 0..SUB {
+            let px = x as f32 + (sx as f32 + 0.5) * step;
+            let c = mask(px, py);
+            if c > 0.0 {
+                cov += c;
+            }
+        }
+    }
+    if cov > 0.0 {
+        let cov = (cov / SUB_AREA).min(1.0);
+        blend_pixel(
+            pixels,
+            width,
+            x,
+            row,
+            [src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov],
+        );
+    }
+}
+
+/// Paint a contiguous range of complete rows. The slice starts at `y0 * width`;
+/// each worker owns its rows, while items themselves remain strictly ordered.
+#[allow(clippy::too_many_arguments)]
+fn paint_shadow_rows(
+    pixels: &mut [[f32; 4]],
+    width: u32,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    src: [f32; 4],
+    r: Rect,
+    radii: Corners,
+    shape: Rect,
+    shape_radii: Corners,
+    inset: bool,
+    blur: f32,
+) {
+    let square = shape_radii == Corners::ZERO;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let full =
+                !inset && shape.w > 0.0 && shape.h > 0.0 && pixel_inside(x, y, shape, shape_radii);
+            if full {
+                blend_pixel(pixels, width, x, y - y0, src);
+            } else {
+                paint_samples_into(pixels, width, x, y - y0, y, src, |px, py| {
+                    let d = if square {
+                        square_radius_distance(px, py, shape)
+                    } else {
+                        radius_distance(px, py, shape, shape_radii)
+                    };
+                    shadow_coverage(px, py, d, r, radii, inset, blur)
+                });
+            }
+        }
+    }
+}
+
 /// A premultiplied-float RGBA buffer — the form [`Color::to_premul_f32`] hands over,
 /// and the only space in which "blend these two" is one multiply and an add. Floats
 /// because an opacity group is composited once and rounding a 50 % grey to 8 bits at
@@ -1805,12 +2226,7 @@ impl Buf {
     /// Source-over. `s` is premultiplied and already carries its coverage.
     #[inline]
     fn blend(&mut self, x: u32, y: u32, s: [f32; 4]) {
-        let d = &mut self.px[(y * self.w + x) as usize];
-        let keep = 1.0 - s[3];
-        d[0] = s[0] + d[0] * keep;
-        d[1] = s[1] + d[1] * keep;
-        d[2] = s[2] + d[2] * keep;
-        d[3] = s[3] + d[3] * keep;
+        blend_pixel(&mut self.px, self.w, x, y, s);
     }
 
     /// Lay a finished opacity group over what was drawn before it, as one sheet at
@@ -2004,6 +2420,37 @@ mod tests {
             [0, 255, 0, 255],
             "the pop restored the open canvas"
         );
+    }
+
+    #[test]
+    fn square_solid_borders_keep_their_mitre_colors() {
+        let colors = [RED, GREEN, BLUE, Color::rgb(255, 255, 0)];
+        let dl = list(vec![PaintItem::Border {
+            rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+            widths: [2.0; 4],
+            styles: [BorderStyle::Solid; 4],
+            colors,
+            radii: Corners::ZERO,
+        }]);
+        let f = render(&dl, 8, 8);
+        let at = |x, y| f.pixel(x, y);
+        let rgba = |color: Color| [color.r, color.g, color.b, color.a];
+        assert_eq!(at(4, 0), rgba(RED), "top band");
+        assert_eq!(at(7, 4), rgba(GREEN), "right band");
+        assert_eq!(at(4, 7), rgba(BLUE), "bottom band");
+        assert_eq!(at(0, 4), rgba(colors[3]), "left band");
+        assert_eq!(at(1, 0), rgba(RED), "top owns the top-left triangle");
+        assert_eq!(at(0, 1), rgba(colors[3]), "left owns the other triangle");
+        assert_eq!(at(6, 0), rgba(RED), "top owns the top-right triangle");
+        assert_eq!(at(7, 1), rgba(GREEN), "right owns the other triangle");
+        assert_eq!(
+            at(7, 6),
+            rgba(GREEN),
+            "right owns the bottom-right triangle"
+        );
+        assert_eq!(at(6, 7), rgba(BLUE), "bottom owns the other triangle");
+        assert_eq!(at(1, 7), rgba(BLUE), "bottom owns the bottom-left triangle");
+        assert_eq!(at(0, 6), rgba(colors[3]), "left owns the other triangle");
     }
 
     /// Group opacity is a sheet laid over the page, not a thinner version of every

@@ -14,9 +14,9 @@
 //! is what [`frits_core::paint::PaintItem::Image`] wants and what lets the same
 //! favicon used twelve times cost one allocation.
 //!
-//! Only images carry a budget, and eviction is FIFO by insertion rather than
-//! LRU: the pages that matter fit, and for the ones that do not, dropping the
-//! oldest is predictable enough to reason about from a devtools panel.
+//! Only images carry a budget. Explicitly eager or high-priority pictures are
+//! retained for the first frame; other eviction is FIFO by insertion rather
+//! than LRU, so the oldest lazy picture is the predictable one to drop.
 
 use frits_core::paint::ImageBits;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -67,6 +67,8 @@ pub struct Resources {
     failed_images: FxHashSet<String>,
     image_bytes: usize,
     image_budget: usize,
+    /// Explicitly eager or high-priority pictures retained during eviction.
+    protected_images: FxHashSet<String>,
     /// Payload bytes of everything that came through here, decoded or not.
     pub bytes: usize,
     /// Images decoded, including ones eviction has since dropped.
@@ -91,6 +93,7 @@ impl Resources {
             failed_images: FxHashSet::default(),
             image_bytes: 0,
             image_budget,
+            protected_images: FxHashSet::default(),
             bytes: 0,
             decoded: 0,
         }
@@ -176,21 +179,39 @@ impl Resources {
         self.failed_images.contains(url)
     }
 
-    /// Take a decoded image, evicting the oldest until the budget holds again.
+    /// Take a decoded image, evicting the oldest unprotected image until the
+    /// budget holds again.
     pub fn put_image(&mut self, bits: Arc<ImageBits>) {
+        self.put_image_inner(bits, false);
+    }
+
+    /// The engine marks pictures the document explicitly asked to load eagerly
+    /// or at high priority; they must survive to the first painted frame.
+    pub(crate) fn put_image_with_priority(&mut self, bits: Arc<ImageBits>, preserve: bool) {
+        self.put_image_inner(bits, preserve);
+    }
+
+    fn put_image_inner(&mut self, bits: Arc<ImageBits>, preserve: bool) {
         let url = bits.src.clone();
         self.pending_images.remove(&url);
         self.failed_images.remove(&url);
         self.decoded += 1;
+        if preserve {
+            self.protected_images.insert(url.clone());
+        }
         if self.images.insert(url.clone(), bits).is_none() {
             self.order.push(url);
         }
         self.recount();
         while self.image_bytes > self.image_budget {
-            let Some(oldest) = self.order.first().cloned() else {
+            let Some(index) = self
+                .order
+                .iter()
+                .position(|url| !self.protected_images.contains(url))
+            else {
                 break;
             };
-            self.order.remove(0);
+            let oldest = self.order.remove(index);
             self.images.remove(&oldest);
             self.recount();
         }
@@ -211,6 +232,9 @@ impl Resources {
     pub fn forget_pending(&mut self) {
         self.pending_sheets.clear();
         self.pending_images.clear();
+        // Priority belongs to the document that requested it; a cached image
+        // from the old document must not remain privileged forever.
+        self.protected_images.clear();
     }
 
     /// The "clear browsing data" path for this page's fetched state.
@@ -218,6 +242,7 @@ impl Resources {
         self.sheets.clear();
         self.images.clear();
         self.order.clear();
+        self.protected_images.clear();
         self.pending_sheets.clear();
         self.pending_images.clear();
         self.failed_sheets.clear();
@@ -292,6 +317,18 @@ mod tests {
         assert!(r.image("next.png").is_some());
         assert!(r.image_bytes() <= 5200);
         assert_eq!(r.decoded, 3, "decoded counts what we saw, not what we hold");
+    }
+
+    #[test]
+    fn eager_images_survive_lazy_eviction() {
+        let mut r = Resources::new(9000);
+        r.put_image_with_priority(bits("eager.png", 32, 32), true);
+        r.put_image(bits("lazy.png", 32, 32));
+        r.put_image(bits("new.png", 32, 32));
+        assert!(r.image("eager.png").is_some(), "the eager picture stays");
+        assert!(r.image("lazy.png").is_none(), "the older lazy picture goes");
+        assert!(r.image("new.png").is_some());
+        assert_eq!(r.image_bytes(), 8192);
     }
 
     #[test]

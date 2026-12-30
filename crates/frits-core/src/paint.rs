@@ -269,22 +269,57 @@ impl PaintItem {
     /// Bounding box, used to cull items outside the viewport.
     pub fn bounds(&self) -> Option<Rect> {
         match self {
+            PaintItem::Shadow { rect, shadow, .. } => {
+                let rect = rect.norm();
+                if shadow.inset {
+                    Some(rect)
+                } else {
+                    let spread = shadow.spread;
+                    let shape = Rect::new(
+                        rect.x + shadow.x - spread,
+                        rect.y + shadow.y - spread,
+                        rect.w + spread * 2.0,
+                        rect.h + spread * 2.0,
+                    )
+                    .norm();
+                    let blur = shadow.blur.max(0.0);
+                    Some(Rect::from_ltrb(
+                        shape.x - blur,
+                        shape.y - blur,
+                        shape.right() + blur,
+                        shape.bottom() + blur,
+                    ))
+                }
+            }
             PaintItem::Fill { rect, .. }
-            | PaintItem::Shadow { rect, .. }
             | PaintItem::Gradient { rect, .. }
             | PaintItem::Border { rect, .. } => Some(*rect),
-            PaintItem::Line { from, to, .. } => Some(Rect::from_ltrb(
-                from.0.min(to.0),
-                from.1.min(to.1),
-                from.0.max(to.0),
-                from.1.max(to.1),
-            )),
+            PaintItem::Line {
+                from,
+                to,
+                width,
+                style,
+                ..
+            } => {
+                let width = (*width).max(0.0);
+                let reach = match style {
+                    DecoStyle::Double | DecoStyle::Wavy => width * 1.5,
+                    _ => width * 0.5,
+                };
+                Some(Rect::from_ltrb(
+                    from.0.min(to.0) - reach,
+                    from.1.min(to.1) - reach,
+                    from.0.max(to.0) + reach,
+                    from.1.max(to.1) + reach,
+                ))
+            }
             PaintItem::Text(run) => {
                 let mut acc: Option<Rect> = None;
                 for q in &run.quads {
+                    let dst = q.dst.norm();
                     acc = Some(match acc {
-                        Some(r) => r.union(&q.dst),
-                        None => q.dst,
+                        Some(r) => r.union(&dst),
+                        None => dst,
                     });
                 }
                 acc
@@ -292,14 +327,16 @@ impl PaintItem {
             PaintItem::Image(img) => Some(img.rect),
             // The letters' own box, as far as the shadow's softness reaches.
             PaintItem::TextShadow { blur, quads, .. } => {
+                let blur = (*blur).max(0.0);
                 let mut acc: Option<Rect> = None;
                 for q in quads {
+                    let grown = q.dst.outset(blur).norm();
                     acc = Some(match acc {
-                        Some(r) => r.union(&q.dst),
-                        None => q.dst,
+                        Some(r) => r.union(&grown),
+                        None => grown,
                     });
                 }
-                acc.map(|r| r.outset(*blur))
+                acc
             }
             PaintItem::Tile { area, .. } => Some(*area),
             PaintItem::PushClip(c) => Some(c.rect),
@@ -359,31 +396,36 @@ impl DisplayList {
         self.items.push(item);
     }
 
-    /// Items intersecting `viewport`. Items inside a clip are always kept so
-    /// the clip stack stays balanced when culling, and items pinned to the frame are kept outright:
-    /// their rects are measured from the frame rather than the page, and the frame a reader is
-    /// looking through always holds the window it was measured against. A transformed plane keeps
-    /// its whole scope too: the matrix can carry an item anywhere, so the bounds an item's rect
-    /// would be culled by are not the bounds the plane lands it at.
+    /// Items intersecting `viewport`. A paint scope is kept whole so culling cannot
+    /// leave its opener or closer behind: clips, opacity groups, fixed backgrounds,
+    /// text masks and transformed planes all need their contents in paint order. In
+    /// particular, a transformed plane can carry an item anywhere, and fixed items
+    /// are measured from the frame rather than the page.
     pub fn visible(&self, viewport: &Rect) -> Vec<&PaintItem> {
+        let viewport = viewport.norm();
         let mut depth = 0usize;
-        let mut pinned = 0usize;
         let mut out = Vec::with_capacity(self.items.len());
         for it in &self.items {
             match it {
-                PaintItem::PushClip(_) | PaintItem::PushTransform(_) => depth += 1,
-                PaintItem::PopClip | PaintItem::PopTransform => depth = depth.saturating_sub(1),
-                PaintItem::PushFixed => pinned += 1,
-                PaintItem::PopFixed => pinned = pinned.saturating_sub(1),
+                PaintItem::PushClip(_)
+                | PaintItem::PushOpacity(_)
+                | PaintItem::PushFixed
+                | PaintItem::PushTextClip(_)
+                | PaintItem::PushTransform(_) => depth += 1,
+                PaintItem::PopClip
+                | PaintItem::PopOpacity
+                | PaintItem::PopFixed
+                | PaintItem::PopTextClip
+                | PaintItem::PopTransform => depth = depth.saturating_sub(1),
                 _ => {}
             }
-            if depth > 0 || pinned > 0 {
+            if depth > 0 {
                 out.push(it);
                 continue;
             }
             match it.bounds() {
                 Some(b) => {
-                    if b.intersect(viewport).is_some() {
+                    if b.norm().intersect(&viewport).is_some() {
                         out.push(it);
                     }
                 }
@@ -510,6 +552,29 @@ mod tests {
     }
 
     #[test]
+    fn culling_keeps_every_paint_scope_whole() {
+        let mut dl = DisplayList::new();
+        let fill = |x| PaintItem::Fill {
+            rect: Rect::new(x, 0.0, 10.0, 10.0),
+            color: Color::BLACK,
+            radii: Corners::ZERO,
+        };
+        dl.push(fill(0.0));
+        dl.push(fill(9000.0));
+        for (open, close) in [
+            (PaintItem::PushOpacity(0.5), PaintItem::PopOpacity),
+            (PaintItem::PushFixed, PaintItem::PopFixed),
+            (PaintItem::PushTextClip(Vec::new()), PaintItem::PopTextClip),
+        ] {
+            dl.push(open);
+            dl.push(fill(9000.0));
+            dl.push(close);
+        }
+        let vis = dl.visible(&Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(vis.len(), 10, "one visible fill and three whole scopes");
+    }
+
+    #[test]
     fn line_bounds_and_atlas_size() {
         let it = PaintItem::Line {
             from: (5.0, 5.0),
@@ -518,7 +583,7 @@ mod tests {
             color: Color::BLACK,
             style: DecoStyle::Solid,
         };
-        assert_eq!(it.bounds(), Some(Rect::new(1.0, 5.0, 4.0, 4.0)));
+        assert_eq!(it.bounds(), Some(Rect::new(0.5, 4.5, 5.0, 5.0)));
         let a = Atlas::new(2, 1, vec![0u8; 8]);
         assert_eq!(a.bytes(), 8);
     }

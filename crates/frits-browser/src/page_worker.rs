@@ -120,6 +120,9 @@ pub(crate) enum WorkerUpdate {
     },
     Input {
         outcome: InputOutcome,
+        /// The following state update carries the scroll event. Avoid a second
+        /// repaint request when that answer arrives in a later poll.
+        scroll: bool,
     },
     LoadResult {
         url: String,
@@ -501,7 +504,12 @@ fn apply_command(
                     }
                 }
             }
-            let _ = updates.send(WorkerUpdate::Input { outcome });
+            let scroll_input = matches!(&event, InputEvent::Wheel { .. })
+                && matches!(&outcome, InputOutcome::Consumed);
+            let _ = updates.send(WorkerUpdate::Input {
+                outcome,
+                scroll: scroll_input,
+            });
         }
         Command::Render(request) => renders.push(request),
         Command::Shutdown => return false,
@@ -754,6 +762,45 @@ mod tests {
             }
         }
         assert_eq!(ids, [41, 42]);
+        drop(worker);
+        std::fs::remove_dir_all(dir).expect("fixture cleanup");
+    }
+
+    #[test]
+    fn wheel_input_marks_the_scroll_state_update() {
+        let (dir, url) = fixture();
+        let client = Client::default_client().expect("network client");
+        let mut worker = PageWorker::new(client, None).expect("page worker");
+        let mut request = LoadRequest::new(url, 120.0, 80.0);
+        request.scale = 1.0;
+        assert!(worker.load(request));
+        assert!(worker.resize(120.0, 80.0, 1.0));
+        wait_for_load(&mut worker);
+        assert!(worker.input(
+            InputEvent::Wheel {
+                x: 10.0,
+                y: 10.0,
+                dx: 0.0,
+                dy: 40.0,
+            },
+            None,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut marked = false;
+        while !marked && Instant::now() < deadline {
+            for update in worker.poll() {
+                if let WorkerUpdate::Input { outcome, scroll } = update {
+                    assert_eq!(outcome, InputOutcome::Consumed);
+                    assert!(scroll, "the state update must drive the repaint");
+                    marked = true;
+                    break;
+                }
+            }
+            if !marked {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(marked, "the wheel input answer did not arrive");
         drop(worker);
         std::fs::remove_dir_all(dir).expect("fixture cleanup");
     }

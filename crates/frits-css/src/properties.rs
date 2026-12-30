@@ -3389,6 +3389,7 @@ const ALIGN: &[(&str, Align)] = &[
 fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) -> Option<bool> {
     let k = v.to_ascii_lowercase();
     let t = k.trim();
+    let raw = v.trim();
     Some(match name {
         "flex-direction" => kw_into(t, FLEX_DIRECTION, |d| style.flex_direction = d),
         "flex-wrap" => match t {
@@ -3598,35 +3599,35 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
                 None => false,
             }
         }
-        "grid-row-start" => match grid_line(t) {
+        "grid-row-start" => match grid_line(raw) {
             Some(l) => {
                 style.grid_row_start = l;
                 true
             }
             None => false,
         },
-        "grid-row-end" => match grid_line(t) {
+        "grid-row-end" => match grid_line(raw) {
             Some(l) => {
                 style.grid_row_end = l;
                 true
             }
             None => false,
         },
-        "grid-column-start" => match grid_line(t) {
+        "grid-column-start" => match grid_line(raw) {
             Some(l) => {
                 style.grid_column_start = l;
                 true
             }
             None => false,
         },
-        "grid-column-end" => match grid_line(t) {
+        "grid-column-end" => match grid_line(raw) {
             Some(l) => {
                 style.grid_column_end = l;
                 true
             }
             None => false,
         },
-        "grid-row" => match grid_line_pair(t) {
+        "grid-row" => match grid_line_pair(raw) {
             Some((start, end)) => {
                 style.grid_row_start = start;
                 style.grid_row_end = end;
@@ -3634,7 +3635,7 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
-        "grid-column" => match grid_line_pair(t) {
+        "grid-column" => match grid_line_pair(raw) {
             Some((start, end)) => {
                 style.grid_column_start = start;
                 style.grid_column_end = end;
@@ -3642,7 +3643,7 @@ fn set_flex(style: &mut ComputedStyle, name: &str, v: &str, ctx: &mut ValueCtx) 
             }
             None => false,
         },
-        "grid-area" => match grid_area(t) {
+        "grid-area" => match grid_area(raw) {
             Some((row_start, col_start, row_end, col_end)) => {
                 style.grid_row_start = row_start;
                 style.grid_column_start = col_start;
@@ -4171,6 +4172,13 @@ fn split_template_terms(t: &str) -> Vec<&str> {
             Some(q) => {
                 if c == q {
                     quote = None;
+                    // As in `values::split_ws`, adjacent area strings are
+                    // separate tokens even when a minifier removed the space.
+                    if depth == 0 && matches!(b.get(i + 1).copied(), Some(b'"' | b'\'')) {
+                        if let Some(st) = start.take() {
+                            out.push(&t[st..=i]);
+                        }
+                    }
                 }
             }
             None => match c {
@@ -4268,11 +4276,22 @@ fn grid_ident(t: &str) -> Option<String> {
     if t.contains(['[', ']', '(', ')']) {
         return None;
     }
-    match t {
-        "auto" | "span" | "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" => {
-            None
-        }
-        _ => Some(t.to_string()),
+    if [
+        "auto",
+        "span",
+        "none",
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+    ]
+    .iter()
+    .any(|keyword| t.eq_ignore_ascii_case(keyword))
+    {
+        None
+    } else {
+        Some(t.to_string())
     }
 }
 
@@ -4598,7 +4617,7 @@ fn grid_line(t: &str) -> Option<GridLine> {
     let parts = values::split_ws(t);
     match parts.as_slice() {
         [one] => grid_line_one(one),
-        ["span", n] => {
+        [kw, n] if kw.eq_ignore_ascii_case("span") => {
             if let Some(k) = values::parse_int(n) {
                 if k < 1 {
                     return None;
@@ -4608,7 +4627,7 @@ fn grid_line(t: &str) -> Option<GridLine> {
             grid_ident(n).map(|name| GridLine::NamedSpan(name, 1))
         }
         [a, b] => grid_line_two(a, b),
-        [kw, a, b] if *kw == "span" => grid_span_two(a, b),
+        [kw, a, b] if kw.eq_ignore_ascii_case("span") => grid_span_two(a, b),
         _ => None,
     }
 }
@@ -4645,7 +4664,7 @@ fn grid_span_two(a: &str, b: &str) -> Option<GridLine> {
 }
 
 fn grid_line_one(t: &str) -> Option<GridLine> {
-    if t == "auto" {
+    if t.eq_ignore_ascii_case("auto") {
         return Some(GridLine::Auto);
     }
     if let Some(n) = values::parse_int(t) {
@@ -8787,6 +8806,37 @@ mod tests {
             assert!(!verdict(bad), "`{bad}` must be refused, not half-applied");
         }
         assert!(verdict("grid-template-columns: subgrid [a] [b]"));
+    }
+
+    #[test]
+    fn grid_placement_preserves_names_but_not_keyword_case() {
+        let named = applied(&["grid-area: leftContent"]);
+        assert_eq!(
+            named.grid_row_start,
+            GridLine::Named("leftContent".into(), 0)
+        );
+        assert_eq!(
+            named.grid_column_end,
+            GridLine::Named("leftContent".into(), 0)
+        );
+        let keywords = applied(&["grid-row-start: AUTO", "grid-column-start: SPAN 2"]);
+        assert_eq!(keywords.grid_row_start, GridLine::Auto);
+        assert_eq!(keywords.grid_column_start, GridLine::Span(2));
+    }
+
+    #[test]
+    fn adjacent_grid_area_strings_are_independent_rows() {
+        let longhand = applied(&["grid-template-areas: \"head head\"\"nav main\""]);
+        let shorthand = applied(&["grid-template: 'head head''nav main'/60px 90px"]);
+        assert_eq!(longhand.grid_template_areas, shorthand.grid_template_areas);
+        assert_eq!(
+            longhand
+                .grid_template_areas
+                .as_ref()
+                .expect("the longhand kept its rows")
+                .row_count,
+            2
+        );
     }
 
     /// §Grid §7.4: `grid-template` sets the row template, the column template

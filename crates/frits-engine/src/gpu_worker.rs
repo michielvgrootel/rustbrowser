@@ -18,6 +18,10 @@ use frits_paint::gpu::{GpuError, GpuRenderer};
 use frits_paint::Frame;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
+// Shader compilation happens once per process and can be considerably slower
+// than a frame on a cold Metal driver. Keep initialization bounded without
+// mistaking that one-time cost for a permanently unavailable GPU.
+const INIT_TIMEOUT: Duration = Duration::from_secs(1);
 const STOP_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct RenderRequest {
@@ -206,7 +210,7 @@ impl GpuRendererWorker {
     }
 
     fn wait_ready(&mut self) -> Result<(), GpuError> {
-        match self.replies.recv_timeout(COMMAND_TIMEOUT) {
+        match self.replies.recv_timeout(INIT_TIMEOUT) {
             Ok(Reply::Ready(Ok(()))) => Ok(()),
             Ok(Reply::Ready(Err(error))) => Err(error),
             Ok(Reply::Render { .. } | Reply::Stopped) => Err(GpuError::Failed(

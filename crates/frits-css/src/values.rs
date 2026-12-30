@@ -64,6 +64,14 @@ pub fn split_ws(s: &str) -> Vec<&str> {
             Some(q) => {
                 if c == q {
                     quote = None;
+                    // A string is self-delimiting: minified CSS commonly writes
+                    // `"a""b"` with no whitespace between two rows. End the
+                    // first token here so the next quote starts a new one.
+                    if depth == 0 && matches!(b.get(i + 1).copied(), Some(b'"' | b'\'')) {
+                        if let Some(st) = start.take() {
+                            push_part(&mut out, &s[st..=i]);
+                        }
+                    }
                 }
             }
             None => match c {
@@ -787,6 +795,11 @@ mod tests {
             vec!["1px", "solid", "rgb(1, 2, 3)"]
         );
         assert_eq!(split_ws("url(a b. png)"), vec!["url(a b. png)"]);
+        assert_eq!(
+            split_ws("\"head head\"\"nav main\""),
+            vec!["\"head head\"", "\"nav main\""],
+            "adjacent strings are separate tokens without whitespace"
+        );
         assert_eq!(unquote("\"Helvetica Neue\""), "Helvetica Neue");
     }
 

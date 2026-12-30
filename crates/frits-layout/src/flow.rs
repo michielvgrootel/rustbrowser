@@ -1228,7 +1228,7 @@ impl Flow<'_> {
         // A known dimension is the item's own `width`/`height`, already
         // settled; what is left is the space the delegate offers, and an
         // intrinsic request asks the item's content for its size.
-        let deco = {
+        let frame = {
             let node = self.tree.node(item);
             let cb = CB {
                 x: 0.0,
@@ -1236,20 +1236,34 @@ impl Flow<'_> {
                 w: 0.0,
                 h: None,
             };
-            self.used_padding(item, &node.style, cb).horizontal()
-                + self.used_borders(item, &node.style).horizontal()
+            let deco = self.used_padding(item, &node.style, cb).horizontal()
+                + self.used_borders(item, &node.style).horizontal();
+            let specified = node
+                .style
+                .width
+                .resolve(&self.ctx(&node.style, cb))
+                .is_some();
+            // An auto-sized ordinary box already includes its frame in
+            // `content_widths`. Delegated measurement returns a content-box
+            // width, while replaced boxes and explicitly sized content-box
+            // items need their frame added here too.
+            if node.replaced
+                || node.delegated
+                || (specified && node.style.box_sizing == frits_core::style::BoxSizing::ContentBox)
+            {
+                deco
+            } else {
+                0.0
+            }
         };
         let cw = match input.known_dimensions.width {
             Some(w) => w,
             None => match input.available_space.width {
                 AvailableSpace::Definite(w) => w,
-                // `content_widths` answers in the content box, while `block_box`
-                // takes a containing-block width. Add the frame back for an
-                // intrinsic query, or padding would be subtracted a second time.
-                // An intrinsic query also uses a zero containing width so
-                // percentages behave as indefinite, as css-sizing §5.3 requires.
-                AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1 + deco,
-                AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0 + deco,
+                // An intrinsic query uses a zero containing width so percentages
+                // behave as indefinite, as css-sizing §5.3 requires.
+                AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1 + frame,
+                AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0 + frame,
             },
         };
         let ch = match input.known_dimensions.height {
@@ -3984,9 +3998,16 @@ impl Flow<'_> {
                 continue;
             }
             let cst = &cn.style;
-            let extra = self.used_padding(c, cst, cb).horizontal()
-                + self.used_borders(c, cst).horizontal()
-                + self.margin_of(cst, cb).horizontal();
+            // Text and anonymous boxes borrow a style for metrics, but they do
+            // not generate their parent's padding, border or margin. Only a
+            // real element contributes its own frame to the child's width.
+            let extra = if cn.node.is_some() && !cn.is_text() {
+                self.used_padding(c, cst, cb).horizontal()
+                    + self.used_borders(c, cst).horizontal()
+                    + self.margin_of(cst, cb).horizontal()
+            } else {
+                0.0
+            };
             let (cmin, cmax) = self.content_widths(text, c, avail);
             if cn.is_block_level() {
                 block_min = block_min.max(cmin + extra);
@@ -16518,6 +16539,21 @@ mod tests {
     }
 
     #[test]
+    fn a_flex_item_counts_its_padding_once() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a>Voorpagina</div></div>",
+            "*{box-sizing:border-box}#c{display:flex;width:400px}#a{padding:12px}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert!(
+            (a.rect.w - a.padding.w - 24.0).abs() < 0.01,
+            "the border box contains one 12px padding on each side: {:?}",
+            a.rect
+        );
+    }
+
+    #[test]
     fn a_flex_item_takes_its_basis_as_its_main_size() {
         // §Flexbox §7.1 / §8.3: the basis is the item's main size before any free
         // space is distributed, so with `grow: 0` a basis wider than the content
@@ -16817,6 +16853,41 @@ mod tests {
             a.rect,
             Rect::new(60.0, 20.0, 90.0, 40.0),
             "the area `main` wears: the second column's width and the second row's height"
+        );
+    }
+    #[test]
+    fn adjacent_grid_area_strings_keep_their_rows_without_whitespace() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:grid;grid-template-columns:60px 90px;grid-template-rows:20px 40px;grid-template-areas:\"head head\"\"nav main\"}#a{grid-area:main}",
+            400.0,
+        );
+        let a = by_id(&root, &doc, "a");
+        assert_eq!(
+            a.rect,
+            Rect::new(60.0, 20.0, 90.0, 40.0),
+            "the second row's second column, despite the minified strings"
+        );
+    }
+
+    #[test]
+    fn camel_case_grid_areas_place_each_item() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=spotlight></div><div id=leftContent></div><div id=rightContent></div></div>",
+            "#c{display:grid;width:400px;grid-template-columns:minmax(0,1fr) 100px;grid-template-rows:20px 30px;grid-template-areas:\"spotlight rightContent\"\"leftContent rightContent\";gap:10px}#spotlight{grid-area:spotlight;height:20px}#leftContent{grid-area:leftContent;height:30px}#rightContent{grid-area:rightContent;height:40px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "spotlight").rect,
+            Rect::new(0.0, 0.0, 290.0, 20.0)
+        );
+        assert_eq!(
+            by_id(&root, &doc, "leftContent").rect,
+            Rect::new(0.0, 30.0, 290.0, 30.0)
+        );
+        assert_eq!(
+            by_id(&root, &doc, "rightContent").rect,
+            Rect::new(300.0, 0.0, 100.0, 40.0)
         );
     }
 

@@ -1047,7 +1047,7 @@ impl Browser {
                     }
                     self.handle_events(at, events);
                 }
-                WorkerUpdate::Input { outcome } => self.input_answered(at, outcome),
+                WorkerUpdate::Input { outcome, scroll } => self.input_answered(at, outcome, scroll),
                 WorkerUpdate::LoadResult { url, error } => {
                     if let Some(error) = error {
                         eprintln!("frits: {url}: {error}");
@@ -1073,12 +1073,14 @@ impl Browser {
 
     /// Follow an input answer on the tab that originated it. A tab switch
     /// while a script is running must not redirect that answer to the new tab.
-    fn input_answered(&mut self, at: usize, outcome: InputOutcome) {
+    fn input_answered(&mut self, at: usize, outcome: InputOutcome, scroll: bool) {
         match outcome {
             InputOutcome::Navigate(url) => self.load_in(at, &url),
             InputOutcome::Consumed => {
-                if let Some(page) = self.pages.get_mut(at) {
-                    page.dirty = true;
+                if !scroll {
+                    if let Some(page) = self.pages.get_mut(at) {
+                        page.dirty = true;
+                    }
                 }
             }
             InputOutcome::Ignored => {

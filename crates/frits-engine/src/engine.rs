@@ -2291,12 +2291,21 @@ impl Engine {
         let loaded = matches!(&done.outcome, Ok(Payload::Image(_)));
         let url = done.url.clone();
         let fallback = done.node;
+        let targets = self.image_event_targets(&url, fallback);
+        // Explicitly eager or high-priority pictures are the ones a first
+        // frame cannot afford to lose to lazy images arriving later.
+        let preserve = targets.iter().any(|id| {
+            let doc = &self.page.doc;
+            let attr = |name| doc.lookup(name).and_then(|a| doc.attr(*id, a));
+            attr("loading").is_some_and(|v| v.eq_ignore_ascii_case("eager"))
+                || attr("fetchpriority").is_some_and(|v| v.eq_ignore_ascii_case("high"))
+        });
         match done.outcome {
             Ok(Payload::Image(bits)) => {
                 self.page.bytes += done.bytes;
                 // Keyed by the `src` the page wrote, which is the key `mark_image_pending`
                 // used and the one `want_image` will answer for later.
-                self.resources.put_image(bits);
+                self.resources.put_image_with_priority(bits, preserve);
                 // A box whose picture has just landed is a box whose size has just become
                 // knowable, so every box below it is now wrong: an `<img>` that was an
                 // empty slot is the picture's own width wide, and the lines around it
@@ -2308,7 +2317,7 @@ impl Engine {
             // below it moves.
             _ => self.resources.fail_image(&done.url),
         }
-        for target in self.image_event_targets(&url, fallback) {
+        for target in targets {
             let event = if loaded {
                 JsEvent::ImageLoad { target: target.0 }
             } else {

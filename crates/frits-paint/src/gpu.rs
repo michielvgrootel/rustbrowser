@@ -16,18 +16,27 @@ use std::ffi::{c_char, c_void, CStr};
 
 use bytemuck::{Pod, Zeroable};
 use frits_core::geometry::{Pt, Rect};
-use frits_core::paint::{DisplayList, PaintItem};
+use frits_core::paint::{DisplayList, PaintItem, TextRun};
 use frits_core::style::Corners;
 use rustc_hash::FxHashMap;
 
-use crate::raster::Frame;
+use crate::raster::{tint_current, Frame};
 
 const MAX_CLIPS: usize = 4;
-const MAX_STOPS: usize = 4;
+const MAX_STOPS: usize = 16;
 const KIND_FILL: u32 = 0;
 const KIND_GRADIENT: u32 = 1;
 const KIND_TEXT: u32 = 2;
 const KIND_IMAGE: u32 = 3;
+const KIND_SHADOW: u32 = 4;
+const KIND_BORDER: u32 = 5;
+const KIND_OPACITY_PUSH: u32 = 6;
+const KIND_OPACITY_POP: u32 = 7;
+const KIND_TRANSFORM_PUSH: u32 = 8;
+const KIND_TRANSFORM_POP: u32 = 9;
+const KIND_LINE: u32 = 10;
+const MAX_GROUPS: usize = 4;
+const SCOPE_RECT: Rect = Rect::new(-1_000_000.0, -1_000_000.0, 2_000_000.0, 2_000_000.0);
 const FLAG_SAMPLED: u32 = 1;
 // Keep the allocation bounded even for a malicious page with thousands of images.
 const MAX_ATLAS_PIXELS: u64 = 64 * 1024 * 1024;
@@ -148,16 +157,31 @@ impl GpuItem {
     }
 }
 
+/// One glyph or image quad in the GPU quad buffer. Two vec4 values match the
+/// WGSL `Quad` layout and keep each text run to one paint command.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuQuad {
+    dst: [f32; 4],
+    src: [f32; 4],
+}
+
 #[derive(Clone, Copy)]
 struct DeviceClip {
     rect: Rect,
     radii: Corners,
 }
 
-struct Source<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Opacity,
+    Transform,
+}
+
+struct Source {
     width: u32,
     height: u32,
-    rgba: &'a [u8],
+    rgba: Arc<Vec<u8>>,
 }
 
 struct PackedAtlas {
@@ -169,6 +193,8 @@ struct PackedAtlas {
 
 struct Prepared {
     items: Vec<GpuItem>,
+    tile_bounds: Vec<Rect>,
+    quads: Vec<GpuQuad>,
     atlas: PackedAtlas,
 }
 
@@ -188,6 +214,7 @@ struct RenderBatch {
     _tile_buffer: wgpu::Buffer,
     _item_buffer: wgpu::Buffer,
     _index_buffer: wgpu::Buffer,
+    _quad_buffer: wgpu::Buffer,
     _atlas: wgpu::Texture,
     _atlas_view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
@@ -341,6 +368,16 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -443,28 +480,38 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-struct CommandBuilder<'a> {
+struct CommandBuilder {
     origin: Pt,
     scale: f32,
     pinned: bool,
     fixed: Vec<bool>,
+    groups: Vec<GroupKind>,
     clips: Vec<DeviceClip>,
     items: Vec<GpuItem>,
-    sources: Vec<Source<'a>>,
+    tile_bounds: Vec<Rect>,
+    next_tile_bounds: Rect,
+    sources: Vec<Source>,
     source_ids: FxHashMap<(usize, u32, u32, usize), usize>,
+    quads: Vec<GpuQuad>,
+    tinted: FxHashMap<(usize, frits_core::color::Color), Arc<Vec<u8>>>,
 }
 
-impl<'a> CommandBuilder<'a> {
+impl CommandBuilder {
     fn new(origin: Pt, scale: f32) -> Self {
         Self {
             origin,
             scale,
             pinned: false,
             fixed: Vec::new(),
+            groups: Vec::new(),
             clips: Vec::new(),
             items: Vec::new(),
+            tile_bounds: Vec::new(),
+            next_tile_bounds: SCOPE_RECT,
             sources: Vec::new(),
             source_ids: FxHashMap::default(),
+            quads: Vec::new(),
+            tinted: FxHashMap::default(),
         }
     }
 
@@ -491,6 +538,11 @@ impl<'a> CommandBuilder<'a> {
         value * self.scale
     }
 
+    fn dev_pt(&self, point: (f32, f32)) -> (f32, f32) {
+        let at = self.shift();
+        ((point.0 - at.x) * self.scale, (point.1 - at.y) * self.scale)
+    }
+
     fn dev_radii(&self, radii: Corners) -> Corners {
         Corners {
             tl: self.dev_len(radii.tl),
@@ -500,12 +552,12 @@ impl<'a> CommandBuilder<'a> {
         }
     }
 
-    fn source(&mut self, width: u32, height: u32, rgba: &'a [u8]) -> Result<usize, GpuError> {
+    fn source(&mut self, width: u32, height: u32, rgba: Arc<Vec<u8>>) -> Result<usize, GpuError> {
         let bytes = width as u64 * height as u64 * 4;
         if width == 0 || height == 0 || bytes > rgba.len() as u64 {
             return Err(GpuError::Unsupported("an invalid image or glyph sheet"));
         }
-        let key = (rgba.as_ptr() as usize, width, height, rgba.len());
+        let key = (Arc::as_ptr(&rgba) as usize, width, height, rgba.len());
         if let Some(index) = self.source_ids.get(&key) {
             return Ok(*index);
         }
@@ -529,15 +581,16 @@ impl<'a> CommandBuilder<'a> {
             item.clip_radii[index] = [clip.radii.tl, clip.radii.tr, clip.radii.br, clip.radii.bl];
         }
         self.items.push(item);
+        self.tile_bounds.push(self.next_tile_bounds);
         Ok(())
     }
 }
 
-impl<'a> CommandBuilder<'a> {
+impl CommandBuilder {
     fn item(
         &mut self,
-        item: &'a PaintItem,
-        atlas: Option<&'a frits_core::paint::Atlas>,
+        item: &PaintItem,
+        atlas: Option<&frits_core::paint::Atlas>,
     ) -> Result<(), GpuError> {
         match item {
             PaintItem::Fill { rect, color, radii } => {
@@ -568,7 +621,7 @@ impl<'a> CommandBuilder<'a> {
                     return Ok(());
                 }
                 if stops.len() > MAX_STOPS {
-                    return Err(GpuError::Unsupported("more than four gradient stops"));
+                    return Err(GpuError::Unsupported("too many gradient stops"));
                 }
                 let device = self.dev(*rect);
                 if device.is_empty() {
@@ -594,48 +647,30 @@ impl<'a> CommandBuilder<'a> {
                 }
                 self.push(gpu)
             }
-            PaintItem::Text(run) => {
-                let Some(atlas) = atlas else {
-                    return Ok(());
-                };
-                if run.color.a == 0 || run.quads.is_empty() {
-                    return Ok(());
-                }
-                let source = self.source(atlas.width, atlas.height, atlas.rgba.as_slice())?;
-                for quad in &run.quads {
-                    let src = quad.src.norm();
-                    let dst = self.dev(quad.dst);
-                    if src.is_empty() || dst.is_empty() {
-                        continue;
-                    }
-                    let mut gpu = GpuItem::new(KIND_TEXT, dst, run.color.to_premul_f32());
-                    gpu.src = [src.x, src.y, src.w, src.h];
-                    gpu.params[3] = (source + 1) as f32;
-                    self.push(gpu)?;
-                }
-                Ok(())
-            }
+            PaintItem::Text(run) => self.text(run, atlas),
 
             PaintItem::Image(image) => {
                 let bits = &image.bits;
-                if bits.raster_scale > 1 {
-                    return Err(GpuError::Unsupported("supersampled vector images"));
-                }
-                if bits.current_color.is_some() && image.tint.is_some() {
-                    return Err(GpuError::Unsupported("currentColor images"));
-                }
                 let src = bits.raster_source(image.src).norm();
                 let dst = self.dev(image.rect);
                 if src.is_empty() || dst.is_empty() {
                     return Ok(());
                 }
-                let source = self.source(
-                    bits.raster_width(),
-                    bits.raster_height(),
-                    bits.rgba.as_slice(),
-                )?;
+                let rgba = if let (Some(current), Some(tint)) = (&bits.current_color, image.tint) {
+                    let key = (Arc::as_ptr(&bits.rgba) as usize, tint);
+                    self.tinted
+                        .entry(key)
+                        .or_insert_with(|| {
+                            Arc::new(tint_current(&bits.rgba, current.as_slice(), tint))
+                        })
+                        .clone()
+                } else {
+                    Arc::clone(&bits.rgba)
+                };
+                let source = self.source(bits.raster_width(), bits.raster_height(), rgba)?;
                 let mut gpu = GpuItem::new(KIND_IMAGE, dst, [1.0; 4]);
                 gpu.src = [src.x, src.y, src.w, src.h];
+                gpu.params[2] = f32::from(bits.raster_scale > 1);
                 gpu.params[3] = (source + 1) as f32;
                 self.push(gpu)
             }
@@ -666,20 +701,288 @@ impl<'a> CommandBuilder<'a> {
                     .ok_or(GpuError::Unsupported("an unmatched fixed pop"))?;
                 Ok(())
             }
-            PaintItem::Shadow { .. }
-            | PaintItem::Border { .. }
-            | PaintItem::Line { .. }
-            | PaintItem::TextShadow { .. }
-            | PaintItem::Tile { .. }
-            | PaintItem::PushOpacity(_)
-            | PaintItem::PopOpacity
-            | PaintItem::PushTextClip(_)
-            | PaintItem::PopTextClip
-            | PaintItem::PushTransform(_)
-            | PaintItem::PopTransform => {
-                Err(GpuError::Unsupported("group or effect paint commands"))
+            PaintItem::Shadow {
+                rect,
+                radii,
+                shadow,
+            } => self.shadow(*rect, *radii, *shadow),
+            PaintItem::Border {
+                rect,
+                widths,
+                styles,
+                colors,
+                radii,
+            } => self.border(*rect, *widths, *styles, *colors, *radii),
+            PaintItem::Line {
+                from,
+                to,
+                width,
+                color,
+                style,
+            } => {
+                if *width <= 0.0 {
+                    return Ok(());
+                }
+                let a = self.dev_pt(*from);
+                let b = self.dev_pt(*to);
+                let width = self.dev_len(*width);
+                let half = width * 0.5;
+                let double = matches!(*style, frits_core::style::DecoStyle::Double);
+                let wavy = matches!(*style, frits_core::style::DecoStyle::Wavy);
+                let reach = if double {
+                    width * 1.5
+                } else {
+                    half + if wavy { width } else { 0.0 }
+                };
+                let bounds = Rect::from_ltrb(
+                    a.0.min(b.0) - reach,
+                    a.1.min(b.1) - reach,
+                    a.0.max(b.0) + reach,
+                    a.1.max(b.1) + reach,
+                );
+                let mut gpu = GpuItem::new(KIND_LINE, bounds, color.to_premul_f32());
+                gpu.src = [a.0, a.1, b.0, b.1];
+                gpu.params = [width, *style as u32 as f32, 0.0, 0.0];
+                self.push(gpu)
+            }
+            PaintItem::TextShadow { .. } => Err(GpuError::Unsupported("text shadows")),
+            PaintItem::Tile { .. } => Err(GpuError::Unsupported("tiled images")),
+            PaintItem::PushOpacity(alpha) => {
+                if self.groups.len() >= MAX_GROUPS {
+                    return Err(GpuError::Unsupported("more than four nested paint groups"));
+                }
+                let mut marker = GpuItem::new(KIND_OPACITY_PUSH, SCOPE_RECT, [0.0; 4]);
+                marker.params[0] = *alpha;
+                let index = self.items.len();
+                self.push(marker)?;
+                self.items[index].clip_count = 0;
+                self.groups.push(GroupKind::Opacity);
+                Ok(())
+            }
+            PaintItem::PopOpacity => {
+                if self.groups.pop() != Some(GroupKind::Opacity) {
+                    return Err(GpuError::Unsupported("an unmatched opacity pop"));
+                }
+                let marker = GpuItem::new(KIND_OPACITY_POP, SCOPE_RECT, [0.0; 4]);
+                let index = self.items.len();
+                self.push(marker)?;
+                self.items[index].clip_count = 0;
+                Ok(())
+            }
+            PaintItem::PushTextClip(_) | PaintItem::PopTextClip => {
+                Err(GpuError::Unsupported("text clips"))
+            }
+            PaintItem::PushTransform(matrix) => {
+                if self.groups.len() >= MAX_GROUPS {
+                    return Err(GpuError::Unsupported("more than four nested paint groups"));
+                }
+                let mut marker = GpuItem::new(KIND_TRANSFORM_PUSH, SCOPE_RECT, [0.0; 4]);
+                marker.params = [matrix[0], matrix[1], matrix[2], matrix[3]];
+                marker.stop_offsets[0] = [matrix[4] * self.scale, matrix[5] * self.scale, 0.0, 0.0];
+                let index = self.items.len();
+                self.push(marker)?;
+                self.items[index].clip_count = 0;
+                self.groups.push(GroupKind::Transform);
+                Ok(())
+            }
+            PaintItem::PopTransform => {
+                if self.groups.pop() != Some(GroupKind::Transform) {
+                    return Err(GpuError::Unsupported("an unmatched transform pop"));
+                }
+                let marker = GpuItem::new(KIND_TRANSFORM_POP, SCOPE_RECT, [0.0; 4]);
+                let index = self.items.len();
+                self.push(marker)?;
+                self.items[index].clip_count = 0;
+                Ok(())
             }
         }
+    }
+}
+
+impl CommandBuilder {
+    /// Prepare text separately from borrowed image items. A pending run can be
+    /// owned by the command-preparation loop without extending the lifetime of
+    /// any source slice held by the builder.
+    fn text(
+        &mut self,
+        run: &TextRun,
+        atlas: Option<&frits_core::paint::Atlas>,
+    ) -> Result<(), GpuError> {
+        let Some(atlas) = atlas else {
+            return Ok(());
+        };
+        if run.color.a == 0 || run.quads.is_empty() {
+            return Ok(());
+        }
+        let source = self.source(atlas.width, atlas.height, Arc::clone(&atlas.rgba))?;
+        let first = u32::try_from(self.quads.len())
+            .map_err(|_| GpuError::Unsupported("too many glyph quads"))?;
+        let mut bounds: Option<Rect> = None;
+        for quad in &run.quads {
+            let src = quad.src.norm();
+            let dst = self.dev(quad.dst);
+            if src.is_empty() || dst.is_empty() {
+                continue;
+            }
+            bounds = Some(match bounds {
+                Some(bounds) => bounds.union(&dst),
+                None => dst,
+            });
+            self.quads.push(GpuQuad {
+                dst: [dst.x, dst.y, dst.w, dst.h],
+                src: [src.x, src.y, src.w, src.h],
+            });
+        }
+        let Some(bounds) = bounds else {
+            return Ok(());
+        };
+        let count = u32::try_from(self.quads.len() - first as usize)
+            .map_err(|_| GpuError::Unsupported("too many glyph quads in one run"))?;
+        let mut gpu = GpuItem::new(KIND_TEXT, bounds, run.color.to_premul_f32());
+        gpu.params[0] = first as f32;
+        gpu.params[1] = count as f32;
+        gpu.params[3] = (source + 1) as f32;
+        self.push(gpu)
+    }
+
+    /// Outset box shadows use the same shape and linear falloff as the CPU
+    /// rasteriser. Inset shadows need the original box as well as the grown
+    /// shape, so they stay on the CPU path rather than approximating them here.
+    fn shadow(
+        &mut self,
+        rect: Rect,
+        radii: Corners,
+        shadow: frits_core::style::ShadowPx,
+    ) -> Result<(), GpuError> {
+        if shadow.color.a == 0 {
+            return Ok(());
+        }
+        if shadow.inset {
+            return Err(GpuError::Unsupported("inset box shadows"));
+        }
+        let r = self.dev(rect);
+        let radi = self.dev_radii(radii);
+        let (ox, oy) = (self.dev_len(shadow.x), self.dev_len(shadow.y));
+        let (spread, blur) = (
+            self.dev_len(shadow.spread),
+            self.dev_len(shadow.blur).max(0.0),
+        );
+        let shape = Rect::new(
+            r.x + ox - spread,
+            r.y + oy - spread,
+            r.w + spread * 2.0,
+            r.h + spread * 2.0,
+        );
+        if shape.w <= 0.0 || shape.h <= 0.0 {
+            return Err(GpuError::Unsupported("an empty shadow shape"));
+        }
+        let grow = |v: f32| (v + spread).max(0.0);
+        let shape_radii = Corners {
+            tl: grow(radi.tl),
+            tr: grow(radi.tr),
+            br: grow(radi.br),
+            bl: grow(radi.bl),
+        };
+        let bounds = Rect::from_ltrb(
+            shape.x - blur,
+            shape.y - blur,
+            shape.right() + blur,
+            shape.bottom() + blur,
+        );
+        let mut gpu = GpuItem::new(KIND_SHADOW, bounds, shadow.color.to_premul_f32());
+        gpu.src = [shape.x, shape.y, shape.w, shape.h];
+        gpu.radii = [
+            shape_radii.tl,
+            shape_radii.tr,
+            shape_radii.br,
+            shape_radii.bl,
+        ];
+        gpu.params[0] = blur;
+        self.push(gpu)
+    }
+
+    /// Borders carry their outer and inner rounded rectangles plus per-edge
+    /// widths, styles and straight colours. Uniform solid borders retain an
+    /// analytic fast path; other borders use the general shader sampler.
+    fn border(
+        &mut self,
+        rect: Rect,
+        widths: [f32; 4],
+        styles: [frits_core::style::BorderStyle; 4],
+        colors: [frits_core::color::Color; 4],
+        radii: Corners,
+    ) -> Result<(), GpuError> {
+        if widths.iter().all(|width| *width <= 0.0) {
+            return Ok(());
+        }
+        if colors.iter().all(|color| color.a == 0) {
+            return Ok(());
+        }
+        let outer = self.dev(rect);
+        let outer_radii = self.dev_radii(radii);
+        let w = [
+            self.dev_len(widths[0]),
+            self.dev_len(widths[1]),
+            self.dev_len(widths[2]),
+            self.dev_len(widths[3]),
+        ];
+        let inner = Rect::from_ltrb(
+            outer.x + w[3],
+            outer.y + w[0],
+            outer.right() - w[1],
+            outer.bottom() - w[2],
+        );
+        if inner.w <= 0.0
+            || inner.h <= 0.0
+            || inner.x < outer.x
+            || inner.y < outer.y
+            || inner.right() > outer.right()
+            || inner.bottom() > outer.bottom()
+        {
+            return Err(GpuError::Unsupported("a degenerate border"));
+        }
+        let cut = |radius: f32, horizontal: f32, vertical: f32| {
+            (radius - horizontal.max(vertical)).max(0.0)
+        };
+        let inner_radii = Corners {
+            tl: cut(outer_radii.tl, w[3], w[0]),
+            tr: cut(outer_radii.tr, w[1], w[0]),
+            br: cut(outer_radii.br, w[1], w[2]),
+            bl: cut(outer_radii.bl, w[3], w[2]),
+        };
+        let uniform = widths[0] > 0.0
+            && widths.iter().all(|width| *width == widths[0])
+            && styles
+                .iter()
+                .all(|style| *style == frits_core::style::BorderStyle::Solid)
+            && colors.iter().all(|color| *color == colors[0]);
+        let mut gpu = GpuItem::new(KIND_BORDER, outer, colors[0].to_premul_f32());
+        gpu.src = [inner.x, inner.y, inner.w, inner.h];
+        gpu.radii = [
+            outer_radii.tl,
+            outer_radii.tr,
+            outer_radii.br,
+            outer_radii.bl,
+        ];
+        gpu.params[0] = if uniform { w[0] } else { 0.0 };
+        gpu.params[1] = if uniform { 0.0 } else { 1.0 };
+        gpu.stop_offsets[0] = [
+            inner_radii.tl,
+            inner_radii.tr,
+            inner_radii.br,
+            inner_radii.bl,
+        ];
+        gpu.stop_offsets[1] = w;
+        gpu.stop_offsets[2] = [
+            styles[0] as u32 as f32,
+            styles[1] as u32 as f32,
+            styles[2] as u32 as f32,
+            styles[3] as u32 as f32,
+        ];
+        for (index, color) in colors.iter().enumerate() {
+            gpu.stop_colors[index] = color.to_f32();
+        }
+        self.push(gpu)
     }
 }
 
@@ -687,7 +990,7 @@ fn next_power_of_two(value: u32) -> u32 {
     value.max(1).checked_next_power_of_two().unwrap_or(1 << 31)
 }
 
-fn pack_sources(sources: &[Source<'_>], max_dimension: u32) -> Result<PackedAtlas, GpuError> {
+fn pack_sources(sources: &[Source], max_dimension: u32) -> Result<PackedAtlas, GpuError> {
     let max_dimension = max_dimension.max(1);
     if sources.is_empty() {
         return Ok(PackedAtlas {
@@ -761,21 +1064,198 @@ fn pack_sources(sources: &[Source<'_>], max_dimension: u32) -> Result<PackedAtla
     }
 }
 
+type GpuMatrix = [f32; 6];
+
+struct GpuScope {
+    kind: GroupKind,
+    push: usize,
+    bounds: Option<Rect>,
+}
+
+fn gpu_multiply(outer: GpuMatrix, inner: GpuMatrix) -> GpuMatrix {
+    let (oa, ob, oc, od, ox, oy) = (outer[0], outer[1], outer[2], outer[3], outer[4], outer[5]);
+    let (ia, ib, ic, id, ix, iy) = (inner[0], inner[1], inner[2], inner[3], inner[4], inner[5]);
+    [
+        oa * ia + oc * ib,
+        ob * ia + od * ib,
+        oa * ic + oc * id,
+        ob * ic + od * id,
+        oa * ix + oc * iy + ox,
+        ob * ix + od * iy + oy,
+    ]
+}
+
+fn gpu_transform_bounds(rect: Rect, matrix: GpuMatrix) -> Option<Rect> {
+    let rect = rect.norm();
+    if rect.is_empty() {
+        return None;
+    }
+    let det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+    if det.abs() < 0.000001 {
+        return None;
+    }
+    let point = |x: f32, y: f32| {
+        (
+            matrix[0] * x + matrix[2] * y + matrix[4],
+            matrix[1] * x + matrix[3] * y + matrix[5],
+        )
+    };
+    let (x0, y0) = point(rect.x, rect.y);
+    let (x1, y1) = point(rect.right(), rect.y);
+    let (x2, y2) = point(rect.x, rect.bottom());
+    let (x3, y3) = point(rect.right(), rect.bottom());
+    let left = x0.min(x1).min(x2).min(x3);
+    let right = x0.max(x1).max(x2).max(x3);
+    let top = y0.min(y1).min(y2).min(y3);
+    let bottom = y0.max(y1).max(y2).max(y3);
+    Some(Rect::from_ltrb(left, top, right, bottom))
+}
+
+/// GPU-only visibility filtering. The public display-list walker deliberately
+/// keeps whole scopes for its callers; the GPU can do better because it knows
+/// the affine map and the actual frame viewport. Scope markers stay in the
+/// stream, while children that cannot land in the frame are omitted.
+fn gpu_visible<'a>(list: &'a DisplayList, viewport: &Rect) -> Vec<(&'a PaintItem, Rect)> {
+    let viewport = viewport.norm();
+    let frame_viewport = Rect::new(0.0, 0.0, viewport.w, viewport.h);
+    let mut transform: GpuMatrix = [1.0, 0.0, 0.0, 1.0, -viewport.x, -viewport.y];
+    let mut transforms = Vec::new();
+    let mut fixed = Vec::new();
+    let mut clips: Vec<Rect> = Vec::new();
+    let mut scopes: Vec<GpuScope> = Vec::new();
+    let mut out = Vec::new();
+    for item in list.visible(&viewport) {
+        match item {
+            PaintItem::PushTransform(matrix) => {
+                transforms.push(transform);
+                transform = gpu_multiply(transform, *matrix);
+                let push = out.len();
+                out.push((item, Rect::ZERO));
+                scopes.push(GpuScope {
+                    kind: GroupKind::Transform,
+                    push,
+                    bounds: None,
+                });
+            }
+            PaintItem::PopTransform => {
+                if let Some(previous) = transforms.pop() {
+                    transform = previous;
+                }
+                let bounds = scopes.pop().map_or(Rect::ZERO, |scope| {
+                    let bounds = scope.bounds.unwrap_or(Rect::ZERO);
+                    if scope.kind == GroupKind::Transform {
+                        out[scope.push].1 = bounds;
+                    }
+                    bounds
+                });
+                out.push((item, bounds));
+            }
+            PaintItem::PushFixed => {
+                fixed.push(transform);
+                transform = gpu_multiply(transform, [1.0, 0.0, 0.0, 1.0, viewport.x, viewport.y]);
+                out.push((item, SCOPE_RECT));
+            }
+            PaintItem::PopFixed => {
+                if let Some(previous) = fixed.pop() {
+                    transform = previous;
+                }
+                out.push((item, SCOPE_RECT));
+            }
+            PaintItem::PushClip(clip) => {
+                clips.push(gpu_transform_bounds(clip.rect, transform).unwrap_or(Rect::ZERO));
+                out.push((item, SCOPE_RECT));
+            }
+            PaintItem::PopClip => {
+                clips.pop();
+                out.push((item, SCOPE_RECT));
+            }
+            PaintItem::PushTextClip(_) => {
+                clips.push(
+                    item.bounds()
+                        .and_then(|bounds| gpu_transform_bounds(bounds, transform))
+                        .unwrap_or(Rect::ZERO),
+                );
+                out.push((item, SCOPE_RECT));
+            }
+            PaintItem::PopTextClip => {
+                clips.pop();
+                out.push((item, SCOPE_RECT));
+            }
+            PaintItem::PushOpacity(_) => {
+                let push = out.len();
+                out.push((item, Rect::ZERO));
+                scopes.push(GpuScope {
+                    kind: GroupKind::Opacity,
+                    push,
+                    bounds: None,
+                });
+            }
+            PaintItem::PopOpacity => {
+                let bounds = scopes.pop().map_or(Rect::ZERO, |scope| {
+                    let bounds = scope.bounds.unwrap_or(Rect::ZERO);
+                    if scope.kind == GroupKind::Opacity {
+                        out[scope.push].1 = bounds;
+                    }
+                    bounds
+                });
+                out.push((item, bounds));
+            }
+            _ => {
+                let bounds = item
+                    .bounds()
+                    .and_then(|bounds| gpu_transform_bounds(bounds, transform));
+                let target = if fixed.is_empty() {
+                    viewport
+                } else {
+                    frame_viewport
+                };
+                let visible = match bounds {
+                    Some(bounds) => {
+                        bounds.intersect(&target).is_some()
+                            && clips.iter().all(|clip| bounds.intersect(clip).is_some())
+                    }
+                    None => item.bounds().is_none(),
+                };
+                if visible {
+                    let tile_bounds = bounds.unwrap_or(viewport);
+                    for scope in &mut scopes {
+                        scope.bounds = Some(match scope.bounds {
+                            Some(current) => current.union(&tile_bounds),
+                            None => tile_bounds,
+                        });
+                    }
+                    out.push((item, tile_bounds));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn prepare(
     list: &DisplayList,
     origin: Pt,
     scale: f32,
     max_dimension: u32,
+    viewport: Rect,
 ) -> Result<Prepared, GpuError> {
     let mut builder = CommandBuilder::new(origin, scale);
-    for item in &list.items {
+    for (item, tile_bounds) in gpu_visible(list, &viewport) {
+        builder.next_tile_bounds = Rect::new(
+            tile_bounds.x * scale,
+            tile_bounds.y * scale,
+            tile_bounds.w * scale,
+            tile_bounds.h * scale,
+        );
         builder.item(item, list.atlas.as_deref())?;
     }
-    if !builder.clips.is_empty() || !builder.fixed.is_empty() {
+    if !builder.clips.is_empty() || !builder.fixed.is_empty() || !builder.groups.is_empty() {
         return Err(GpuError::Unsupported("an unclosed paint scope"));
     }
     let atlas = pack_sources(&builder.sources, max_dimension)?;
-    for item in &mut builder.items {
+    let items = &mut builder.items;
+    let quads = &mut builder.quads;
+    for item in items {
         if item.kind != KIND_TEXT && item.kind != KIND_IMAGE {
             continue;
         }
@@ -784,11 +1264,26 @@ fn prepare(
             return Err(GpuError::Unsupported("an invalid atlas reference"));
         }
         let (left, top) = atlas.placements[source - 1];
-        item.src[0] += left as f32;
-        item.src[1] += top as f32;
+        if item.kind == KIND_IMAGE {
+            item.src[0] += left as f32;
+            item.src[1] += top as f32;
+            continue;
+        }
+        let first = item.params[0] as usize;
+        let count = item.params[1] as usize;
+        let end = first
+            .checked_add(count)
+            .filter(|end| *end <= quads.len())
+            .ok_or(GpuError::Unsupported("an invalid glyph quad range"))?;
+        for quad in &mut quads[first..end] {
+            quad.src[0] += left as f32;
+            quad.src[1] += top as f32;
+        }
     }
     Ok(Prepared {
         items: builder.items,
+        tile_bounds: builder.tile_bounds,
+        quads: builder.quads,
         atlas,
     })
 }
@@ -804,14 +1299,34 @@ impl RenderBatch {
         opaque: bool,
     ) -> Result<Self, GpuError> {
         let limits = renderer.device.limits();
-        let prepared = prepare(list, origin, scale, limits.max_texture_dimension_2d)?;
-        let tiled = tile_commands(&prepared.items, device_width, device_height)?;
+        let viewport = Rect::new(
+            origin.x,
+            origin.y,
+            device_width as f32 / scale,
+            device_height as f32 / scale,
+        );
+        let prepared = prepare(
+            list,
+            origin,
+            scale,
+            limits.max_texture_dimension_2d,
+            viewport,
+        )?;
+        let tiled = tile_commands(
+            &prepared.items,
+            &prepared.tile_bounds,
+            device_width,
+            device_height,
+        )?;
         let item_bytes = prepared.items.len() as u64 * std::mem::size_of::<GpuItem>() as u64;
         let index_bytes = tiled.indices.len() as u64 * std::mem::size_of::<u32>() as u64;
+        let quad_bytes = prepared.quads.len() as u64 * std::mem::size_of::<GpuQuad>() as u64;
         if item_bytes > limits.max_storage_buffer_binding_size
             || index_bytes > limits.max_storage_buffer_binding_size
+            || quad_bytes > limits.max_storage_buffer_binding_size
             || item_bytes > limits.max_buffer_size
             || index_bytes > limits.max_buffer_size
+            || quad_bytes > limits.max_buffer_size
         {
             return Err(GpuError::Unsupported(
                 "too many paint commands for one buffer",
@@ -865,6 +1380,19 @@ impl RenderBatch {
                 bytemuck::cast_slice(tiled.indices.as_slice()),
             );
         }
+        let quad_buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frits GPU glyph quads"),
+            size: (prepared.quads.len().max(1) * std::mem::size_of::<GpuQuad>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if !prepared.quads.is_empty() {
+            renderer.queue.write_buffer(
+                &quad_buffer,
+                0,
+                bytemuck::cast_slice(prepared.quads.as_slice()),
+            );
+        }
         let atlas = renderer.create_atlas(&prepared.atlas)?;
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let tile_binding_size = wgpu::BufferSize::new(std::mem::size_of::<TileUniform>() as u64)
@@ -895,6 +1423,10 @@ impl RenderBatch {
                         binding: 3,
                         resource: wgpu::BindingResource::TextureView(&atlas_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: quad_buffer.as_entire_binding(),
+                    },
                 ],
             });
         let mut backdrop = list.backdrop.to_premul_f32();
@@ -909,6 +1441,7 @@ impl RenderBatch {
             _tile_buffer: tile_buffer,
             _item_buffer: item_buffer,
             _index_buffer: index_buffer,
+            _quad_buffer: quad_buffer,
             _atlas: atlas,
             _atlas_view: atlas_view,
             bind_group,
@@ -1451,23 +1984,23 @@ fn into_frame(
     }
 }
 
-fn tile_commands(items: &[GpuItem], width: u32, height: u32) -> Result<TiledCommands, GpuError> {
+fn tile_commands(
+    items: &[GpuItem],
+    tile_bounds: &[Rect],
+    width: u32,
+    height: u32,
+) -> Result<TiledCommands, GpuError> {
     let tiles_x = width.div_ceil(TILE_SIZE).max(1);
     let tiles_y = height.div_ceil(TILE_SIZE).max(1);
     let tile_count = (tiles_x as usize)
         .checked_mul(tiles_y as usize)
         .ok_or(GpuError::Unsupported("too many raster tiles"))?;
     let mut per_tile = vec![Vec::<u32>::new(); tile_count];
-    for (item_index, item) in items.iter().enumerate() {
-        let mut bounds = Rect::new(item.rect[0], item.rect[1], item.rect[2], item.rect[3]).norm();
-        for clip in &item.clips[..item.clip_count as usize] {
-            let clip_rect = Rect::new(clip[0], clip[1], clip[2], clip[3]).norm();
-            let Some(intersection) = bounds.intersect(&clip_rect) else {
-                bounds = Rect::ZERO;
-                break;
-            };
-            bounds = intersection;
-        }
+    for (item_index, _item) in items.iter().enumerate() {
+        let Some(bounds) = tile_bounds.get(item_index) else {
+            return Err(GpuError::Unsupported("missing tile bounds"));
+        };
+        let bounds = bounds.norm();
         if bounds.is_empty() {
             continue;
         }
@@ -1506,7 +2039,7 @@ mod tests {
     use frits_core::paint::{
         Atlas, Clip, DisplayList, GlyphQuad, ImageBits, ImageInstance, PaintItem, TextRun,
     };
-    use frits_core::style::Corners;
+    use frits_core::style::{BorderStyle, Corners, ShadowPx};
 
     fn fill(x: f32, y: f32, w: f32, h: f32, color: Color) -> PaintItem {
         PaintItem::Fill {
@@ -1554,10 +2087,159 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_effects_are_culled_before_gpu_preparation() {
+        let mut list = DisplayList::new();
+        list.items
+            .push(fill(0.0, 0.0, 8.0, 8.0, Color::rgb(255, 0, 0)));
+        list.items.push(PaintItem::Border {
+            rect: Rect::new(9000.0, 9000.0, 8.0, 8.0),
+            widths: [1.0; 4],
+            styles: [BorderStyle::Solid; 4],
+            colors: [Color::BLACK; 4],
+            radii: Corners::ZERO,
+        });
+        let prepared = prepare(&list, Pt::ZERO, 1.0, 4096, Rect::new(0.0, 0.0, 16.0, 16.0))
+            .expect("an offscreen effect must not force a CPU fallback");
+        assert_eq!(prepared.items.len(), 1);
+    }
+
+    #[test]
+    fn gpu_visibility_respects_transforms_and_opacity() {
+        let mut list = DisplayList::new();
+        list.items
+            .push(PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, -9000.0, 0.0]));
+        list.items
+            .push(fill(9000.0, 0.0, 10.0, 10.0, Color::rgb(255, 0, 0)));
+        list.items.push(PaintItem::PopTransform);
+        list.items.push(PaintItem::PushOpacity(0.5));
+        list.items
+            .push(fill(9000.0, 0.0, 10.0, 10.0, Color::rgb(0, 255, 0)));
+        list.items.push(PaintItem::PopOpacity);
+        list.items
+            .push(fill(0.0, 0.0, 10.0, 10.0, Color::rgb(0, 0, 255)));
+        let visible = gpu_visible(&list, &Rect::new(0.0, 0.0, 50.0, 50.0));
+        let has = |wanted| {
+            visible
+                .iter()
+                .any(|(item, _)| matches!(*item, PaintItem::Fill { color, .. } if *color == wanted))
+        };
+        assert!(
+            has(Color::rgb(255, 0, 0)),
+            "the transformed fill lands in the viewport"
+        );
+        assert!(
+            !has(Color::rgb(0, 255, 0)),
+            "the offscreen opacity fill is culled"
+        );
+        assert!(
+            has(Color::rgb(0, 0, 255)),
+            "the ordinary visible fill remains"
+        );
+    }
+
+    #[test]
+    fn gpu_visibility_keeps_fixed_content_at_scrolled_origin() {
+        let mut list = DisplayList::new();
+        list.items.push(PaintItem::PushFixed);
+        list.items
+            .push(fill(0.0, 0.0, 10.0, 10.0, Color::rgb(255, 0, 0)));
+        list.items.push(PaintItem::PopFixed);
+        let visible = gpu_visible(&list, &Rect::new(1000.0, 1000.0, 50.0, 50.0));
+        assert!(visible.iter().any(|(item, _)| {
+            matches!(*item, PaintItem::Fill { color, .. } if *color == Color::rgb(255, 0, 0))
+        }));
+    }
+
+    #[test]
+    fn gpu_matches_cpu_for_opacity_and_transform_groups() {
+        let Ok(mut renderer) = GpuRenderer::new() else {
+            return;
+        };
+        let mut list = DisplayList::new();
+        list.backdrop = Color::WHITE;
+        list.items = vec![
+            PaintItem::PushOpacity(0.5),
+            fill(2.0, 2.0, 8.0, 8.0, Color::rgb(255, 0, 0)),
+            fill(4.0, 4.0, 8.0, 8.0, Color::rgb(0, 255, 0)),
+            PaintItem::PopOpacity,
+            PaintItem::PushTransform([1.0, 0.0, 0.0, 1.0, 4.0, 2.0]),
+            fill(1.0, 1.0, 4.0, 4.0, Color::rgb(0, 0, 255)),
+            PaintItem::PopTransform,
+        ];
+        for scale in [1.0, 2.0] {
+            let expected = crate::raster::render_device(&list, Pt::ZERO, 24, 20, scale);
+            let actual = renderer
+                .render_device(&list, Pt::ZERO, 24, 20, scale)
+                .expect("GPU group frame");
+            let difference = expected
+                .rgba
+                .iter()
+                .zip(actual.rgba.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                difference <= 3,
+                "GPU and CPU differ by {difference} at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_matches_cpu_for_outset_shadows_and_uniform_borders() {
+        let Ok(mut renderer) = GpuRenderer::new() else {
+            return;
+        };
+        for radii in [Corners::ZERO, Corners::all(2.0)] {
+            let mut list = DisplayList::new();
+            list.backdrop = Color::WHITE;
+            list.items = vec![
+                PaintItem::Shadow {
+                    rect: Rect::new(4.0, 4.0, 20.0, 12.0),
+                    radii,
+                    shadow: ShadowPx {
+                        inset: false,
+                        x: 1.0,
+                        y: 2.0,
+                        blur: 4.0,
+                        spread: 1.0,
+                        color: Color::rgba(0, 0, 0, 100),
+                    },
+                },
+                PaintItem::Border {
+                    rect: Rect::new(4.0, 4.0, 20.0, 12.0),
+                    widths: [1.0; 4],
+                    styles: [BorderStyle::Solid; 4],
+                    colors: [Color::rgb(20, 40, 60); 4],
+                    radii,
+                },
+                fill(8.0, 7.0, 12.0, 6.0, Color::rgb(240, 220, 180)),
+            ];
+            for scale in [1.0, 2.0] {
+                let expected = crate::raster::render_device(&list, Pt::ZERO, 32, 24, scale);
+                let actual = renderer
+                    .render_device(&list, Pt::ZERO, 32, 24, scale)
+                    .expect("GPU shadow and border frame");
+                let difference = expected
+                    .rgba
+                    .iter()
+                    .zip(actual.rgba.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    difference <= 3,
+                    "GPU and CPU differ by {difference} at scale {scale}, radii {radii:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn effects_are_refused_instead_of_changed() {
         let mut list = DisplayList::new();
         list.items.push(PaintItem::PushOpacity(0.5));
-        let error = match prepare(&list, Pt::ZERO, 1.0, 4096) {
+        let error = match prepare(&list, Pt::ZERO, 1.0, 4096, Rect::new(0.0, 0.0, 1.0, 1.0)) {
             Err(error) => error,
             Ok(_) => panic!("opacity needs a group"),
         };
@@ -1607,11 +2289,17 @@ mod tests {
             },
             PaintItem::Text(TextRun {
                 color: Color::rgb(255, 255, 0),
-                quads: vec![GlyphQuad {
-                    dst: Rect::new(8.0, 2.0, 2.0, 2.0),
-                    src: Rect::new(0.0, 0.0, 2.0, 2.0),
-                }],
-                chars: 1,
+                quads: vec![
+                    GlyphQuad {
+                        dst: Rect::new(8.0, 2.0, 2.0, 2.0),
+                        src: Rect::new(0.0, 0.0, 2.0, 2.0),
+                    },
+                    GlyphQuad {
+                        dst: Rect::new(9.0, 4.0, 2.0, 2.0),
+                        src: Rect::new(1.0, 0.0, 1.0, 1.0),
+                    },
+                ],
+                chars: 2,
             }),
             PaintItem::Image(ImageInstance {
                 rect: Rect::new(11.0, 2.0, 2.0, 2.0),
