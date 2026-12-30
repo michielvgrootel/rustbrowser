@@ -1399,7 +1399,9 @@ impl Flow<'_> {
             let layout = tree.layout(root).ok()?;
             widths[i] = (layout.size.width - h_extra).max(0.0);
         }
-        Some((widths[0], widths[1]))
+        // The measurements above are max-content then min-content; callers want
+        // the pair in the opposite order.
+        Some((widths[1], widths[0]))
     }
 
     /// §Flexbox / §CSS Grid Layout — place the children of a `display: flex |
@@ -3899,7 +3901,21 @@ impl Flow<'_> {
                     .resolve(&ctx)
                     .map(|v| bound(v, extra, border_box)),
             );
-            return (w, w);
+            let percentage = |length: &Length| match *length {
+                Length::Percent(_) => true,
+                Length::Calc { percent, .. } => percent != 0.0,
+                _ => false,
+            };
+            // An indefinite percentage has no min-content contribution. Keep
+            // the picture’s natural size as its max-content contribution so a
+            // flex item can shrink to the containing block when the percentage
+            // is resolved there.
+            let min_w = if percentage(&st.width) || percentage(&st.max_width) {
+                0.0
+            } else {
+                w
+            };
+            return (min_w, w);
         }
         let deco =
             self.used_padding(id, st, cb).horizontal() + self.used_borders(id, st).horizontal();
@@ -11372,6 +11388,26 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_picture_can_shrink_inside_a_flex_item() {
+        let (doc, root) = laid_out(
+            "<div id=outer><figure id=inner><img id=image src=p.png></figure></div>",
+            "#outer{display:flex;width:484px;overflow:hidden}#inner{display:flex;flex-direction:column}#image{width:100%;height:auto}",
+            500.0,
+            &picture(704, 220),
+        );
+        assert_eq!(
+            by_id(&root, &doc, "inner").rect.w,
+            484.0,
+            "the flex item must shrink to its container instead of keeping the picture’s natural width"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "image").rect.w,
+            484.0,
+            "the percentage width resolves against that shrunken container"
+        );
+    }
+
+    #[test]
     fn a_bound_brackets_a_picture_as_it_brackets_any_box() {
         // A picture's own size is a suggestion the bounds still overrule, which is what
         // `img { max-width: 100% }` has always meant: the picture lends the box its
@@ -16549,6 +16585,29 @@ mod tests {
             by_id(&root, &doc, "t").rect.w,
             300.0,
             "a column item must not shrink to its widest word"
+        );
+    }
+
+    #[test]
+    fn delegated_grid_keeps_min_and_max_content_contributions_in_order() {
+        let (doc, root, stats) = layout(
+            "<div id=grid><div id=item><div></div><div id=title><a id=name>a very long forum topic title that cannot fit into a narrow column</a></div><div></div></div></div>",
+            "#grid{display:grid;width:500px}#item{display:grid;grid-template-columns:2.5rem 1fr 2rem}#title{display:flex;flex-direction:column;min-width:0}#name{overflow:hidden;white-space:nowrap}",
+            500.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "item").rect.w,
+            500.0,
+            "the nested grid must use the available track instead of its max-content width"
+        );
+        assert_eq!(
+            by_id(&root, &doc, "title").rect.w,
+            428.0,
+            "the flexible title track gets the space left by the fixed tracks"
+        );
+        assert_eq!(
+            stats.scroll.w, 500.0,
+            "a clipped nowrap title must not enlarge the document"
         );
     }
 
