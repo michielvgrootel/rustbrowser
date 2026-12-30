@@ -563,6 +563,9 @@ pub struct Engine {
     /// Whether the realm currently has at least one intersection or resize target. The existing
     /// native effect name is retained, but the tick updates both observer kinds.
     js_intersection_active: bool,
+    /// Whether geometry can have changed since the last observer tick. An idle pump must not
+    /// rebuild the complete JavaScript page snapshot just to discover that nothing moved.
+    js_geometry_dirty: bool,
     js_script_dirty: bool,
     /// Whether `DOMContentLoaded` has been said for this document — where the document has got to,
     /// rather than what a realm has been told. Said once, from the moment the two queues the page
@@ -688,6 +691,7 @@ impl Engine {
             || self.need_layout
             || self.need_list
             || self.page.doc.has_mutations()
+            || (self.js_intersection_active && self.js_geometry_dirty)
     }
 
     /// An engine with a client of the stock settings — the cookies, cache and sockets a
@@ -740,6 +744,7 @@ impl Engine {
             js_flushing: false,
             js_mutation_tag: None,
             js_intersection_active: false,
+            js_geometry_dirty: false,
             js_script_dirty: false,
             js_ready: false,
             js_prevented: false,
@@ -923,12 +928,16 @@ impl Engine {
         };
         let media = StyleCache::media_of(viewport, scale, false, false);
         let resized = viewport.w != self.viewport.w || viewport.h != self.viewport.h;
-        if self.style.set_media(media) {
+        let media_changed = self.style.set_media(media);
+        if media_changed {
             self.need_style = true;
         }
         if resized {
             self.viewport = viewport;
             self.need_layout = true;
+        }
+        if resized || media_changed || scale != self.scale {
+            self.js_geometry_dirty = true;
         }
         self.scale = scale;
     }
@@ -996,6 +1005,7 @@ impl Engine {
         self.js_flushing = false;
         self.js_mutation_tag = None;
         self.js_intersection_active = false;
+        self.js_geometry_dirty = false;
         self.page.doc.set_mutation_logging(false);
         self.js_script_dirty = false;
         self.js_ready = false;
@@ -1531,6 +1541,7 @@ impl Engine {
         });
         self.need_layout = false;
         self.need_list = true;
+        self.js_geometry_dirty = true;
         self.page.layout_ms = elapsed_ms(started);
         // A page that got shorter while the reader was at the bottom has to move them, and
         // the shell's scrollbar has to hear about it either way.
@@ -1617,9 +1628,9 @@ impl Engine {
     /// other reason — a frame every half second on a page doing nothing — and the field's own `:focus`
     /// ring already says where the keyboard is.
     ///
-    /// The offset is measured against what the field *shows*, which is the only honest thing to measure
-    /// and the reason a password's bullets are made by the code that paints its box: bullets are what is
-    /// on the page, so bullets are what the caret stands after.
+    /// The offset is measured against the field's editable value, with a password's bullets substituted
+    /// for its letters so the rule stands after what is painted. An empty field's placeholder is not
+    /// measured: it is a hint, not one of the reader's characters for the caret to stand after.
     fn caret_item(&mut self) -> Option<PaintItem> {
         let node = self.focus?;
         let field = frits_layout::control_of(&self.page.doc, node)?;
@@ -1781,8 +1792,9 @@ impl Engine {
     }
 
     /// Where a pointer standing at the window's `(x, y)` puts the caret inside a field: the character
-    /// of what the field *shows* whose rule the pointer came nearest, on the line it is standing
-    /// over. A field's words are the one part of a page a reader points at to work on, and a click
+    /// of the field's editable value whose rule the pointer came nearest, on the line it is standing
+    /// over. A placeholder is not a value to edit, so an empty field has one place for the click: its
+    /// start. A field's words are the one part of a page a reader points at to work on, and a click
     /// that put the caret at the end of them instead would send every correction through the arrow
     /// keys.
     ///
@@ -1793,9 +1805,8 @@ impl Engine {
     /// decides, so a click in the right-hand half of a letter means that letter, and a click past the
     /// end of a line means the end of the line rather than nowhere at all.
     ///
-    /// A node with no words of its own has no line to be over and no character to stand between, so
-    /// nothing happens for one — and the answer says so, which is how a caller holding a press knows
-    /// whether the pointer's next move is one it can read as a choice.
+    /// Drawing and hit testing use the same editable text. A placeholder may add glyphs to the box,
+    /// but it adds no characters here, so it cannot become an editing offset.
     ///
     /// `extend` is the difference between a press and a drag: a press decides where the reader is and
     /// leaves nothing chosen, and a drag holds the end it started from while the pointer walks away
@@ -1903,7 +1914,7 @@ impl Engine {
     ///
     /// `None` covers both the ordinary case of nobody having chosen anything and the choice that has
     /// been narrowed until its two ends stand on one place, there being nothing between them to show
-    /// or to write over. Counted, like both ends, in characters of what the field *shows*.
+    /// or to write over. Counted, like both ends, in characters of the field's editable value.
     fn chosen(&self, held: usize) -> Option<(usize, usize)> {
         let anchor = self.anchor?.min(held);
         let here = self.caret.unwrap_or(held).min(held);
@@ -1991,7 +2002,10 @@ impl Engine {
         // Input and form code can change the document without producing a script effect batch.
         // Give those changes the same observer delivery as script writes.
         self.flush_mutations();
-        if self.js_open && self.js_intersection_active {
+        if self.js_open && self.js_intersection_active && self.js_geometry_dirty {
+            // Clear first: an observer callback may itself change the DOM or scroll the page,
+            // and that change must cause another tick on the next pump.
+            self.js_geometry_dirty = false;
             self.run_script("__fritsTick()");
         }
     }
@@ -3581,6 +3595,9 @@ impl Engine {
                 Effect::MutationTag(_) => unreachable!("tags are handled before the effect match"),
                 Effect::IntersectionWatch(active) => {
                     self.js_intersection_active = *active;
+                    if *active {
+                        self.js_geometry_dirty = true;
+                    }
                 }
                 Effect::Arm {
                     id,
@@ -3942,6 +3959,7 @@ impl Engine {
         self.need_style = true;
         self.need_layout = true;
         self.need_list = true;
+        self.js_geometry_dirty = true;
     }
 }
 
@@ -4106,6 +4124,7 @@ impl Engine {
             return false;
         }
         self.page.scroll = Pt::new(x, y);
+        self.js_geometry_dirty = true;
         // The tree carries the offset because the hit test reads it from there: a document
         // that scrolls under the cursor without the tree moving is one whose links have
         // stopped being where they look.
@@ -6178,6 +6197,146 @@ mod tests {
             engine.stats().glyphs > 0,
             "the letter a field holds reaches the picture"
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    /// An empty field's placeholder is painted, but it is not the value. Typing into the field
+    /// replaces that hint with the reader's own first character, and clearing the value brings the
+    /// hint back without changing where the caret belongs.
+    #[test]
+    fn an_empty_field_shows_a_placeholder_but_types_into_its_own_value() {
+        const FORM: &str = "\
+            <style>input { display: block; width: 240px; height: 32px }</style>\n\
+            <input id=\"q\" type=search placeholder=\"Zoek in de site\">";
+        let dir = workspace(&[("form.html", FORM)]);
+        let (mut engine, _) = open(&address(&dir, "form.html"));
+        let field = engine
+            .element_by_id("q")
+            .expect("the page's one field is in its document");
+
+        fn displayed_text(engine: &Engine, node: NodeId) -> Option<String> {
+            let field = engine.box_for(node)?;
+            let mut words = field
+                .text
+                .iter()
+                .map(|text| text.as_ref().clone())
+                .collect::<Vec<_>>();
+            let mut pending = std::collections::VecDeque::from_iter(field.children.iter());
+            while let Some(box_) = pending.pop_front() {
+                if let Some(text) = &box_.text {
+                    words.push(text.as_ref().clone());
+                }
+                pending.extend(box_.children.iter());
+            }
+            (!words.is_empty()).then(|| words.join(" "))
+        }
+
+        assert!(
+            engine.stats().glyphs > 0,
+            "the placeholder alone is shaped into glyphs"
+        );
+        assert_eq!(
+            frits_layout::control_text(&engine.page.doc, field).as_deref(),
+            Some("Zoek in de site")
+        );
+        assert_eq!(
+            displayed_text(&engine, field).as_deref(),
+            Some("Zoek in de site"),
+            "the hint is in the laid-out field, not merely in the attribute"
+        );
+        assert_eq!(
+            frits_layout::control_of(&engine.page.doc, field)
+                .unwrap()
+                .shown,
+            ""
+        );
+        let content = engine.box_for(field).expect("a field has a box").content();
+
+        assert_eq!(key_press(&mut engine, "Tab"), InputOutcome::Consumed);
+        assert_eq!(engine.focus, Some(field));
+        let before = caret_of(&mut engine).expect("an empty focused field has a start caret");
+        assert!(
+            (before.x - content.x).abs() < 0.01,
+            "the caret starts at the value's beginning, not after the placeholder: {before:?} in {content:?}"
+        );
+
+        assert_eq!(key_char(&mut engine, 's'), InputOutcome::Consumed);
+        assert_eq!(words_of(&engine, field), "s");
+        assert_eq!(engine.caret, Some(1));
+        assert_eq!(
+            frits_layout::control_text(&engine.page.doc, field).as_deref(),
+            Some("s"),
+            "the actual value outranks the placeholder"
+        );
+        let after = caret_of(&mut engine).expect("the caret follows the typed letter");
+        assert!(after.x > before.x, "it stands after one actual character");
+        assert_eq!(displayed_text(&engine, field).as_deref(), Some("s"));
+        assert_eq!(
+            engine
+                .evaluate("document.getElementById('q').value")
+                .ok()
+                .as_deref(),
+            Some("s")
+        );
+
+        assert_eq!(key_press(&mut engine, "Backspace"), InputOutcome::Consumed);
+        assert_eq!(
+            words_of(&engine, field),
+            "",
+            "clearing leaves an empty value"
+        );
+        assert_eq!(engine.caret, Some(0));
+        assert_eq!(
+            frits_layout::control_text(&engine.page.doc, field).as_deref(),
+            Some("Zoek in de site"),
+            "the placeholder returns as soon as the value is empty"
+        );
+        let restored = caret_of(&mut engine).expect("the cleared field still has a caret");
+        assert!(
+            (restored.x - content.x).abs() < 0.01,
+            "the restored placeholder does not push the caret along"
+        );
+        assert_eq!(
+            displayed_text(&engine, field).as_deref(),
+            Some("Zoek in de site")
+        );
+
+        // Clicking over the visible hint still addresses the empty value, not an offset into the hint.
+        engine.handle_input(&InputEvent::PointerDown {
+            x: content.x + content.w * 0.8,
+            y: content.y + content.h / 2.0,
+            button: 0,
+            click_count: 1,
+        });
+        assert_eq!(engine.focus, Some(field));
+        assert_eq!(engine.caret, Some(0));
+        let clicked = caret_of(&mut engine).expect("the clicked empty field has a caret");
+        assert!((clicked.x - content.x).abs() < 0.01);
+        assert_eq!(words_of(&engine, field), "");
+        assert_eq!(
+            engine
+                .evaluate("document.getElementById('q').value")
+                .ok()
+                .as_deref(),
+            Some("")
+        );
+
+        // The hint is an attribute too: changing it changes the painted words, never the value.
+        engine
+            .evaluate("document.getElementById('q').setAttribute('placeholder', '')")
+            .expect("the page can clear its placeholder");
+        engine.pump();
+        assert_eq!(frits_layout::control_text(&engine.page.doc, field), None);
+        assert_eq!(displayed_text(&engine, field), None);
+        engine
+            .evaluate("document.getElementById('q').setAttribute('placeholder', 'Zoek in de site')")
+            .expect("the page can restore its placeholder");
+        engine.pump();
+        assert_eq!(
+            displayed_text(&engine, field).as_deref(),
+            Some("Zoek in de site")
+        );
+        assert_eq!(words_of(&engine, field), "");
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 
@@ -9814,6 +9973,40 @@ mod tests {
             before,
             "a disconnected observer receives no more geometry"
         );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn geometry_observers_do_not_rebuild_the_page_on_idle_pumps() {
+        let page = r#"<!doctype html><html><head><style>
+                         body { margin: 0 } #target { height: 2000px }
+                     </style></head><body><div id="target"></div><script>
+                       var observer = new IntersectionObserver(function () {});
+                       observer.observe(document.getElementById('target'));
+                     </script></body></html>"#;
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, mut events) = open(&address(&dir, "page.html"));
+        settle(&mut engine, &mut events);
+        assert!(engine.js_intersection_active);
+
+        // `script_ms` advances only when the realm is entered. Once the observer's initial
+        // notification has settled, an unchanged page must not pay for a full js_page snapshot
+        // on every pump just to run __fritsTick again.
+        let script_ms = engine.page.script_ms;
+        for _ in 0..3 {
+            let _ = engine.pump();
+        }
+        assert_eq!(
+            engine.page.script_ms, script_ms,
+            "unchanged geometry must not repeatedly rebuild the JavaScript page"
+        );
+
+        // A scroll is the other pending-work case: it must remain visible to a shell that checks
+        // before pumping, and the tick must clear it once the new geometry has been delivered.
+        engine.scroll_to(0.0, 100.0);
+        assert!(engine.has_pending_work());
+        let _ = engine.pump();
+        assert!(!engine.js_geometry_dirty);
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 

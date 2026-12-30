@@ -98,7 +98,8 @@ h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
 h4 { margin: 1.33em 0; font-weight: bold }
 h5 { font-size: 0.83em; margin: 1.67em 0; font-weight: bold }
 h6 { font-size: 0.67em; margin: 2.33em 0; font-weight: bold }
-p, form, blockquote { margin: 1em 0 }
+p, blockquote { margin: 1em 0 }
+form { margin-top: 0 }
 ul, ol, menu { padding-left: 40px }
 dd { margin-left: 40px }
 blockquote { margin-left: 40px; margin-right: 40px }
@@ -1632,6 +1633,35 @@ mod tests {
             of(&doc, "span").box_shadow.is_empty(),
             "a list steps back to the empty one every box starts with"
         );
+    }
+
+    #[test]
+    fn forms_do_not_inherit_paragraph_margins() {
+        let doc = styled("<form></form>", &[]);
+        let style = of(&doc, "form");
+        for margin in [
+            style.margin.top,
+            style.margin.right,
+            style.margin.bottom,
+            style.margin.left,
+        ] {
+            assert!(
+                matches!(margin, Length::Zero | Length::Px(0.0)),
+                "form margin is not zero: {margin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_case_id_and_class_selectors_match_in_standards_mode() {
+        let doc = styled(
+            "<form id=mainSearch class=keywordSearch><input type=search placeholder=Zoek></form>",
+            &au(".keywordSearch { display: flex } #mainSearch { height: 27px }"),
+        );
+        let form = by_id(&doc, "mainSearch");
+        let style = style_of(&doc, form);
+        assert_eq!(style.display, Display::Flex);
+        assert_eq!(style.height, Length::Px(27.0));
     }
 
     #[test]

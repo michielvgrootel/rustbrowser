@@ -419,7 +419,7 @@ impl SelParser {
                     if name.is_empty() {
                         return None;
                     }
-                    simples.push(Simple::Id(name.to_ascii_lowercase()));
+                    simples.push(Simple::Id(name));
                 }
                 Some('.') => {
                     self.i += 1;
@@ -427,7 +427,7 @@ impl SelParser {
                     if name.is_empty() {
                         return None;
                     }
-                    simples.push(Simple::Class(name.to_ascii_lowercase()));
+                    simples.push(Simple::Class(name));
                 }
                 Some('[') => {
                     self.i += 1;

@@ -337,11 +337,11 @@ struct Flow<'a> {
     /// the walk places items and leaves with the pass, nothing caching across
     /// passes.
     subgrids: FxHashMap<usize, subgrid::Resolved>,
-    /// Delegate measurements are pure once the item, its width, and the
-    /// fallback depth are known: `block_box` gets a fresh containing block and
-    /// no solved height. Subgrid updates clear this cache because they can
-    /// change a nested item's size.
-    measure_cache: FxHashMap<(usize, u32, usize), TSize<f32>>,
+    /// Delegate measurements are pure once the item, its width and height, and
+    /// the fallback depth are known: `block_box` gets a fresh containing block.
+    /// Subgrid updates clear this cache because they can change a nested item's
+    /// size.
+    measure_cache: FxHashMap<(usize, u32, u32, usize), TSize<f32>>,
     /// Nested delegated containers, bounded so a deep inline grid cannot
     /// recursively probe itself for ever during either measurement or placement.
     delegate_depth: usize,
@@ -1252,7 +1252,19 @@ impl Flow<'_> {
                 AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0 + deco,
             },
         };
-        let key = (item, cw.to_bits(), self.delegate_depth);
+        let ch = match input.known_dimensions.height {
+            Some(h) => Some(h),
+            None => match input.available_space.height {
+                AvailableSpace::Definite(h) => Some(h),
+                _ => None,
+            },
+        };
+        let key = (
+            item,
+            cw.to_bits(),
+            ch.map(|h| h.to_bits()).unwrap_or(u32::MAX),
+            self.delegate_depth,
+        );
         if let Some(size) = self.measure_cache.get(&key) {
             return LayoutOutput::from_outer_size(*size);
         }
@@ -1263,9 +1275,9 @@ impl Flow<'_> {
                 x: 0.0,
                 y: 0.0,
                 w: cw,
-                h: None,
+                h: ch,
             },
-            (Some(cw), None),
+            (Some(cw), ch),
             0.0,
             &mut Floats::default(),
             &mut Vec::new(),
@@ -16652,6 +16664,22 @@ mod tests {
         assert_eq!(
             child.rect.w, 100.0,
             "a percentage child resolves against the item, not the whole flex container"
+        );
+    }
+
+    #[test]
+    fn a_nested_flex_item_keeps_its_definite_percentage_height() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=f><div id=k><input id=i placeholder='Zoek in de site'></div></div></div>",
+            "#c{display:flex;width:400px}#f{display:flex;flex:1;height:36px;line-height:36px}#k{display:flex;flex:1;height:100%}#i{box-sizing:border-box;flex:1;width:100%;height:100%;padding:4px 10px;border:0}",
+            400.0,
+        );
+        assert_eq!(by_id(&root, &doc, "f").rect.h, 36.0);
+        assert_eq!(by_id(&root, &doc, "k").rect.h, 36.0);
+        assert_eq!(
+            by_id(&root, &doc, "i").rect.h,
+            36.0,
+            "the delegate's definite height must survive its intrinsic measurement"
         );
     }
 

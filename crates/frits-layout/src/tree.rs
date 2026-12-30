@@ -45,9 +45,10 @@ use frits_core::style::{ComputedStyle, Display, Float as CssFloat, WhiteSpace};
 /// document, so the formatter sizes them instead of laying children out.
 ///
 /// Form controls are deliberately not in this list. A field's words are not content from
-/// outside: they are the document's own, held in the element's text or in its `value`, and a box
-/// that refused children would show a `<button>` with no label on it and a field with nothing in
-/// it however much the reader has typed. A `<select>` belongs with them for the same reason: its
+/// outside: they are the document's own, held in the element's text, in its `value`, or — for an
+/// empty input — in its `placeholder`, and a box that refused children would show a `<button>` with
+/// no label on it and a field with nothing in it however much the reader has typed. A `<select>`
+/// belongs with them for the same reason: its
 /// answers are `<option>` elements the page wrote, and a select that refused children would have
 /// nothing to choose from.
 const REPLACED_TAGS: &[&str] = &[
@@ -70,14 +71,10 @@ const BUTTON_TYPES: &[&str] = &["submit", "button", "reset"];
 
 /// What an `<input>` shows the reader, or `None` when it shows nothing.
 ///
-/// The one place that question is answered, because two things have to agree on the answer: the
-/// box the words are laid out in, and the caret, which stands *between* two of them and is placed
-/// by measuring the ones to its left.
-///
-/// A password is answered with bullets, one for each character it holds. What a field holds and
-/// what a field shows are different questions here on purpose — the document keeps the characters,
-/// and what is shaped into letters never sees them — and length is the one thing that comes
-/// through, which is exactly what a bullet is for.
+/// A value outranks the placeholder. An empty textual field shows its `placeholder`, while a
+/// password with a value shows one bullet per character instead. The placeholder is display only:
+/// [`control_of`] keeps it out of the editable text and therefore out of caret and selection offset
+/// calculations.
 pub fn control_text(doc: &Document, node: NodeId) -> Option<String> {
     if doc.tag_of(node).map(|a| doc.atom(a)) != Some("input") {
         return None;
@@ -91,16 +88,31 @@ pub fn control_text(doc: &Document, node: NodeId) -> Option<String> {
     };
     let typ = named("type").trim();
     let value = named("value");
-    if typ.eq_ignore_ascii_case("password") {
-        return Some("•".repeat(value.chars().count())).filter(|t| !t.is_empty());
-    }
-    let shows_its_value = TEXTUAL_TYPES
+    let textual = TEXTUAL_TYPES
         .iter()
-        .chain(BUTTON_TYPES.iter())
         .any(|name| name.eq_ignore_ascii_case(typ));
-    shows_its_value
-        .then(|| value.to_string())
-        .filter(|text| !text.is_empty())
+    let button = BUTTON_TYPES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(typ));
+    if !textual && !button {
+        return None;
+    }
+    input_value_text(typ, value).or_else(|| {
+        textual
+            .then(|| named("placeholder").to_string())
+            .filter(|text| !text.is_empty())
+    })
+}
+
+/// What an input displays for its value, before the placeholder fallback. Passwords alone change
+/// the characters: one bullet stands for each character held, so the caret still measures exactly
+/// what is painted.
+fn input_value_text(typ: &str, value: &str) -> Option<String> {
+    if typ.eq_ignore_ascii_case("password") {
+        Some("•".repeat(value.chars().count())).filter(|text| !text.is_empty())
+    } else {
+        Some(value.to_string()).filter(|text| !text.is_empty())
+    }
 }
 
 /// The furthest across a table a single cell may reach: §HTML4.9.11 stops counting `colspan` at a
@@ -389,8 +401,8 @@ impl BoxTree {
 
         // An `<input>` has no children to walk — it is a void tag — so the words it shows are made
         // here, in the same kind of leaf box a run of text anywhere else on the page makes. They
-        // are the field's own style and the field's own node, so the value is written in the
-        // field's font and a press that lands on the words has landed on the field.
+        // are the field's own style and the field's own node, so the value or placeholder is written
+        // in the field's font and a press that lands on the words has landed on the field.
         let kids = match control_text(doc, node) {
             Some(text) => vec![self.push(control_box(node, style, text))],
             None => self.build_children_of(doc, node, Some(style)),
@@ -628,16 +640,17 @@ fn control_box(node: NodeId, style: &Arc<ComputedStyle>, text: String) -> FlowNo
 
 /// A control the reader writes into, and what it shows while they do.
 ///
-/// `control_text` answers what a field shows; this answers the same question for the one kind of
-/// control whose words are the reader's own, together with the two facts an edit needs: the
-/// characters under whatever is displayed, and whether the page asked for them not to change.
+/// `control_text` also includes an empty field's placeholder. This answers the editable question:
+/// the value a field holds and what an edit changes, together with whether the page asked for it
+/// not to change. The placeholder stays out of that value and of the offsets an edit uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control {
     /// The characters the reader is writing — an `<input>`'s `value`, the text a `<textarea>`
     /// holds. This is what an edit changes.
     pub value: String,
     /// What the page shows for those characters: the same words, except that a password shows one
-    /// bullet for each. A caret is measured against this, because this is what is on the page.
+    /// bullet for each. A caret is measured against this, because this is what is on the page. An
+    /// empty field's placeholder is not included: it is not one of the reader's characters.
     pub shown: String,
     /// Written `readonly` or `disabled`: the caret moves through the words and nothing changes them.
     pub fixed: bool,
@@ -682,9 +695,10 @@ pub fn control_of(doc: &Document, node: NodeId) -> Option<Control> {
             {
                 return None;
             }
+            let value = named("value").to_string();
             Some(Control {
-                value: named("value").to_string(),
-                shown: control_text(doc, node).unwrap_or_default(),
+                shown: input_value_text(typ, &value).unwrap_or_default(),
+                value,
                 fixed,
                 multiline: false,
             })
@@ -719,7 +733,59 @@ fn text_node(doc: &Document, node: NodeId, inherited: Option<&Arc<ComputedStyle>
 
 #[cfg(test)]
 mod tests {
-    use super::{col_span_of, row_span_of};
+    use super::{col_span_of, control_of, control_text, row_span_of};
+    use frits_core::dom::{Document, NodeId};
+
+    fn by_id(doc: &Document, id: &str) -> NodeId {
+        let name = doc.lookup("id").expect("this page uses `id`");
+        doc.descendants(NodeId::ROOT)
+            .into_iter()
+            .find(|node| doc.attr(*node, name) == Some(id))
+            .unwrap_or_else(|| panic!("no element of this page is called `{id}`"))
+    }
+
+    #[test]
+    fn an_empty_textual_input_displays_placeholder_without_editing_it() {
+        let doc = frits_html::parse(
+            r#"<input id=q type=search placeholder="Zoek in de site">
+               <input id=filled value=typed placeholder="Zoek in de site">
+               <input id=button type=submit placeholder="Not a field label">"#,
+        )
+        .doc;
+        let empty = by_id(&doc, "q");
+        assert_eq!(
+            control_text(&doc, empty).as_deref(),
+            Some("Zoek in de site")
+        );
+        let field = control_of(&doc, empty).expect("a textual input can be edited");
+        assert_eq!(field.value, "", "the placeholder is not a value");
+        assert_eq!(field.shown, "", "the caret has no placeholder characters");
+
+        let filled = by_id(&doc, "filled");
+        assert_eq!(control_text(&doc, filled).as_deref(), Some("typed"));
+        assert_eq!(control_of(&doc, filled).unwrap().shown, "typed");
+        assert_eq!(
+            control_text(&doc, by_id(&doc, "button")),
+            None,
+            "a button's placeholder is not its label"
+        );
+    }
+
+    #[test]
+    fn password_values_keep_their_bullets_and_empty_ones_keep_their_placeholder() {
+        let doc = frits_html::parse(
+            r#"<input id=empty type=password placeholder="Wachtwoord">
+               <input id=filled type=password value=abc placeholder="Wachtwoord">"#,
+        )
+        .doc;
+        let empty = by_id(&doc, "empty");
+        assert_eq!(control_text(&doc, empty).as_deref(), Some("Wachtwoord"));
+        assert_eq!(control_of(&doc, empty).unwrap().shown, "");
+
+        let filled = by_id(&doc, "filled");
+        assert_eq!(control_text(&doc, filled).as_deref(), Some("•••"));
+        assert_eq!(control_of(&doc, filled).unwrap().shown, "•••");
+    }
 
     /// `colspan` is a run of ASCII digits, and everything else about it is what HTML does with a
     /// value that is not one: a page writing `colspan=0` is answered with the one column §HTML4.9.11

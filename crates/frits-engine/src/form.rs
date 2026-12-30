@@ -623,6 +623,17 @@ mod tests {
         );
     }
 
+    /// A placeholder is something to look at, not something to send: the named field still goes,
+    /// with the empty value the reader actually holds.
+    #[test]
+    fn a_placeholder_is_not_a_form_value() {
+        let d = doc("<form id=f><input name=q placeholder='Zoek in de site'></form>");
+        assert_eq!(
+            entries(&d, by_id(&d, "f"), None),
+            vec![("q".to_string(), String::new())]
+        );
+    }
+
     /// A password shows marks and holds letters, and the form wants the letters: the marks are a courtesy
     /// to whoever is standing behind the reader, and a page sent them could not use any of it.
     #[test]

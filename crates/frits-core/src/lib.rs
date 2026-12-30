@@ -95,7 +95,8 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
 /// `font-weight: bold` and the row's `vertical-align: middle` (§HTML15.3.8). The last of those is the one
 /// that moves the words of every table on the page — cells centre in their row, as they do in a browser,
 /// instead of standing on one baseline as CSS's initial value would have them.
-pub const UA_SHEET_VERSION: &str = "frits-ua-5";
+/// `frits-ua-6` gives forms the browser's zero top margin instead of paragraph margins.
+pub const UA_SHEET_VERSION: &str = "frits-ua-6";
 
 /// Default viewport used by the CLI when the caller does not pass one.
 pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 800.0);
@@ -203,6 +204,6 @@ mod tests {
     fn user_agent_identifies_frits() {
         assert!(DEFAULT_USER_AGENT.contains("Frits/0.1"));
         assert!(DEFAULT_USER_AGENT.starts_with("Mozilla/5.0 (Macintosh"));
-        assert_eq!(UA_SHEET_VERSION, "frits-ua-5");
+        assert_eq!(UA_SHEET_VERSION, "frits-ua-6");
     }
 }
