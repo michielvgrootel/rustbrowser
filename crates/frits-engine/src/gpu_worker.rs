@@ -265,8 +265,8 @@ impl GpuRendererWorker {
                 }
                 // A timed-out request may eventually reply. Its sequence number
                 // prevents that late reply from being installed as a new frame;
-                // the shell separately keeps the layer below the CPU fallback
-                // while the request is pending.
+                // the shell keeps the previous completed layer attached and only
+                // swaps to the target after a matching completion.
                 Ok(Reply::Render { .. } | Reply::Ready(_)) => continue,
                 Ok(Reply::Stopped) => {
                     self.failed = true;

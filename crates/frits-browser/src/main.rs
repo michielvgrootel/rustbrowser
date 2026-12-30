@@ -409,6 +409,16 @@ impl FritsMetalDelegate {
     }
 }
 
+/// Make one of the two independently presentable layers for a tab. The layer's
+/// delegate is weak, so both the page and its worker retain the proxy.
+fn new_metal_layer() -> (Retained<CAMetalLayer>, Retained<FritsMetalDelegate>) {
+    let layer = CAMetalLayer::new();
+    layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    let delegate = FritsMetalDelegate::new();
+    let _: () = unsafe { msg_send![&*layer, setDelegate: &*delegate] };
+    (layer, delegate)
+}
+
 /// One tab's own world: an engine, and everything that belongs to that page rather than to the
 /// window it happens to be in.
 /// The identity and dimensions of one in-flight render. The request ID rejects
@@ -420,6 +430,9 @@ struct PendingFrame {
     width: f32,
     height: f32,
     scale: f32,
+    /// The unattached layer this request renders into. It is swapped into the
+    /// visible position only when this exact request completes.
+    metal_layer: Option<usize>,
 }
 
 impl PendingFrame {
@@ -428,13 +441,17 @@ impl PendingFrame {
             && self.height == viewport.1
             && self.scale == normalize_scale(scale)
     }
+
+    fn completes_metal(&self, viewport: (f32, f32), scale: f32, layer: usize) -> bool {
+        self.matches(viewport, scale) && self.metal_layer == Some(layer)
+    }
 }
 
-/// A Metal frame is visible only after its matching request has completed.
-/// Keeping it below the CPU image (or hidden) while a request is in flight also
-/// masks pixels presented by a driver which returned after that request timed out.
-fn metal_frame_visible(ready: bool, pending: Option<PendingFrame>) -> bool {
-    ready && pending.is_none()
+/// A completed Metal frame remains visible while the next request renders into
+/// the other, unattached layer. A late driver completion therefore cannot
+/// overwrite the picture the reader is already looking at.
+fn metal_frame_visible(ready: bool, _pending: Option<PendingFrame>) -> bool {
+    ready
 }
 
 ///
@@ -448,11 +465,14 @@ struct PageState {
     tab_id: u64,
     /// The engine lives on this tab's worker, never on AppKit's thread.
     worker: PageWorker,
-    /// Each tab has its own layer, so a late frame from a background tab can
-    /// never overwrite the tab that is currently visible.
+    /// The last completed layer for this tab, attached to the shared Metal view.
+    /// A late frame from a background tab can never overwrite another tab.
     metal_layer: Retained<CAMetalLayer>,
-    /// Foundation-only delegate retained for the worker as well as this page.
+    /// The other layer, used as the render target while `metal_layer` stays visible.
+    metal_layer_next: Retained<CAMetalLayer>,
+    /// Foundation-only delegates retained for the worker as well as this page.
     metal_delegate: Retained<FritsMetalDelegate>,
+    metal_delegate_next: Retained<FritsMetalDelegate>,
     /// Whether this tab has a completed Metal frame to show.
     metal_ready: bool,
     /// Whether the shared image view has this tab's CPU picture.
@@ -514,13 +534,15 @@ impl PageState {
     /// belongs by [`Browser::layout`], and a constructor that also set a frame would be a second
     /// opinion about where a tab is.
     fn new(mtm: MainThreadMarker, url: &str, client: Client, zoom: f32) -> Result<Self, String> {
-        let metal_layer = CAMetalLayer::new();
-        metal_layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        let metal_delegate = FritsMetalDelegate::new();
-        // The layer's delegate is weak. The page and its worker both retain the
-        // proxy, so an outstanding render cannot outlive it.
-        let _: () = unsafe { msg_send![&*metal_layer, setDelegate: &*metal_delegate] };
-        let worker = PageWorker::new(client, Some((metal_layer.clone(), metal_delegate.clone())))?;
+        let (metal_layer, metal_delegate) = new_metal_layer();
+        let (metal_layer_next, metal_delegate_next) = new_metal_layer();
+        let worker = PageWorker::new(
+            client,
+            Some(vec![
+                (metal_layer.clone(), metal_delegate.clone()),
+                (metal_layer_next.clone(), metal_delegate_next.clone()),
+            ]),
+        )?;
         // A tab with nothing in it is still called something, and the cross is the same button as a
         // tab's with a smaller name on it.
         let tab = strip_button(mtm, "", "This tab");
@@ -529,7 +551,9 @@ impl PageState {
             tab_id: 0,
             worker,
             metal_layer,
+            metal_layer_next,
             metal_delegate,
+            metal_delegate_next,
             metal_ready: false,
             cpu_ready: false,
             last_frame: None,
@@ -1091,9 +1115,9 @@ impl Browser {
         }
     }
 
-    /// A direct Metal frame is already in this tab's layer. Only the
-    /// lightweight completion state belongs on AppKit's thread, and only the
-    /// request that is still pending may complete it.
+    /// A direct Metal frame is already in this tab's render layer. Keep the last
+    /// completed layer attached until this exact request has finished; then swap
+    /// the two layers on AppKit's thread. Only the pending request may do so.
     fn metal_frame_arrived(&mut self, at: usize, id: u64) {
         let current = if let Some(page) = self.pages.get_mut(at) {
             let Some(pending) = page.frame_pending else {
@@ -1102,14 +1126,18 @@ impl Browser {
             if pending.id != id {
                 return;
             }
-            let target_is_current = pending.matches(page.viewport, page.scale);
+            let next_layer = Retained::as_ptr(&page.metal_layer_next) as usize;
+            let completes_visible_frame =
+                pending.completes_metal(page.viewport, page.scale, next_layer);
             page.frame_pending = None;
             page.shot_pending = None;
-            page.metal_ready = target_is_current;
-            if !target_is_current {
-                // The layer now contains a frame for the old target. Do not
-                // expose it as the current viewport's picture; the dirty bit
-                // schedules a replacement after the worker has finished.
+            if completes_visible_frame {
+                std::mem::swap(&mut page.metal_layer, &mut page.metal_layer_next);
+                std::mem::swap(&mut page.metal_delegate, &mut page.metal_delegate_next);
+                page.metal_ready = true;
+            } else {
+                // A resize or a mismatched target must not expose the rendered
+                // layer. Keep the last good picture and schedule a replacement.
                 page.dirty = true;
             }
             true
@@ -1146,7 +1174,8 @@ impl Browser {
             if let Some(page) = self.pages.get_mut(at) {
                 page.frame_pending = None;
                 page.shot_pending = None;
-                page.metal_ready = false;
+                // Keep the last good Metal picture if it exists; a stale CPU
+                // answer must not turn a transient mismatch into a blank page.
                 page.cpu_ready = page.last_frame.is_some();
                 page.dirty = true;
             }
@@ -1217,7 +1246,6 @@ impl Browser {
             if let Some(page) = self.pages.get_mut(at) {
                 page.frame_pending = None;
                 page.shot_pending = None;
-                page.metal_ready = false;
                 page.dirty = true;
             }
             if at == self.active {
@@ -1227,7 +1255,8 @@ impl Browser {
         }
         let owned_shot = if let Some(page) = self.pages.get_mut(at) {
             page.frame_pending = None;
-            page.metal_ready = false;
+            // The previous completed frame is still valid while the replacement
+            // fails; only a successful CPU frame switches the visible path.
             let was_shot = page.shot_pending.take().is_some() || shot;
             was_shot && at == self.active && self.shot_tab == Some(tab_id) && self.shot.is_some()
         } else {
@@ -1248,7 +1277,6 @@ impl Browser {
         let owned_shot = if let Some(page) = self.pages.get_mut(at) {
             page.pending = false;
             page.frame_pending = None;
-            page.metal_ready = false;
             let was_shot = page.shot_pending.take().is_some();
             was_shot
                 && at == self.active
@@ -2106,25 +2134,26 @@ impl Browser {
             let id = page.next_render;
             page.next_render = page.next_render.wrapping_add(1);
             page.dirty = false;
+            // The worker presents into the unattached layer when possible. The
+            // completed layer remains attached until the matching answer arrives.
+            // A screenshot skips direct layer presentation so the PNG stays pixel-based.
+            let metal_layer = if write_shot {
+                None
+            } else {
+                Some(Retained::as_ptr(&page.metal_layer_next) as usize)
+            };
             page.frame_pending = Some(PendingFrame {
                 id,
                 width,
                 height,
                 scale,
+                metal_layer,
             });
             page.shot_pending = write_shot.then_some(id);
-            // The worker presents directly to this tab's layer when possible. A
-            // screenshot skips direct layer presentation so the PNG stays pixel-based.
-            let metal_layer = if write_shot {
-                None
-            } else {
-                Some(Retained::as_ptr(&page.metal_layer) as usize)
-            };
             (id, width, height, scale, metal_layer)
         };
-        // Do not leave the old Metal frame above the CPU image while this request
-        // is in flight. If a stuck driver later presents, that late frame remains
-        // below the fallback (or hidden) until a matching completion authorizes it.
+        // The old completed Metal layer stays attached while the other layer
+        // renders. A stuck driver can therefore only affect the hidden target.
         self.sync_metal_view();
         let page = &mut self.pages[at];
         if !page
@@ -2133,7 +2162,6 @@ impl Browser {
         {
             page.frame_pending = None;
             page.shot_pending = None;
-            page.metal_ready = false;
             eprintln!("frits: the page worker stopped before painting");
             if write_shot && self.shot_tab == Some(tab_id) {
                 self.shot.take();
@@ -2216,7 +2244,8 @@ impl Browser {
             self.shot_tab = None;
             let restored = {
                 let page = &mut self.pages[self.active];
-                page.metal_ready = false;
+                // Each tab has its own completed layer; switching tabs must not
+                // discard its readiness or hide a GPU-only page until repaint.
                 let picture = page.last_frame.as_ref().and_then(|frame| {
                     picture(
                         frame,
@@ -2241,33 +2270,35 @@ impl Browser {
         // it never receives an NSWindow or NSScreen.
         let active = self.active;
         for (index, page) in self.pages.iter_mut().enumerate() {
-            // A background layer is not hosting a visible window, even if its
-            // delegate was visible before the tab was switched away. Otherwise
-            // wgpu can acquire and present drawables for pages nobody sees.
-            page.metal_delegate
-                .update(window_visible && index == active);
+            // Both layers need a visible delegate while their tab is active: the
+            // unattached render target still has to acquire a drawable. Background
+            // tabs remain occluded so late frames cannot acquire new drawables.
+            let visible = window_visible && index == active;
+            page.metal_delegate.update(visible);
+            page.metal_delegate_next.update(visible);
         }
         let page = &mut self.pages[self.active];
         let metal_visible = metal_frame_visible(page.metal_ready, page.frame_pending);
         if page.frame_pending.is_none() {
             let frame = CGRect::new(CGPoint::ZERO, bounds.size);
             // Catch up geometry deferred by `layout` after the last render has
-            // completed. Do not change the view or layer while a render is in
-            // flight: either operation can implicitly resize the Metal layer.
+            // completed. Do not change either layer while a render is in flight:
+            // either operation can implicitly resize a Metal layer.
             self.metal_canvas.setFrame(frame);
-            page.metal_layer.setFrame(frame);
             let contents_scale = layer_contents_scale(page.scale, page.zoom);
-            page.metal_layer.setContentsScale(contents_scale as CGFloat);
-            // wgpu disables this during configure. Re-enable it between frames so
-            // an occluded window returns a timeout instead of blocking a worker.
-            // The drawable size itself belongs to `surface.configure`.
-            page.metal_layer.setAllowsNextDrawableTimeout(true);
+            for layer in [&page.metal_layer, &page.metal_layer_next] {
+                layer.setFrame(frame);
+                layer.setContentsScale(contents_scale as CGFloat);
+                // wgpu disables this during configure. Re-enable it between frames
+                // so an occluded window returns a timeout instead of blocking a worker.
+                // The drawable size itself belongs to `surface.configure`.
+                layer.setAllowsNextDrawableTimeout(true);
+            }
         }
         self.metal_canvas.setLayer(Some(&page.metal_layer));
-        // Keep the layer in the view hierarchy so it can acquire a drawable,
-        // but only a completed, non-pending Metal frame may be above the CPU
-        // image. An in-flight or late driver frame therefore cannot replace the
-        // last good picture.
+        // Keep the completed layer in the view hierarchy while the other layer
+        // renders. Only a matching completion swaps the attached layer, so an
+        // in-flight or late driver frame cannot replace the last good picture.
         let above = metal_visible;
         if self.metal_above_canvas != above {
             let ordering = if above {
@@ -3028,16 +3059,20 @@ mod tests {
     }
 
     #[test]
-    fn a_late_metal_frame_cannot_be_visible_while_its_request_is_pending() {
+    fn a_pending_metal_render_keeps_the_last_completed_frame_visible() {
         let pending = PendingFrame {
             id: 7,
             width: 320.0,
             height: 200.0,
             scale: 2.0,
+            metal_layer: Some(8),
         };
-        assert!(!metal_frame_visible(true, Some(pending)));
+        assert!(metal_frame_visible(true, Some(pending)));
         assert!(metal_frame_visible(true, None));
-        assert!(!metal_frame_visible(false, None));
+        assert!(!metal_frame_visible(false, Some(pending)));
+        assert!(pending.completes_metal((320.0, 200.0), 2.0, 8));
+        assert!(!pending.completes_metal((320.0, 200.0), 2.0, 9));
+        assert!(!pending.completes_metal((321.0, 200.0), 2.0, 8));
     }
 
     /// A key is named for the piece of the keyboard it was struck on where it has a name, and for the

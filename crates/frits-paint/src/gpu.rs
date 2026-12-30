@@ -222,15 +222,22 @@ struct RenderBatch {
     backdrop: [f32; 4],
 }
 
+/// One cached Metal swapchain. The browser alternates two layers so the next
+/// frame can render without hiding the last completed picture.
+struct MetalSurfaceState {
+    surface: Arc<wgpu::Surface<'static>>,
+    configuration: Option<wgpu::SurfaceConfiguration>,
+}
+
 /// A lazily-created GPU device and pipeline. It is owned by one engine tab, so a
 /// tab close releases its device without sharing a queue with another tab.
 ///
-/// Fields are dropped in declaration order. The surface and queue go first;
+/// Fields are dropped in declaration order. The surfaces and queue go first;
 /// Metal's queue destructor can wait for the GPU, so the device and instance
 /// must remain alive until that wait has finished. The pipelines and bind group
 /// layout are released before the device they reference.
 pub struct GpuRenderer {
-    metal_surface: Option<Arc<wgpu::Surface<'static>>>,
+    metal_surfaces: FxHashMap<usize, MetalSurfaceState>,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     metal_pipeline: wgpu::RenderPipeline,
@@ -238,8 +245,6 @@ pub struct GpuRenderer {
     device: Arc<wgpu::Device>,
     instance: wgpu::Instance,
     adapter: Arc<wgpu::Adapter>,
-    metal_surface_layer: usize,
-    metal_configuration: Option<wgpu::SurfaceConfiguration>,
 }
 
 impl GpuRenderer {
@@ -402,7 +407,7 @@ impl GpuRenderer {
             wgpu::TextureFormat::Bgra8Unorm,
         );
         Ok(Self {
-            metal_surface: None,
+            metal_surfaces: FxHashMap::default(),
             queue,
             pipeline,
             metal_pipeline,
@@ -410,8 +415,6 @@ impl GpuRenderer {
             device: Arc::new(device),
             instance,
             adapter: Arc::new(adapter),
-            metal_surface_layer: 0,
-            metal_configuration: None,
         })
     }
 }
@@ -1204,14 +1207,11 @@ fn gpu_visible<'a>(list: &'a DisplayList, viewport: &Rect) -> Vec<(&'a PaintItem
                 let bounds = item
                     .bounds()
                     .and_then(|bounds| gpu_transform_bounds(bounds, transform));
-                let target = if fixed.is_empty() {
-                    viewport
-                } else {
-                    frame_viewport
-                };
                 let visible = match bounds {
                     Some(bounds) => {
-                        bounds.intersect(&target).is_some()
+                        // The transform has already removed the scroll origin, so both page
+                        // content and fixed content are tested in frame space.
+                        bounds.intersect(&frame_viewport).is_some()
                             && clips.iter().all(|clip| bounds.intersect(clip).is_some())
                     }
                     None => item.bounds().is_none(),
@@ -1722,9 +1722,9 @@ impl GpuRenderer {
     /// until this renderer is dropped because the surface is cached.
     ///
     /// A timeout enforced by the engine's outer worker is not a cancellation of
-    /// this call. If the driver returns late, the layer can receive a late frame;
-    /// the browser keeps that layer below the CPU fallback or hidden until a
-    /// matching completion authorizes it.
+    /// this call. If the driver returns late, the target layer can receive a late
+    /// frame; the browser keeps the previous completed layer attached and only
+    /// swaps to this target after a matching completion authorizes it.
     #[cfg(target_vendor = "apple")]
     pub fn render_metal(
         &mut self,
@@ -1754,11 +1754,9 @@ impl GpuRenderer {
             ));
         }
         let batch = RenderBatch::new(self, list, origin, device_width, device_height, scale, true)?;
-        if self.metal_surface.is_none() || self.metal_surface_layer != layer {
-            // Dropping the old surface here keeps its layer alive until wgpu
-            // has released it. This runs only on the GPU worker thread.
-            self.metal_surface = None;
-            self.metal_configuration = None;
+        if !self.metal_surfaces.contains_key(&layer) {
+            // Each presentation layer gets its own cached surface. Alternating
+            // the two render targets must not recreate a surface every frame.
             let surface = unsafe {
                 self.instance
                     .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
@@ -1766,9 +1764,19 @@ impl GpuRenderer {
                     ))
             }
             .map_err(|error| GpuError::Failed(format!("cannot create Metal surface: {error}")))?;
-            self.metal_surface = Some(Arc::new(surface));
-            self.metal_surface_layer = layer;
+            self.metal_surfaces.insert(
+                layer,
+                MetalSurfaceState {
+                    surface: Arc::new(surface),
+                    configuration: None,
+                },
+            );
         }
+        let surface = self
+            .metal_surfaces
+            .get(&layer)
+            .map(|state| Arc::clone(&state.surface))
+            .ok_or_else(|| GpuError::Failed("Metal surface was not created".into()))?;
         let configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: wgpu::TextureFormat::Bgra8Unorm,
@@ -1780,22 +1788,21 @@ impl GpuRenderer {
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             view_formats: Vec::new(),
         };
-        let needs_configuration = self.metal_configuration.as_ref().is_none_or(|old| {
-            old.width != configuration.width || old.height != configuration.height
-        });
+        let needs_configuration = self
+            .metal_surfaces
+            .get(&layer)
+            .and_then(|state| state.configuration.as_ref())
+            .is_none_or(|old| {
+                old.width != configuration.width || old.height != configuration.height
+            });
         if needs_configuration {
-            let surface = self
-                .metal_surface
-                .as_ref()
-                .ok_or_else(|| GpuError::Failed("Metal surface was not created".into()))?;
-            self.configure_metal_surface(surface, &configuration)?;
-            self.metal_configuration = Some(configuration.clone());
+            self.configure_metal_surface(&surface, &configuration)?;
+            self.metal_surfaces
+                .get_mut(&layer)
+                .ok_or_else(|| GpuError::Failed("Metal surface was not created".into()))?
+                .configuration = Some(configuration.clone());
         }
-        let surface = self
-            .metal_surface
-            .as_ref()
-            .ok_or_else(|| GpuError::Failed("Metal surface was not created".into()))?;
-        let surface_texture = self.acquire_metal_texture(surface, layer, &configuration)?;
+        let surface_texture = self.acquire_metal_texture(&surface, layer, &configuration)?;
         let target_view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2134,6 +2141,20 @@ mod tests {
         assert!(
             has(Color::rgb(0, 0, 255)),
             "the ordinary visible fill remains"
+        );
+    }
+
+    #[test]
+    fn gpu_visibility_keeps_page_content_at_scrolled_origin() {
+        let mut list = DisplayList::new();
+        list.items
+            .push(fill(0.0, 1000.0, 10.0, 10.0, Color::rgb(255, 0, 0)));
+        let visible = gpu_visible(&list, &Rect::new(0.0, 1000.0, 50.0, 50.0));
+        assert!(
+            visible.iter().any(|(item, _)| {
+                matches!(*item, PaintItem::Fill { color, .. } if *color == Color::rgb(255, 0, 0))
+            }),
+            "page content must be culled in frame space after the scroll origin is removed"
         );
     }
 

@@ -20,20 +20,21 @@ use frits_net::Client;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
 
-/// A retained Metal layer and its Foundation delegate owned by a page worker.
-/// AppKit configuration stays on the main thread; the worker only keeps these
-/// retains alive for wgpu's raw pointer and the layer's weak delegate.
+/// The two retained Metal layers and their Foundation delegates owned by a page
+/// worker. One is visible while the other is being rendered, so a late driver
+/// completion cannot replace the last good picture. AppKit configuration stays
+/// on the main thread; the worker only keeps these retains alive for wgpu's raw
+/// pointers and the layers' weak delegates.
 struct WorkerLayer {
-    _layer: Retained<CAMetalLayer>,
-    _delegate: Retained<FritsMetalDelegate>,
+    _layers: Vec<(Retained<CAMetalLayer>, Retained<FritsMetalDelegate>)>,
 }
 
 // SAFETY: wgpu-hal 30 explicitly makes its Metal surface Send + Sync and
 // documents CAMetalLayer property access off the main thread as sound. This
-// wrapper moves only that layer and our FritsMetalDelegate, never an AppKit
-// view. The delegate's only ivar is an AtomicBool and it never receives an
+// wrapper moves only those layers and our FritsMetalDelegates, never an AppKit
+// view. Each delegate's only ivar is an AtomicBool and it never receives an
 // AppKit object; retain/release and final destruction are Objective-C
-// thread-safe operations. No NSWindow or NSScreen is sent to either object.
+// thread-safe operations. No NSWindow or NSScreen is sent to any object.
 unsafe impl Send for WorkerLayer {}
 
 const IDLE_PUMP: Duration = Duration::from_millis(16);
@@ -159,18 +160,15 @@ pub(crate) struct PageWorker {
 impl PageWorker {
     pub(crate) fn new(
         client: Client,
-        metal_layer: Option<(Retained<CAMetalLayer>, Retained<FritsMetalDelegate>)>,
+        metal_layers: Option<Vec<(Retained<CAMetalLayer>, Retained<FritsMetalDelegate>)>>,
     ) -> Result<Self, String> {
         let (tx, commands) = channel();
         let (updates, rx) = channel();
         let (shutdown, shutdown_rx) = channel();
-        let metal_layer = metal_layer.map(|(layer, delegate)| WorkerLayer {
-            _layer: layer,
-            _delegate: delegate,
-        });
+        let metal_layers = metal_layers.map(|layers| WorkerLayer { _layers: layers });
         let worker = thread::Builder::new()
             .name("frits-page".to_string())
-            .spawn(move || serve(client, commands, updates, metal_layer, shutdown))
+            .spawn(move || serve(client, commands, updates, metal_layers, shutdown))
             .map_err(|error| format!("cannot start page worker: {error}"))?;
         Ok(Self {
             tx,
@@ -304,15 +302,15 @@ fn serve(
     commands: Receiver<Command>,
     updates: Sender<WorkerUpdate>,
     // Keep the layer alive until every render using its raw pointer has finished.
-    mut metal_layer: Option<WorkerLayer>,
+    mut metal_layers: Option<WorkerLayer>,
     shutdown: Sender<()>,
 ) {
     let mut engine = Engine::with_client(client);
-    if let Some(layer) = metal_layer.take() {
+    if let Some(layers) = metal_layers.take() {
         // The GPU worker takes this ownership when it initializes. Until then
         // the engine owns it; after a stuck initialization the worker retains
         // it even though the page worker has already exited.
-        engine.set_gpu_keepalive(layer);
+        engine.set_gpu_keepalive(layers);
     }
     // Early returns exit only this closure. They must not skip destruction of
     // the engine and the layer, which owns the raw pointer used by wgpu.
@@ -387,10 +385,10 @@ fn serve(
         }
     })();
     // The engine drops its GPU worker before the transferred keepalive field.
-    // `metal_layer` is normally None now; retaining this drop makes the order
+    // `metal_layers` is normally None now; retaining this drop makes the order
     // explicit if a future path leaves an owner here.
     drop(engine);
-    drop(metal_layer);
+    drop(metal_layers);
     let _ = shutdown.send(());
 }
 
