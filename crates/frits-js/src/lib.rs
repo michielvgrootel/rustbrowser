@@ -179,6 +179,31 @@ pub struct XhrResponse {
     pub error: Option<String>,
 }
 
+/// A WebSocket payload crossing a realm boundary. Binary data is bytes, not a UTF-8 lossy string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketData {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// One event produced by a WebSocket transport thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketEvent {
+    Open {
+        protocol: String,
+    },
+    Message {
+        data: SocketData,
+    },
+    /// The transport accepted a send and wrote its frame; `bytes` is the payload size.
+    Sent(usize),
+    Error(String),
+    Close {
+        code: u16,
+        reason: String,
+    },
+}
+
 /// The credential mode attached to an asynchronous HTTP request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HttpCredentials {
@@ -211,6 +236,16 @@ pub enum Effect {
     WorkerPost { id: u32, data: String },
     /// Stop a dedicated Worker and discard any work still queued for it.
     WorkerTerminate(u32),
+    /// Open a WebSocket transport. Protocol names are already validated by the prelude.
+    WebSocketStart {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    /// Send one text or binary WebSocket message.
+    WebSocketSend { id: u32, data: SocketData },
+    /// Begin the WebSocket closing handshake.
+    WebSocketClose { id: u32, code: u16, reason: String },
     /// `document.cookie = "…"`, the string as the page wrote it. The jar decides what it means.
     Cookie(String),
     /// `Storage.setItem`: store a string under a key in one Web Storage area.
@@ -799,6 +834,12 @@ pub enum Request {
         error: Option<String>,
         page: Arc<Page>,
     },
+    /// Deliver one transport event to the creator's `WebSocket` object.
+    WebSocketEvent {
+        id: u32,
+        event: SocketEvent,
+        page: Arc<Page>,
+    },
     /// Close the thread.
     Quit,
 }
@@ -1012,6 +1053,20 @@ impl Runtime {
             id,
             data: None,
             error: Some(error.to_string()),
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Deliver a WebSocket transport event to its creator.
+    pub fn web_socket_event_shared(
+        &mut self,
+        id: u32,
+        event: SocketEvent,
+        page: &Arc<Page>,
+    ) -> Outcome {
+        self.ask(Request::WebSocketEvent {
+            id,
+            event,
             page: Arc::clone(page),
         })
     }

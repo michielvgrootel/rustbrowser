@@ -6824,6 +6824,116 @@
   var worker_registry = {};
   globalThis.Worker = Worker;
 
+  // WebSocket uses a real transport thread in the engine. Binary payloads cross that boundary as
+  // base64 only so no JavaScript value or UTF-8 conversion is lost between the two realms.
+  var socket_next_id = 1, socket_registry = {};
+  var socket_base64 = function (bytes) {
+    var binary = '';
+    for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+  };
+  var socket_bytes = function (encoded) {
+    var binary = atob(encoded), bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+  function WebSocket(url, protocols) {
+    if (!(this instanceof WebSocket)) throw new TypeError('WebSocket must be constructed with new');
+    var parsed = new URL(url, current_url());
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+      throw new DOMException('WebSocket URL must use ws: or wss:.', 'SyntaxError');
+    }
+    var requested = [];
+    if (protocols !== undefined && protocols !== null) {
+      requested = typeof protocols === 'string' ? [protocols] : Array.prototype.slice.call(protocols);
+      for (var i = 0; i < requested.length; i++) {
+        requested[i] = String(requested[i]);
+        if (!requested[i] || /[\s,]/.test(requested[i])) {
+          throw new DOMException('Invalid WebSocket subprotocol.', 'SyntaxError');
+        }
+      }
+    }
+    this.url = parsed.href; this.readyState = WebSocket.CONNECTING;
+    this.bufferedAmount = 0; this.extensions = ''; this.protocol = '';
+    this.__binaryType = 'blob'; this.__id = socket_next_id++; this.__listeners = {};
+    this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+    socket_registry[this.__id] = this;
+    __fritsWebSocketStart(this.__id, this.url, requested.join(','));
+  }
+  WebSocket.CONNECTING = WebSocket.prototype.CONNECTING = 0;
+  WebSocket.OPEN = WebSocket.prototype.OPEN = 1;
+  WebSocket.CLOSING = WebSocket.prototype.CLOSING = 2;
+  WebSocket.CLOSED = WebSocket.prototype.CLOSED = 3;
+  Object.defineProperty(WebSocket.prototype, 'binaryType', {
+    get: function () { return this.__binaryType; },
+    set: function (value) { if (value === 'blob' || value === 'arraybuffer') this.__binaryType = value; }
+  });
+  WebSocket.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  WebSocket.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  WebSocket.prototype.send = function (data) {
+    if (this.readyState !== WebSocket.OPEN) {
+      throw new DOMException('WebSocket is not open.', 'InvalidStateError');
+    }
+    var binary = false, bytes = null, text = null;
+    if (typeof data === 'string') text = data;
+    else if (data instanceof Blob) { binary = true; bytes = data.__bytes; }
+    else if (data instanceof ArrayBuffer) { binary = true; bytes = new Uint8Array(data); }
+    else if (ArrayBuffer.isView && ArrayBuffer.isView(data)) {
+      binary = true; bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } else throw new TypeError('WebSocket send wants a string, Blob, ArrayBuffer or view');
+    if (binary) {
+      this.bufferedAmount += bytes.length;
+      __fritsWebSocketSend(this.__id, socket_base64(bytes), true);
+    } else {
+      this.bufferedAmount += new TextEncoder().encode(text).length;
+      __fritsWebSocketSend(this.__id, text, false);
+    }
+  };
+  WebSocket.prototype.close = function (code, reason) {
+    if (this.readyState === WebSocket.CLOSING || this.readyState === WebSocket.CLOSED) return;
+    code = code === undefined ? 1000 : Number(code);
+    reason = reason === undefined ? '' : String(reason);
+    if (code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException('Invalid WebSocket close code.', 'SyntaxError');
+    }
+    if (new TextEncoder().encode(reason).length > 123) {
+      throw new DOMException('WebSocket close reason is too long.', 'SyntaxError');
+    }
+    this.readyState = WebSocket.CLOSING;
+    __fritsWebSocketClose(this.__id, code, reason);
+  };
+  var socket_by_id = function (id) { return socket_registry[id] || null; };
+  globalThis.__fritsWebSocketEvent = function (id, row) {
+    var socket = socket_by_id(id); if (!socket) return;
+    if (row.kind === 'open') {
+      socket.readyState = WebSocket.OPEN; socket.protocol = row.protocol || '';
+      xhr_emit(socket, 'open', new Event('open'));
+    } else if (row.kind === 'message') {
+      var data = row.data;
+      if (row.binary) {
+        var bytes = socket_bytes(row.data);
+        data = socket.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
+      }
+      var message = new MessageEvent('message'); message.data = data;
+      xhr_emit(socket, 'message', message);
+    } else if (row.kind === 'sent') {
+      socket.bufferedAmount = Math.max(0, socket.bufferedAmount - row.bytes);
+    } else if (row.kind === 'error') {
+      socket.__error = row.message;
+      xhr_emit(socket, 'error', new Event('error'));
+    } else if (row.kind === 'close') {
+      socket.readyState = WebSocket.CLOSED; socket.bufferedAmount = 0;
+      var event = new Event('close'); event.code = row.code; event.reason = row.reason;
+      event.wasClean = row.code === 1000;
+      xhr_emit(socket, 'close', event);
+    }
+  };
+  globalThis.WebSocket = WebSocket;
+
   // Blobs own their bytes, so reads and slices remain stable even when a caller later changes an
   // ArrayBuffer that was used to construct one. These Promise methods use that same representation.
   var blob_slice_bound = function (value, length, fallback) {

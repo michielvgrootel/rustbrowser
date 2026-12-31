@@ -6,7 +6,8 @@
 
 use frits_core::engine::{ConsoleLevel, Modifiers};
 use frits_js::{
-    Effect, Element, Event, Mutation, MutationKind, Outcome, Page, Runtime, StorageArea, NO_NODE,
+    Effect, Element, Event, Mutation, MutationKind, Outcome, Page, Runtime, SocketEvent,
+    StorageArea, NO_NODE,
 };
 
 /// The document the fixture page is made of, written the way the engine writes it: one row per
@@ -6502,4 +6503,73 @@ fn worker_messages_preserve_cycles_aliases_special_numbers_and_typed_arrays() {
         result.value,
         "hello|2|true|true|true|true|-Infinity|true|6|DataCloneError"
     );
+}
+
+#[test]
+fn web_socket_events_update_state_and_deliver_blob_binary_data() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var socket = new WebSocket('ws://example.test/socket', 'chat'), log = [];
+           socket.onopen = function () { log.push('open:' + this.readyState + ':' + this.protocol); };
+           socket.onmessage = function (event) {
+             log.push(event.data instanceof Blob ? 'blob:' + event.data.size : 'not-blob');
+           };
+           socket.onclose = function (event) {
+             log.push('close:' + event.code + ':' + event.reason);
+           };"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let id = started
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::WebSocketStart { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("the socket should start its transport");
+    let shared_page = std::sync::Arc::new(page());
+    assert_eq!(
+        runtime
+            .web_socket_event_shared(
+                id,
+                SocketEvent::Open {
+                    protocol: "chat".into()
+                },
+                &shared_page,
+            )
+            .error,
+        None
+    );
+    assert_eq!(
+        runtime
+            .web_socket_event_shared(
+                id,
+                SocketEvent::Message {
+                    data: frits_js::SocketData::Binary(vec![0, 1, 255]),
+                },
+                &shared_page,
+            )
+            .error,
+        None
+    );
+    assert_eq!(
+        runtime
+            .web_socket_event_shared(
+                id,
+                SocketEvent::Close {
+                    code: 1000,
+                    reason: "done".into(),
+                },
+                &shared_page,
+            )
+            .error,
+        None
+    );
+    let result = runtime.evaluate(
+        "[socket.readyState, WebSocket.CLOSING, 'binaryType' in WebSocket.prototype, log.join('|')].join('|')",
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "3|2|true|open:1:chat|blob:3|close:1000:done");
 }

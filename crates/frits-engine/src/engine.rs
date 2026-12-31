@@ -82,7 +82,8 @@ use frits_html::decode_html;
 use frits_js::{
     Effect, Element as JsElement, Event as JsEvent, HttpCredentials, ImageState as JsImageState,
     ModuleRequest, ModuleSource, Mutation as JsMutation, MutationKind as JsMutationKind,
-    Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime, StorageArea, XhrResponse, NO_NODE,
+    Outcome as JsOutcome, Page as JsPage, Runtime as JsRuntime, SocketData, StorageArea,
+    XhrResponse, NO_NODE,
 };
 use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{decode_body, Client, Credentials, Destination, Method, Request, Url, WebStorage};
@@ -96,6 +97,7 @@ use crate::input::{box_of, hit_test, move_focus, FocusDirection, Hit};
 use crate::resource::{decode_image, Resources};
 use crate::style::{SheetRef, StyleCache};
 use crate::timers::{Task, Timers};
+use crate::websocket::WebSocketState;
 
 type JsRectRow = (u32, [f64; 4]);
 type JsScrollRow = (u32, [f64; 2]);
@@ -626,6 +628,8 @@ pub struct Engine {
     fetch: Fetcher,
     /// Classic dedicated Workers belonging to this document and its script realm.
     workers: Workers,
+    /// WebSocket transports belonging to this document's script realm.
+    sockets: WebSocketState,
     /// Jobs that could not start because [`CONCURRENCY`] were already out. They live
     /// here rather than in the fetcher so a new navigation can drop them outright, the
     /// running threads being nobody's to cancel.
@@ -786,6 +790,7 @@ impl Engine {
         let now = Instant::now();
         self.has_pending_load()
             || self.workers.busy()
+            || self.sockets.busy()
             || self.timers.has_interval()
             || self
                 .timers
@@ -840,6 +845,7 @@ impl Engine {
             session_storage: WebStorage::default(),
             fetch: Fetcher::new(),
             workers: Workers::default(),
+            sockets: WebSocketState::default(),
             queued: VecDeque::new(),
             page: Page::blank(),
             pending: None,
@@ -1080,9 +1086,10 @@ impl Engine {
     /// recognised as stale on arrival.
     fn navigate(&mut self, url: Url, reason: LoadReason, restore: Option<f32>) {
         self.gen += 1;
-        // Workers belong to the document being left. Dropping their slots queues termination
-        // without joining a realm that may be stuck in page code.
+        // Workers and sockets belong to the document being left. Dropping their slots queues
+        // termination without joining a thread that may be stuck in page or network code.
         self.workers.slots.clear();
+        self.sockets.clear();
         let gen = self.gen;
         self.pending = Some(Pending {
             reason,
@@ -1285,6 +1292,36 @@ impl Engine {
             blocked: false,
             outcome: Err(error),
         });
+    }
+
+    fn start_web_socket(&mut self, id: u32, raw_url: &str, protocols: &[String]) {
+        let cookie = self.socket_cookies();
+        let origin = if self.page.url.scheme == "file" {
+            "null".to_string()
+        } else {
+            self.page.url.origin()
+        };
+        match self.resolve(raw_url) {
+            Some(url) if matches!(url.scheme.as_str(), "ws" | "wss") => {
+                self.sockets
+                    .start(id, url, protocols.to_vec(), cookie, origin);
+            }
+            Some(url) => self
+                .sockets
+                .start_failed(id, format!("unsupported WebSocket scheme: {}", url.scheme)),
+            None => self
+                .sockets
+                .start_failed(id, format!("unusable WebSocket address: {raw_url}")),
+        }
+    }
+
+    fn send_web_socket(&mut self, id: u32, data: &SocketData) {
+        // The effect list is borrowed; the transport command owns its payload.
+        self.sockets.send(id, data.clone());
+    }
+
+    fn close_web_socket(&mut self, id: u32, code: u16, reason: &str) {
+        self.sockets.close(id, code, reason.to_string());
     }
 
     fn post_worker(&mut self, id: u32, data: &str) {
@@ -2168,6 +2205,9 @@ impl Engine {
                 Ok(outcome) => self.apply_worker_outcome(id, outcome),
                 Err(error) => self.fail_worker(id, error),
             }
+        }
+        for (id, event) in self.sockets.drain() {
+            let _ = self.with_realm(|js, page| js.web_socket_event_shared(id, event, page));
         }
         // Timers fire on the shell's clock, so an interval's deadlines stay honest and a
         // navigation clears the queue. A `Rust` task is the engine's own business; a `Js` one
@@ -3778,6 +3818,19 @@ impl Engine {
             .join("; ")
     }
 
+    /// Cookies for a network-created connection. Unlike `document.cookie`, this includes
+    /// `HttpOnly` pairs: the handshake is performed by the engine, not by script.
+    fn socket_cookies(&self) -> String {
+        let now = now_secs();
+        self.client
+            .jar()
+            .iter()
+            .filter(|cookie| cookie.matches(&self.page.url, now))
+            .map(|cookie| cookie.header_pair())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// A line for the tab's console. What a page logs and what the engine has to complain about
     /// share the channel, because both are what a person reads to find out why a page is not what
     /// they expected.
@@ -3817,6 +3870,13 @@ impl Engine {
                 Effect::WorkerStart { id, url } => self.start_worker(*id, url),
                 Effect::WorkerPost { id, data } => self.post_worker(*id, data),
                 Effect::WorkerTerminate(id) => self.terminate_worker(*id),
+                Effect::WebSocketStart { id, url, protocols } => {
+                    self.start_web_socket(*id, url, protocols);
+                }
+                Effect::WebSocketSend { id, data } => self.send_web_socket(*id, data),
+                Effect::WebSocketClose { id, code, reason } => {
+                    self.close_web_socket(*id, *code, reason);
+                }
                 Effect::Cookie(raw) => {
                     // The `false` is the difference between this and a `Set-Cookie` header: the jar
                     // will not let a script overwrite or read back an `HttpOnly` cookie, and
@@ -5698,7 +5758,10 @@ impl EngineBackend for Engine {
     /// than running it, and the events the passes produce belong to `pump` — so a shell that
     /// painted here would show a frame and lose the title change that produced it.
     fn has_pending_work(&self) -> bool {
-        self.has_pending_load() || self.workers.busy() || !self.timers.is_empty()
+        self.has_pending_load()
+            || self.workers.busy()
+            || self.sockets.busy()
+            || !self.timers.is_empty()
     }
 
     /// A frame, painted now.
@@ -12964,6 +13027,125 @@ mod tests {
         );
         assert!(!engine.workers.busy());
         assert!(engine.workers.slots.is_empty());
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+    #[test]
+    fn web_socket_exchanges_text_and_binary_frames_over_a_real_socket() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        fn read_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+            let mut head = [0; 2];
+            stream.read_exact(&mut head).expect("client frame head");
+            let mut length = usize::from(head[1] & 0x7f);
+            if length == 126 {
+                let mut extended = [0; 2];
+                stream.read_exact(&mut extended).expect("extended length");
+                length = usize::from(u16::from_be_bytes(extended));
+            } else if length == 127 {
+                let mut extended = [0; 8];
+                stream.read_exact(&mut extended).expect("extended length");
+                length = usize::try_from(u64::from_be_bytes(extended)).expect("frame length");
+            }
+            assert_ne!(head[1] & 0x80, 0, "client frames must be masked");
+            let mut mask = [0; 4];
+            stream.read_exact(&mut mask).expect("client mask");
+            let mut payload = vec![0; length];
+            stream.read_exact(&mut payload).expect("client payload");
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+            (head[0] & 0x0f, payload)
+        }
+
+        fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+            assert!(payload.len() <= 125);
+            stream
+                .write_all(&[0x80 | opcode, payload.len() as u8])
+                .expect("server frame head");
+            stream.write_all(payload).expect("server frame payload");
+            stream.flush().expect("server frame flush");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback WebSocket");
+        let port = listener.local_addr().expect("loopback address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept WebSocket");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            let header_end = loop {
+                let count = stream.read(&mut buffer).expect("read handshake");
+                assert!(count > 0, "client closed during handshake");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..header_end]);
+            let key = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_string())
+                })
+                .expect("WebSocket key");
+            let accept = crate::websocket::base64_encode(&crate::websocket::sha1(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            ));
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("handshake response");
+            write_frame(&mut stream, 0x1, b"welcome");
+            write_frame(&mut stream, 0x2, &[0, 1, 2, 255]);
+            let (opcode, payload) = read_frame(&mut stream);
+            assert_eq!(opcode, 1);
+            assert_eq!(payload, b"ping");
+            let (opcode, payload) = read_frame(&mut stream);
+            assert_eq!(opcode, 2);
+            assert_eq!(payload, vec![4, 5, 6]);
+            write_frame(&mut stream, 0x1, b"pong");
+            write_frame(&mut stream, 0x2, &[4, 5, 6]);
+            let (opcode, payload) = read_frame(&mut stream);
+            assert_eq!(opcode, 8, "client should begin closing");
+            write_frame(&mut stream, 0x8, &payload);
+        });
+
+        let page = r#"<!doctype html><script>
+            var socket = new WebSocket('ws://127.0.0.1:PORT/socket', 'chat'), log = [], messages = 0;
+            socket.binaryType = 'arraybuffer';
+            socket.onopen = function () {
+              log.push('open:' + this.readyState + ':' + this.protocol);
+              this.send('ping'); this.send(new Uint8Array([4, 5, 6]));
+            };
+            socket.onmessage = function (event) {
+              messages++;
+              if (typeof event.data === 'string') log.push('text:' + event.data);
+              else log.push('binary:' + Array.from(new Uint8Array(event.data)).join(','));
+              if (messages === 4) this.close(1000, 'done');
+            };
+            socket.onerror = function () { log.push('error:' + this.__error); };
+            socket.onclose = function (event) {
+              log.push('close:' + event.code + ':' + event.reason + ':' + event.wasClean);
+            };
+            </script>"#.replace("PORT", &port.to_string());
+        let dir = workspace(&[("page.html", page.as_str())]);
+        let (mut engine, _events) = open(&address(&dir, "page.html"));
+        server.join().expect("loopback WebSocket server");
+        assert_eq!(
+            engine
+                .evaluate("log.join('|')")
+                .expect("WebSocket event log"),
+            "open:1:chat|text:welcome|binary:0,1,2,255|text:pong|binary:4,5,6|close:1000:done:true"
+        );
+        assert!(!engine.sockets.busy());
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 }

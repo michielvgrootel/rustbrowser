@@ -56,6 +56,7 @@ pub mod resource;
 pub mod style;
 mod svg;
 pub mod timers;
+mod websocket;
 
 pub use engine::{Engine, LoadState, Page};
 pub use extract::{extract, Extracted, SheetLink};

@@ -45,7 +45,7 @@ use frits_core::{
 use crate::module::FritsModuleLoader;
 use crate::{
     Effect, Event, HttpCredentials, ModuleRequest, ModuleSource, Mutation, MutationKind, Outcome,
-    Page, Request, StorageArea, XhrResponse, MADE_FROM, NO_NODE,
+    Page, Request, SocketData, SocketEvent, StorageArea, XhrResponse, MADE_FROM, NO_NODE,
 };
 
 /// What the engine is asked for when the page has no realm to run in.
@@ -215,6 +215,13 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
                     ..Default::default()
                 },
             },
+            Request::WebSocketEvent { id, event, page } => match &mut realm {
+                Some(context) => web_socket_event(context, id, event, &page),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
         };
         if replies.send(reply).is_err() {
             break;
@@ -230,6 +237,9 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsWorkerStart", 2, worker_start_native),
     ("__fritsWorkerPost", 2, worker_post_native),
     ("__fritsWorkerTerminate", 1, worker_terminate_native),
+    ("__fritsWebSocketStart", 3, web_socket_start_native),
+    ("__fritsWebSocketSend", 3, web_socket_send_native),
+    ("__fritsWebSocketClose", 3, web_socket_close_native),
     ("__fritsSetCookie", 1, set_cookie_native),
     ("__fritsCookie", 0, cookie_native),
     ("__fritsStorageAvailable", 0, storage_available_native),
@@ -496,6 +506,68 @@ fn worker_event(
             JsError::from_opaque(js_string!("the worker event receiver is not callable").into())
         })?;
         function.call(&JsValue::undefined(), &args, context)?;
+        Ok(Outcome::default())
+    })
+}
+
+/// Convert a transport event into plain JavaScript data for the WebSocket façade.
+fn web_socket_event(
+    context: &mut Context,
+    id: u32,
+    event: SocketEvent,
+    page: &Arc<Page>,
+) -> Outcome {
+    attempt(context, page, |context| {
+        let mut row = ObjectInitializer::new(context);
+        match event {
+            SocketEvent::Open { protocol } => {
+                row.property(js_string!("kind"), js_string!("open"), Attribute::all())
+                    .property(
+                        js_string!("protocol"),
+                        js_string!(protocol),
+                        Attribute::all(),
+                    );
+            }
+            SocketEvent::Message { data } => match data {
+                SocketData::Text(text) => {
+                    row.property(js_string!("kind"), js_string!("message"), Attribute::all())
+                        .property(js_string!("binary"), false, Attribute::all())
+                        .property(js_string!("data"), js_string!(text), Attribute::all());
+                }
+                SocketData::Binary(bytes) => {
+                    row.property(js_string!("kind"), js_string!("message"), Attribute::all())
+                        .property(js_string!("binary"), true, Attribute::all())
+                        .property(
+                            js_string!("data"),
+                            js_string!(STANDARD.encode(bytes)),
+                            Attribute::all(),
+                        );
+                }
+            },
+            SocketEvent::Sent(bytes) => {
+                row.property(js_string!("kind"), js_string!("sent"), Attribute::all())
+                    .property(js_string!("bytes"), bytes as u32, Attribute::all());
+            }
+            SocketEvent::Error(message) => {
+                row.property(js_string!("kind"), js_string!("error"), Attribute::all())
+                    .property(js_string!("message"), js_string!(message), Attribute::all());
+            }
+            SocketEvent::Close { code, reason } => {
+                row.property(js_string!("kind"), js_string!("close"), Attribute::all())
+                    .property(js_string!("code"), u32::from(code), Attribute::all())
+                    .property(js_string!("reason"), js_string!(reason), Attribute::all());
+            }
+        }
+        let row: JsValue = row.build().into();
+        let function = context
+            .global_object()
+            .get(js_string!("__fritsWebSocketEvent"), context)?;
+        let function = function.as_object().ok_or_else(|| {
+            JsError::from_opaque(
+                js_string!("the window prelude's WebSocket receiver is missing").into(),
+            )
+        })?;
+        function.call(&JsValue::undefined(), &[JsValue::from(id), row], context)?;
         Ok(Outcome::default())
     })
 }
@@ -1167,6 +1239,54 @@ fn worker_terminate_native(
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     push(context, Effect::WorkerTerminate(ordinal(args, 0)));
+    Ok(JsValue::undefined())
+}
+
+fn web_socket_start_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    let url = arg(args, 1, context);
+    let protocols = arg(args, 2, context);
+    let protocols = if protocols.is_empty() {
+        Vec::new()
+    } else {
+        protocols.split(',').map(str::to_string).collect()
+    };
+    push(context, Effect::WebSocketStart { id, url, protocols });
+    Ok(JsValue::undefined())
+}
+
+fn web_socket_send_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    let data = arg(args, 1, context);
+    let binary = args.get(2).is_some_and(JsValue::to_boolean);
+    let data = if binary {
+        let bytes = decode_base64(&data)
+            .ok_or_else(|| JsNativeError::typ().with_message("invalid WebSocket binary payload"))?;
+        SocketData::Binary(bytes)
+    } else {
+        SocketData::Text(data)
+    };
+    push(context, Effect::WebSocketSend { id, data });
+    Ok(JsValue::undefined())
+}
+
+fn web_socket_close_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    let code = ordinal(args, 1) as u16;
+    let reason = arg(args, 2, context);
+    push(context, Effect::WebSocketClose { id, code, reason });
     Ok(JsValue::undefined())
 }
 
