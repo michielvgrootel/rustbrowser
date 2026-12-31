@@ -6057,3 +6057,204 @@ fn canvas_dimensions_reset_pixels_and_hit_regions_keep_their_rectangles() {
     assert_eq!(out.error, None, "{out:?}");
     assert_eq!(out.value, "5|4|true|true|0,0,0,0|0");
 }
+
+#[test]
+fn media_elements_expose_dom_state_without_claiming_decoder_support() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var audio = document.createElement('audio'), video = document.createElement('video');
+           var track = document.createElement('track'), playError = '';
+           var identity = [audio instanceof HTMLAudioElement, audio instanceof HTMLMediaElement,
+             video instanceof HTMLVideoElement, track instanceof HTMLTrackElement].join(',');
+           var initial = [typeof audio.canPlayType, audio.canPlayType('audio/mpeg'),
+             audio.loop, audio.preload, audio.paused, video.audioTracks.length,
+             video.videoTracks.length, 'track' in track].join('|');
+           audio.loop = true; audio.preload = 'none'; audio.src = '/sound.mp3'; audio.volume = 2;
+           track.kind = 'captions'; track.srclang = 'en'; track.label = 'English'; track.default = true;
+           var added = video.addTextTrack('captions', 'English', 'en');
+           audio.play().catch(function (error) { playError = error.name; });
+           [identity, initial, audio.loop, audio.preload, audio.src, audio.volume,
+            track.track.kind, track.track.language, track.track.label, track.default,
+            video.textTracks.length, added === video.textTracks.__tracks[0]].join('|')"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    assert_eq!(
+        started.value,
+        "true,true,true,true|function||false|auto|true|0|0|true|true|none|/sound.mp3|1|captions|en|English|true|1|true"
+    );
+    let rejected = runtime.evaluate("playError", &page());
+    assert_eq!(rejected.error, None, "{rejected:?}");
+    assert_eq!(rejected.value, "NotSupportedError");
+}
+
+#[test]
+fn pointer_events_and_xhr_upload_and_binary_responses_have_behavior() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let pointer = runtime.evaluate_shared(
+        r#"var pointer = new PointerEvent('pointerdown', {
+             pointerId: 7, pointerType: 'touch', isPrimary: true,
+             clientX: 12, clientY: 18, pressure: 0.5, buttons: 1
+           });
+           [pointer instanceof PointerEvent, pointer instanceof MouseEvent, pointer.type,
+            pointer.pointerId, pointer.pointerType, pointer.isPrimary, pointer.clientX,
+            pointer.clientY, pointer.pressure, pointer.buttons].join('|')"#,
+        &page,
+    );
+    assert_eq!(pointer.error, None, "{pointer:?}");
+    assert_eq!(
+        pointer.value,
+        "true|true|pointerdown|7|touch|true|12|18|0.5|1"
+    );
+
+    let started = runtime.run_shared(
+        r#"var uploadEvents = [], arrayRequest = new XMLHttpRequest(), blobRequest = new XMLHttpRequest();
+           arrayRequest.upload.addEventListener('loadstart', function (event) {
+             uploadEvents.push('loadstart:' + event.loaded + '/' + event.total);
+           });
+           arrayRequest.upload.addEventListener('progress', function (event) {
+             uploadEvents.push('progress:' + event.loaded + '/' + event.total);
+           });
+           arrayRequest.upload.addEventListener('load', function (event) {
+             uploadEvents.push('load:' + event.loaded + '/' + event.total);
+           });
+           arrayRequest.upload.addEventListener('loadend', function (event) {
+             uploadEvents.push('loadend:' + event.loaded + '/' + event.total);
+           });
+           arrayRequest.open('POST', '/array'); arrayRequest.responseType = 'arraybuffer';
+           arrayRequest.send('abc');
+           blobRequest.open('GET', '/blob'); blobRequest.responseType = 'blob'; blobRequest.send();"#,
+        &page,
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let ids: Vec<u32> = started
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::HttpRequest { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "both requests should use the transport: {started:?}"
+    );
+    for id in ids {
+        let completed = runtime.xhr_complete(
+            id,
+            XhrResponse {
+                status: 200,
+                body: "hello".into(),
+                headers: "Content-Type: text/plain\r\n".into(),
+                error: None,
+            },
+            &page,
+        );
+        assert_eq!(completed.error, None, "{completed:?}");
+    }
+    let result = runtime.evaluate_shared(
+        r#"[uploadEvents.join(','), arrayRequest.response instanceof ArrayBuffer,
+            new TextDecoder().decode(arrayRequest.response), blobRequest.response instanceof Blob,
+            blobRequest.response.type, blobRequest.response.size].join('|')"#,
+        &page,
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.value,
+        "loadstart:0/3,progress:3/3,load:3/3,loadend:3/3|true|hello|true|text/plain|5"
+    );
+}
+
+#[test]
+fn event_source_parses_server_sent_events_and_closes_cleanly() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let started = runtime.run_shared(
+        r#"var events = [], source = new EventSource('/events', { withCredentials: true });
+           source.onopen = function () { events.push('open'); };
+           source.onmessage = function (event) {
+             events.push('message:' + event.data + ':' + event.lastEventId + ':' + event.origin);
+           };
+           source.addEventListener('notice', function (event) {
+             events.push('notice:' + event.data + ':' + event.lastEventId + ':' + event.origin);
+           });"#,
+        &page,
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let id = match one(&started) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected an EventSource request, got {other:?}"),
+    };
+    let completed = runtime.xhr_complete(
+        id,
+        XhrResponse {
+            status: 200,
+            body: "id: 42\nevent: notice\ndata: hello\ndata: world\n\ndata: plain\n\n".into(),
+            headers: "Content-Type: text/event-stream\r\n".into(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+    let result = runtime.evaluate_shared(
+        "[events.join('|'), source.readyState, EventSource.OPEN, source.withCredentials].join('|')",
+        &page,
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.value,
+        "open|notice:hello\nworld:42:https://example.test:8443|message:plain:42:https://example.test:8443|1|1|true"
+    );
+    let closed = runtime.run_shared("source.close(); source.readyState", &page);
+    assert_eq!(closed.error, None, "{closed:?}");
+    assert_eq!(closed.value, "2");
+}
+
+#[test]
+fn xhr_document_responses_are_parsed_into_a_detached_document() {
+    use frits_js::XhrResponse;
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let started = runtime.run_shared(
+        r#"var request = new XMLHttpRequest();
+           request.open('GET', '/document'); request.responseType = 'document'; request.send();"#,
+        &page,
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let id = match one(&started) {
+        Effect::HttpRequest { id, .. } => *id,
+        other => panic!("expected an XHR request, got {other:?}"),
+    };
+    let completed = runtime.xhr_complete(
+        id,
+        XhrResponse {
+            status: 200,
+            body: "<html><head><title>Response</title></head><body><p id=\"message\">Hello</p></body></html>".into(),
+            headers: "Content-Type: text/html\r\n".into(),
+            error: None,
+        },
+        &page,
+    );
+    assert_eq!(completed.error, None, "{completed:?}");
+    let result = runtime.evaluate_shared(
+        r#"[request.response === request.responseXML, request.responseXML instanceof Document,
+            request.responseXML.title, request.responseXML.querySelector('#message').textContent,
+            request.responseXML.getElementById('message').id].join('|')"#,
+        &page,
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "true|true|Response|Hello|message");
+}

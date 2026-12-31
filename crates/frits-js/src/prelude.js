@@ -408,8 +408,26 @@
   };
   MouseEvent.prototype = Object.create(Event.prototype);
   MouseEvent.prototype.constructor = MouseEvent;
+  var PointerEvent = function (type, init) {
+    if (!(this instanceof PointerEvent)) return new PointerEvent(type, init);
+    init = init || {};
+    MouseEvent.call(this, type, init);
+    this.pointerId = init.pointerId === undefined ? 0 : Number(init.pointerId);
+    this.width = init.width === undefined ? 1 : Number(init.width);
+    this.height = init.height === undefined ? 1 : Number(init.height);
+    this.pressure = init.pressure === undefined ? 0 : Number(init.pressure);
+    this.tangentialPressure = init.tangentialPressure === undefined ? 0 : Number(init.tangentialPressure);
+    this.tiltX = init.tiltX === undefined ? 0 : Number(init.tiltX);
+    this.tiltY = init.tiltY === undefined ? 0 : Number(init.tiltY);
+    this.twist = init.twist === undefined ? 0 : Number(init.twist);
+    this.pointerType = init.pointerType === undefined ? '' : String(init.pointerType);
+    this.isPrimary = !!init.isPrimary;
+  };
+  PointerEvent.prototype = Object.create(MouseEvent.prototype);
+  PointerEvent.prototype.constructor = PointerEvent;
   globalThis.Event = Event;
   globalThis.MouseEvent = MouseEvent;
+  globalThis.PointerEvent = PointerEvent;
   globalThis.CustomEvent = CustomEvent;
   var MessageEvent = function (type, init) {
     if (!(this instanceof MessageEvent)) return new MessageEvent(type, init);
@@ -5645,6 +5663,7 @@
       for (var i = 0; i < attrs.length; i++) {
         description.attrs[String(attrs[i][0]).toLowerCase()] = String(attrs[i][1]);
       }
+      if (row.text && (!row.children || !row.children.length)) description.text = String(row.text);
     } else {
       description.text = String(row.text || '');
     }
@@ -6423,6 +6442,17 @@
   // Synchronous XHR would require blocking the engine pump and is deliberately rejected.
   var xhr_requests = new Map();
   var xhr_next_id = 1;
+  function XMLHttpRequestUpload() {
+    this.__listeners = {};
+    this.onloadstart = null; this.onprogress = null; this.onload = null;
+    this.onabort = null; this.onerror = null; this.onloadend = null;
+  }
+  XMLHttpRequestUpload.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  XMLHttpRequestUpload.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
   function XMLHttpRequest() {
     if (!(this instanceof XMLHttpRequest)) throw new TypeError('XMLHttpRequest must be constructed with new');
     this.readyState = 0;
@@ -6441,6 +6471,7 @@
     this.onabort = null;
     this.onloadend = null;
     this.__listeners = {};
+    this.upload = new XMLHttpRequestUpload();
     this.__method = 'GET';
     this.__url = '';
     this.__headers = {};
@@ -6547,6 +6578,16 @@
     // Fetch already records its explicit mode here. For XHR itself,
     // withCredentials is the opt-in for cross-origin credentials.
     var credentials = this.withCredentials ? 'include' : this.__credentials;
+    if (body !== undefined && body !== null) {
+      var request = this, upload_size = String(body).length;
+      var upload_event = function (type, loaded) {
+        xhr_emit(request.upload, type, new ProgressEvent(type, {
+          lengthComputable: true, loaded: loaded, total: upload_size
+        }));
+      };
+      upload_event('loadstart', 0); upload_event('progress', upload_size);
+      upload_event('load', upload_size); upload_event('loadend', upload_size);
+    }
     __fritsXhrSend(this.__id, this.__method, this.__url,
       body === undefined || body === null ? '' : String(body), pairs, credentials);
   };
@@ -6577,17 +6618,57 @@
     }
     return null;
   };
+  var xhr_document = function (body) {
+    var fragment = parse_html_fragment(body, 'html'), response = Object.create(globalThis.document);
+    response.__node = fragment.__node; response.nodeType = 9; response.nodeName = '#document';
+    response.__responseFragment = fragment;
+    Object.defineProperties(response, {
+      title: { configurable: true, get: function () {
+        var title = fragment.querySelector('title'); return title ? title.textContent : '';
+      } },
+      documentElement: { configurable: true, get: function () {
+        var children = fragment.childNodes;
+        for (var i = 0; i < children.length; i++) if (children[i].nodeType === 1) return children[i];
+        return null;
+      } },
+      body: { configurable: true, get: function () { return fragment.querySelector('body'); } },
+      head: { configurable: true, get: function () { return fragment.querySelector('head'); } }
+    });
+    response.querySelector = function (selector) { return fragment.querySelector(selector); };
+    response.querySelectorAll = function (selector) { return fragment.querySelectorAll(selector); };
+    response.getElementById = function (id) {
+      var elements = fragment.querySelectorAll('[id]');
+      for (var i = 0; i < elements.length; i++) if (elements[i].id === String(id)) return elements[i];
+      return null;
+    };
+    return response;
+  };
+  var xhr_response_value = function (xhr, body) {
+    if (xhr.responseType === 'document') return xhr_document(body);
+    if (xhr.responseType === 'arraybuffer') return new TextEncoder().encode(body).buffer;
+    if (xhr.responseType === 'blob') {
+      return new Blob([new TextEncoder().encode(body)], {
+        type: xhr.getResponseHeader('content-type') || ''
+      });
+    }
+    if (xhr.responseType === 'json') {
+      try { return JSON.parse(body); } catch (error) { return null; }
+    }
+    return body;
+  };
   globalThis.XMLHttpRequest = XMLHttpRequest;
+  globalThis.XMLHttpRequestUpload = XMLHttpRequestUpload;
   globalThis.__fritsXhrComplete = function (id, status, body, headers, error) {
     var xhr = xhr_requests.get(id);
     if (!xhr || xhr.__aborted) return;
     xhr_requests.delete(id);
     xhr.status = status;
     xhr.statusText = '';
-    xhr.responseText = body;
-    xhr.response = body;
-    xhr.responseURL = xhr.__url;
     xhr.__responseHeaders = headers;
+    xhr.responseText = body;
+    xhr.response = xhr_response_value(xhr, body);
+    xhr.responseXML = xhr.responseType === 'document' ? xhr.response : null;
+    xhr.responseURL = xhr.__url;
     xhr.readyState = 4;
     xhr_emit(xhr, 'readystatechange');
     // A readystatechange handler may reopen or abort this instance. In that
@@ -6601,6 +6682,79 @@
     if (xhr.__id !== id || xhr.__aborted) return;
     xhr_emit(xhr, 'loadend');
   };
+
+  // EventSource consumes server-sent events through the same asynchronous HTTP transport as XHR.
+  // The native transport currently delivers a complete body, so parsing happens at load; close()
+  // still cancels the request and no reconnect or incremental-stream claim is made.
+  function EventSource(url, options) {
+    if (!(this instanceof EventSource)) throw new TypeError('EventSource must be constructed with new');
+    this.url = new URL(url, current_url()).href;
+    this.withCredentials = !!(options && options.withCredentials);
+    this.readyState = EventSource.CONNECTING;
+    this.onopen = null; this.onmessage = null; this.onerror = null;
+    this.__listeners = {}; this.__lastEventId = ''; this.__closed = false;
+    var source = this, request = new XMLHttpRequest();
+    this.__request = request;
+    request.open('GET', this.url, true);
+    request.withCredentials = this.withCredentials;
+    request.onload = function () {
+      if (source.__closed) return;
+      source.readyState = EventSource.OPEN;
+      xhr_emit(source, 'open', new Event('open'));
+      event_source_parse(source, request.responseText);
+    };
+    request.onerror = function () {
+      if (source.__closed) return;
+      source.readyState = EventSource.CLOSED;
+      xhr_emit(source, 'error', new Event('error'));
+    };
+    request.onabort = function () {
+      if (!source.__closed) {
+        source.readyState = EventSource.CLOSED;
+        xhr_emit(source, 'error', new Event('error'));
+      }
+    };
+    request.send();
+  }
+  EventSource.CONNECTING = EventSource.prototype.CONNECTING = 0;
+  EventSource.OPEN = EventSource.prototype.OPEN = 1;
+  EventSource.CLOSED = EventSource.prototype.CLOSED = 2;
+  EventSource.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  EventSource.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  EventSource.prototype.close = function () {
+    this.__closed = true; this.readyState = EventSource.CLOSED;
+    if (this.__request) this.__request.abort();
+  };
+  var event_source_parse = function (source, body) {
+    var lines = String(body).split(/\r?\n/), data = [], type = 'message', id = '';
+    var dispatch = function () {
+      if (!data.length) { type = 'message'; return; }
+      var payload = data.join('\n');
+      if (payload.charAt(payload.length - 1) === '\n') payload = payload.slice(0, -1);
+      source.__lastEventId = id;
+      xhr_emit(source, type, new MessageEvent(type, {
+        data: payload, lastEventId: id, origin: new URL(source.url).origin
+      }));
+      data = []; type = 'message';
+    };
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line === '') { dispatch(); continue; }
+      if (line.charAt(0) === ':') continue;
+      var colon = line.indexOf(':'), field = colon < 0 ? line : line.slice(0, colon);
+      var value = colon < 0 ? '' : line.slice(colon + 1);
+      if (value.charAt(0) === ' ') value = value.slice(1);
+      if (field === 'data') data.push(value);
+      else if (field === 'event' && value) type = value;
+      else if (field === 'id' && value.indexOf('\0') < 0) id = value;
+    }
+    dispatch();
+  };
+  globalThis.EventSource = EventSource;
 
   // Blobs own their bytes, so reads and slices remain stable even when a caller later changes an
   // ArrayBuffer that was used to construct one. These Promise methods use that same representation.
@@ -7537,6 +7691,150 @@
     this.writable = writable;
   }
   globalThis.TransformStream = TransformStream;
+
+  // Media elements describe DOM state even when this engine has no media decoder. In particular,
+  // canPlayType never turns an unsupported format into a successful playback claim.
+  function MediaTimeRanges() { this.__ranges = []; }
+  Object.defineProperty(MediaTimeRanges.prototype, 'length', {
+    get: function () { return this.__ranges.length; }
+  });
+  MediaTimeRanges.prototype.start = function (index) {
+    if (!this.__ranges[index]) throw new DOMException('No such time range', 'InvalidStateError');
+    return this.__ranges[index][0];
+  };
+  MediaTimeRanges.prototype.end = function (index) {
+    if (!this.__ranges[index]) throw new DOMException('No such time range', 'InvalidStateError');
+    return this.__ranges[index][1];
+  };
+  function MediaTrackList() { this.__tracks = []; }
+  Object.defineProperty(MediaTrackList.prototype, 'length', {
+    get: function () { return this.__tracks.length; }
+  });
+  MediaTrackList.prototype.getTrackById = function (id) {
+    for (var i = 0; i < this.__tracks.length; i++) if (this.__tracks[i].id === String(id)) return this.__tracks[i];
+    return null;
+  };
+  function AudioTrackList() { MediaTrackList.call(this); }
+  AudioTrackList.prototype = Object.create(MediaTrackList.prototype);
+  AudioTrackList.prototype.constructor = AudioTrackList;
+  function VideoTrackList() { MediaTrackList.call(this); }
+  VideoTrackList.prototype = Object.create(MediaTrackList.prototype);
+  VideoTrackList.prototype.constructor = VideoTrackList;
+  function TextTrack(kind, label, language) {
+    this.kind = kind || 'subtitles'; this.label = label || ''; this.language = language || '';
+    this.mode = 'disabled'; this.cues = null; this.activeCues = null;
+  }
+  function TextTrackList() { MediaTrackList.call(this); }
+  TextTrackList.prototype = Object.create(MediaTrackList.prototype);
+  TextTrackList.prototype.constructor = TextTrackList;
+
+  function HTMLMediaElement(node) {
+    HTMLElement.call(this, node);
+    this.__media = { paused: true, currentTime: 0, volume: 1, playbackRate: 1,
+      audioTracks: new AudioTrackList(), videoTracks: new VideoTrackList(), textTracks: new TextTrackList() };
+  }
+  HTMLMediaElement.prototype = Object.create(HTMLElement.prototype);
+  HTMLMediaElement.prototype.constructor = HTMLMediaElement;
+  var media_string = function (prototype, property, attribute, fallback) {
+    Object.defineProperty(prototype, property, {
+      configurable: true,
+      get: function () { var value = this.getAttribute(attribute); return value === null ? fallback : value; },
+      set: function (value) { this.setAttribute(attribute, String(value)); }
+    });
+  };
+  var media_boolean = function (prototype, property, attribute) {
+    Object.defineProperty(prototype, property, {
+      configurable: true,
+      get: function () { return this.hasAttribute(attribute); },
+      set: function (value) { if (value) this.setAttribute(attribute, ''); else this.removeAttribute(attribute); }
+    });
+  };
+  media_string(HTMLMediaElement.prototype, 'src', 'src', '');
+  media_string(HTMLMediaElement.prototype, 'preload', 'preload', 'auto');
+  media_boolean(HTMLMediaElement.prototype, 'loop', 'loop');
+  media_boolean(HTMLMediaElement.prototype, 'autoplay', 'autoplay');
+  media_boolean(HTMLMediaElement.prototype, 'controls', 'controls');
+  media_boolean(HTMLMediaElement.prototype, 'muted', 'muted');
+  Object.defineProperties(HTMLMediaElement.prototype, {
+    currentSrc: { get: function () { return this.src; } },
+    paused: { get: function () { return this.__media.paused; } },
+    currentTime: { get: function () { return this.__media.currentTime; },
+      set: function (value) { this.__media.currentTime = Math.max(0, Number(value) || 0); } },
+    duration: { get: function () { return NaN; } },
+    readyState: { get: function () { return 0; } },
+    networkState: { get: function () { return 0; } },
+    ended: { get: function () { return false; } },
+    error: { get: function () { return null; } },
+    volume: { get: function () { return this.__media.volume; },
+      set: function (value) { this.__media.volume = Math.max(0, Math.min(1, Number(value) || 0)); } },
+    playbackRate: { get: function () { return this.__media.playbackRate; },
+      set: function (value) { this.__media.playbackRate = Number(value) || 1; } },
+    buffered: { get: function () { return new MediaTimeRanges(); } },
+    seekable: { get: function () { return new MediaTimeRanges(); } },
+    audioTracks: { get: function () { return this.__media.audioTracks; } },
+    videoTracks: { get: function () { return this.__media.videoTracks; } },
+    textTracks: { get: function () { return this.__media.textTracks; } }
+  });
+  HTMLMediaElement.prototype.canPlayType = function () { return ''; };
+  HTMLMediaElement.prototype.play = function () {
+    return Promise.reject(new DOMException('This engine has no media decoder', 'NotSupportedError'));
+  };
+  HTMLMediaElement.prototype.pause = function () { this.__media.paused = true; };
+  HTMLMediaElement.prototype.load = function () {
+    this.__media.paused = true; this.__media.currentTime = 0;
+  };
+  HTMLMediaElement.prototype.addTextTrack = function (kind, label, language) {
+    var track = new TextTrack(kind, label, language); this.__media.textTracks.__tracks.push(track);
+    return track;
+  };
+  var media_constants = { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3,
+    HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 };
+  for (var media_constant in media_constants) {
+    HTMLMediaElement.prototype[media_constant] = media_constants[media_constant];
+    HTMLMediaElement[media_constant] = media_constants[media_constant];
+  }
+
+  function HTMLAudioElement(node) { HTMLMediaElement.call(this, node); }
+  HTMLAudioElement.prototype = Object.create(HTMLMediaElement.prototype);
+  HTMLAudioElement.prototype.constructor = HTMLAudioElement;
+  function HTMLVideoElement(node) { HTMLMediaElement.call(this, node); }
+  HTMLVideoElement.prototype = Object.create(HTMLMediaElement.prototype);
+  HTMLVideoElement.prototype.constructor = HTMLVideoElement;
+  media_string(HTMLVideoElement.prototype, 'poster', 'poster', '');
+  function HTMLTrackElement(node) {
+    HTMLElement.call(this, node); this.__textTrack = null;
+  }
+  HTMLTrackElement.prototype = Object.create(HTMLElement.prototype);
+  HTMLTrackElement.prototype.constructor = HTMLTrackElement;
+  media_string(HTMLTrackElement.prototype, 'kind', 'kind', 'subtitles');
+  media_string(HTMLTrackElement.prototype, 'src', 'src', '');
+  media_string(HTMLTrackElement.prototype, 'srclang', 'srclang', '');
+  media_string(HTMLTrackElement.prototype, 'label', 'label', '');
+  media_boolean(HTMLTrackElement.prototype, 'default', 'default');
+  Object.defineProperties(HTMLTrackElement.prototype, {
+    readyState: { get: function () { return 0; } },
+    track: { get: function () {
+      if (!this.__textTrack) this.__textTrack = new TextTrack(this.kind, this.label, this.srclang);
+      return this.__textTrack;
+    } }
+  });
+  function Audio(src) {
+    var element = document.createElement('audio');
+    if (src !== undefined) element.src = src;
+    return element;
+  }
+  globalThis.HTMLMediaElement = HTMLMediaElement;
+  globalThis.HTMLAudioElement = HTMLAudioElement;
+  globalThis.HTMLVideoElement = HTMLVideoElement;
+  globalThis.HTMLTrackElement = HTMLTrackElement;
+  globalThis.Audio = Audio;
+  globalThis.AudioTrackList = AudioTrackList;
+  globalThis.VideoTrackList = VideoTrackList;
+  globalThis.TextTrack = TextTrack;
+  globalThis.TextTrackList = TextTrackList;
+  html_constructors.audio = HTMLAudioElement;
+  html_constructors.video = HTMLVideoElement;
+  html_constructors.track = HTMLTrackElement;
 
   // Canvas 2D is a small software rasterizer. The canvas owns RGBA pixels; contexts never invent
   // a successful drawing operation without changing those pixels. WebGL is deliberately not
