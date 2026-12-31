@@ -236,26 +236,22 @@ impl Floats {
         bottom
     }
 
-    /// The top a float dropped in at `y` lands on: below everything it would
-    /// collide with, re-tested because sinking past one float can uncover another.
+    /// The nearest bottom of a float overlapping the band at `y`.
+    ///
+    /// The caller tests the new band again before moving again. Jumping below
+    /// every overlapping float would skip a position where this float already
+    /// fits beside a tall float on the other side.
     fn place_y(&self, y: f32, h: f32) -> f32 {
-        let mut y = y;
-        for _ in 0..self.list.len() + 1 {
-            let mut moved = false;
-            for f in &self.list {
-                if spans(f.rect, y, h) {
-                    let below = f.rect.bottom();
-                    if below > y {
-                        y = below;
-                        moved = true;
-                    }
+        let mut nearest: Option<f32> = None;
+        for f in &self.list {
+            if spans(f.rect, y, h) {
+                let bottom = f.rect.bottom();
+                if bottom > y && nearest.is_none_or(|current| bottom < current) {
+                    nearest = Some(bottom);
                 }
             }
-            if !moved {
-                break;
-            }
         }
-        y
+        nearest.unwrap_or(y)
     }
 }
 
@@ -345,6 +341,9 @@ struct Flow<'a> {
     /// Nested delegated containers, bounded so a deep inline grid cannot
     /// recursively probe itself for ever during either measurement or placement.
     delegate_depth: usize,
+    /// The flex item currently being measured. Its own specified width is not
+    /// its content-based minimum; descendants still keep their specified widths.
+    flex_item_depth: Option<usize>,
 }
 
 /// Lay out the styled document, in layer coordinates.
@@ -398,6 +397,7 @@ pub fn layout_flow_with_images(
         subgrids: FxHashMap::default(),
         measure_cache: FxHashMap::default(),
         delegate_depth: 0,
+        flex_item_depth: None,
     };
     // Every collapsing table of the page has its lines fought over before any box of it is
     // measured, since the width a cell's own border leaves it is a question about the table
@@ -945,18 +945,17 @@ impl Flow<'_> {
             }),
             _ => None,
         };
-        let content_w = if fill_w && fill_h {
-            // Flex and grid have already solved both axes. Their result is the
-            // item's used size; a percentage width on the item must not resolve
-            // against the whole container and throw that result away.
+        let content_w = if fill_w {
+            // A solved width is the item's used size even when its height is
+            // still auto. Intrinsic measurement supplies width without height;
+            // flex and grid placement supplies both. In either case a percentage
+            // width must not resolve against the whole container and throw the
+            // solved result away.
             (solved.0.unwrap_or(0.0) - h_extra).max(0.0)
         } else {
             match spec_w {
                 Some(w) if border_box => (w - h_extra).max(0.0),
                 Some(w) => w.max(0.0),
-                // Both edges resolved: the width the caller solved out of them, and
-                // its decorations are already inside that figure.
-                None if fill_w => (solved.0.unwrap_or(0.0) - h_extra).max(0.0),
                 // A box with a picture in hand takes its width from the picture rather than
                 // from the line it fills or the content it wraps (§10.3.2) — the figure
                 // shrink-to-fit reaches through `content_widths`, arrived at directly
@@ -1263,7 +1262,13 @@ impl Flow<'_> {
                 // An intrinsic query uses a zero containing width so percentages
                 // behave as indefinite, as css-sizing §5.3 requires.
                 AvailableSpace::MaxContent => self.content_widths(text, item, 0.0).1 + frame,
-                AvailableSpace::MinContent => self.content_widths(text, item, 0.0).0 + frame,
+                AvailableSpace::MinContent => {
+                    if self.flex_item_depth == Some(self.delegate_depth) {
+                        self.content_widths_inner(text, item, 0.0, true).0 + frame
+                    } else {
+                        self.content_widths(text, item, 0.0).0 + frame
+                    }
+                }
             },
         };
         let ch = match input.known_dimensions.height {
@@ -1463,13 +1468,18 @@ impl Flow<'_> {
         pending: &mut Vec<Pending>,
     ) -> Run {
         let depth = self.delegate_depth;
+        let previous_flex_item_depth = self.flex_item_depth;
         self.delegate_depth = depth + 1;
+        if !self.tree.node(container).style.display.is_grid() {
+            self.flex_item_depth = Some(self.delegate_depth);
+        }
         let run = if depth >= MAX_DELEGATE_DEPTH {
             self.block_children(text, container, child_cb, child_cb.w, floats, pending)
         } else {
             self.flex_children_inner(text, container, child_cb, floats, pending)
         };
         self.delegate_depth = depth;
+        self.flex_item_depth = previous_flex_item_depth;
         run
     }
 
@@ -2146,7 +2156,9 @@ enum Atom {
     /// never hang off the end of a line.
     Space { w: f32, hard: bool },
     /// A forced break: `<br>`, or a newline the `white-space` value keeps.
-    Break,
+    /// A `<br>` carries its `clear` value so a clearfix can move the following
+    /// content below the floats without changing an ordinary line break.
+    Break(Clear),
     /// A box that behaves like a glyph but has its own formatting context:
     /// `inline-block`, `inline-flex`, `inline-grid`, or a replaced element.
     Atomic { owner: usize, chain: Vec<usize> },
@@ -2187,7 +2199,7 @@ impl Flow<'_> {
         if self.is_break(id) {
             // `<br>` generates no box of its own: it simply ends the line it is
             // sitting on, and the line breaker takes it from there.
-            out.push(Atom::Break);
+            out.push(Atom::Break(st.clear));
             return;
         }
         if node.inline_level
@@ -2256,7 +2268,7 @@ impl Flow<'_> {
                 self.flush_word(&mut word, st, owner, chain, text, out);
                 let newline = c == '\n' || c == '\r' || c == '\u{c}';
                 if newline && keeps_newlines {
-                    out.push(Atom::Break);
+                    out.push(Atom::Break(Clear::None));
                 } else if c != '\r' || chars.peek() != Some(&'\n') {
                     // A collapsible run becomes one opportunity, and consecutive
                     // ones are pointless: the line breaker drops a space that has
@@ -2476,7 +2488,7 @@ fn chain_of(a: &Atom) -> &[usize] {
         Atom::Word { chain, .. } | Atom::Atomic { chain, .. } => chain,
         // Neither of these stays on the line, so the inline chain they were
         // written in closes before them.
-        Atom::Space { .. } | Atom::Break | Atom::Block(_) | Atom::Float(_) | Atom::Oof(_) => &[],
+        Atom::Space { .. } | Atom::Break(_) | Atom::Block(_) | Atom::Float(_) | Atom::Oof(_) => &[],
     }
 }
 
@@ -2839,6 +2851,7 @@ impl Flow<'_> {
         let mut max_bottom = cursor;
         let mut i = 0usize;
         let mut line_no = 0usize;
+        let mut clear_next = Clear::None;
 
         // A run of nothing but collapsible space leaves nothing behind once the
         // breaker has had it, and an empty line box would be a strut-tall gap with
@@ -2881,8 +2894,25 @@ impl Flow<'_> {
             let mut forced = false;
             while i < atoms.len() {
                 match &atoms[i] {
-                    Atom::Break => {
+                    Atom::Break(clear) => {
                         i += 1;
+                        if *clear != Clear::None {
+                            if frags.is_empty() {
+                                if let Some(bottom) = floats.clear_bottom(*clear) {
+                                    cursor = cursor.max(bottom);
+                                    left = floats.left_inset(cb.x, cursor, strut.height);
+                                    right = floats.right_inset(cb.x + cb.w, cursor, strut.height);
+                                    line_x = cb.x + left;
+                                    line_w = (cb.w - left - right).max(0.0);
+                                    start = line_x + if line_no == 0 { indent } else { 0.0 };
+                                    x = start;
+                                }
+                            } else {
+                                // Finish the text line first; the next line and
+                                // every block after this run start below the float.
+                                clear_next = *clear;
+                            }
+                        }
                         forced = true;
                         break;
                     }
@@ -3286,6 +3316,12 @@ impl Flow<'_> {
                 baseline = Some(asc);
             }
             cursor += line_h;
+            if clear_next != Clear::None {
+                if let Some(bottom) = floats.clear_bottom(clear_next) {
+                    cursor = cursor.max(bottom);
+                }
+                clear_next = Clear::None;
+            }
             line_no += 1;
             if line_clamp.is_some_and(|max| line_no >= max) {
                 // The legacy clamp drops the remaining inline atoms, rather
@@ -3861,6 +3897,19 @@ impl Flow<'_> {
     /// picture's own width, or with nothing at all while the picture is still on the
     /// wire — there is no intrinsic size to know without the image itself.
     fn content_widths(&self, text: &mut TextMeasurer, id: usize, avail: f32) -> (f32, f32) {
+        self.content_widths_inner(text, id, avail, false)
+    }
+
+    /// Measure content widths, optionally treating only the root item's own
+    /// specified width as `auto`. Recursive child measurements use the ordinary
+    /// answer, so a fixed-width descendant still contributes that width.
+    fn content_widths_inner(
+        &self,
+        text: &mut TextMeasurer,
+        id: usize,
+        avail: f32,
+        ignore_root_width: bool,
+    ) -> (f32, f32) {
         let node = self.tree.node(id);
         let st = &node.style;
         if node.is_text() {
@@ -3900,8 +3949,10 @@ impl Flow<'_> {
             w: avail,
             h: None,
         };
-        if let Some(w) = st.width.resolve(&self.ctx(st, cb)) {
-            return (w, w);
+        if !ignore_root_width {
+            if let Some(w) = st.width.resolve(&self.ctx(st, cb)) {
+                return (w, w);
+            }
         }
         if node.replaced {
             // The picture is the intrinsic size, once it has arrived. Before that there
@@ -7168,6 +7219,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn closed_details_render_only_the_first_summary() {
+        let html = "<details id=d><summary id=first>Summary</summary><div id=body>Body</div><summary id=second>Second</summary></details>";
+        let (closed_doc, closed_root, _) = layout(
+            html,
+            "details,summary,div{margin:0;padding:0;border:0}",
+            400.0,
+        );
+        assert!(find(&closed_root, node_of(&closed_doc, "body")).is_none());
+        assert!(find(&closed_root, node_of(&closed_doc, "second")).is_none());
+        assert_eq!(shown(&closed_root, &closed_doc, "d"), "Summary");
+
+        let (open_doc, open_root, _) = layout(
+            "<details id=d open><summary id=first>Summary</summary><div id=body>Body</div><summary id=second>Second</summary></details>",
+            "details,summary,div{margin:0;padding:0;border:0}",
+            400.0,
+        );
+        assert!(find(&open_root, node_of(&open_doc, "body")).is_some());
+        assert!(find(&open_root, node_of(&open_doc, "second")).is_some());
+        assert!(
+            by_id(&open_root, &open_doc, "d").rect.h > by_id(&closed_root, &closed_doc, "d").rect.h,
+            "opening details adds the formerly hidden content to its height"
+        );
+    }
+
     /// A border's weight is a `<line-width>`, and an `em` of one is weighed by the font of the box
     /// the border is drawn round. The cascade settles that font one declaration at a time, so the
     /// width travels to the layout as a `Length` and is measured there — which is what makes the
@@ -8097,6 +8173,32 @@ mod tests {
             400.0,
         );
         assert_eq!(by_id(&root, &doc, "c").rect.y, 40.0);
+    }
+
+    #[test]
+    fn clear_breaks_descend_below_floats_before_the_next_block() {
+        let (doc, root, _) = layout(
+            "<div id=b><div id=f></div>text<br class=clear><div id=after></div></div>",
+            "#b{width:400px;line-height:20px}#f{float:left;width:100px;height:40px}\
+             .clear{clear:both}#after{height:10px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "after").rect.y,
+            40.0,
+            "the break clears the float after finishing the text line"
+        );
+
+        let (doc, root, _) = layout(
+            "<div id=b><div id=f></div><br class=clear><div id=after></div></div>",
+            "#b{width:400px;line-height:20px}#f{float:left;width:100px;height:40px}\
+             .clear{clear:both}#after{height:10px}",
+            400.0,
+        );
+        assert!(
+            by_id(&root, &doc, "after").rect.y >= 40.0,
+            "a standalone clearfix break also descends below the float"
+        );
     }
 
     #[test]
@@ -9114,6 +9216,29 @@ mod tests {
         let mut plain = Vec::new();
         texts(by_id(&root2, &doc2, "d"), &mut plain);
         assert!(plain[2].x < run[2].x);
+    }
+
+    #[test]
+    fn a_right_float_tries_the_nearest_bottom_before_a_tall_left_float() {
+        let (doc, root, _) = layout(
+            "<div id=b><div id=submit></div><div id=article></div><div id=side></div></div>",
+            "#b{width:980px}#submit{float:right;width:128px;height:30px}\
+             #article{float:left;width:656px;height:200px;margin-top:20px}\
+             #side{float:right;width:300px;height:100px;margin-left:24px}",
+            1000.0,
+        );
+        let article = by_id(&root, &doc, "article");
+        let side = by_id(&root, &doc, "side");
+        assert_eq!(
+            side.rect.y, 30.0,
+            "the sidebar only needs to clear the short submit float, not the tall article: {:?}",
+            side.rect
+        );
+        assert_eq!(
+            side.rect.x - 24.0,
+            article.rect.right(),
+            "the sidebar's margin box fits exactly beside the article"
+        );
     }
 
     #[test]
@@ -11366,6 +11491,18 @@ mod tests {
             &picture(20, 10),
         );
         assert_eq!(by_id(&missing.1, &missing.0, "i").rect.w, 0.0);
+    }
+
+    #[test]
+    fn mathml_space_uses_its_presentational_dimensions() {
+        let (doc, root) = laid_out(
+            "<div><math><mspace id=space width='77px' height='23px'></mspace></math></div>",
+            "",
+            400.0,
+            &Images::default(),
+        );
+        let space = by_id(&root, &doc, "space");
+        assert_eq!((space.rect.w, space.rect.h), (77.0, 23.0));
     }
 
     #[test]
@@ -16600,6 +16737,40 @@ mod tests {
         assert_eq!(
             a.rect.w, 100.0,
             "the basis, not the content, is the main size"
+        );
+    }
+
+    #[test]
+    fn editorial_grid_shrinks_its_percentage_minimum_heading() {
+        let (doc, root, _) = layout(
+            "<div id=row><div id=container><div id=item><a id=link></a><div id=info><a id=heading>NSA maakt bekend welke encryptiestandaarden door AI onveilig zijn</a></div></div></div></div>",
+            "#row{display:flex;width:300px}#container{display:flex;width:320px}\
+             #item{display:grid;grid-auto-flow:column;grid-template-rows:106px;width:100%;height:125px}\
+             #link{display:flex;min-width:84px}#info{display:flex;flex-direction:column;overflow:hidden}\
+             #heading{display:block;min-width:100%;overflow:hidden}",
+            400.0,
+        );
+        assert_eq!(
+            (
+                by_id(&root, &doc, "container").rect.w,
+                by_id(&root, &doc, "link").rect.w,
+                by_id(&root, &doc, "info").rect.w,
+            ),
+            (300.0, 84.0, 216.0)
+        );
+    }
+
+    #[test]
+    fn a_fixed_width_flex_item_shrinks_to_its_container() {
+        let (doc, root, _) = layout(
+            "<div id=c><div id=a></div></div>",
+            "#c{display:flex;width:300px}#a{width:320px;height:20px}",
+            400.0,
+        );
+        assert_eq!(
+            by_id(&root, &doc, "a").rect.w,
+            300.0,
+            "the default flex shrink must fit the item to the container"
         );
     }
 

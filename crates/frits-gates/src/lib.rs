@@ -65,7 +65,7 @@ pub fn callback_to(doc: &Document, url: &Url) -> Option<String> {
 
 /// The address inside the first `decodeURIComponent('…')` in `text`, decoded.
 ///
-/// Read a callback only when it names one of the two addresses a privacy gate actually uses.
+/// Read a callback only when it names one of the addresses a privacy gate actually uses.
 /// Checking the parsed path, rather than searching the whole string, keeps a lookalike such as
 /// `/privacy-gate/acceptance` or a callback mentioned in an unrelated query from being walked.
 fn callback_target(raw: &str, base: &Url) -> Option<Url> {
@@ -77,7 +77,10 @@ fn callback_target(raw: &str, base: &Url) -> Option<Url> {
         return None;
     }
     let path = target.path.as_str();
-    (path == "/privacy-gate/accept" || path.contains("privacygate-confirm")).then_some(target)
+    (path == "/privacy-gate/accept"
+        || path == "/privacy-gate/store/"
+        || path.contains("privacygate-confirm"))
+    .then_some(target)
 }
 
 /// A gate hands its callback over percent-encoded and lets the page decode it, which is how the
@@ -255,6 +258,17 @@ mod tests {
         );
     }
 
+    /// Tweakers' current gate uses the same script form, but stores consent at a new endpoint.
+    #[test]
+    fn tweakers_gate_store_callback_is_read_with_its_query() {
+        const GATE: &str = r#"<!doctype html><title>Privacygate</title>
+            <script>const callbackUrl = new URL(decodeURIComponent('https%3A%2F%2Ftweakers.net%2Fprivacy-gate%2Fstore%2F%3FreturnUrl%3Dabc%257Chttps%253A%252F%252Ftweakers.net%252F%26authId%3Dtest'))</script>"#;
+        assert_eq!(
+            at_gate(GATE).as_deref(),
+            Some("https://tweakers.net/privacy-gate/store/?returnUrl=abc%7Chttps%3A%2F%2Ftweakers.net%2F&authId=test")
+        );
+    }
+
     /// The endpoint match is deliberately exact for the new spelling. A longer path, a non-HTTP
     /// scheme, or credentials in the URL is not a callback that should be followed automatically.
     #[test]
@@ -262,6 +276,8 @@ mod tests {
         for raw in [
             "https://www.nu.nl/privacy-gate/acceptance?authId=x",
             "https://www.nu.nl/privacy-gate/accept.evil?authId=x",
+            "https://www.nu.nl/privacy-gate/store/acceptance?authId=x",
+            "https://www.nu.nl/privacy-gate/store.evil?authId=x",
             "https://user@www.nu.nl/privacy-gate/accept?authId=x",
             "javascript:https://www.nu.nl/privacy-gate/accept?authId=x",
         ] {

@@ -840,6 +840,139 @@ fn offset_dimensions_come_from_the_layout_rectangle() {
 }
 
 #[test]
+fn optimistic_geometry_tracks_details_and_image_buttons() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var box = document.createElement('div');
+           box.style.cssText = 'width:120px;height:40px';
+           document.body.appendChild(box);
+           var boxSize = [box.offsetWidth, box.offsetHeight].join(':');
+           var details = document.createElement('details');
+           details.innerHTML = '<summary>a</summary>b';
+           document.body.appendChild(details);
+           var closed = details.offsetHeight;
+           details.open = true;
+           var opened = details.offsetHeight;
+           var input = document.createElement('input');
+           input.type = 'image';
+           input.style.display = 'inline-block';
+           document.body.appendChild(input);
+           input.setAttribute('width', '100');
+           input.setAttribute('height', '100');
+           [boxSize, closed > 0, opened > closed, input.offsetWidth, input.offsetHeight].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "120:40|true|true|100|100",
+        "geometry after optimistic writes comes from real layout: {out:?}"
+    );
+}
+
+#[test]
+fn optimistic_geometry_sizes_inline_svg() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var host = document.createElement('div');
+           host.innerHTML = '<svg width="42" height="42" xmlns="http://www.w3.org/2000/svg"></svg>';
+           document.body.appendChild(host);
+           var box = host.firstChild.getBoundingClientRect();
+           [box.width, box.height].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "42|42");
+}
+
+#[test]
+fn scroll_into_view_requests_normalized_alignment_from_the_engine() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        "document.body.scrollIntoView({block: 'center', inline: 'end'});\n\
+         document.body.scrollIntoView(false);",
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.effects,
+        vec![
+            Effect::ScrollIntoView {
+                node: 3,
+                block: "center".into(),
+                inline: "end".into(),
+            },
+            Effect::ScrollIntoView {
+                node: 3,
+                block: "end".into(),
+                inline: "nearest".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn scroll_into_view_is_visible_to_the_same_script() {
+    let mut page = page();
+    page.viewport = [800.0, 600.0, 0.0, 0.0];
+    page.rects = vec![
+        (1, [0.0, 0.0, 800.0, 1500.0]),
+        (10, [20.0, 400.0, 100.0, 50.0]),
+    ];
+    page.scroll_sizes = vec![(1, [800.0, 1500.0]), (10, [100.0, 50.0])];
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.evaluate(
+        r#"var target = document.querySelector('a');
+           target.scrollIntoView({block: 'start'});
+           var first = [scrollY, pageYOffset, target.getBoundingClientRect().top].join(':');
+           target.scrollIntoView({block: 'nearest'});
+           var second = [scrollY, target.getBoundingClientRect().top].join(':');
+           document.body.removeChild(target);
+           target.scrollIntoView({block: 'start'});
+           [first, second, scrollY].join('|');"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "400:400:0|400:0|400",
+        "offset, aliases, rectangles, repeated nearest alignment, and detached targets agree"
+    );
+}
+
+#[test]
+fn scroll_into_view_measures_a_new_target_before_returning() {
+    let mut page = page();
+    page.viewport = [800.0, 600.0, 0.0, 0.0];
+    page.rects = vec![(1, [0.0, 0.0, 800.0, 1500.0])];
+    page.scroll_sizes = vec![(1, [800.0, 1500.0])];
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&page).error, None);
+    let out = runtime.evaluate(
+        r#"var late = document.createElement('div');
+           late.style.cssText = 'height:100px;margin-top:400px';
+           document.body.appendChild(late);
+           var after = document.createElement('div');
+           after.style.height = '1000px';
+           document.body.appendChild(after);
+           late.scrollIntoView({block: 'start'});
+           [scrollY, late.getBoundingClientRect().top].join('|');"#,
+        &page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    let values: Vec<f64> = out
+        .value
+        .split('|')
+        .map(|value| value.parse::<f64>().expect("numeric scroll result"))
+        .collect();
+    assert_eq!(values.len(), 2, "{out:?}");
+    assert!(values[0] > 0.0, "a new target should scroll: {out:?}");
+    assert!(
+        values[1].abs() < 0.01,
+        "the new target should be at the viewport start immediately: {out:?}"
+    );
+}
+
+#[test]
 fn anchor_href_resolves_and_rel_reflects_the_attribute() {
     let mut runtime = opened();
     assert_eq!(
@@ -1476,6 +1609,22 @@ fn a_script_reads_what_the_page_was_written_with() {
 }
 
 #[test]
+fn attribute_maps_support_numeric_and_named_access() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            r#"var attrs = document.body.querySelector('a').attributes;
+               [attrs[0].nodeName, attrs[0].name, attrs[0].value,
+                attrs[1].nodeName, attrs[1].value,
+                attrs.item(0) === attrs[0],
+                attrs.namedItem('HREF') === attrs[0]].join('|')"#
+        ),
+        "href|href|/two.html|rel|next|true|true"
+    );
+}
+
+#[test]
 fn a_selector_finds_the_elements_a_page_would_have_found() {
     let mut runtime = opened();
     assert_eq!(
@@ -1594,6 +1743,105 @@ fn one_element_is_one_object_while_its_document_lives() {
         "true",
         "an element read twice, even in two scripts, is the one element it was the first time"
     );
+}
+
+#[test]
+fn html_interfaces_and_control_reflections_are_shared_by_created_elements() {
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&fields()).error, None);
+    let out = runtime.evaluate(
+        r#"var parsed = document.getElementById('q');
+           var created = document.createElement('input');
+           created.type = 'checkbox';
+           created.checked = true;
+           created.value = 'yes';
+           created.required = true;
+           var area = document.createElement('textarea');
+           area.value = 'hello';
+           [parsed instanceof HTMLInputElement,
+            document.getElementById('note') instanceof HTMLTextAreaElement,
+            created instanceof HTMLInputElement,
+            created instanceof HTMLElement,
+            area instanceof HTMLTextAreaElement,
+            created.value, created.checked, created.required,
+            created.getAttribute('required'), area.value, area.textContent].join('|')"#,
+        &fields(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "true|true|true|true|true|yes|true|true||hello|hello",
+        "parsed and created elements share the same interfaces and writable reflections: {out:?}"
+    );
+}
+
+#[test]
+fn standard_dom_reflections_and_label_associations_stay_linked() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var input = document.createElement('input');
+           input.id = 'new-field';
+           document.body.appendChild(input);
+           var label = document.createElement('label');
+           label.htmlFor = 'new-field';
+           document.body.appendChild(label);
+           var choices = document.createElement('datalist');
+           choices.id = 'choices';
+           document.body.appendChild(choices);
+           input.list = 'choices';
+           var image = document.createElement('img');
+           image.srcset = 'a.png 1x';
+           image.sizes = '100vw';
+           var script = document.createElement('script');
+           script.async = true;
+           script.defer = true;
+           var file = document.createElement('input');
+           file.type = 'file';
+           [input.labels.length === 1 && input.labels[0] === label,
+            label.control === input, image.srcset, image.sizes,
+            script.async, script.defer, file.files instanceof FileList,
+            file.files.length, input.list === choices, document.visibilityState,
+            'autocomplete' in input, 'dirName' in input,
+            'width' in input, 'height' in input].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|true|a.png 1x|100vw|true|true|true|0|true|visible|true|true|true|true"
+    );
+}
+
+#[test]
+fn form_state_selectors_use_live_constraint_state() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var input = document.createElement('input');
+           input.id = 'selector-field';
+           document.body.appendChild(input);
+           var out = [
+             !!document.querySelector('#selector-field:valid'),
+             !!document.querySelector('#selector-field:optional'),
+             !!document.querySelector('#selector-field:read-write')
+           ];
+           input.setCustomValidity('bad');
+           out.push(!!document.querySelector('#selector-field:invalid'));
+           input.setCustomValidity('');
+           input.setAttribute('required', 'true');
+           out.push(!!document.querySelector('#selector-field:required'));
+           input.setAttribute('type', 'number');
+           input.setAttribute('min', '10');
+           input.setAttribute('max', '20');
+           input.setAttribute('value', '15');
+           out.push(!!document.querySelector('#selector-field:in-range'));
+           input.setAttribute('value', '25');
+           out.push(!!document.querySelector('#selector-field:out-of-range'));
+           input.setAttribute('readonly', 'readonly');
+           out.push(!!document.querySelector('#selector-field:read-only'));
+           out.join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "true|true|true|true|true|true|true|true");
 }
 
 #[test]
@@ -2651,18 +2899,37 @@ fn what_a_field_holds_is_read_as_value_and_a_paragraph_has_no_such_thing() {
         "undefined"
     );
 
-    // Writing one is refused the same way the three read-only properties are: the reader changes a field
-    // with a keyboard, and a script has no channel for it here.
-    let out = runtime.run("document.getElementById('q').value = 'typed'", &fields());
-    let error = out.error.unwrap_or_default();
-    assert!(
-        error.contains("cannot change this document"),
-        "a write has to be refused out loud: {error}"
+    // A script can write the current value of a field. The write is an attribute effect, so the engine
+    // can apply it, and the same script immediately reads the new value back.
+    let out = runtime.evaluate(
+        "var field = document.getElementById('q'); field.value = 'typed'; [field.value, field.getAttribute('value')].join('|')",
+        &fields(),
     );
-    assert_eq!(
-        read_fields(&mut runtime, "document.getElementById('q').value"),
-        "search",
-        "and the refusal means it, in this script and in the next"
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "typed|typed", "{out:?}");
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SetAttr { node: 3, name, value }
+                if name == "value" && value == "typed"
+        )),
+        "writing value should reach the engine as an attribute write: {:?}",
+        out.effects
+    );
+
+    // A textarea's value is its text, so writing it replaces the text rather than an attribute.
+    let out = runtime.evaluate(
+        "var field = document.getElementById('note'); field.value = 'edited'; [field.value, field.textContent].join('|')",
+        &fields(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "edited|edited", "{out:?}");
+    assert!(
+        out.effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Text { node: 6, .. })),
+        "writing a textarea value should reach the engine as a text write: {:?}",
+        out.effects
     );
 }
 
@@ -2718,9 +2985,8 @@ fn what_a_box_stands_settled_at_is_read_as_checked_and_a_field_has_no_such_thing
         "and the mark coming off is the answer changing, the document being where the mark lives"
     );
 
-    // A box is settled or not settled; nothing else has such a state. Answering `false` for a field or a
-    // paragraph would tell a page it was looking at a box with the mark off, which is a claim about the
-    // element rather than the truth about it — the same reason neither answers anything for `value`.
+    // Every input exposes the `checked` IDL attribute, although only checkbox and radio inputs use its
+    // state. An unrelated element does not expose it.
     assert_eq!(
         read_boxes(
             &mut runtime,
@@ -2728,26 +2994,24 @@ fn what_a_box_stands_settled_at_is_read_as_checked_and_a_field_has_no_such_thing
             "[String(document.getElementById('q').checked), \
              String(document.getElementById('plain').checked)].join('|')"
         ),
-        "undefined|undefined",
-        "a field a reader writes into and a paragraph have nothing to settle and answer nothing"
+        "false|undefined",
+        "a text input answers false for the unused checkbox state; a paragraph has no such property"
     );
 
-    // A box is settled by a reader, with a press or the space bar. A script that tries to tick one is
-    // refused out loud, the way writing a field's words is refused, and the refusal holds afterwards.
-    let out = runtime.run("document.getElementById('box').checked = true", &unmarked);
-    let error = out.error.unwrap_or_default();
-    assert!(
-        error.contains("cannot change this document"),
-        "a write has to be refused out loud: {error}"
+    // A script can set the mark on a box. The write is an attribute effect and is visible immediately.
+    let out = runtime.evaluate(
+        "var field = document.getElementById('box'); field.checked = true; [field.checked, field.hasAttribute('checked')].join('|')",
+        &unmarked,
     );
-    assert_eq!(
-        read_boxes(
-            &mut runtime,
-            &unmarked,
-            "document.getElementById('box').checked"
-        ),
-        "false",
-        "and the refusal means it, in this script and in the next"
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "true|true", "{out:?}");
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SetAttr { node: 8, name, .. } if name == "checked"
+        )),
+        "writing checked should reach the engine as an attribute write: {:?}",
+        out.effects
     );
 }
 
@@ -3112,18 +3376,29 @@ fn a_select_tells_a_script_the_option_it_stands_at() {
          it was looking at an empty one"
     );
 
-    // Choosing from a script is refused out loud, like every other way a page might try to change the
-    // document it is only allowed to read: the reader chooses with a pointer or the keyboard.
-    let out = runtime.run("document.getElementById('marked').value = 'c'", &selects());
-    let error = out.error.unwrap_or_default();
-    assert!(
-        error.contains("cannot change this document"),
-        "a write has to be refused out loud: {error}"
+    // Choosing from a script moves the selection and writes the corresponding option attributes. The
+    // new value and selectedIndex are visible in the same script.
+    let out = runtime.evaluate(
+        "var s = document.getElementById('marked'); s.value = 'c'; [s.value, s.selectedIndex, s.options[2].selected, s.options[1].selected].join('|')",
+        &selects(),
     );
-    assert_eq!(
-        read_selects(&mut runtime, "document.getElementById('marked').value"),
-        "b",
-        "and the refusal means it, in this script and in the next"
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "c|2|true|false", "{out:?}");
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SetAttr { node: 6, name, .. } if name == "selected"
+        )),
+        "selecting an option should write its selected attribute: {:?}",
+        out.effects
+    );
+    assert!(
+        out.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::RemoveAttr { node: 5, name } if name == "selected"
+        )),
+        "a single select should clear the previously selected option: {:?}",
+        out.effects
     );
 }
 
@@ -3270,30 +3545,79 @@ fn a_select_shows_a_script_the_list_it_stands_in() {
          wrote rather than one the engine handed it"
     );
 
-    // Choosing from a script is refused out loud, like every other way a page might try to move the
-    // document it is only allowed to read: the reader chooses, with a pointer or the keyboard.
-    for (id, write) in [
-        ("marked", "selectedIndex = 2"),
-        ("marked", "options = []"),
-        ("m-b", "selected = true"),
+    // The selection setters are writable, while the live `options` collection itself remains
+    // read-only. Each write is visible through the select and its options in the same script.
+    for (source, expected) in [
+        ("var s = document.getElementById('marked'); s.selectedIndex = 2; [s.selectedIndex, s.value, s.options[2].selected].join('|')", "2|c|true"),
+        ("var s = document.getElementById('marked'), o = s.options[2]; o.selected = true; [o.selected, s.selectedIndex, s.options[1].selected].join('|')", "true|2|false"),
     ] {
-        let out = runtime.run(
-            &format!("document.getElementById('{id}').{write}"),
-            &selects(),
-        );
-        let error = out.error.unwrap_or_default();
-        assert!(
-            error.contains("cannot change this document"),
-            "`{write}` has to be refused out loud: {error}"
-        );
+        let out = runtime.evaluate(source, &selects());
+        assert_eq!(out.error, None, "{source}: {out:?}");
+        assert_eq!(out.value, expected, "{source}");
     }
+    let out = runtime.run("document.getElementById('marked').options = []", &selects());
+    let error = out.error.unwrap_or_default();
+    assert!(
+        error.contains("cannot change this document"),
+        "the options collection itself is read-only: {error}"
+    );
     assert_eq!(
         read_selects(
             &mut runtime,
             "document.getElementById('marked').selectedIndex"
         ),
         "1",
-        "and the refusal means it, in this script and in the next"
+        "a refused collection write does not move the selection"
+    );
+}
+
+#[test]
+fn script_created_selects_and_optgroups_keep_selection_state() {
+    // An option below an optgroup belongs to the select's selection state, and selecting it clears
+    // the old sibling's attribute as well as changing the getter's answer.
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    let out = runtime.evaluate(
+        "var s = document.getElementById('grouped'); s.options[0].selected = true; [s.selectedIndex, s.value, s.options[1].hasAttribute('selected')].join('|')",
+        &selects(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "0|ga|false", "{out:?}");
+
+    // Clearing the standing option in a grouped select really leaves it with no selection. The
+    // fallback-to-first rule for an initially unmarked select must not resurrect an option here.
+    let mut runtime = Runtime::new();
+    runtime.open(&selects());
+    let out = runtime.evaluate(
+        "var s = document.getElementById('grouped'); s.selectedIndex = -1; [s.selectedIndex, s.value, s.options[0].selected, s.options[1].selected].join('|')",
+        &selects(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "-1||false|false", "{out:?}");
+
+    // The same rules apply after a page builds the whole tree itself, before inserting it into the
+    // document: an optgroup is still just a branch in the select's option list.
+    let mut runtime = Runtime::new();
+    runtime.open(&page());
+    let out = runtime.evaluate(
+        r#"var s = document.createElement('select');
+           var group = document.createElement('optgroup');
+           var a = document.createElement('option');
+           var b = document.createElement('option');
+           a.value = 'a'; a.textContent = 'A';
+           b.value = 'b'; b.textContent = 'B';
+           group.appendChild(a); s.appendChild(group); s.appendChild(b);
+           s.selectedIndex = 1;
+           var first = [s.options.length, s.selectedIndex, s.value, s.options[0].selected, s.options[1].selected].join('|');
+           s.options[0].selected = true;
+           var second = [s.selectedIndex, s.value, s.options[0].selected, s.options[1].hasAttribute('selected')].join('|');
+           first + ' / ' + second"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "2|1|b|false|true / 0|a|true|false",
+        "a detached select and its grouped options use the same selection semantics: {out:?}"
     );
 }
 
@@ -3430,16 +3754,18 @@ fn a_page_reads_where_the_reader_stands_in_a_field() {
         "standing somewhere is not choosing anything"
     );
 
-    // A place is read and not written, like the rest of the document: the reader puts their own, with the
-    // pointer or the keys, and a page that reaches for the writer's side of it is told so out loud.
+    // Script can choose the same range as the reader, including its direction. The ends remain
+    // clamped to the field's words and the direction is exposed to the page.
     let mut runtime = Runtime::new();
     runtime.open(&fields());
-    let out = runtime.run("document.getElementById('q').selectionStart = 0", &fields());
-    let error = out.error.unwrap_or_default();
-    assert!(
-        error.contains("cannot change this document"),
-        "a write has to be refused out loud: {error}"
+    let out = runtime.evaluate(
+        "var q = document.getElementById('q'); \
+         q.setSelectionRange(1, 4, 'backward'); \
+         [q.selectionStart, q.selectionEnd, q.selectionDirection].join('|')",
+        &fields(),
     );
+    assert_eq!(out.error, None, "selection should be writable: {out:?}");
+    assert_eq!(out.value, "1|4|backward");
 }
 
 /// …and holding those words into the bargain, which is what a keystroke does: the words change and the
@@ -4165,6 +4491,150 @@ fn inner_html_writes_a_fragment_effect_for_the_engine_to_parse() {
 }
 
 #[test]
+fn inner_html_materializes_made_children_and_form_owners() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var detached = document.createElement('div');
+           detached.innerHTML = '<form id="detached-form"></form><input form="detached-form">';
+           var attached = document.createElement('div');
+           document.body.appendChild(attached);
+           attached.innerHTML = '<form id="attached-form"></form><input form="attached-form">';
+           var foreign = document.createElement('div');
+           foreign.innerHTML = '<svg><circle></circle></svg><math><mspace></mspace></math>';
+           [detached.firstChild.nodeName, detached.lastChild.form === detached.firstChild,
+            attached.firstChild.nodeName, attached.lastChild.form === attached.firstChild,
+            detached.firstChild.nextSibling === detached.lastChild,
+            document.getElementById('attached-form') === attached.firstChild,
+            document.getElementById('detached-form') === null,
+            foreign.firstChild.namespaceURI, foreign.firstChild.firstChild.namespaceURI,
+            foreign.lastChild.firstChild.namespaceURI].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "FORM|true|FORM|true|true|true|true|http://www.w3.org/2000/svg|http://www.w3.org/2000/svg|http://www.w3.org/1998/Math/MathML"
+    );
+}
+
+#[test]
+fn insert_adjacent_html_parses_and_inserts_at_every_position() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var target = document.getElementById('headline');
+           target.insertAdjacentHTML('beforebegin', '<span id="before"></span><span id="before2"></span>');
+           target.insertAdjacentHTML('afterbegin', '<span id="begin"></span>');
+           target.insertAdjacentHTML('beforeend', '<span id="end"></span>');
+           target.insertAdjacentHTML('afterend', '<span id="after"></span><span id="after2"></span>');
+           var detached = document.createElement('div');
+           detached.insertAdjacentHTML('afterbegin', '<i id="detached-begin"></i>middle');
+           detached.insertAdjacentHTML('beforeend', '<i id="detached-end"></i>');
+           detached.insertAdjacentHTML('beforebegin', '<i id="ignored"></i>');
+           detached.insertAdjacentHTML('afterend', '<i id="also-ignored"></i>');
+           var error = '';
+           try { target.insertAdjacentHTML('bad', '<span></span>'); }
+           catch (e) { error = e.name; }
+           [document.getElementById('before2').nextSibling === target,
+            target.firstChild.id, target.lastChild.id,
+            target.nextSibling.id, target.nextSibling.nextSibling.id,
+            detached.children.length, detached.firstChild.id, detached.textContent,
+            detached.lastChild.id, document.getElementById('ignored') === null,
+            document.getElementById('also-ignored') === null, error].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|begin|end|after|after2|2|detached-begin|middle|detached-end|true|true|SyntaxError"
+    );
+}
+
+#[test]
+fn compat_mode_comes_from_the_documents_rendering_mode() {
+    let mut runtime = opened();
+    let cases = [
+        (frits_core::dom::Quirks::NoQuirks, "CSS1Compat"),
+        (frits_core::dom::Quirks::LimitedQuirks, "CSS1Compat"),
+        (frits_core::dom::Quirks::QuirksMode, "BackCompat"),
+    ];
+    for (quirks, expected) in cases {
+        let mut page = page();
+        page.quirks = quirks;
+        let out = runtime.evaluate(
+            "[document.compatMode, document.compatibility].join('|')",
+            &page,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value, format!("{expected}|{expected}"));
+    }
+}
+
+#[test]
+fn computed_styles_use_the_cascade_and_current_inline_declarations() {
+    let mut css_page = page();
+    let mut elements = document();
+    elements[1].children.push(11);
+    elements.push(Element {
+        node: 11,
+        tag: "style".into(),
+        parent: 2,
+        text: "#headline { display: inline; color: rgb(1, 2, 3); \
+               background-color: rgb(4, 5, 6); position: relative; visibility: hidden }"
+            .into(),
+        ..Default::default()
+    });
+    css_page.elements = elements;
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open(&css_page).error, None);
+    let out = runtime.evaluate(
+        r#"var headline = document.getElementById('headline');
+           var computed = getComputedStyle(headline);
+           var before = [computed.display, computed.getPropertyValue('color'),
+               computed.getPropertyValue('background-color'), computed.position,
+               computed.visibility, computed instanceof CSSStyleDeclaration,
+               document.defaultView === window].join('|');
+           headline.style.setProperty('color', 'rgb(7, 8, 9)');
+           headline.setAttribute('data-style-test', 'yes');
+           [before, computed.color, computed.getPropertyValue('DISPLAY'),
+            computed.getPropertyPriority('color'), headline.style.color].join('|')"#,
+        &css_page,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "inline|rgb(1, 2, 3)|rgb(4, 5, 6)|relative|hidden|true|true|rgb(7, 8, 9)|inline||rgb(7, 8, 9)"
+    );
+}
+
+#[test]
+fn computed_styles_cover_semantic_elements_and_detached_nodes() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var mark = document.createElement('mark');
+           var ruby = document.createElement('div');
+           ruby.innerHTML = '<ruby><rp></rp><rt></rt></ruby>';
+           var rp = ruby.firstChild.firstChild, rt = rp.nextSibling;
+           var figure = document.createElement('figure');
+           var figcaption = document.createElement('figcaption');
+           [getComputedStyle(mark).backgroundColor,
+            getComputedStyle(mark).display, getComputedStyle(rp).display,
+            getComputedStyle(rt).display,
+            mark instanceof HTMLElement && !(mark instanceof HTMLUnknownElement),
+            ruby.firstChild instanceof HTMLElement && !(ruby.firstChild instanceof HTMLUnknownElement),
+            rp instanceof HTMLElement && !(rp instanceof HTMLUnknownElement),
+            rt instanceof HTMLElement && !(rt instanceof HTMLUnknownElement),
+            figure instanceof HTMLElement && !(figure instanceof HTMLUnknownElement),
+            figcaption instanceof HTMLElement && !(figcaption instanceof HTMLUnknownElement)].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "rgb(255, 255, 0)|inline|none|inline|true|true|true|true|true|true"
+    );
+}
+
+#[test]
 fn a_custom_element_is_upgraded_and_connected() {
     let mut elements = document();
     elements[2].children.push(11);
@@ -4219,6 +4689,46 @@ fn dom_views_reflect_styles_attributes_and_owner_document() {
     assert_eq!(
         out.value,
         "true|true|true|2|href|/two.html|true|display: none; background-color: blue; height: 20px|none||20px|red|display: none; background-color: blue; height: 20px|/next.html|true"
+    );
+}
+
+#[test]
+fn microdata_values_properties_and_top_level_items_follow_the_dom() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var container = document.createElement('div');
+           container.innerHTML =
+             '<div id="root" itemscope itemtype="http://example.net/user">' +
+               '<span id="name" itemprop="name">Elizabeth</span>' +
+               '<meta itemprop="code" content="X">' +
+               '<a itemprop="url" href="/me">Me</a>' +
+               '<data itemprop="product" value="42">Answer</data>' +
+               '<time itemprop="date" datetime="2024-01-02">yesterday</time>' +
+               '<div id="child" itemprop="child" itemscope itemtype="http://example.net/child">' +
+                 '<span itemprop="name">Nested</span></div></div>' +
+             '<div id="other" itemscope itemtype="http://example.net/other">' +
+               '<span itemprop="name">Other</span></div>';
+           document.body.appendChild(container);
+           var root = document.getElementById('root');
+           var name = document.getElementById('name');
+           var child = document.getElementById('child');
+           var properties = root.properties;
+           name.itemProp.add('alias');
+           var all = document.getItems();
+           var users = document.getItems('http://example.net/user');
+           [root.itemScope, root.itemType, name.itemValue, properties.name.length,
+            properties.name[0].itemValue, properties.code[0].itemValue,
+            properties.url[0].itemValue, properties.product[0].itemValue,
+            properties.date[0].itemValue, properties.child.length,
+            child.properties.name[0].itemValue, name.itemProp.contains('alias'),
+            all.length, users.length, users[0] === root].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|http://example.net/user|Elizabeth|1|Elizabeth|X|https://example.test:8443/me|42|2024-01-02|1|Nested|true|2|1|true",
+        "microdata values, nested boundaries, token lists, and top-level lookup agree: {out:?}"
     );
 }
 
@@ -4351,6 +4861,28 @@ fn media_query_listeners_follow_changes_without_duplicate_callbacks() {
         removed.value, changed.value,
         "removed listeners must stay silent"
     );
+}
+
+#[test]
+fn text_decoder_round_trips_utf8_and_handles_bom_and_errors() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var encoder = new TextEncoder(), decoder = new TextDecoder();
+           var encoded = encoder.encode('Aé😀');
+           var bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x41]);
+           var fatal = false;
+           try { new TextDecoder('utf-8', {fatal:true}).decode(new Uint8Array([0xff])); }
+           catch (e) { fatal = e instanceof TypeError; }
+           var unsupported = false;
+           try { new TextDecoder('latin1'); } catch (e) { unsupported = e instanceof RangeError; }
+           [decoder.decode(encoded), decoder.decode(bom),
+            new TextDecoder('utf-8', {ignoreBOM:true}).decode(bom),
+            decoder.decode(new Uint8Array([0xff])), fatal, unsupported,
+            decoder.encoding].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "Aé😀|A|\u{feff}A|\u{fffd}|true|true|utf-8");
 }
 
 #[test]
@@ -4762,6 +5294,183 @@ fn contextual_fragments_parse_and_insert_in_order() {
 }
 
 #[test]
+fn shadow_roots_keep_host_light_dom_and_slots_separate() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var host = document.createElement('div');
+           document.body.appendChild(host);
+           var root = host.attachShadow({mode: 'open', delegatesFocus: true});
+           root.innerHTML = '<span id="shadow-label">Shadow</span><slot name="title"></slot><slot></slot>';
+           var titled = document.createElement('span');
+           titled.slot = 'title';
+           titled.textContent = 'Titled';
+           var fallback = document.createElement('span');
+           fallback.textContent = 'Fallback';
+           host.appendChild(titled);
+           host.appendChild(fallback);
+           var slots = root.querySelectorAll('slot');
+           var named = root.querySelector('slot[name="title"]');
+           var closedHost = document.createElement('div');
+           var closed = closedHost.attachShadow({mode: 'closed'});
+           var duplicate = false;
+           try { host.attachShadow({mode: 'open'}); } catch (e) { duplicate = true; }
+           [host.shadowRoot === root, root instanceof ShadowRoot, root.host === host,
+            root.mode, root.delegatesFocus, root.nodeType, root.getRootNode() === root,
+            root.querySelector('#shadow-label').textContent,
+            host.querySelector('#shadow-label') === null, host.querySelector('span') === titled,
+            named.assignedNodes()[0] === titled, named.assignedElements().length,
+            slots[1].assignedNodes()[0] === fallback, slots[1].assignedElements().length,
+            closedHost.shadowRoot === null, closed.mode, closed.host === closedHost,
+            duplicate].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|true|true|open|true|11|true|Shadow|true|true|true|1|true|1|true|closed|true|true",
+        "shadow trees, host boundaries, modes, and slot assignment stay distinct: {out:?}"
+    );
+}
+
+#[test]
+fn selection_ranges_follow_dom_boundaries_and_text() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var host = document.createElement('div');
+           host.innerHTML = 'Hello <b>world</b>!';
+           document.body.appendChild(host);
+           var first = host.firstChild;
+           var bold = host.querySelector('b');
+           var last = bold.firstChild;
+           var range = document.createRange();
+           range.setStart(first, 2);
+           range.setEnd(last, 3);
+           var selection = window.getSelection();
+           selection.removeAllRanges();
+           selection.addRange(range);
+           var selected = [selection instanceof Selection, selection === window.getSelection(),
+             selection.rangeCount, selection.anchorNode === first, selection.focusNode === last,
+             selection.anchorOffset, selection.focusOffset, selection.isCollapsed,
+             selection.toString(), range.toString()].join('|');
+           range.selectNode(bold);
+           var node = [range.startContainer === host, range.startOffset, range.endOffset,
+             range.commonAncestorContainer === host, range.toString()].join('|');
+           range.selectNodeContents(host);
+           var contents = range.toString();
+           selection.collapse(first, 1);
+           var collapsed = [selection.isCollapsed, selection.toString(), selection.type,
+             selection.anchorNode === first, selection.anchorOffset].join('|');
+           selection.extend(last, 2);
+           var extended = [selection.isCollapsed, selection.anchorOffset, selection.focusOffset,
+             selection.toString()].join('|');
+           [selected, node, contents, collapsed, extended].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|true|1|true|true|2|3|false|llo wor|llo wor|true|1|2|true|world|Hello world!|true||Caret|true|1|false|1|2|ello wo",
+        "range text, node boundaries, and selection direction use one DOM tree: {out:?}"
+    );
+}
+
+#[test]
+fn nested_slots_flatten_in_tree_order_and_closed_roots_stay_reachable() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var host = document.createElement('div');
+           document.body.appendChild(host);
+           var root = host.attachShadow({mode: 'open'});
+           root.innerHTML = '<slot name="a"><slot name="b"><span id="fallback">F</span></slot></slot><slot name="b"></slot>';
+           var assigned = document.createElement('span');
+           assigned.slot = 'b';
+           assigned.id = 'assigned';
+           host.appendChild(assigned);
+           var slots = root.querySelectorAll('slot');
+           var flat = slots[0].assignedNodes({flatten: true});
+           var closedHost = document.createElement('div');
+           var closed = closedHost.attachShadow({mode: 'closed'});
+           closed.innerHTML = '<span id="hidden">C</span><slot></slot>';
+           var light = document.createElement('span');
+           light.textContent = 'L';
+           closedHost.appendChild(light);
+           var closedSlot = closed.querySelector('slot');
+           [slots.length, slots[0].assignedNodes().length,
+            slots[1].assignedNodes()[0] === assigned, slots[2].assignedNodes().length,
+            flat.length, flat[0] === assigned, closedHost.shadowRoot === null,
+            closed.querySelector('#hidden').textContent, closed.getRootNode() === closed,
+            closedSlot.assignedNodes()[0] === light, closedHost.querySelector('#hidden') === null].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "3|0|true|0|1|true|true|C|true|true|true",
+        "nested fallback follows tree order and a closed root remains a real retained tree: {out:?}"
+    );
+}
+
+#[test]
+fn range_offsets_are_checked_and_selection_can_extend_backwards() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var host = document.createElement('div');
+           host.innerHTML = 'abcdef';
+           document.body.appendChild(host);
+           var text = host.firstChild;
+           var range = document.createRange();
+           var errors = [];
+           try { range.setStart(text, text.textContent.length + 1); }
+           catch (e) { errors.push(e.name); }
+           try { range.setStart(text, -1); }
+           catch (e) { errors.push(e.name); }
+           range.setStart(text, 4);
+           range.setEnd(text, 1);
+           var reversedRange = [range.startOffset, range.endOffset, range.collapsed].join(':');
+           var selection = window.getSelection();
+           selection.collapse(text, 4);
+           selection.extend(text, 1);
+           var backward = [selection.anchorOffset, selection.focusOffset,
+             selection.getRangeAt(0).startOffset, selection.getRangeAt(0).endOffset].join(':');
+           [errors.join(','), reversedRange, backward, selection.toString()].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "IndexSizeError,IndexSizeError|1:1:true|4:1:1:4|bcd",
+        "invalid offsets throw and a backward extension keeps its direction: {out:?}"
+    );
+}
+
+#[test]
+fn slots_assign_once_and_flatten_fallback_content() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var host = document.createElement('div');
+           document.body.appendChild(host);
+           var root = host.attachShadow({mode: 'open'});
+           root.innerHTML = '<slot name="x"></slot><slot name="x"></slot><slot><span id="fallback">F</span></slot>';
+           var first = document.createElement('span');
+           first.slot = 'x';
+           var second = document.createElement('span');
+           second.slot = 'x';
+           host.appendChild(first);
+           host.appendChild(second);
+           var slots = root.querySelectorAll('slot');
+           var fallback = slots[2].assignedNodes({flatten: true});
+           [slots[0].assignedNodes().length, slots[1].assignedNodes().length,
+            slots[0].assignedNodes()[0] === first, slots[0].assignedNodes()[1] === second,
+            slots[2].assignedNodes().length, fallback.length, fallback[0].id].join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value, "2|0|true|true|0|1|fallback",
+        "only the first matching slot receives nodes and fallback is used when flattened: {out:?}"
+    );
+}
+
+#[test]
 fn template_content_is_a_fragment_and_can_be_inserted() {
     let mut runtime = opened();
     let out = runtime.run(
@@ -4853,5 +5562,44 @@ fn document_fragment_factory_moves_a_live_node() {
               child.getRootNode() === fragment].join('|')"
         ),
         "11|true|true|true"
+    );
+}
+
+#[test]
+fn input_value_sanitization_validity_and_temporal_apis_work_together() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var input = document.createElement('input'); \
+             input.type = 'number'; input.value = 'not-a-number'; \
+             var sanitized = input.value; \
+             input.value = '5'; input.min = '1'; input.max = '10'; input.step = '2'; \
+             var valid = input.checkValidity(); input.stepUp(); var up = input.value; \
+             input.stepDown(); var down = input.value; \
+             input.type = 'date'; input.value = '2024-02-29'; \
+             var date = input.value; input.valueAsNumber = 0; \
+             var epoch = input.valueAsNumber; var dateObject = input.valueAsDate.getTime(); \
+             input.value = 'bad'; var badDate = input.value; \
+             var time = document.createElement('input'); time.type = 'time'; \
+             time.value = '12:34:56'; var timeValue = time.value; \
+             time.valueAsNumber = 0; var timeEpoch = time.value; \
+             var url = document.createElement('input'); url.type = 'url'; \
+             url.value = 'not a url'; var badUrl = url.checkValidity(); \
+             url.value = 'https://example.com/'; var goodUrl = url.checkValidity(); \
+             var email = document.createElement('input'); email.type = 'email'; \
+             email.value = 'not-an-email'; var badEmail = email.checkValidity(); \
+             email.value = 'a@example.com'; var goodEmail = email.checkValidity(); \
+             var form = document.createElement('form'); \
+             var required = document.createElement('input'); required.required = true; \
+             form.appendChild(required); var invalidForm = form.checkValidity(); \
+             required.value = 'ok'; var validForm = form.checkValidity(); \
+             var keyed = document.createElement('input'); keyed.accessKey = 'x'; \
+             keyed.setSelectionRange(0, 0); \
+             [sanitized, valid, up, down, date, epoch, dateObject, badDate, timeValue, \
+              timeEpoch, badUrl, goodUrl, badEmail, goodEmail, invalidForm, validForm, \
+              keyed.accessKeyLabel.indexOf('X') >= 0, keyed.selectionDirection].join('|')"
+        ),
+        "|true|7|5|2024-02-29|0|0||12:34:56|00:00|false|true|false|true|false|true|true|none"
     );
 }

@@ -450,7 +450,7 @@ impl<'a> Tokenizer<'a> {
         let bytes = self.src.as_bytes();
         let start = self.i;
         while let Some(b) = self.peek() {
-            if is_ws(b) || matches!(b, b'=' | b'>' | b'/' | b'"' | b'\'' | b'<') {
+            if is_ws(b) || matches!(b, b'=' | b'>' | b'/') {
                 break;
             }
             self.i += 1;
@@ -548,13 +548,14 @@ impl<'a> Tokenizer<'a> {
         None
     }
 
-    /// A run of name bytes: alphanumeric plus the punctuation real tag names
-    /// carry (`<o:p>`, `<my-tag>`).
+    /// A run of name bytes. HTML's tag-name state ends only at whitespace, `/`,
+    /// `>` or EOF; malformed names such as `<div<div>` retain the `<` as a
+    /// parse-error character rather than silently dropping it.
     fn read_name(&mut self) -> String {
         let bytes = self.src.as_bytes();
         let start = self.i;
         while let Some(b) = self.peek() {
-            if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'.')) {
+            if is_ws(b) || matches!(b, b'/' | b'>') {
                 break;
             }
             self.i += 1;
@@ -686,6 +687,23 @@ mod tests {
                     Attribute::new("hidden", ""),
                 ]
             )
+        );
+    }
+
+    #[test]
+    fn malformed_html5_names_keep_their_characters() {
+        assert_eq!(toks("<div<div>")[0], start("div<div", vec![]));
+        assert_eq!(
+            toks("<div foo<bar=''>")[0],
+            start("div", vec![Attribute::new("foo<bar", "")])
+        );
+        assert_eq!(
+            toks("<div foo=`bar`>")[0],
+            start("div", vec![Attribute::new("foo", "`bar`")])
+        );
+        assert_eq!(
+            toks("<div \"foo=''>")[0],
+            start("div", vec![Attribute::new("\"foo", "")])
         );
     }
 

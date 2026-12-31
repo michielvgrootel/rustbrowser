@@ -1341,6 +1341,14 @@
   // document nothing at all — which is what a page that builds a list and throws half of it away
   // deserves, and what one that builds ten thousand elements a second does not deserve to pay for.
   var made = null;
+  var control_states = new WeakMap(); // script-owned state which has no content attribute
+  var state_of = function (element) {
+    var state = control_states.get(element);
+    if (!state) { state = {}; control_states.set(element, state); }
+    return state;
+  };
+  var html_constructors = {}; // standard tag -> its HTML*Element interface
+  var html_known = {};        // standard tags whose interface is exactly HTMLElement
   var known = null;  // lazily fetched all-node rows, including text and detached nodes
   var row_list = null; // the native element array behind rows
   var refresh = false, adopted_rows = false;
@@ -1502,8 +1510,8 @@
       var root = order.length ? rows.get(order[0]) : null;
       return {
         node: 0, tag: '', kind: 9, parent: NO_NODE,
-        children: root && root.parent === 0 ? [root.node] : [],
-        childNodes: root && root.parent === 0 ? [root.node] : [],
+        children: root && (root.parent === 0 || root.parent === NO_NODE) ? [root.node] : [],
+        childNodes: root && (root.parent === 0 || root.parent === NO_NODE) ? [root.node] : [],
         id: '', class: [], attrs: {}, text: root ? root.text : '', selection: null
       };
     }
@@ -1522,21 +1530,21 @@
     };
   };
   var rect_of = function (node) {
-    var raw = __fritsRect(node);
+    var raw = __fritsRect(node, geometry_rows());
     if (raw === null) return rect_object(0, 0, 0, 0);
     var viewport = viewport_of();
     return rect_object(raw.x - viewport.scrollX, raw.y - viewport.scrollY, raw.width, raw.height);
   };
 
   var content_rect_of = function (node) {
-    var raw = __fritsRect(node);
+    var raw = __fritsRect(node, geometry_rows());
     if (raw === null || !raw.content) return rect_of(node);
     var viewport = viewport_of(), content = raw.content;
     return rect_object(content.x - viewport.scrollX, content.y - viewport.scrollY,
       content.width, content.height);
   };
   var scroll_size_of = function (node) {
-    var raw = __fritsRect(node);
+    var raw = __fritsRect(node, geometry_rows());
     if (raw === null) return { width: 0, height: 0 };
     return { width: raw.scrollWidth, height: raw.scrollHeight };
   };
@@ -1589,6 +1597,22 @@
       if (!parent) return true;
       if (!parent.built) return false;
       at = parent.parent;
+    }
+    return false;
+  };
+  // Unlike made_in_tree, this also requires the non-made ancestors to lead to the document. It is
+  // used by document-wide lookups; mutations in a detached live subtree still belong in
+  // made_in_tree's observer journal.
+  var made_in_document = function (node) {
+    var at = node, guard = 0;
+    while (typeof at === 'number' && at !== NO_NODE && guard++ < 1024) {
+      if (at === 0) return true;
+      var description = made.get(at);
+      if (description && !description.built) return false;
+      var row = row_of(at);
+      if (!row) return false;
+      if (row.parent === NO_NODE) return at === 0 || rows.has(at);
+      at = row.parent;
     }
     return false;
   };
@@ -1776,13 +1800,35 @@
     html = String(html);
     html_writes.set(node, html);
     var m = made.get(node);
+    if (m && (m.kind === 11 || (m.kind === 1 && m.tag !== 'template'))) {
+      if (m.kind === 11) {
+        parse_into_fragment(node, html, '');
+        return;
+      }
+      // A made element can be readable long before the engine applies its effects. Parse into the
+      // same detached descriptions as Range fragments and insert those nodes normally, so both
+      // this script and the engine see one tree. In particular, do not also leave m.html for build:
+      // that would parse the same fragment a second time when the element is adopted.
+      var old_kids = m.kids.slice();
+      if (m.built) __fritsWords(node, '');
+      for (var old_i = 0; old_i < old_kids.length; old_i++) {
+        var old_kid = made.get(old_kids[old_i]);
+        if (old_kid) old_kid.parent = undefined;
+      }
+      m.kids = [];
+      m.text = '';
+      m.words = undefined;
+      delete m.html;
+      var parsed = make_fragment();
+      parse_into_fragment(parsed.__node, html, m.tag, m.namespace);
+      put(node, parsed.__node, undefined);
+      return;
+    }
     if (m && !m.built) {
       m.html = html;
       m.text = '';
       m.kids = [];
-      if (m.kind === 11) {
-        parse_into_fragment(node, html, '');
-      } else if (m.tag === 'template') {
+      if (m.tag === 'template') {
         var content = m.content;
         if (content === undefined) {
           var fragment = make_fragment();
@@ -1837,6 +1883,1074 @@
     forget_attr(node, name);
     custom_attribute(node, name, old, null);
     __fritsUnmark(node, name);
+  };
+
+  var initialize_html_interfaces = function () {
+  // Standard HTML interfaces are part of the element's identity, not merely its tag name. Keep the
+  // mapping here, alongside the wrappers that use it, so parsed and script-created elements agree.
+  var html_interfaceNames = (
+    'a:HTMLAnchorElement area:HTMLAreaElement audio:HTMLAudioElement base:HTMLBaseElement ' +
+    'blockquote:HTMLQuoteElement body:HTMLBodyElement br:HTMLBRElement button:HTMLButtonElement ' +
+    'canvas:HTMLCanvasElement caption:HTMLTableCaptionElement col:HTMLTableColElement ' +
+    'colgroup:HTMLTableColElement data:HTMLDataElement datalist:HTMLDataListElement ' +
+    'del:HTMLModElement details:HTMLDetailsElement dialog:HTMLDialogElement div:HTMLDivElement ' +
+    'dl:HTMLDListElement embed:HTMLEmbedElement fieldset:HTMLFieldSetElement figcaption:HTMLElement ' +
+    'figure:HTMLElement form:HTMLFormElement ' +
+    'h1:HTMLHeadingElement h2:HTMLHeadingElement h3:HTMLHeadingElement h4:HTMLHeadingElement ' +
+    'h5:HTMLHeadingElement h6:HTMLHeadingElement head:HTMLHeadElement hr:HTMLHRElement ' +
+    'html:HTMLHtmlElement iframe:HTMLIFrameElement img:HTMLImageElement input:HTMLInputElement ' +
+    'ins:HTMLModElement label:HTMLLabelElement li:HTMLLIElement link:HTMLLinkElement map:HTMLMapElement ' +
+    'marquee:HTMLMarqueeElement menu:HTMLMenuElement meta:HTMLMetaElement meter:HTMLMeterElement ' +
+    'object:HTMLObjectElement ol:HTMLOListElement optgroup:HTMOptGroupElement option:HTMLOptionElement ' +
+    'output:HTMLOutputElement p:HTMLParagraphElement picture:HTMLPictureElement pre:HTMLPreElement ' +
+    'progress:HTMLProgressElement q:HTMLQuoteElement script:HTMLScriptElement select:HTMLSelectElement ' +
+    'slot:HTMLSlotElement source:HTMLSourceElement style:HTMLStyleElement table:HTMLTableElement ' +
+    'tbody:HTMLTableSectionElement td:HTMLTableCellElement template:HTMLTemplateElement ' +
+    'textarea:HTMLTextAreaElement tfoot:HTMLTableSectionElement th:HTMLTableCellElement ' +
+    'thead:HTMLTableSectionElement time:HTMLTimeElement title:HTMLTitleElement track:HTMLTrackElement ' +
+    'ul:HTMLUListElement video:HTMLVideoElement'
+  ).split(' ');
+  var html_plainNames = (
+    'abbr address applet article aside b bdi bdo big cite code center dd dfn dir font footer frame ' +
+    'frameset header hgroup i kbd main mark nav noembed noframes noscript rp rt ruby s samp section ' +
+    'small span strike strong sub summary sup tt u var wbr acronym'
+  ).split(' ');
+  for (var html_i = 0; html_i < html_interfaceNames.length; html_i++) {
+    var pair = html_interfaceNames[html_i].split(':');
+    var tag = pair[0], interfaceName = pair[1];
+    if (globalThis[interfaceName]) {
+      html_constructors[tag] = globalThis[interfaceName];
+      continue;
+    }
+    var Interface = function (node) { HTMLElement.call(this, node); };
+    Interface.prototype = Object.create(HTMLElement.prototype);
+    Interface.prototype.constructor = Interface;
+    globalThis[interfaceName] = Interface;
+    html_constructors[tag] = Interface;
+  }
+  for (var plain_i = 0; plain_i < html_plainNames.length; plain_i++) {
+    html_known[html_plainNames[plain_i]] = true;
+  }
+  if (!globalThis.HTMLUnknownElement) {
+    var UnknownElement = function (node) { HTMLElement.call(this, node); };
+    UnknownElement.prototype = Object.create(HTMLElement.prototype);
+    UnknownElement.prototype.constructor = UnknownElement;
+    globalThis.HTMLUnknownElement = UnknownElement;
+  }
+
+  var attribute_of = function (element, name) {
+    var row = row_of(element.__node);
+    return row && holds(row.attrs, name) ? String(row.attrs[name]) : null;
+  };
+  var reflect_string = function (prototype, property, attribute, fallback) {
+    Object.defineProperty(prototype, property, {
+      configurable: true,
+      get: function () {
+        var value = attribute_of(this, attribute);
+        return value === null ? fallback : value;
+      },
+      set: function (value) { write_attr(this.__node, attribute, String(value)); }
+    });
+  };
+  var reflect_boolean = function (prototype, property, attribute, fallback) {
+    Object.defineProperty(prototype, property, {
+      configurable: true,
+      get: function () {
+        var value = attribute_of(this, attribute);
+        return value === null ? fallback : true;
+      },
+      set: function (value) {
+        if (value) write_attr(this.__node, attribute, '');
+        else write_unattr(this.__node, attribute);
+      }
+    });
+  };
+  var reflect_number = function (prototype, property, attribute, fallback) {
+    Object.defineProperty(prototype, property, {
+      configurable: true,
+      get: function () {
+        var value = attribute_of(this, attribute);
+        if (value === null) return fallback;
+        var number = Number(value);
+        return isFinite(number) ? number : fallback;
+      },
+      set: function (value) {
+        var number = Number(value);
+        write_attr(this.__node, attribute, String(isFinite(number) ? number : 0));
+      }
+    });
+  };
+
+  // Global HTMLElement reflections. These are attributes in the engine's document, so reading and
+  // writing a property and calling getAttribute/setAttribute cannot drift apart.
+  reflect_string(HTMLElement.prototype, 'title', 'title', '');
+  reflect_string(HTMLElement.prototype, 'lang', 'lang', '');
+  reflect_string(HTMLElement.prototype, 'dir', 'dir', '');
+  reflect_string(HTMLElement.prototype, 'accessKey', 'accesskey', '');
+  Object.defineProperty(HTMLElement.prototype, 'accessKeyLabel', {
+    configurable: true,
+    get: function () {
+      var keys = token_words(this, 'accesskey');
+      if (!keys.length) return '';
+      // The label includes the platform's modifier keys. The engine has no native access-key
+      // dispatcher, so expose the standard label for the host platform without inventing a key.
+      var mac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || '');
+      var prefix = mac ? 'Control+Option+' : 'Alt+Shift+';
+      return keys.map(function (key) { return prefix + key.toUpperCase(); }).join(' ');
+    }
+  });
+  reflect_boolean(HTMLElement.prototype, 'hidden', 'hidden', false);
+  reflect_number(HTMLElement.prototype, 'tabIndex', 'tabindex', -1);
+  Object.defineProperty(HTMLElement.prototype, 'translate', {
+    configurable: true,
+    get: function () { return attribute_of(this, 'translate') !== 'no'; },
+    set: function (value) { write_attr(this.__node, 'translate', value ? 'yes' : 'no'); }
+  });
+
+  var token_words = function (element, attribute) {
+    var value = attribute_of(element, attribute);
+    return value === null ? [] : value.split(/\s+/).filter(function (word) { return word !== ''; });
+  };
+  var token_list_of = function (element, attribute) {
+    var words = function () { return token_words(element, attribute); };
+    var keep = function (list) { write_attr(element.__node, attribute, list.join(' ')); };
+    return {
+      get length() { return words().length; },
+      get value() { return words().join(' '); },
+      set value(value) { write_attr(element.__node, attribute, String(value)); },
+      item: function (index) { return words()[Number(index)] || null; },
+      contains: function (word) { return words().indexOf(String(word)) >= 0; },
+      add: function () {
+        var list = words();
+        for (var i = 0; i < arguments.length; i++) {
+          var word = String(arguments[i]).toLowerCase();
+          if (word && list.indexOf(word) < 0) list.push(word);
+        }
+        keep(list);
+      },
+      remove: function () {
+        var list = words();
+        for (var i = 0; i < arguments.length; i++) {
+          var at = list.indexOf(String(arguments[i]).toLowerCase());
+          if (at >= 0) list.splice(at, 1);
+        }
+        keep(list);
+      },
+      toggle: function (word, force) {
+        word = String(word).toLowerCase();
+        var list = words(), at = list.indexOf(word);
+        var enabled = force === undefined ? at < 0 : !!force;
+        if (enabled && at < 0) list.push(word);
+        if (!enabled && at >= 0) list.splice(at, 1);
+        keep(list);
+        return enabled;
+      },
+      supports: function () { return false; },
+      toString: function () { return words().join(' '); }
+    };
+  };
+  Object.defineProperty(globalThis.HTMLAnchorElement.prototype, 'relList', {
+    configurable: true, get: function () { return token_list_of(this, 'rel'); }
+  });
+  Object.defineProperty(globalThis.HTMLLinkElement.prototype, 'relList', {
+    configurable: true, get: function () { return token_list_of(this, 'rel'); }
+  });
+  reflect_string(globalThis.HTMLAnchorElement.prototype, 'download', 'download', '');
+  reflect_string(globalThis.HTMLAnchorElement.prototype, 'ping', 'ping', '');
+  reflect_string(globalThis.HTMLAreaElement.prototype, 'download', 'download', '');
+  reflect_string(globalThis.HTMLAreaElement.prototype, 'ping', 'ping', '');
+  reflect_string(globalThis.HTMLLinkElement.prototype, 'as', 'as', '');
+  reflect_string(globalThis.HTMLLinkElement.prototype, 'crossOrigin', 'crossorigin', '');
+  reflect_string(globalThis.HTMLMetaElement.prototype, 'name', 'name', '');
+  reflect_string(globalThis.HTMLMetaElement.prototype, 'content', 'content', '');
+  reflect_string(globalThis.HTMLMetaElement.prototype, 'httpEquiv', 'http-equiv', '');
+  reflect_string(globalThis.HTMLMetaElement.prototype, 'charset', 'charset', '');
+  reflect_string(globalThis.HTMLScriptElement.prototype, 'type', 'type', '');
+  reflect_boolean(globalThis.HTMLScriptElement.prototype, 'async', 'async', false);
+  reflect_boolean(globalThis.HTMLScriptElement.prototype, 'defer', 'defer', false);
+  Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'text', {
+    configurable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+  });
+  reflect_string(globalThis.HTMLStyleElement.prototype, 'type', 'type', '');
+  reflect_string(globalThis.HTMLStyleElement.prototype, 'media', 'media', '');
+  reflect_string(globalThis.HTMLDataElement.prototype, 'value', 'value', '');
+  reflect_string(globalThis.HTMLTimeElement.prototype, 'dateTime', 'datetime', '');
+  reflect_boolean(globalThis.HTMLDetailsElement.prototype, 'open', 'open', false);
+  reflect_string(HTMLElement.prototype, 'slot', 'slot', '');
+  reflect_string(globalThis.HTMLSlotElement.prototype, 'name', 'name', '');
+  reflect_boolean(globalThis.HTMLDialogElement.prototype, 'open', 'open', false);
+  reflect_boolean(globalThis.HTMLOListElement.prototype, 'reversed', 'reversed', false);
+  reflect_number(globalThis.HTMLOListElement.prototype, 'start', 'start', 1);
+  reflect_number(globalThis.HTMLLIElement.prototype, 'value', 'value', 0);
+  reflect_number(globalThis.HTMLTableCellElement.prototype, 'colSpan', 'colspan', 1);
+  reflect_number(globalThis.HTMLTableCellElement.prototype, 'rowSpan', 'rowspan', 1);
+  reflect_string(globalThis.HTMLTableCellElement.prototype, 'headers', 'headers', '');
+  reflect_string(globalThis.HTMLImageElement.prototype, 'useMap', 'usemap', '');
+  reflect_boolean(globalThis.HTMLImageElement.prototype, 'isMap', 'ismap', false);
+  reflect_string(globalThis.HTMLImageElement.prototype, 'srcset', 'srcset', '');
+  reflect_string(globalThis.HTMLImageElement.prototype, 'sizes', 'sizes', '');
+  reflect_string(globalThis.HTMLSourceElement.prototype, 'srcset', 'srcset', '');
+  reflect_string(globalThis.HTMLSourceElement.prototype, 'sizes', 'sizes', '');
+  reflect_string(globalThis.HTMLSourceElement.prototype, 'type', 'type', '');
+
+  var owner_form = function (element) {
+    var row = row_of(element.__node);
+    if (row && holds(row.attrs, 'form')) {
+      var wanted = String(row.attrs.form);
+      if (wanted === '') return null;
+      var associated = by_id(wanted);
+      if (associated) return associated.tagName === 'FORM' ? associated : null;
+      // A form attribute also associates within a detached tree. Search that tree directly rather
+      // than turning a document ID lookup into an accidental match elsewhere in the page.
+      var root = element.__node, root_row = row;
+      while (root_row && typeof root_row.parent === 'number' &&
+             root_row.parent !== NO_NODE && root_row.parent !== 0) {
+        root = root_row.parent;
+        root_row = row_of(root);
+      }
+      if (root_row && root_row.tag === 'form' && holds(root_row.attrs, 'id') &&
+          String(root_row.attrs.id) === wanted) return wrap(root);
+      var candidates = below(root);
+      for (var i = 0; i < candidates.length; i++) {
+        var candidate = row_of(candidates[i]);
+        if (candidate && candidate.tag === 'form' && holds(candidate.attrs, 'id') &&
+            String(candidate.attrs.id) === wanted) return wrap(candidates[i]);
+      }
+      return null;
+    }
+    var at = row ? row.parent : NO_NODE;
+    while (typeof at === 'number' && at !== NO_NODE && at !== 0) {
+      var above = row_of(at);
+      if (above && above.tag === 'form') return wrap(at);
+      at = above ? above.parent : NO_NODE;
+    }
+    return null;
+  };
+  var labelable = function (element) {
+    if (!element) return false;
+    var row = row_of(element.__node);
+    if (!row || (row.kind || 1) !== 1) return false;
+    if (['button', 'select', 'textarea'].indexOf(row.tag) >= 0) return true;
+    return row.tag === 'input' &&
+      String((row.attrs && row.attrs.type) || 'text').toLowerCase() !== 'hidden';
+  };
+  var label_control = function (label) {
+    var wanted = attribute_of(label, 'for');
+    if (wanted !== null) {
+      if (wanted === '') return null;
+      var associated = by_id(wanted);
+      return labelable(associated) ? associated : null;
+    }
+    var candidates = below(label.__node);
+    for (var i = 0; i < candidates.length; i++) {
+      var candidate = wrap(candidates[i]);
+      if (labelable(candidate)) return candidate;
+    }
+    return null;
+  };
+  reflect_string(globalThis.HTMLLabelElement.prototype, 'htmlFor', 'for', '');
+  Object.defineProperty(globalThis.HTMLLabelElement.prototype, 'control', {
+    configurable: true, get: function () { return label_control(this); }
+  });
+  var labels_for = function (element) {
+    var labels = by_tag('label'), out = [];
+    for (var i = 0; i < labels.length; i++) {
+      var control = label_control(labels[i]);
+      if (control && control.__node === element.__node) out.push(labels[i]);
+    }
+    return out;
+  };
+  var labelable_controls = ['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
+    'HTMLButtonElement'];
+  for (var label_i = 0; label_i < labelable_controls.length; label_i++) {
+    Object.defineProperty(globalThis[labelable_controls[label_i]].prototype, 'labels', {
+      configurable: true, get: function () { return labels_for(this); }
+    });
+  }
+
+  var form_controls = ['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
+    'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement'];
+  for (var control_i = 0; control_i < form_controls.length; control_i++) {
+    var control_prototype = globalThis[form_controls[control_i]].prototype;
+    reflect_string(control_prototype, 'name', 'name', '');
+    reflect_boolean(control_prototype, 'disabled', 'disabled', false);
+    reflect_boolean(control_prototype, 'autofocus', 'autofocus', false);
+    Object.defineProperty(control_prototype, 'form', {
+      configurable: true, get: function () { return owner_form(this); }
+    });
+  }
+  reflect_string(globalThis.HTMLInputElement.prototype, 'defaultValue', 'value', '');
+  reflect_boolean(globalThis.HTMLInputElement.prototype, 'defaultChecked', 'checked', false);
+  reflect_string(globalThis.HTMLInputElement.prototype, 'placeholder', 'placeholder', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'accept', 'accept', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'capture', 'capture', '');
+  reflect_boolean(globalThis.HTMLInputElement.prototype, 'multiple', 'multiple', false);
+  reflect_boolean(globalThis.HTMLInputElement.prototype, 'required', 'required', false);
+  reflect_boolean(globalThis.HTMLInputElement.prototype, 'readOnly', 'readonly', false);
+  reflect_string(globalThis.HTMLInputElement.prototype, 'min', 'min', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'max', 'max', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'step', 'step', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'pattern', 'pattern', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'inputMode', 'inputmode', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'autocomplete', 'autocomplete', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'dirName', 'dirname', '');
+  reflect_number(globalThis.HTMLInputElement.prototype, 'width', 'width', 0);
+  reflect_number(globalThis.HTMLInputElement.prototype, 'height', 'height', 0);
+  Object.defineProperty(globalThis.HTMLInputElement.prototype, 'list', {
+    configurable: true,
+    get: function () {
+      var wanted = attribute_of(this, 'list');
+      if (wanted === null || wanted === '') return null;
+      var list = by_id(wanted);
+      return list && list.tagName === 'DATALIST' ? list : null;
+    },
+    set: function (value) { write_attr(this.__node, 'list', String(value)); }
+  });
+  reflect_string(globalThis.HTMLInputElement.prototype, 'formAction', 'formaction', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'formEnctype', 'formenctype', '');
+  reflect_string(globalThis.HTMLInputElement.prototype, 'formMethod', 'formmethod', '');
+  reflect_boolean(globalThis.HTMLInputElement.prototype, 'formNoValidate', 'formnovalidate', false);
+  reflect_string(globalThis.HTMLInputElement.prototype, 'formTarget', 'formtarget', '');
+  Object.defineProperty(globalThis.HTMLInputElement.prototype, 'type', {
+    configurable: true,
+    get: function () {
+      var value = attribute_of(this, 'type');
+      value = value === null ? 'text' : value.toLowerCase();
+      var types = 'hidden text search tel url email password date month week time datetime datetime-local number range color checkbox radio file submit image reset button'.split(' ');
+      return types.indexOf(value) >= 0 ? value : 'text';
+    },
+    set: function (value) { write_attr(this.__node, 'type', String(value)); }
+  });
+  Object.defineProperty(globalThis.HTMLInputElement.prototype, 'value', {
+    configurable: true,
+    get: function () {
+      var value = attribute_of(this, 'value');
+      if (value === null) {
+        if (this.type === 'checkbox' || this.type === 'radio') return 'on';
+        value = '';
+      }
+      return sanitize_input_value(this, value);
+    },
+    set: function (value) { write_attr(this.__node, 'value', sanitize_input_value(this, value)); }
+  });
+  Object.defineProperty(globalThis.HTMLInputElement.prototype, 'checked', {
+    configurable: true,
+    get: function () {
+      var row = row_of(this.__node);
+      return !!(row && settles(row) && holds(row.attrs, 'checked'));
+    },
+    set: function (value) {
+      var row = row_of(this.__node);
+      if (!row || !settles(row)) return;
+      if (value) write_attr(this.__node, 'checked', '');
+      else write_unattr(this.__node, 'checked');
+    }
+  });
+  Object.defineProperty(globalThis.HTMLInputElement.prototype, 'indeterminate', {
+    configurable: true,
+    get: function () { return !!state_of(this).indeterminate; },
+    set: function (value) { state_of(this).indeterminate = !!value; }
+  });
+
+  Object.defineProperty(globalThis.HTMLInputElement.prototype, 'files', {
+    configurable: true, get: function () { return file_list_of(this); }
+  });
+  Object.defineProperties(globalThis.HTMLInputElement.prototype, {
+    validity: { configurable: true, get: function () { return validity_state_of(this); } },
+    willValidate: { configurable: true, get: function () { return !barred_from_validation(this); } },
+    validationMessage: { configurable: true, get: function () {
+      return state_of(this).customValidity || (this.validity.valid ? '' : 'Constraints are not satisfied.');
+    } },
+    valueAsNumber: { configurable: true, get: function () {
+      return numeric_input(this.type) ? input_number(this, this.value) : NaN;
+    }, set: function (value) {
+      if (!numeric_input(this.type)) throw new DOMException('The input type does not support valueAsNumber.', 'InvalidStateError');
+      value = Number(value);
+      if (!isFinite(value)) { this.value = ''; return; }
+      this.value = this.type === 'number' || this.type === 'range' ? String(value) : temporal_from_number(this.type, value);
+    } },
+    valueAsDate: { configurable: true, get: function () {
+      if (['date', 'month', 'week', 'time'].indexOf(this.type) < 0) return null;
+      var number = input_number(this, this.value);
+      if (!isFinite(number)) return null;
+      if (this.type === 'month') {
+        var year = 1970 + Math.floor(number / 12), month = ((number % 12) + 12) % 12 + 1;
+        number = days_from_civil(year, month, 1) * DAY_MS;
+      }
+      return new Date(number);
+    }, set: function (value) {
+      if (['date', 'month', 'week', 'time'].indexOf(this.type) < 0) return;
+      if (value === null) { this.value = ''; return; }
+      var date = value instanceof Date ? value : new Date(value), milliseconds = date.getTime();
+      if (!isFinite(milliseconds)) { this.value = ''; return; }
+      if (this.type === 'month') {
+        this.value = pad_number(date.getUTCFullYear(), 4) + '-' + pad_number(date.getUTCMonth() + 1, 2);
+      } else if (this.type === 'week') {
+        this.value = format_week(Math.floor(milliseconds / DAY_MS));
+      } else if (this.type === 'time') {
+        this.value = format_time(((milliseconds % DAY_MS) + DAY_MS) % DAY_MS);
+      } else {
+        this.value = temporal_from_number('date', Math.floor(milliseconds / DAY_MS) * DAY_MS);
+      }
+    } }
+  });
+  globalThis.HTMLInputElement.prototype.setCustomValidity = function (message) {
+    state_of(this).customValidity = String(message);
+  };
+  globalThis.HTMLInputElement.prototype.checkValidity = function () {
+    if (barred_from_validation(this) || this.validity.valid) return true;
+    this.dispatchEvent(new Event('invalid', { cancelable: true }));
+    return false;
+  };
+  globalThis.HTMLInputElement.prototype.reportValidity = globalThis.HTMLInputElement.prototype.checkValidity;
+  var step_input = function (element, direction, count) {
+    if (!numeric_input(element.type)) throw new DOMException('The input type does not support stepping.', 'InvalidStateError');
+    var step = input_step(element);
+    if (!isFinite(step)) throw new DOMException('The input step is any.', 'InvalidStateError');
+    count = Number(count === undefined ? 1 : count);
+    if (!isFinite(count)) count = 1;
+    count = direction * Math.trunc(count);
+    var current = input_number(element, element.value);
+    if (!isFinite(current)) current = step_base(element);
+    var next = current + count * step, min = attribute_of(element, 'min'), max = attribute_of(element, 'max');
+    var minimum = min === null ? NaN : input_number(element, min), maximum = max === null ? NaN : input_number(element, max);
+    if (isFinite(minimum)) next = Math.max(minimum, next);
+    if (isFinite(maximum)) next = Math.min(maximum, next);
+    element.value = element.type === 'number' || element.type === 'range' ? String(next) : temporal_from_number(element.type, next);
+  };
+  globalThis.HTMLInputElement.prototype.stepUp = function (count) { step_input(this, 1, count); };
+  globalThis.HTMLInputElement.prototype.stepDown = function (count) { step_input(this, -1, count); };
+
+  reflect_boolean(globalThis.HTMLFormElement.prototype, 'noValidate', 'novalidate', false);
+  var validate_form = function (form) {
+    var valid = true, controls = form.querySelectorAll('input,select,textarea,button,fieldset,object,output');
+    for (var i = 0; i < controls.length; i++) {
+      if (typeof controls[i].checkValidity === 'function' && !controls[i].checkValidity()) valid = false;
+    }
+    return valid;
+  };
+  globalThis.HTMLFormElement.prototype.checkValidity = function () { return validate_form(this); };
+  globalThis.HTMLFormElement.prototype.reportValidity = globalThis.HTMLFormElement.prototype.checkValidity;
+
+  // HTML temporal values use proleptic Gregorian calendar arithmetic. Doing the epoch conversion
+  // here avoids Date's special handling of years 0–99 and keeps month/week units distinct.
+  var DAY_MS = 86400000;
+  var pad_number = function (value, width) {
+    var text = String(Math.abs(value));
+    while (text.length < width) text = '0' + text;
+    return (value < 0 ? '-' : '') + text;
+  };
+  var days_from_civil = function (year, month, day) {
+    year -= month <= 2 ? 1 : 0;
+    var era = Math.floor(year / 400), yoe = year - era * 400;
+    var mp = month + (month > 2 ? -3 : 9);
+    var doy = Math.floor((153 * mp + 2) / 5) + day - 1;
+    var doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+    return era * 146097 + doe - 719468;
+  };
+  var civil_from_days = function (days) {
+    var z = days + 719468, era = Math.floor(z / 146097);
+    var doe = z - era * 146097;
+    var yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) -
+      Math.floor(doe / 146096)) / 365);
+    var year = yoe + era * 400;
+    var doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+    var mp = Math.floor((5 * doy + 2) / 153);
+    var day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+    var month = mp + (mp < 10 ? 3 : -9);
+    year += month <= 2 ? 1 : 0;
+    return [year, month, day];
+  };
+  var leap_year = function (year) {
+    return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  };
+  var month_days = function (year, month) {
+    return [31, leap_year(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  };
+  var monday_index = function (days) { return ((days + 3) % 7 + 7) % 7; };
+  var week_one_monday = function (year) {
+    var jan4 = days_from_civil(year, 1, 4);
+    return jan4 - monday_index(jan4);
+  };
+  var weeks_in_year = function (year) { return (week_one_monday(year + 1) - week_one_monday(year)) / 7; };
+  var parse_date_parts = function (value) {
+    var match = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(value);
+    if (!match) return null;
+    var year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    if (year < 1 || month < 1 || month > 12 || day < 1 || day > month_days(year, month)) return null;
+    return [year, month, day];
+  };
+  var parse_time_parts = function (value) {
+    var match = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(value);
+    if (!match) return null;
+    var hour = Number(match[1]), minute = Number(match[2]);
+    var second = match[3] === undefined ? 0 : Number(match[3]);
+    var fraction = match[4] || '';
+    var millisecond = fraction ? Number((fraction + '00').slice(0, 3)) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    return ((hour * 60 + minute) * 60 + second) * 1000 + millisecond;
+  };
+  var parse_week_parts = function (value) {
+    var match = /^(\d{4,})-W(\d{2})$/.exec(value);
+    if (!match) return null;
+    var year = Number(match[1]), week = Number(match[2]);
+    if (year < 1 || week < 1 || week > weeks_in_year(year)) return null;
+    return [year, week];
+  };
+
+  var temporal_parts = function (type, value) {
+    if (type === 'date') {
+      var date = parse_date_parts(value);
+      return date ? days_from_civil(date[0], date[1], date[2]) * DAY_MS : NaN;
+    }
+    if (type === 'month') {
+      var month = /^(\d{4,})-(\d{2})$/.exec(value);
+      if (!month || Number(month[1]) < 1 || Number(month[2]) < 1 || Number(month[2]) > 12) return NaN;
+      return (Number(month[1]) - 1970) * 12 + Number(month[2]) - 1;
+    }
+    if (type === 'week') {
+      var week = parse_week_parts(value);
+      return week ? (week_one_monday(week[0]) + (week[1] - 1) * 7) * DAY_MS : NaN;
+    }
+    if (type === 'time') {
+      var time = parse_time_parts(value);
+      return time === null ? NaN : time;
+    }
+    var match = /^(\d{4,}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)(Z?)$/.exec(value);
+    if (!match || (type === 'datetime') !== (match[3] === 'Z')) return NaN;
+    var day = parse_date_parts(match[1]), milliseconds = parse_time_parts(match[2]);
+    if (!day || milliseconds === null) return NaN;
+    return days_from_civil(day[0], day[1], day[2]) * DAY_MS + milliseconds;
+  };
+  var valid_temporal_value = function (type, value) {
+    return isFinite(temporal_parts(type, String(value)));
+  };
+  var format_time = function (milliseconds) {
+    milliseconds = ((milliseconds % DAY_MS) + DAY_MS) % DAY_MS;
+    var second = Math.floor(milliseconds / 1000), fraction = milliseconds % 1000;
+    var hour = Math.floor(second / 3600), minute = Math.floor(second / 60) % 60;
+    second %= 60;
+    var text = pad_number(hour, 2) + ':' + pad_number(minute, 2);
+    if (second || fraction) text += ':' + pad_number(second, 2);
+    if (fraction) text += '.' + pad_number(fraction, 3);
+    return text;
+  };
+  var format_week = function (days) {
+    var year = civil_from_days(days)[0];
+    if (days < week_one_monday(year)) year--;
+    else if (days >= week_one_monday(year + 1)) year++;
+    var week = Math.floor((days - week_one_monday(year)) / 7) + 1;
+    return pad_number(year, 4) + '-W' + pad_number(week, 2);
+  };
+  var temporal_from_number = function (type, number) {
+    if (!isFinite(number)) return '';
+    if (type === 'month') {
+      if (Math.floor(number) !== number) return '';
+      var monthYear = 1970 + Math.floor(number / 12);
+      var month = ((number % 12) + 12) % 12 + 1;
+      return monthYear < 1 ? '' : pad_number(monthYear, 4) + '-' + pad_number(month, 2);
+    }
+    if (type === 'time') {
+      if (number < 0 || number >= DAY_MS) return '';
+      return format_time(number);
+    }
+    var days = Math.floor(number / DAY_MS);
+    if (type === 'week') return format_week(days);
+    var date = civil_from_days(days);
+    if (date[0] < 1) return '';
+    var text = pad_number(date[0], 4) + '-' + pad_number(date[1], 2) + '-' + pad_number(date[2], 2);
+    if (type === 'date') return text;
+    var within = ((number % DAY_MS) + DAY_MS) % DAY_MS;
+    text += 'T' + format_time(within);
+    if (type === 'datetime') text += 'Z';
+    return text;
+  };
+
+  // Input values are sanitized by type, just as they are by a browser before a script reads them.
+  // Keep the attribute as the engine-facing value, but never expose an invalid number, color or
+  // temporal string through the value getter.
+  var valid_float = function (value) {
+    return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) && isFinite(Number(value));
+  };
+  var float_value = function (value) {
+    return valid_float(value) ? Number(value) : NaN;
+  };
+  var range_bounds = function (element) {
+    var min = float_value(attribute_of(element, 'min') || '');
+    var max = float_value(attribute_of(element, 'max') || '');
+    if (!isFinite(min)) min = 0;
+    if (!isFinite(max)) max = 100;
+    if (min > max) max = min;
+    return [min, max];
+  };
+  var sanitize_input_value = function (element, value) {
+    value = String(value).replace(/[\r\n]/g, '');
+    var type = element.type;
+    if (type === 'number') return valid_float(value) ? value : '';
+    if (type === 'range') {
+      var bounds = range_bounds(element), number = float_value(value);
+      if (!isFinite(number)) number = (bounds[0] + bounds[1]) / 2;
+      return String(Math.max(bounds[0], Math.min(bounds[1], number)));
+    }
+    if (type === 'color') return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : '#000000';
+    if (type === 'email') {
+      value = value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+      if (element.multiple) {
+        return value.split(',').map(function (part) {
+          return part.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+        }).join(',');
+      }
+      return value;
+    }
+    if (type === 'date' || type === 'month' || type === 'week' || type === 'time' ||
+        type === 'datetime' || type === 'datetime-local') {
+      return valid_temporal_value(type, value) ? value : '';
+    }
+    return value;
+  };
+
+  var numeric_input = function (type) {
+    return type === 'number' || type === 'range' || type === 'date' || type === 'month' ||
+      type === 'week' || type === 'time' || type === 'datetime' || type === 'datetime-local';
+  };
+  var input_number = function (element, value) {
+    var type = element.type;
+    if (type === 'number' || type === 'range') return float_value(value);
+    return numeric_input(type) ? temporal_parts(type, value) : NaN;
+  };
+  var default_step = function (type) {
+    if (type === 'date') return DAY_MS;
+    if (type === 'month') return 1;
+    if (type === 'week') return 7 * DAY_MS;
+    if (type === 'time' || type === 'datetime' || type === 'datetime-local') return 60000;
+    return 1;
+  };
+  var step_base = function (element) {
+    var min = attribute_of(element, 'min');
+    if (min !== null) {
+      var minimum = input_number(element, min);
+      if (isFinite(minimum)) return minimum;
+    }
+    var value = input_number(element, element.value);
+    if (isFinite(value)) return value;
+    return 0;
+  };
+  var input_step = function (element) {
+    var raw = attribute_of(element, 'step');
+    if (raw === 'any') return NaN;
+    var scale = raw === null || !valid_float(raw) ? default_step(element.type) : Number(raw) * default_step(element.type);
+    return scale > 0 && isFinite(scale) ? scale : default_step(element.type);
+  };
+  var step_mismatch = function (element) {
+    if (!numeric_input(element.type)) return false;
+    var value = input_number(element, element.value), step = input_step(element);
+    if (!isFinite(value) || !isFinite(step) || step <= 0) return false;
+    var base = step_base(element), quotient = (value - base) / step;
+    return Math.abs(quotient - Math.round(quotient)) > 1e-7;
+  };
+  var email_matches = function (value) {
+    var atom = "[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+";
+    var label = '[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?';
+    var expression = new RegExp('^' + atom + '@' + label + '(?:\\.' + label + ')*$');
+    return expression.test(value);
+  };
+  var url_matches = function (value) {
+    if (!value) return false;
+    try { return !!new URL(value).href; } catch (error) { return false; }
+  };
+
+  var constraint_flags = function (element) {
+    var flags = {
+      badInput: false, customError: !!state_of(element).customValidity,
+      patternMismatch: false, rangeOverflow: false, rangeUnderflow: false,
+      stepMismatch: step_mismatch(element), tooLong: false, tooShort: false,
+      typeMismatch: false, valueMissing: false
+    };
+    var type = element.type, value = element.value;
+    if (element.required) {
+      if (type === 'checkbox' || type === 'radio') flags.valueMissing = !element.checked;
+      else flags.valueMissing = value === '';
+    }
+    if (type === 'email' && value) {
+      var addresses = element.multiple ? value.split(',') : [value];
+      flags.typeMismatch = addresses.some(function (address) { return !email_matches(address); });
+    } else if (type === 'url' && value) flags.typeMismatch = !url_matches(value);
+    if (numeric_input(type) && value) {
+      var number = input_number(element, value), min = attribute_of(element, 'min'),
+          max = attribute_of(element, 'max');
+      if (min !== null) {
+        var minimum = input_number(element, min);
+        flags.rangeUnderflow = isFinite(minimum) && number < minimum;
+      }
+      if (max !== null) {
+        var maximum = input_number(element, max);
+        flags.rangeOverflow = isFinite(maximum) && number > maximum;
+      }
+    }
+    var pattern = attribute_of(element, 'pattern');
+    if (pattern !== null && value && type !== 'email' && type !== 'url') {
+      try { flags.patternMismatch = !(new RegExp('^(?:' + pattern + ')$')).test(value); }
+      catch (error) { flags.patternMismatch = false; }
+    }
+    flags.valid = !Object.keys(flags).some(function (key) { return key !== 'valid' && flags[key]; });
+    return flags;
+  };
+  var validity_views = new WeakMap();
+  var validity_state_of = function (element) {
+    var view = validity_views.get(element);
+    if (view) return view;
+    if (!globalThis.ValidityState) {
+      var ValidityState = function () {};
+      globalThis.ValidityState = ValidityState;
+    }
+    view = Object.create(globalThis.ValidityState.prototype);
+    ['badInput', 'customError', 'patternMismatch', 'rangeOverflow', 'rangeUnderflow',
+      'stepMismatch', 'tooLong', 'tooShort', 'typeMismatch', 'valueMissing', 'valid'].forEach(function (name) {
+      Object.defineProperty(view, name, {
+        enumerable: true,
+        get: function () { return !!constraint_flags(element)[name]; }
+      });
+    });
+    validity_views.set(element, view);
+    return view;
+  };
+  var barred_from_validation = function (element) {
+    var type = element.type;
+    return element.disabled || type === 'hidden' || type === 'reset' || type === 'button' ||
+      type === 'submit' || type === 'image' ||
+      (element.readOnly && (type === 'text' || type === 'search' || type === 'url' ||
+        type === 'tel' || type === 'email' || type === 'password' || type === 'date' ||
+        type === 'month' || type === 'week' || type === 'time' || type === 'datetime' ||
+        type === 'datetime-local' || type === 'number'));
+  };
+
+  reflect_string(globalThis.HTMLTextAreaElement.prototype, 'placeholder', 'placeholder', '');
+  reflect_boolean(globalThis.HTMLTextAreaElement.prototype, 'required', 'required', false);
+  reflect_boolean(globalThis.HTMLTextAreaElement.prototype, 'readOnly', 'readonly', false);
+  reflect_number(globalThis.HTMLTextAreaElement.prototype, 'minLength', 'minlength', -1);
+  reflect_number(globalThis.HTMLTextAreaElement.prototype, 'maxLength', 'maxlength', -1);
+  reflect_string(globalThis.HTMLTextAreaElement.prototype, 'wrap', 'wrap', 'soft');
+  Object.defineProperty(globalThis.HTMLTextAreaElement.prototype, 'value', {
+    configurable: true,
+    get: function () { var row = row_of(this.__node); return row ? String(row.text) : ''; },
+    set: function (value) { this.textContent = String(value); }
+  });
+  Object.defineProperty(globalThis.HTMLTextAreaElement.prototype, 'defaultValue', {
+    configurable: true,
+    get: function () { var row = row_of(this.__node); return row ? String(row.text) : ''; },
+    set: function (value) { this.textContent = String(value); }
+  });
+  Object.defineProperty(globalThis.HTMLTextAreaElement.prototype, 'type', {
+    configurable: true, get: function () { return 'textarea'; }
+  });
+  reflect_string(globalThis.HTMLButtonElement.prototype, 'value', 'value', '');
+  reflect_string(globalThis.HTMLButtonElement.prototype, 'formAction', 'formaction', '');
+  reflect_string(globalThis.HTMLButtonElement.prototype, 'formEnctype', 'formenctype', '');
+  reflect_string(globalThis.HTMLButtonElement.prototype, 'formMethod', 'formmethod', '');
+  reflect_boolean(globalThis.HTMLButtonElement.prototype, 'formNoValidate', 'formnovalidate', false);
+  reflect_string(globalThis.HTMLButtonElement.prototype, 'formTarget', 'formtarget', '');
+  Object.defineProperty(globalThis.HTMLButtonElement.prototype, 'type', {
+    configurable: true,
+    get: function () {
+      var value = attribute_of(this, 'type');
+      value = value === null ? 'submit' : value.toLowerCase();
+      return value === 'reset' || value === 'button' ? value : 'submit';
+    },
+    set: function (value) { write_attr(this.__node, 'type', String(value)); }
+  });
+
+  var clear_no_selection = function (select) {
+    var owner = given && given.get(select);
+    if (!owner && select !== null) owner = wrap(select);
+    if (owner) state_of(owner).noSelection = false;
+  };
+  var choose_option = function (option, selected) {
+    var row = row_of(option.__node);
+    if (!row || row.tag !== 'option') return;
+    var select = select_over(option.__node);
+    var select_row = select === null ? null : row_of(select);
+    var multiple = !!(select_row && holds(select_row.attrs, 'multiple'));
+    var was_standing = select === null ? holds(row.attrs, 'selected') : stands_here(option.__node, row);
+
+    if (selected) {
+      // A single select has one standing option. Clear stale marks on its siblings before marking
+      // this one, including options below an optgroup, so the attribute and the getter agree.
+      if (select !== null && !multiple) {
+        var options = its_options(select);
+        for (var i = 0; i < options.length; i++) {
+          if (options[i] !== option.__node) {
+            var other = row_of(options[i]);
+            if (other && holds(other.attrs, 'selected')) write_unattr(options[i], 'selected');
+          }
+        }
+      }
+      write_attr(option.__node, 'selected', '');
+      if (select !== null) clear_no_selection(select);
+    } else {
+      write_unattr(option.__node, 'selected');
+      // Explicitly clearing the standing option leaves a single select with no selection. Do not
+      // turn a no-op write to some other option into that state.
+      if (select !== null && was_standing) {
+        var remaining = its_options(select), any = false;
+        for (var j = 0; j < remaining.length; j++) {
+          var sibling = row_of(remaining[j]);
+          if (sibling && holds(sibling.attrs, 'selected')) { any = true; break; }
+        }
+        if (!any) {
+          var owner = given && given.get(select);
+          if (!owner) owner = wrap(select);
+          if (owner) state_of(owner).noSelection = true;
+        } else clear_no_selection(select);
+      }
+    }
+  };
+  Object.defineProperty(globalThis.HTMLOptionElement.prototype, 'value', {
+    configurable: true,
+    get: function () {
+      var value = attribute_of(this, 'value');
+      return value === null ? this.textContent.trim() : value;
+    },
+    set: function (value) { write_attr(this.__node, 'value', String(value)); }
+  });
+  Object.defineProperty(globalThis.HTMLOptionElement.prototype, 'text', {
+    configurable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+  });
+  reflect_boolean(globalThis.HTMLOptionElement.prototype, 'defaultSelected', 'selected', false);
+  reflect_boolean(globalThis.HTMLOptionElement.prototype, 'disabled', 'disabled', false);
+  Object.defineProperty(globalThis.HTMLOptionElement.prototype, 'selected', {
+    configurable: true,
+    get: function () {
+      var row = row_of(this.__node);
+      return row && row.tag === 'option' ? stands_here(this.__node, row) : false;
+    },
+    set: function (value) { choose_option(this, !!value); }
+  });
+  Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'value', {
+    configurable: true,
+    get: function () {
+      var options = its_options(this.__node), at = this.selectedIndex;
+      return at >= 0 && options[at] !== undefined ? word_of(row_of(options[at])) : '';
+    },
+    set: function (value) {
+      value = String(value);
+      var options = its_options(this.__node), found = false;
+      for (var i = 0; i < options.length; i++) {
+        var option = wrap(options[i]), matches = !found && word_of(row_of(options[i])) === value;
+        choose_option(option, matches);
+        if (matches) found = true;
+      }
+      state_of(this).noSelection = !found;
+    }
+  });
+  Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedIndex', {
+    configurable: true,
+    get: function () { return stood_at(its_options(this.__node)); },
+    set: function (value) {
+      var at = Math.floor(Number(value));
+      if (!isFinite(at)) at = -1;
+      var options = its_options(this.__node);
+      for (var i = 0; i < options.length; i++) choose_option(wrap(options[i]), i === at);
+      state_of(this).noSelection = at < 0 || at >= options.length;
+    }
+  });
+  reflect_boolean(globalThis.HTMLSelectElement.prototype, 'multiple', 'multiple', false);
+  reflect_boolean(globalThis.HTMLSelectElement.prototype, 'required', 'required', false);
+  reflect_number(globalThis.HTMLSelectElement.prototype, 'size', 'size', 0);
+
+  Object.defineProperty(globalThis.HTMLFieldSetElement.prototype, 'elements', {
+    configurable: true,
+    get: function () {
+      var row = row_of(this.__node);
+      return row && row.tag === 'fieldset' ? named_items(this.querySelectorAll('input,select,textarea,button,fieldset,object,output')) : undefined;
+    }
+  });
+  Object.defineProperty(globalThis.HTMLDataListElement.prototype, 'options', {
+    configurable: true,
+    get: function () { return some(below(this.__node)).filter(function (item) { return item.tagName === 'OPTION'; }); }
+  });
+  Object.defineProperty(globalThis.HTMLOutputElement.prototype, 'value', {
+    configurable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+  });
+  Object.defineProperty(globalThis.HTMLOutputElement.prototype, 'htmlFor', {
+    configurable: true, get: function () { return token_list_of(this, 'for'); }
+  });
+  reflect_number(globalThis.HTMLProgressElement.prototype, 'value', 'value', 0);
+  reflect_number(globalThis.HTMLProgressElement.prototype, 'max', 'max', 1);
+  reflect_number(globalThis.HTMLMeterElement.prototype, 'value', 'value', 0);
+  reflect_number(globalThis.HTMLMeterElement.prototype, 'min', 'min', 0);
+  reflect_number(globalThis.HTMLMeterElement.prototype, 'max', 'max', 1);
+  reflect_number(globalThis.HTMLMeterElement.prototype, 'low', 'low', 0);
+  reflect_number(globalThis.HTMLMeterElement.prototype, 'high', 'high', 0);
+  reflect_number(globalThis.HTMLMeterElement.prototype, 'optimum', 'optimum', 0);
+
+  // Event handler IDL attributes are properties too. Keeping them on the same dispatcher as
+  // addEventListener means assigning one and registering one cannot produce competing handlers.
+  var handler_events = ('click input change invalid submit focus blur keydown keyup keypress ' +
+    'mousedown mouseup mouseover mouseout mousemove drag dragstart dragend drop ' +
+    'touchstart touchmove touchend play pause ended loadedmetadata canplay loadstart ' +
+    'animationstart animationend transitionend').split(' ');
+  for (var event_i = 0; event_i < handler_events.length; event_i++) {
+    (function (name) {
+      Object.defineProperty(HTMLElement.prototype, 'on' + name, {
+        configurable: true,
+        get: function () { return handler_get(this.__node, name); },
+        set: function (value) { handler_set(this.__node, name, value); }
+      });
+    })(handler_events[event_i]);
+  }
+
+  // Microdata is a view over the same optimistic DOM as selectors and forms. Property collection
+  // stops at every nested itemscope: that subtree belongs to its own item, not to its ancestor.
+  var microdata_scope_row = function (row) {
+    return !!row && holds(row.attrs || {}, 'itemscope');
+  };
+  var microdata_scope = function (element) {
+    return microdata_scope_row(row_of(element.__node));
+  };
+  var microdata_url_value = function (element, attribute) {
+    var value = attribute_of(element, attribute);
+    return value === null ? '' : absolute_url(value);
+  };
+  var microdata_value = function (element) {
+    var row = row_of(element.__node);
+    if (!row) return '';
+    var tag = row.tag;
+    if (tag === 'meta') return attribute_of(element, 'content') || '';
+    if (['audio', 'embed', 'iframe', 'img', 'source', 'track', 'video'].indexOf(tag) >= 0) {
+      return microdata_url_value(element, 'src');
+    }
+    if (['a', 'area', 'link'].indexOf(tag) >= 0) {
+      return microdata_url_value(element, 'href');
+    }
+    if (tag === 'object') return microdata_url_value(element, 'data');
+    if (tag === 'data' || tag === 'meter') return attribute_of(element, 'value') || '';
+    if (tag === 'time') {
+      var date = attribute_of(element, 'datetime');
+      return date === null ? element.textContent : date;
+    }
+    return element.textContent;
+  };
+  var microdata_properties = function (item) {
+    var properties = Object.create(null), seen = new Set(), stack = [];
+    var root = row_of(item.__node), children = root ? direct_nodes(root) : [];
+    for (var i = children.length - 1; i >= 0; i--) {
+      var child = row_of(children[i]);
+      if (child && (child.kind || 1) === 1) stack.push(children[i]);
+    }
+    while (stack.length) {
+      var node = stack.pop();
+      if (seen.has(node)) continue;
+      seen.add(node);
+      var row = row_of(node);
+      if (!row || (row.kind || 1) !== 1) continue;
+      var names = holds(row.attrs || {}, 'itemprop')
+        ? String(row.attrs.itemprop).split(/\s+/).filter(function (name) { return name !== ''; })
+        : [];
+      if (names.length) {
+        var property = wrap(node);
+        if (property) for (var j = 0; j < names.length; j++) {
+          if (!properties[names[j]]) properties[names[j]] = [];
+          properties[names[j]].push(property);
+        }
+      }
+      // A nested item is itself a property when itemprop is present, but its descendants are not
+      // properties of this item. The same boundary applies to a nested item without itemprop.
+      if (microdata_scope_row(row)) continue;
+      var kids = direct_nodes(row);
+      for (var k = kids.length - 1; k >= 0; k--) {
+        var kid = row_of(kids[k]);
+        if (kid && (kid.kind || 1) === 1) stack.push(kids[k]);
+      }
+    }
+    return properties;
+  };
+  var microdata_top_level = function (node) {
+    var row = row_of(node), at = row ? row.parent : NO_NODE;
+    while (typeof at === 'number' && at !== NO_NODE && at !== 0) {
+      var above = row_of(at);
+      if (microdata_scope_row(above)) return false;
+      at = above ? above.parent : NO_NODE;
+    }
+    return true;
+  };
+
+  // itemprop is a case-sensitive token list, unlike the HTML rel/class lists whose helpers
+  // intentionally normalize their tokens. Keep that distinction visible to page code.
+  var microdata_token_list = function (element, attribute) {
+    var words = function () { return token_words(element, attribute); };
+    var keep = function (list) { write_attr(element.__node, attribute, list.join(' ')); };
+    return {
+      get length() { return words().length; },
+      get value() { return words().join(' '); },
+      set value(value) { write_attr(element.__node, attribute, String(value)); },
+      item: function (index) { return words()[Number(index)] || null; },
+      contains: function (word) { return words().indexOf(String(word)) >= 0; },
+      add: function () {
+        var list = words();
+        for (var i = 0; i < arguments.length; i++) {
+          var word = String(arguments[i]);
+          if (word && list.indexOf(word) < 0) list.push(word);
+        }
+        keep(list);
+      },
+      remove: function () {
+        var list = words();
+        for (var i = 0; i < arguments.length; i++) {
+          var at = list.indexOf(String(arguments[i]));
+          if (at >= 0) list.splice(at, 1);
+        }
+        keep(list);
+      },
+      toggle: function (word, force) {
+        word = String(word);
+        var list = words(), at = list.indexOf(word);
+        var enabled = force === undefined ? at < 0 : !!force;
+        if (enabled && at < 0) list.push(word);
+        if (!enabled && at >= 0) list.splice(at, 1);
+        keep(list);
+        return enabled;
+      },
+      toString: function () { return words().join(' '); }
+    };
+  };
+  reflect_boolean(HTMLElement.prototype, 'itemScope', 'itemscope', false);
+  reflect_string(HTMLElement.prototype, 'itemType', 'itemtype', '');
+  reflect_string(HTMLElement.prototype, 'itemId', 'itemid', '');
+  Object.defineProperties(HTMLElement.prototype, {
+    itemProp: { configurable: true, get: function () {
+      return microdata_token_list(this, 'itemprop');
+    } },
+    itemValue: { configurable: true, get: function () { return microdata_value(this); } },
+    properties: { configurable: true, get: function () {
+      return microdata_scope(this) ? microdata_properties(this) : undefined;
+    } }
+  });
+  Object.defineProperty(Document.prototype, 'getItems', {
+    configurable: true,
+    value: function (type) {
+      var wanted = type === undefined ? null : String(type), out = [];
+      var list = document_order();
+      for (var i = 0; i < list.length; i++) {
+        var row = row_of(list[i]);
+        if (!microdata_scope_row(row) || !microdata_top_level(list[i])) continue;
+        if (wanted !== null) {
+          var types = holds(row.attrs || {}, 'itemtype')
+            ? String(row.attrs.itemtype).split(/\s+/).filter(function (name) { return name !== ''; })
+            : [];
+          if (types.indexOf(wanted) < 0) continue;
+        }
+        out.push(wrap(list[i]));
+      }
+      return out;
+    }
+  });
+
   };
 
   // Where a parent keeps its children: the description of one the page made, or the row of one the
@@ -2021,25 +3135,437 @@
   function DocumentFragment(node) { Element.call(this, node); }
   DocumentFragment.prototype = Object.create(Element.prototype);
   DocumentFragment.prototype.constructor = DocumentFragment;
-  function Range() { this.__node = null; }
-  Range.prototype.selectNode = function (node) {
-    if (!node || typeof node.__node !== 'number') {
-      throw new TypeError('selectNode wants a node of this document');
+  // Range boundaries are node ids plus an offset. Keeping the ids, rather than copying wrappers,
+  // lets a selection follow the same optimistic and adopted nodes as the rest of the DOM.
+  var range_node = function (value) {
+    if (!value || typeof value.__node !== 'number' || value.__node === NO_NODE) {
+      throw new TypeError('Range wants a node of this document');
     }
-    this.__node = node.__node;
+    return value.__node;
   };
-  Range.prototype.selectNodeContents = Range.prototype.selectNode;
-  Range.prototype.createContextualFragment = function (html) {
-    if (this.__node === null) {
-      throw new DOMException('The range has not been selected', 'InvalidStateError');
+  var range_children = function (node) {
+    var object = node === 0 ? globalThis.document : wrap(node);
+    if (object && object.childNodes) {
+      var wrappers = object.childNodes, ids = [];
+      for (var i = 0; i < wrappers.length; i++) ids.push(wrappers[i].__node);
+      return ids;
     }
-    var row = row_of(this.__node);
+    var row = row_of(node);
+    return row ? direct_nodes(row).slice() : [];
+  };
+  var range_parent = function (node) {
+    var description = made.get(node);
+    if (description) return description.parent === undefined ? NO_NODE : description.parent;
+    var row = row_of(node);
+    if (row && row.parent === NO_NODE && !made.has(node) && rows && rows.has(node)) return 0;
+    return row && typeof row.parent === 'number' ? row.parent : NO_NODE;
+  };
+  // A plain, flat snapshot of the optimistic tree for the realm's synchronous geometry pass.
+  // The engine's own snapshot remains authoritative until a script writes; after that this tree
+  // includes the same made-node descriptions the DOM APIs already use.
+  var geometry_rows = function () {
+    var out = [], seen = new Set();
+    var visit = function (node) {
+      if (seen.has(node)) return;
+      seen.add(node);
+      var row = row_of(node);
+      if (!row) return;
+      var children = range_children(node), attrs = [], source = row.attrs || {};
+      for (var name in source) attrs.push([name, source[name]]);
+      var kind = row.kind || 1;
+      out.push([node, row.tag || '', kind, range_parent(node), children, attrs,
+        kind === 3 || kind === 8 || kind === 10 ? String(row.text || '') : '']);
+      for (var i = 0; i < children.length; i++) visit(children[i]);
+    };
+    visit(0);
+    return out;
+  };
+  var range_chain = function (node) {
+    var chain = [], guard = 0;
+    while (typeof node === 'number' && node !== NO_NODE && guard++ < 4096) {
+      chain.push(node);
+      if (node === 0) break;
+      node = range_parent(node);
+    }
+    return chain;
+  };
+  var range_common = function (a, b) {
+    var left = range_chain(a), right = range_chain(b);
+    for (var i = 0; i < left.length; i++) {
+      if (right.indexOf(left[i]) >= 0) return left[i];
+    }
+    return null;
+  };
+  // Compare two boundary points in tree order. An element offset names the position before the
+  // child at that index, which is what makes selectNode and offsets within text agree.
+  var range_compare = function (an, ao, bn, bo) {
+    if (an === bn) return ao < bo ? -1 : ao > bo ? 1 : 0;
+    var left = range_chain(an), right = range_chain(bn), common = range_common(an, bn);
+    if (common === null) return null;
+    if (common === an) {
+      var branch = right[right.indexOf(an) - 1];
+      var at = range_children(an).indexOf(branch);
+      return at < 0 ? null : ao <= at ? -1 : 1;
+    }
+    if (common === bn) {
+      var other = left[left.indexOf(bn) - 1];
+      var there = range_children(bn).indexOf(other);
+      return there < 0 ? null : bo <= there ? 1 : -1;
+    }
+    var ai = left.indexOf(common), bi = right.indexOf(common);
+    var ac = range_children(common).indexOf(left[ai - 1]);
+    var bc = range_children(common).indexOf(right[bi - 1]);
+    if (ac < 0 || bc < 0) return null;
+    return ac < bc ? -1 : ac > bc ? 1 : 0;
+  };
+  var range_offset = function (value, node) {
+    var row = row_of(node), kind = row ? (row.kind || 1) : 1;
+    var length = kind === 3 || kind === 8 ? String(row.text || '').length : range_children(node).length;
+    // Range offsets are Web IDL unsigned longs. Conversion wraps finite integers into that
+    // range; NaN and infinities become zero. The DOM then rejects an offset beyond the node's
+    // length instead of silently moving the boundary back inside it.
+    var offset = Number(value);
+    if (!isFinite(offset) || offset === 0) {
+      offset = 0;
+    } else {
+      offset = Math.trunc(offset);
+      offset = ((offset % 4294967296) + 4294967296) % 4294967296;
+    }
+    if (offset > length) {
+      throw new DOMException('The offset is greater than the node’s length.', 'IndexSizeError');
+    }
+    return offset;
+  };
+  function Range() {
+    this.__node = 0;
+    this.__start = 0;
+    this.__startOffset = 0;
+    this.__end = 0;
+    this.__endOffset = 0;
+  }
+  var range_write_start = function (range, node, offset) {
+    range.__start = node;
+    range.__startOffset = range_offset(offset, node);
+    range.__node = node;
+    if (range_compare(range.__start, range.__startOffset, range.__end, range.__endOffset) === 1) {
+      range.__end = node;
+      range.__endOffset = range.__startOffset;
+    }
+  };
+  var range_write_end = function (range, node, offset) {
+    range.__end = node;
+    range.__endOffset = range_offset(offset, node);
+    if (range_compare(range.__start, range.__startOffset, range.__end, range.__endOffset) === 1) {
+      range.__start = node;
+      range.__startOffset = range.__endOffset;
+      range.__node = node;
+    }
+  };
+  var range_sibling_boundary = function (node, after) {
+    var id = range_node(node), parent = range_parent(id);
+    if (parent === NO_NODE) throw new DOMException('The node has no parent', 'InvalidNodeTypeError');
+    var at = range_children(parent).indexOf(id);
+    if (at < 0) throw new DOMException('The node is not a child', 'NotFoundError');
+    return [parent, at + (after ? 1 : 0)];
+  };
+  Range.prototype.setStart = function (node, offset) {
+    range_write_start(this, range_node(node), offset);
+  };
+  Range.prototype.setEnd = function (node, offset) {
+    range_write_end(this, range_node(node), offset);
+  };
+  Range.prototype.setStartBefore = function (node) {
+    var boundary = range_sibling_boundary(node, false);
+    range_write_start(this, boundary[0], boundary[1]);
+  };
+  Range.prototype.setStartAfter = function (node) {
+    var boundary = range_sibling_boundary(node, true);
+    range_write_start(this, boundary[0], boundary[1]);
+  };
+  Range.prototype.setEndBefore = function (node) {
+    var boundary = range_sibling_boundary(node, false);
+    range_write_end(this, boundary[0], boundary[1]);
+  };
+  Range.prototype.setEndAfter = function (node) {
+    var boundary = range_sibling_boundary(node, true);
+    range_write_end(this, boundary[0], boundary[1]);
+  };
+  Range.prototype.selectNode = function (node) {
+    var boundary = range_sibling_boundary(node, false);
+    this.__start = this.__end = boundary[0];
+    this.__startOffset = boundary[1];
+    this.__endOffset = boundary[1] + 1;
+    // Keep the selected node as the parsing context as well as the parent boundary containers.
+    this.__node = range_node(node);
+  };
+  Range.prototype.selectNodeContents = function (node) {
+    var id = range_node(node), children = range_children(id);
+    this.__start = this.__end = this.__node = id;
+    this.__startOffset = 0;
+    this.__endOffset = children.length;
+  };
+  var range_collapse_at = function (range, id, offset) {
+    range.__start = range.__end = range.__node = id;
+    range.__startOffset = range.__endOffset = range_offset(offset, id);
+  };
+  Range.prototype.collapse = function (node, offset) {
+    range_collapse_at(this, range_node(node), offset);
+  };
+  Range.prototype.cloneRange = function () {
+    var copy = new Range();
+    copy.__start = this.__start;
+    copy.__startOffset = this.__startOffset;
+    copy.__end = this.__end;
+    copy.__endOffset = this.__endOffset;
+    copy.__node = this.__node;
+    return copy;
+  };
+  Range.prototype.createContextualFragment = function (html) {
+    var context = this.__node, row = row_of(context);
+    if (row && (row.kind || 1) !== 1) context = range_parent(context);
+    row = row_of(context);
     var tag = row && row.tag ? row.tag : 'body';
     var namespace = row && row.namespace ? row.namespace
       : svg_row(row) ? SVG_NAMESPACE : null;
     return parse_html_fragment(text(html), tag, namespace);
   };
+  Object.defineProperties(Range.prototype, {
+    startContainer: { get: function () { return wrap(this.__start); } },
+    startOffset: { get: function () { return this.__startOffset; } },
+    endContainer: { get: function () { return wrap(this.__end); } },
+    endOffset: { get: function () { return this.__endOffset; } },
+    collapsed: { get: function () {
+      return this.__start === this.__end && this.__startOffset === this.__endOffset;
+    } },
+    commonAncestorContainer: { get: function () {
+      var common = range_common(this.__start, this.__end);
+      return common === null ? null : wrap(common);
+    } }
+  });
+  Range.prototype.toString = function () { return range_text(this); };
   globalThis.Range = Range;
+
+  var range_text = function (range) {
+    var common = range_common(range.__start, range.__end);
+    if (range.collapsed || common === null) return '';
+    var output = '', guard = 0;
+    var visit = function (node) {
+      if (guard++ > 10000) return;
+      var row = row_of(node), kind = row ? (row.kind || 1) : 1;
+      if (kind === 3) {
+        var value = String(row.text || '');
+        // A text node contributes only the part between the two range boundaries. The strict
+        // comparisons also make a range ending at the start of a node contribute nothing.
+        if (range_compare(range.__start, range.__startOffset, node, value.length) >= 0 ||
+            range_compare(range.__end, range.__endOffset, node, 0) <= 0) return;
+        var from = range.__start === node ? range.__startOffset : 0;
+        var to = range.__end === node ? range.__endOffset : value.length;
+        if (to > from) output += value.slice(from, to);
+        return;
+      }
+      var children = range_children(node);
+      for (var i = 0; i < children.length; i++) visit(children[i]);
+    };
+    visit(common);
+    return output;
+  };
+
+  function Selection() {
+    this.__ranges = [];
+    this.__anchor = null;
+    this.__focus = null;
+  }
+  var selection_point = function (node, offset) {
+    var id = range_node(node);
+    return { node: id, offset: range_offset(offset, id) };
+  };
+  var selection_use = function (selection, range, anchor, focus) {
+    selection.__ranges = [range];
+    selection.__anchor = anchor;
+    selection.__focus = focus;
+  };
+  Selection.prototype.addRange = function (range) {
+    if (!(range instanceof Range)) throw new TypeError('addRange wants a Range');
+    var copy = range.cloneRange();
+    this.__ranges.push(copy);
+    if (this.__ranges.length === 1) {
+      this.__anchor = { node: copy.__start, offset: copy.__startOffset };
+    }
+    this.__focus = { node: copy.__end, offset: copy.__endOffset };
+  };
+  Selection.prototype.getRangeAt = function (index) {
+    index = Math.floor(Number(index));
+    if (!isFinite(index) || index < 0 || index >= this.__ranges.length) {
+      throw new DOMException('The selection has no range at that index', 'IndexSizeError');
+    }
+    return this.__ranges[index];
+  };
+  Selection.prototype.removeAllRanges = function () {
+    this.__ranges = [];
+    this.__anchor = this.__focus = null;
+  };
+  Selection.prototype.empty = Selection.prototype.removeAllRanges;
+  Selection.prototype.collapse = function (node, offset) {
+    var point = selection_point(node, offset), range = new Range();
+    range_collapse_at(range, point.node, point.offset);
+    selection_use(this, range, point, { node: point.node, offset: point.offset });
+  };
+  Selection.prototype.extend = function (node, offset) {
+    var point = selection_point(node, offset), anchor = this.__anchor;
+    if (!anchor) { this.collapse(wrap(point.node), point.offset); return; }
+    var range = this.__ranges[this.__ranges.length - 1];
+    var comparison = range_compare(point.node, point.offset, anchor.node, anchor.offset);
+    if (comparison === null) throw new DOMException('The selection is in another tree', 'WrongDocumentError');
+    if (comparison < 0) {
+      range.__start = point.node;
+      range.__startOffset = point.offset;
+      range.__end = anchor.node;
+      range.__endOffset = anchor.offset;
+    } else {
+      range.__start = anchor.node;
+      range.__startOffset = anchor.offset;
+      range.__end = point.node;
+      range.__endOffset = point.offset;
+    }
+    range.__node = range.__start;
+    this.__focus = point;
+  };
+  Selection.prototype.selectAllChildren = function (node) {
+    var range = new Range();
+    range.selectNodeContents(node);
+    selection_use(this, range,
+      { node: range.__start, offset: range.__startOffset },
+      { node: range.__end, offset: range.__endOffset });
+  };
+  Selection.prototype.toString = function () {
+    var output = '';
+    for (var i = 0; i < this.__ranges.length; i++) output += this.__ranges[i].toString();
+    return output;
+  };
+  Object.defineProperties(Selection.prototype, {
+    rangeCount: { get: function () { return this.__ranges.length; } },
+    anchorNode: { get: function () { return this.__anchor ? wrap(this.__anchor.node) : null; } },
+    anchorOffset: { get: function () { return this.__anchor ? this.__anchor.offset : 0; } },
+    focusNode: { get: function () { return this.__focus ? wrap(this.__focus.node) : null; } },
+    focusOffset: { get: function () { return this.__focus ? this.__focus.offset : 0; } },
+    isCollapsed: { get: function () {
+      return !this.__anchor || !this.__focus ||
+        (this.__anchor.node === this.__focus.node && this.__anchor.offset === this.__focus.offset);
+    } },
+    type: { get: function () {
+      if (!this.__ranges.length) return 'None';
+      return this.isCollapsed ? 'Caret' : 'Range';
+    } }
+  });
+  globalThis.Selection = Selection;
+  var document_selection = null;
+  globalThis.getSelection = function () {
+    if (!document_selection) document_selection = new Selection();
+    return document_selection;
+  };
+
+  // A shadow root is a real detached tree with a host, not a marker on the element. The root and
+  // its children use the same made-node descriptions as other fragments, so queries and mutations
+  // stay live while the engine has no shadow-tree rendering pass yet.
+  var shadow_hosts = new WeakMap();
+  var shadow_roots = new Map();
+  function ShadowRoot(node) { DocumentFragment.call(this, node); }
+  ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+  ShadowRoot.prototype.constructor = ShadowRoot;
+  Object.defineProperties(ShadowRoot.prototype, {
+    host: { get: function () { return this.__host || null; } },
+    mode: { get: function () { return this.__mode; } },
+    delegatesFocus: { get: function () { return this.__delegatesFocus; } }
+  });
+  var make_shadow_root = function (host, mode, delegatesFocus) {
+    var fragment = make_fragment(), root = new ShadowRoot(fragment.__node);
+    root.__host = host;
+    root.__mode = mode;
+    root.__delegatesFocus = !!delegatesFocus;
+    given.set(root.__node, root);
+    shadow_roots.set(root.__node, root);
+    shadow_hosts.set(host, root);
+    return root;
+  };
+  var shadow_host_tags = ('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span').split(' ');
+  Element.prototype.attachShadow = function (init) {
+    var row = row_of(this.__node);
+    if (!row || (row.kind || 1) !== 1) throw new TypeError('attachShadow wants an element');
+    if (!init || (init.mode !== 'open' && init.mode !== 'closed')) {
+      throw new TypeError('attachShadow wants an open or closed mode');
+    }
+    var custom = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(row.tag);
+    if (shadow_host_tags.indexOf(row.tag) < 0 && !custom) {
+      throw new DOMException('This element cannot have a shadow root', 'NotSupportedError');
+    }
+    if (shadow_hosts.has(this)) {
+      throw new DOMException('A shadow root is already attached', 'NotSupportedError');
+    }
+    return make_shadow_root(this, init.mode, init.delegatesFocus);
+  };
+  Element.prototype.createShadowRoot = function () { return this.attachShadow({ mode: 'open' }); };
+  Element.prototype.webkitCreateShadowRoot = Element.prototype.createShadowRoot;
+  Object.defineProperty(Element.prototype, 'shadowRoot', {
+    configurable: true,
+    get: function () {
+      var root = shadow_hosts.get(this);
+      return root && root.mode === 'open' ? root : null;
+    }
+  });
+  globalThis.ShadowRoot = ShadowRoot;
+  var shadow_root_for_node = function (node) {
+    var at = node, guard = 0;
+    while (typeof at === 'number' && at !== NO_NODE && guard++ < 4096) {
+      if (shadow_roots.has(at)) return shadow_roots.get(at);
+      at = range_parent(at);
+    }
+    return null;
+  };
+  var shadow_slot_name = function (slot) {
+    var row = row_of(slot);
+    return row && holds(row.attrs, 'name') ? String(row.attrs.name) : '';
+  };
+  // Slots participate in assignment in tree order. In particular, two slots with the same name
+  // do not both receive the host's children: the first one wins. Do not descend into a nested
+  // shadow root while looking for slots belonging to this root.
+  var shadow_slots = function (root) {
+    var out = [], seen = new Set();
+    var visit = function (node) {
+      if (seen.has(node)) return;
+      seen.add(node);
+      var row = row_of(node);
+      if (row && row.tag === 'slot' && shadow_root_for_node(node) === root) out.push(node);
+      var children = range_children(node);
+      for (var i = 0; i < children.length; i++) visit(children[i]);
+    };
+    var root_row = row_of(root.__node);
+    var children = root_row ? direct_nodes(root_row).slice() : [];
+    for (var i = 0; i < children.length; i++) visit(children[i]);
+    return out;
+  };
+  var slot_assigned = function (slot) {
+    var root = shadow_root_for_node(slot);
+    if (!root || !root.__host) return [];
+    var wanted = shadow_slot_name(slot), slots = shadow_slots(root), first = -1;
+    for (var i = 0; i < slots.length; i++) {
+      if (shadow_slot_name(slots[i]) === wanted) {
+        first = i;
+        break;
+      }
+    }
+    if (first < 0 || slots[first] !== slot) return [];
+    var assigned = [];
+    var children = range_children(root.__host.__node);
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i], row = row_of(child), kind = row ? (row.kind || 1) : 1;
+      // Comments and other non-slottable nodes stay in the light DOM but are not assigned.
+      if (kind !== 1 && kind !== 3) continue;
+      var name = kind === 1 && holds(row.attrs, 'slot') ? String(row.attrs.slot) : '';
+      if (name === wanted) assigned.push(child);
+    }
+    return assigned;
+  };
+
   var constructing_node = null;
   function HTMLElement(node) {
     Element.call(this, node === undefined ? constructing_node : node);
@@ -2086,6 +3612,22 @@
   File.prototype.constructor = File;
   globalThis.Blob = Blob;
   globalThis.File = File;
+
+  // There is no file picker in the engine yet. A file input therefore has a real, empty FileList
+  // rather than an invented file or an undefined property; future picker support can fill it.
+  function FileList() { throw new TypeError('Illegal constructor'); }
+  FileList.prototype.constructor = FileList;
+  FileList.prototype.item = function () { return null; };
+  Object.defineProperty(FileList.prototype, 'length', { get: function () { return 0; } });
+  globalThis.FileList = FileList;
+  var file_lists = new WeakMap();
+  var file_list_of = function (element) {
+    var cached = file_lists.get(element);
+    if (cached) return cached;
+    var list = Object.create(FileList.prototype);
+    file_lists.set(element, list);
+    return list;
+  };
 
   // Custom elements are the part of the DOM that turns a tag into behavior.
   // The registry lives here, beside the element wrappers; the engine remains
@@ -2185,10 +3727,12 @@
       upgrade_custom(node, true);
       return given.get(node);
     }
+    var Constructor = html_constructors[row.tag] ||
+      (html_known[row.tag] || row.tag.indexOf('-') >= 0 ? HTMLElement : HTMLUnknownElement);
     var object = (row.kind || 1) === 11 ? new DocumentFragment(node)
       : (row.kind || 1) !== 1 ? new Element(node)
       : svg_row(row) ? new SVGElement(node)
-      : row.tag === 'img' ? new HTMLImageElement(node) : new HTMLElement(node);
+      : new Constructor(node);
     given.set(node, object);
     return object;
   };
@@ -2204,12 +3748,12 @@
   // times as they were written. Whatever the walk cannot account for — a combinator, a
   // pseudo-class, a character out of place — leaves part of the piece unparsed, and an unparsed
   // piece is an error rather than a match on nothing.
-  var PIECE = /([#.])([\w-]+)|(\*)|([a-zA-Z][\w-]*)|\[\s*([\w-]+)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s"]+)))?\s*\]/g;
+  var PIECE = /([#.])([\w-]+)|(\*)|([a-zA-Z][\w-]*)|\[\s*([\w-]+)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s"]+)))?\s*\]|:(valid|invalid|optional|required|in-range|out-of-range|read-only|read-write|-moz-read-only|-moz-read-write)\b/g;
   var unreadable = function (selector) {
     return new SyntaxError('this engine cannot read the selector "' + selector + '"');
   };
   var compound = function (bit, selector) {
-    var c = { tag: '', any: false, id: '', class: [], attr: [], not: [] };
+    var c = { tag: '', any: false, id: '', class: [], attr: [], not: [], pseudo: [] };
     // Pull functional :not(...) compounds out at the top level before reading the ordinary pieces.
     // Brackets and quotes are skipped so an attribute value containing that text is not a pseudo-class.
     var rest = '', square = 0, quote = '';
@@ -2254,13 +3798,14 @@
       else if (m[1] === '.') { c.class.push(m[2]); }
       else if (m[3]) { c.any = true; }
       else if (m[4]) { if (c.tag) throw unreadable(selector); c.tag = m[4].toLowerCase(); }
+      else if (m[9]) { c.pseudo.push(m[9].toLowerCase()); }
       else {
         c.attr.push([m[5].toLowerCase(), m[6] !== undefined ? m[6]
           : m[7] !== undefined ? m[7] : m[8] !== undefined ? m[8] : null]);
       }
     }
     if (pos !== bit.length) throw unreadable(selector);
-    if (!c.any && !c.tag && !c.id && !c.class.length && !c.attr.length && !c.not.length) {
+    if (!c.any && !c.tag && !c.id && !c.class.length && !c.attr.length && !c.not.length && !c.pseudo.length) {
       throw unreadable(selector);
     }
     return c;
@@ -2401,7 +3946,7 @@
     if (chain.scoped || chain.length !== 1 || chain.combinators.length) return null;
     var compound = chain[0];
     if (!compound.tag || compound.any || compound.id || compound.class.length ||
-        compound.attr.length || compound.not.length) return null;
+        compound.attr.length || compound.not.length || compound.pseudo.length) return null;
     return compound.tag;
   };
   var split_simple_tags = function (chains) {
@@ -2413,6 +3958,39 @@
     }
     return { tags: tags, complex: complex };
   };
+  var form_field = function (row) {
+    return !!row && ['input', 'textarea', 'select'].indexOf(row.tag) >= 0;
+  };
+  var pseudo_matches = function (row, name) {
+    if (name.indexOf('-moz-') === 0) name = name.slice(5);
+    var element = wrap(row.node);
+    if (name === 'valid' || name === 'invalid') {
+      if (!form_field(row) && row.tag !== 'form' && row.tag !== 'fieldset') return false;
+      if (!element.validity) return false;
+      return name === 'valid' ? element.validity.valid : !element.validity.valid;
+    }
+    if (name === 'required' || name === 'optional') {
+      if (!form_field(row)) return false;
+      var required = holds(row.attrs || {}, 'required');
+      return name === 'required' ? required : !required;
+    }
+    if (name === 'in-range' || name === 'out-of-range') {
+      if (!form_field(row) || row.tag === 'select' || row.tag === 'textarea') return false;
+      var type = String((row.attrs && row.attrs.type) || 'text').toLowerCase();
+      if (['number', 'range', 'date', 'month', 'week', 'time', 'datetime', 'datetime-local'].indexOf(type) < 0 ||
+          element.value === '') return false;
+      var flags = element.validity;
+      if (name === 'out-of-range') return flags.rangeUnderflow || flags.rangeOverflow;
+      return !flags.rangeUnderflow && !flags.rangeOverflow &&
+        (holds(row.attrs || {}, 'min') || holds(row.attrs || {}, 'max'));
+    }
+    if (name === 'read-only' || name === 'read-write') {
+      if (row.tag !== 'input' && row.tag !== 'textarea') return false;
+      var editable = !element.readOnly && !element.disabled && element.type !== 'hidden';
+      return name === 'read-write' ? editable : !editable;
+    }
+    return false;
+  };
   var hits = function (row, c) {
     if (!row || !c) return false;
     if (c.tag && row.tag !== c.tag) return false;
@@ -2423,6 +4001,9 @@
       var have = holds(row.attrs, name) ? row.attrs[name] : undefined;
       if (have === undefined) return false;
       if (want !== null && have !== want) return false;
+    }
+    for (var p = 0; p < c.pseudo.length; p++) {
+      if (!pseudo_matches(row, c.pseudo[p])) return false;
     }
     for (var k = 0; k < c.not.length; k++) if (hits(row, c.not[k])) return false;
     return true;
@@ -2499,8 +4080,30 @@
     }
     return out;
   };
+  // Walk the optimistic tree, not just the last native snapshot. A script can append an element
+  // and immediately query for it; those nodes have real parent/child links even though the engine
+  // will not adopt them until the script returns. Text nodes are skipped because this is an element
+  // order, but their presence must not hide the element children around them.
+  var document_order = function () {
+    read();
+    var out = [], seen = new Set(), stack = order.length ? [order[0]] : [];
+    while (stack.length) {
+      var node = stack.pop();
+      if (seen.has(node)) continue;
+      seen.add(node);
+      var row = row_of(node);
+      if (!row || (row.kind || 1) !== 1) continue;
+      out.push(node);
+      var kids = direct_nodes(row);
+      for (var i = kids.length - 1; i >= 0; i--) {
+        var child = kids[i], child_row = row_of(child);
+        if (child_row && (child_row.kind || 1) === 1) stack.push(child);
+      }
+    }
+    return out;
+  };
   var looked = function (root, chain) {
-    var list = root === undefined ? (read(), order) : below(root), out = [];
+    var list = root === undefined ? document_order() : below(root), out = [];
     var scope = root === undefined ? 0 : root;
     var simple = split_simple_tags(chain);
     for (var i = 0; i < list.length; i++) {
@@ -2514,7 +4117,7 @@
     return out;
   };
   var looked_one = function (root, chain) {
-    var list = root === undefined ? (read(), order) : below(root);
+    var list = root === undefined ? document_order() : below(root);
     var scope = root === undefined ? 0 : root;
     var simple = split_simple_tags(chain);
     for (var i = 0; i < list.length; i++) {
@@ -2534,13 +4137,20 @@
     for (var i = 0; i < order.length; i++) {
       if (rows.get(order[i]).id === wanted) return wrap(order[i]);
     }
-    return null;
+    // Appending a made element queues its effects but cannot synchronously add it to the native
+    // snapshot. Include only made subtrees which lead to the document, never detached descriptions.
+    var local = null;
+    made.forEach(function (description, node) {
+      if (local === null && description.kind === 1 && description.attrs['id'] === wanted &&
+          made_in_document(node)) local = node;
+    });
+    return local === null ? null : wrap(local);
   };
   var by_tag = function (tag) {
-    read();
-    var out = [];
-    for (var i = 0; i < order.length; i++) {
-      if (tag === '*' || rows.get(order[i]).tag === tag) out.push(wrap(order[i]));
+    var list = document_order(), out = [];
+    for (var i = 0; i < list.length; i++) {
+      var row = row_of(list[i]);
+      if (row && (tag === '*' || row.tag === tag)) out.push(wrap(list[i]));
     }
     return out;
   };
@@ -2577,23 +4187,25 @@
     });
   };
   var by_class = function (names) {
-    read();
     var wanted = String(names).trim().split(/\s+/).filter(function (c) { return c !== ''; });
-    var out = [];
-    for (var i = 0; i < order.length; i++) {
-      var row = rows.get(order[i]), every = wanted.length > 0;
-      for (var j = 0; j < wanted.length; j++) {
+    var list = document_order(), out = [];
+    for (var i = 0; i < list.length; i++) {
+      var row = row_of(list[i]), every = !!row && wanted.length > 0;
+      for (var j = 0; row && j < wanted.length; j++) {
         if (row.class.indexOf(wanted[j]) < 0) { every = false; break; }
       }
-      if (every) out.push(wrap(order[i]));
+      if (every) out.push(wrap(list[i]));
     }
     return out;
   };
   // The first element of a given tag in the document, which is how `document.body` and
   // `document.head` are answered without the engine being asked to name them.
   var by_first = function (tag) {
-    read();
-    for (var i = 0; i < order.length; i++) if (rows.get(order[i]).tag === tag) return wrap(order[i]);
+    var list = document_order();
+    for (var i = 0; i < list.length; i++) {
+      var row = row_of(list[i]);
+      if (row && row.tag === tag) return wrap(list[i]);
+    }
     return null;
   };
   // What one `<option>` answers with: the `value` the page wrote it, or its own words where the page wrote
@@ -2626,7 +4238,7 @@
   var its_options = function (node) {
     var under = below(node), list = [];
     for (var i = 0; i < under.length; i++) {
-      var option = rows.get(under[i]);
+      var option = row_of(under[i]);
       if (option && option.tag === 'option') list.push(under[i]);
     }
     return list;
@@ -2641,14 +4253,24 @@
   var stood_at = function (list) {
     var at = -1;
     for (var i = 0; i < list.length; i++) {
-      if (holds(rows.get(list[i]).attrs, 'selected')) at = i;
+      var option = row_of(list[i]);
+      if (option && holds(option.attrs, 'selected')) at = i;
     }
-    return at >= 0 ? at : (list.length ? 0 : -1);
+    if (at >= 0) return at;
+    if (!list.length) return -1;
+    // The first option may be below an optgroup. The selection state belongs to the select, not to
+    // that immediate parent, so find the actual owner before consulting the script-owned state.
+    var select = select_over(list[0]);
+    var owner = select !== null ? given && given.get(select) : null;
+    if (!owner && select !== null) owner = wrap(select);
+    var state = owner && control_states.get(owner);
+    if (state && state.noSelection) return -1;
+    return 0;
   };
   // The row of the option a select stands at, and nothing where it has no options to stand at.
   var stood_upon = function (node) {
     var list = its_options(node), at = stood_at(list);
-    return at < 0 ? null : rows.get(list[at]);
+    return at < 0 ? null : row_of(list[at]);
   };
   // The `<select>` an option belongs to: the nearest element above it that is one, `<optgroup>` and
   // everything else walked through — the same bargain the engine's `select_of` makes.
@@ -2713,6 +4335,36 @@
     if (row.selection) return row.selection;
     var at = Array.from(held_words(row)).length;
     return [at, at];
+  };
+  // Script can choose a selection as well as the engine reporting one. Keep that choice beside the
+  // control, just like indeterminate and custom validity, and use it for all three selection getters.
+  var selection_ends = function (element, row) {
+    var state = state_of(element), place = state.selection || the_place(row);
+    var length = Array.from(held_words(row)).length;
+    return [Math.max(0, Math.min(length, place[0])), Math.max(0, Math.min(length, place[1]))];
+  };
+  var selection_error = function () {
+    var error = new Error('The input type does not support selection.');
+    error.name = 'InvalidStateError';
+    throw error;
+  };
+  var set_selection = function (element, start, end, direction) {
+    var row = row_of(element.__node);
+    if (!row || !written_into(row)) selection_error();
+    var length = Array.from(held_words(row)).length;
+    var number = function (value) {
+      value = Math.floor(Number(value) || 0);
+      return Math.max(0, Math.min(length, value));
+    };
+    start = number(start); end = number(end);
+    if (start > end) end = start;
+    var state = state_of(element);
+    direction = direction === undefined ? (state.selectionDirection || 'none') : String(direction);
+    if (['forward', 'backward', 'none'].indexOf(direction) < 0) {
+      throw new TypeError('The selection direction must be forward, backward, or none.');
+    }
+    state.selection = [start, end];
+    state.selectionDirection = direction;
   };
   var dataset_views = new WeakMap();
   var data_key = function (name) {
@@ -2809,8 +4461,13 @@
     var view = new Proxy(target, {
       get: function (_, key) {
         if (typeof key !== 'string' || key in target) return target[key];
+        var names = attribute_names(element);
+        if (/^(?:0|[1-9][0-9]*)$/.test(key)) {
+          var indexed = names[Number(key)];
+          return indexed === undefined ? undefined : attribute_object(element, indexed, cache);
+        }
         var name = key.toLowerCase();
-        return attribute_names(element).indexOf(name) < 0 ? undefined : attribute_object(element, name, cache);
+        return names.indexOf(name) < 0 ? undefined : attribute_object(element, name, cache);
       },
       has: function (_, key) {
         return key in target || (typeof key === 'string' &&
@@ -2830,6 +4487,9 @@
   var style_name = function (name) {
     name = String(name).trim();
     if (name.indexOf('--') === 0) return name;
+    // CSS property names are ASCII case-insensitive. Camel-case is a JavaScript convenience;
+    // an all-caps or already hyphenated name is a CSS name, not a sequence of camel-case words.
+    if (name.indexOf('-') !== -1 || name === name.toUpperCase()) return name.toLowerCase();
     return name.replace(/[A-Z]/g, function (letter) { return '-' + letter.toLowerCase(); }).toLowerCase();
   };
   var parse_style = function (source) {
@@ -2964,6 +4624,57 @@
     style_views.set(element, view);
     return view;
   };
+
+  // Computed styles are read from the cascade, not from the inline declaration above. The native
+  // query receives the current optimistic attributes and parent as well as the page snapshot, so a
+  // read immediately after setAttribute or appendChild sees the write. The object is read-only; the
+  // mutable declaration returned by element.style remains the inline-style view.
+  var computed_value = function (element, name) {
+    if (!element || typeof element.__node !== 'number') {
+      throw new TypeError('getComputedStyle wants an Element');
+    }
+    var row = row_of(element.__node), attrs = [];
+    if (row && row.attrs) {
+      for (var key in row.attrs) {
+        if (holds(row.attrs, key)) attrs.push(key, row.attrs[key]);
+      }
+    }
+    return String(__fritsComputedStyle(element.__node, style_name(name),
+      row ? row.parent : NO_NODE, row && row.tag ? row.tag : 'div', attrs));
+  };
+  var computed_views = new WeakMap();
+  function CSSStyleDeclaration() {
+    throw new TypeError('Illegal constructor');
+  }
+  CSSStyleDeclaration.prototype.constructor = CSSStyleDeclaration;
+  var computed_style = function (element) {
+    var cached = computed_views.get(element);
+    if (cached) return cached;
+    var target = Object.create(CSSStyleDeclaration.prototype);
+    Object.defineProperties(target, {
+      cssText: { get: function () { return ''; }, set: function () {} },
+      length: { get: function () { return 0; } },
+      item: { value: function () { return ''; } },
+      getPropertyValue: { value: function (name) { return computed_value(element, name); } },
+      getPropertyPriority: { value: function () { return ''; } },
+      toString: { value: function () { return '[object CSSStyleDeclaration]'; } }
+    });
+    var view = new Proxy(target, {
+      get: function (_, key) {
+        if (typeof key !== 'string' || key in target) return target[key];
+        return computed_value(element, key);
+      },
+      set: function () { return true; },
+      has: function (_, key) {
+        return key in target || (typeof key === 'string' &&
+          computed_value(element, key) !== '');
+      }
+    });
+    computed_views.set(element, view);
+    return view;
+  };
+  globalThis.CSSStyleDeclaration = CSSStyleDeclaration;
+  globalThis.getComputedStyle = function (element) { return computed_style(element); };
 
   // What one element will tell a script. Every one of these is read out of the row the engine sent
   // rather than stored, so there is nowhere for the two to disagree; and the ones a page would normally
@@ -3103,21 +4814,43 @@
     }, set: cannot },
     // Where the reader's place stands among a field's words, which is the one thing about a choice a
     // page could not otherwise see: `value.slice(selectionStart, selectionEnd)` are the words the reader
-    // means. The two ends, the lower first, counted in characters of the very words `value` answers, and
-    // equal when the reader stands somewhere choosing nothing — which is likewise the answer of a field
-    // nobody has written in, whose place stands at the end of its words. A checkbox, a `<select>` and a
-    // paragraph have no words a reader is writing, so have no place to stand and answer nothing, as they
-    // do for `value`. Read and not written, like the rest of the document — the reader puts their own
-    // place, with the pointer or the keys — and there is no `setSelectionRange` here for a page to
-    // pretend otherwise with.
+    // means. The two ends are counted in characters of the very words `value` answers. A checkbox, a
+    // `<select>` and a paragraph have no words a reader is writing, so answer nothing, as they do for
+    // `value`. Script-created selections use the same control state as the other mutable control APIs.
     selectionStart: { get: function () {
       var r = row_of(this.__node);
-      return r && written_into(r) ? the_place(r)[0] : undefined;
-    }, set: cannot },
+      return r && written_into(r) ? selection_ends(this, r)[0] : undefined;
+    }, set: function (value) {
+      var r = row_of(this.__node);
+      if (!r || !written_into(r)) selection_error();
+      var ends = selection_ends(this, r), length = Array.from(held_words(r)).length;
+      value = Math.max(0, Math.min(length, Math.floor(Number(value) || 0)));
+      set_selection(this, value, Math.max(value, ends[1]), state_of(this).selectionDirection);
+    } },
     selectionEnd: { get: function () {
       var r = row_of(this.__node);
-      return r && written_into(r) ? the_place(r)[1] : undefined;
-    }, set: cannot },
+      return r && written_into(r) ? selection_ends(this, r)[1] : undefined;
+    }, set: function (value) {
+      var r = row_of(this.__node);
+      if (!r || !written_into(r)) selection_error();
+      var ends = selection_ends(this, r), length = Array.from(held_words(r)).length;
+      value = Math.max(0, Math.min(length, Math.floor(Number(value) || 0)));
+      set_selection(this, Math.min(ends[0], value), value, state_of(this).selectionDirection);
+    } },
+    selectionDirection: { get: function () {
+      var r = row_of(this.__node);
+      // The engine reports an unordered pair, so a reader-created selection has direction `none`.
+      return r && written_into(r) ? (state_of(this).selectionDirection || 'none') : undefined;
+    }, set: function (value) {
+      var r = row_of(this.__node);
+      if (!r || !written_into(r)) selection_error();
+      value = String(value);
+      if (['forward', 'backward', 'none'].indexOf(value) < 0) {
+        throw new TypeError('The selection direction must be forward, backward, or none.');
+      }
+      var ends = selection_ends(this, r);
+      set_selection(this, ends[0], ends[1], value);
+    } },
     // The list itself, for the page that wants more of it than the answer: `options` being the options in
     // the order the page wrote them, `length` how many there are, and `selectedIndex` where the select
     // stands among them — the same one answer `value` gives, told as a place rather than as words. One
@@ -3253,6 +4986,51 @@
     }
   });
 
+  initialize_html_interfaces();
+
+  var slot_nodes = function (slot, flatten, elements, seen) {
+    seen = seen || new Set();
+    if (seen.has(slot.__node)) return [];
+    seen.add(slot.__node);
+    // Fallback content is used only by flattened traversal, and only when this slot has no
+    // directly assigned nodes. Keep node ids until the final element filter so text nodes can
+    // pass through nested slots without being mistaken for elements.
+    var source = slot_assigned(slot.__node);
+    if (flatten && source.length === 0) source = range_children(slot.__node);
+    var out = [];
+    for (var i = 0; i < source.length; i++) {
+      var node = wrap(source[i]);
+      if (!node) continue;
+      if (flatten && node.nodeName === 'SLOT') {
+        var nested = slot_nodes(node, true, elements, seen);
+        for (var j = 0; j < nested.length; j++) out.push(nested[j]);
+      } else if (!elements || node.nodeType === 1) {
+        out.push(node);
+      }
+    }
+    return out;
+  };
+  Object.defineProperties(globalThis.HTMLSlotElement.prototype, {
+    assignedNodes: { configurable: true, value: function (options) {
+      return slot_nodes(this, !!(options && options.flatten), false);
+    } },
+    assignedElements: { configurable: true, value: function (options) {
+      return slot_nodes(this, !!(options && options.flatten), true);
+    } }
+  });
+
+  var selection_range = function (start, end, direction) {
+    set_selection(this, start, end, direction);
+  };
+  HTMLInputElement.prototype.setSelectionRange = selection_range;
+  HTMLTextAreaElement.prototype.setSelectionRange = selection_range;
+  HTMLInputElement.prototype.select = function () {
+    var row = row_of(this.__node);
+    if (!row || !written_into(row)) selection_error();
+    set_selection(this, 0, Array.from(held_words(row)).length, 'none');
+  };
+  HTMLTextAreaElement.prototype.select = HTMLInputElement.prototype.select;
+
   // Attribute names are lowercased on both sides, which is what an HTML document does with them —
   // a page asking for `HREF` is not asking for a different attribute than one asking for `href`.
   Element.prototype.getAttribute = function (name) {
@@ -3338,6 +5116,34 @@
     var where = before && before.__node !== undefined ? before.__node : undefined;
     put(this.__node, node, where);
     return child;
+  };
+  /// Parse HTML in this element's context, then put the fragment at the requested position. Going
+  /// through `insertBefore` is important: it builds and adopts made nodes exactly as appendChild
+  /// does, and flattens the fragment instead of inserting the fragment node itself.
+  Element.prototype.insertAdjacentHTML = function (position, html) {
+    position = String(position);
+    if (position !== 'beforebegin' && position !== 'afterbegin' &&
+        position !== 'beforeend' && position !== 'afterend') {
+      throw new DOMException('The position must be beforebegin, afterbegin, beforeend or afterend.',
+        'SyntaxError');
+    }
+    var row = row_of(this.__node);
+    if (!row) return;
+    var parent = this, anchor, context = this;
+    if (position === 'beforebegin' || position === 'afterend') {
+      // The sibling positions need a parent. A detached element has nowhere to insert, but the two
+      // child positions above still work on its made-node description.
+      if (row.parent === undefined || row.parent === NO_NODE) return;
+      parent = wrap(row.parent);
+      if (!parent || typeof parent.insertBefore !== 'function') return;
+      context = parent;
+      anchor = position === 'beforebegin' ? this : this.nextSibling;
+    } else {
+      anchor = position === 'afterbegin' ? this.firstChild : undefined;
+    }
+    var fragment = parse_html_fragment(String(html),
+      context.tagName ? context.tagName.toLowerCase() : '', context.namespaceURI);
+    parent.insertBefore(fragment, anchor);
   };
   /// A child taken out. It is handed back rather than dropped, so that a page can put it somewhere
   /// else — which is what moving a node means here, there being no `move` of its own.
@@ -3505,6 +5311,21 @@
     return dispatch(event, this.__node);
   };
   Element.prototype.getBoundingClientRect = function () { return rect_of(this.__node); };
+  Element.prototype.scrollIntoView = function (arg) {
+    var block = 'start', inline = 'nearest';
+    if (typeof arg === 'string') block = arg;
+    else if (arg === true) block = 'start';
+    else if (arg === false) block = 'end';
+    else if (arg && typeof arg === 'object') {
+      if (arg.block !== undefined) block = String(arg.block);
+      if (arg.inline !== undefined) inline = String(arg.inline);
+    }
+    if (block !== 'start' && block !== 'center' && block !== 'end' && block !== 'nearest' ||
+        inline !== 'start' && inline !== 'center' && inline !== 'end' && inline !== 'nearest') {
+      throw new TypeError('scrollIntoView wants start, center, end or nearest alignment');
+    }
+    __fritsScrollIntoView(this.__node, block, inline, geometry_rows());
+  };
   Element.prototype.toString = function () {
     var r = row_of(this.__node);
     return r ? '[element ' + r.tag + ']' : '[element]';
@@ -3536,10 +5357,12 @@
     // this, `el === document.querySelector(…)` would be false about an element the page is holding,
     // and `contains` would answer false about a node it had just been given.
     var C = custom_definitions.get(tag);
+    var Constructor = html_constructors[tag]
+      || ((html_known[tag] || tag.indexOf('-') !== -1) ? HTMLElement : HTMLUnknownElement);
     var object = kind === 11 ? new DocumentFragment(node)
       : kind !== 1 ? new Element(node)
       : C ? construct_custom(C, node) : ns === 'http://www.w3.org/2000/svg' ? new SVGElement(node)
-      : tag === 'img' ? new HTMLImageElement(node) : new HTMLElement(node);
+      : new Constructor(node);
     if (C) custom_upgraded.add(node);
     given.set(node, object);
     return object;
@@ -3647,7 +5470,9 @@
     get images() { return image_collection(); },
     get readyState() { return state; },
     get characterSet() { return 'UTF-8'; },
-    get compatibility() { return 'CSS1Compat'; },
+    get compatMode() { return __fritsCompatMode(); },
+    get compatibility() { return __fritsCompatMode(); },
+    get defaultView() { return globalThis; },
     // The three elements a page reaches for without looking, found by tag in the document the
     // engine sent rather than remembered anywhere — a fragment with no `<body>` in it answers
     // `null`, which is what the document is.
@@ -3698,6 +5523,7 @@
     querySelectorAll: function (selector) { return looked(undefined, parse(selector)); },
     referrer: '',
     hidden: false,
+    visibilityState: 'visible',
     addEventListener: document_on,
     removeEventListener: document_off,
     dispatchEvent: function (event) { return dispatch(event, NO_NODE); },
@@ -4209,6 +6035,62 @@
         }
       }
       return new Uint8Array(bytes);
+    };
+  }
+
+  if (typeof globalThis.TextDecoder === 'undefined') {
+    globalThis.TextDecoder = function TextDecoder(encoding, options) {
+      if (!(this instanceof TextDecoder)) throw new TypeError('TextDecoder must be constructed with new');
+      encoding = String(encoding === undefined ? 'utf-8' : encoding).toLowerCase();
+      if (encoding !== 'utf-8' && encoding !== 'utf8') {
+        throw new RangeError('only UTF-8 is supported by this engine');
+      }
+      this.encoding = 'utf-8';
+      this.fatal = !!(options && options.fatal);
+      this.ignoreBOM = !!(options && options.ignoreBOM);
+    };
+    globalThis.TextDecoder.prototype.decode = function (input, options) {
+      var bytes;
+      if (input === undefined) bytes = new Uint8Array(0);
+      else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+      else if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(input)) {
+        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      } else if (input && typeof input.length === 'number') bytes = new Uint8Array(input);
+      else throw new TypeError('decode wants an ArrayBuffer or an array view');
+      var fatal = options && options.fatal !== undefined ? !!options.fatal : this.fatal;
+      var ignore_bom = options && options.ignoreBOM !== undefined
+        ? !!options.ignoreBOM : this.ignoreBOM;
+      var out = '', i = 0;
+      while (i < bytes.length) {
+        var start = i, first = bytes[i++], code = 0, needed = 0, minimum = 0;
+        if (first < 0x80) code = first;
+        else if (first >= 0xc2 && first <= 0xdf) { needed = 1; minimum = 0x80; code = first & 0x1f; }
+        else if (first >= 0xe0 && first <= 0xef) { needed = 2; minimum = 0x800; code = first & 0x0f; }
+        else if (first >= 0xf0 && first <= 0xf4) { needed = 3; minimum = 0x10000; code = first & 0x07; }
+        else {
+          if (fatal) throw new TypeError('invalid UTF-8 byte');
+          out += '\ufffd';
+          continue;
+        }
+        var valid = true;
+        for (var j = 0; j < needed; j++) {
+          if (i >= bytes.length || (bytes[i] & 0xc0) !== 0x80) { valid = false; break; }
+          code = (code << 6) | (bytes[i++] & 0x3f);
+        }
+        if (!valid || code < minimum || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) {
+          if (fatal) throw new TypeError('invalid UTF-8 sequence');
+          out += '\ufffd';
+          i = start + 1;
+          continue;
+        }
+        if (code <= 0xffff) out += String.fromCharCode(code);
+        else {
+          code -= 0x10000;
+          out += String.fromCharCode(0xd800 + (code >> 10), 0xdc00 + (code & 1023));
+        }
+      }
+      if (!ignore_bom && out.charCodeAt(0) === 0xfeff) out = out.slice(1);
+      return out;
     };
   }
 

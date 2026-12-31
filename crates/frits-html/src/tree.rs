@@ -2062,6 +2062,12 @@ impl<'a> Parser<'a> {
                     self.insert_element(name, attrs);
                 }
                 "col" => {
+                    // “In table” treats a bare `<col>` as an implicit
+                    // `<colgroup>` start tag, then reprocesses the column. An
+                    // explicit colgroup already is the current node.
+                    if !self.current_is("colgroup") {
+                        self.insert_element("colgroup", &[]);
+                    }
                     self.insert_void(name, attrs);
                 }
                 "tbody" | "tfoot" | "thead" => {
@@ -2622,6 +2628,18 @@ mod tests {
         assert_eq!(
             body("<b>a<table><tr><td>b</table>c"),
             "<b>a<table><tbody><tr><td>b</td></tr></tbody></table>c</b>"
+        );
+    }
+
+    #[test]
+    fn bare_columns_get_an_implicit_group() {
+        assert_eq!(
+            body("<table><col><col></table>"),
+            "<table><colgroup><col><col></colgroup></table>"
+        );
+        assert_eq!(
+            body("<table><colgroup><col></colgroup></table>"),
+            "<table><colgroup><col></colgroup></table>"
         );
     }
 

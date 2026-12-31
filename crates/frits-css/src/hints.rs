@@ -111,6 +111,12 @@ pub fn hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
             length(&mut out, "width", attr(doc, node, "width"), Nonzero::No);
             length(&mut out, "height", attr(doc, node, "height"), Nonzero::No);
         }
+        // MathML's mspace is an empty inline-level box whose presentational attributes are
+        // dimensions, just like the corresponding HTML embedded-content attributes.
+        "mspace" => {
+            length(&mut out, "width", attr(doc, node, "width"), Nonzero::No);
+            length(&mut out, "height", attr(doc, node, "height"), Nonzero::No);
+        }
         "body" => background(&mut out, attr(doc, node, "bgcolor")),
         _ => {}
     }

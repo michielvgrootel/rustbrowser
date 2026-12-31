@@ -73,10 +73,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use frits_core::dom::Quirks;
 use frits_core::engine::{ConsoleLevel, Modifiers};
 use frits_css::MediaCtx;
 
+mod computed;
 mod crypto;
+mod geometry;
 mod module;
 mod realm;
 
@@ -233,6 +236,13 @@ pub enum Effect {
     /// Whether any `IntersectionObserver` or `ResizeObserver` has a target. The engine uses this
     /// to avoid a realm round trip on every pump for pages that never observe geometry.
     IntersectionWatch(bool),
+    /// `Element.scrollIntoView`: align the element's layout box in the document scroller.
+    /// `block` and `inline` are the normalized `start`, `center`, `end`, or `nearest` keywords.
+    ScrollIntoView {
+        node: u32,
+        block: String,
+        inline: String,
+    },
     /// Arm a timer. `every` marks an interval, which the engine re-arms rather than drops.
     /// `source` is what to run when it comes due — the realm writes `__fritsFire(id)` — and running
     /// it is all the engine has to do: the callback itself stays in the realm's own registry, so
@@ -648,6 +658,9 @@ pub struct Page {
     pub user_agent: String,
     /// The tab's name, which is what `document.title` reads.
     pub title: String,
+    /// The rendering mode chosen from the document's doctype. Standards and almost-standards
+    /// documents answer `CSS1Compat`; quirks documents answer `BackCompat`.
+    pub quirks: Quirks,
     /// The current history entry's JSON state and the tab's entry count. The realm keeps the
     /// values optimistic within one script and refreshes them from this snapshot next time.
     pub history_state: String,

@@ -3120,6 +3120,7 @@ impl Engine {
             session_storage,
             user_agent: self.user_agent.clone(),
             title: self.page.title.clone(),
+            quirks: self.page.doc.quirks,
             history_state: self
                 .history
                 .current()
@@ -3511,6 +3512,7 @@ impl Engine {
             self.console(ConsoleLevel::Error, format!("uncaught: {error}"));
         }
         let mut changed = false;
+        let mut pump_scripts = false;
         for effect in &outcome.effects {
             if let Effect::MutationTag(tag) = effect {
                 self.js_mutation_tag = Some(*tag);
@@ -3606,6 +3608,24 @@ impl Engine {
                     self.js_intersection_active = *active;
                     if *active {
                         self.js_geometry_dirty = true;
+                    }
+                }
+                Effect::ScrollIntoView {
+                    node,
+                    block,
+                    inline,
+                } => {
+                    if changed {
+                        // A script can insert the target earlier in this same effect batch. Re-extract
+                        // and lay out now so the scroll reads that target's real box; script queues
+                        // still wait until every effect has been applied.
+                        self.js_reextract();
+                        self.run_pipeline();
+                        changed = false;
+                        pump_scripts = true;
+                    }
+                    if let Some(node) = self.js_node(*node) {
+                        self.scroll_into_view_with(node, block, inline);
                     }
                 }
                 Effect::Arm {
@@ -3761,6 +3781,8 @@ impl Engine {
             // and means it once. New script elements are queued by that walk; pumping happens only
             // after the whole effect batch, so their execution cannot overtake later effects.
             self.js_reextract();
+        }
+        if changed || pump_scripts {
             self.pump_scripts();
         }
     }
@@ -4114,6 +4136,26 @@ impl Engine {
         if target != (x, y) {
             self.scroll(target.0, target.1);
         }
+    }
+
+    /// Align a script-requested element in the document scroller. The effect carries the normalized
+    /// CSS `start`/`center`/`end`/`nearest` keywords; unknown values take the nearest behavior rather
+    /// than inventing an offset.
+    fn scroll_into_view_with(&mut self, node: NodeId, block: &str, inline: &str) {
+        let Some(rect) = self.box_for(node).map(|b| b.rect) else {
+            return;
+        };
+        let align = |current: f32, start: f32, size: f32, viewport: f32, mode: &str| match mode {
+            "start" => start,
+            "center" => start + size / 2.0 - viewport / 2.0,
+            "end" => start + size - viewport,
+            _ if start < current => start,
+            _ if start + size > current + viewport => start + size - viewport,
+            _ => current,
+        };
+        let x = align(self.page.scroll.x, rect.x, rect.w, self.viewport.w, inline);
+        let y = align(self.page.scroll.y, rect.y, rect.h, self.viewport.h, block);
+        self.scroll(x, y);
     }
 
     /// Move the document to the layer offset `(x, y)`, clamped, and say so if it moved.
@@ -9906,6 +9948,53 @@ mod tests {
     }
 
     #[test]
+    fn script_scroll_into_view_uses_layout_and_clamps() {
+        let page = "<style>body{margin:0}</style><div style='height:400px'></div><div id=target style='height:100px'></div><div style='height:1000px'></div>";
+        let dir = workspace(&[("page.html", page)]);
+        let (mut engine, _) = open(&address(&dir, "page.html"));
+        engine
+            .evaluate("document.getElementById('target').scrollIntoView({block:'center'})")
+            .expect("center the target");
+        assert_eq!(engine.page.scroll.y, 150.0);
+        engine
+            .evaluate("document.getElementById('target').scrollIntoView({block:'end'})")
+            .expect("align the target end");
+        assert_eq!(engine.page.scroll.y, 0.0, "the offset clamps at the top");
+        engine
+            .evaluate("document.getElementById('target').scrollIntoView({block:'start'})")
+            .expect("align the target start");
+        assert_eq!(engine.page.scroll.y, 400.0);
+        assert!(engine
+            .events
+            .iter()
+            .any(|event| matches!(event, NavEvent::Scroll { .. })));
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn script_scroll_into_view_lays_out_a_new_target_first() {
+        let dir = workspace(&[("page.html", "<style>body{margin:0}</style>")]);
+        let (mut engine, _) = open(&address(&dir, "page.html"));
+        engine
+            .evaluate(
+                "var late = document.createElement('div');\n\
+                 late.id = 'late'; late.style.cssText = 'height:100px;margin-top:400px';\n\
+                 document.body.appendChild(late);\n\
+                 var after = document.createElement('div'); after.style.height = '1000px';\n\
+                 document.body.appendChild(after);\n\
+                 late.scrollIntoView({block:'start'});",
+            )
+            .expect("insert and scroll to a new target");
+        let late = engine.element_by_id("late").expect("the new target exists");
+        assert!(
+            engine.box_for(late).is_some(),
+            "the target has a layout box"
+        );
+        assert_eq!(engine.page.scroll.y, 400.0);
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
     fn resize_observer_follows_layout_and_can_be_disconnected() {
         let page = r#"<!doctype html><html><head><style>
              body { margin: 0 }
@@ -11591,12 +11680,12 @@ mod tests {
                });
                window.dynamic = new Image();
                window.dynamicEvents = [];
+               window.dynamic.src = 'dynamic.png';
                window.dynamic.onload = function () {
                  window.dynamicEvents.push('dynamic-load:' + window.dynamic.naturalWidth + 'x' +
                    window.dynamic.naturalHeight);
                };
                window.dynamic.onerror = function () { window.dynamicEvents.push('dynamic-error'); };
-               window.dynamic.src = 'dynamic.png';
                console.log('dom:' + [document.images.length,
                  hero instanceof HTMLImageElement, hero.width, hero.height].join('|'));
              </script>

@@ -1061,6 +1061,7 @@ dependencies = [
  "frits-core",
  "frits-css",
  "frits-html",
+ "frits-layout",
  "getrandom 0.4.3",
  "rustc-hash 2.1.3",
 ]

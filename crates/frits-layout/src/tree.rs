@@ -300,12 +300,33 @@ impl BoxTree {
             Some(n) => n.first,
             None => return out,
         };
+        // A closed details element renders its first direct summary and nothing else. This is a
+        // box-tree rule rather than a CSS `display` override: the other children do not generate
+        // boxes at all, including when a page has styled them as blocks.
+        let closed_details = doc
+            .tag_of(node)
+            .is_some_and(|tag| doc.atom(tag) == "details")
+            && doc
+                .lookup("open")
+                .is_none_or(|open| !doc.has_attr(node, open));
+        let mut summary_seen = false;
         while !cur.is_null() {
             let data = match doc.node(cur) {
                 Some(d) => d,
                 None => break,
             };
             let next = data.next;
+            if closed_details {
+                let is_summary = data.kind == NodeKind::Element
+                    && doc
+                        .tag_of(cur)
+                        .is_some_and(|tag| doc.atom(tag) == "summary");
+                if !is_summary || summary_seen {
+                    cur = next;
+                    continue;
+                }
+                summary_seen = true;
+            }
             match data.kind {
                 NodeKind::Text => {
                     let idx = self.push(text_node(doc, cur, inherited));

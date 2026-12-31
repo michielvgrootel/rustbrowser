@@ -38,7 +38,7 @@ use boa_engine::{
 };
 
 use frits_core::{
-    dom::{Document as CoreDocument, NodeData, NodeId, NodeKind, NULL},
+    dom::{Document as CoreDocument, NodeData, NodeId, NodeKind, Quirks, NULL},
     engine::ConsoleLevel,
 };
 
@@ -92,6 +92,10 @@ struct Host {
     node_rows: Option<RowCache>,
     /// What the script has asked for since the last answer was taken.
     effects: Vec<Effect>,
+    /// Whether the current script has made an optimistic DOM write that geometry must include.
+    geometry_dirty: bool,
+    /// A scroll offset requested by this script but not yet applied to the engine snapshot.
+    optimistic_scroll: Option<[f64; 2]>,
     /// The number the next element the page makes will be invented as.
     ///
     /// Counted down from [`MADE_NEXT`], and never into the document's own ids: those are indices into
@@ -197,12 +201,15 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsStorageWrite", 4, storage_write_native),
     ("__fritsUrl", 0, url_native),
     ("__fritsTitle", 0, title_native),
+    ("__fritsCompatMode", 0, compat_mode_native),
+    ("__fritsComputedStyle", 5, computed_style_native),
     ("__fritsSetTitle", 1, set_title_native),
     ("__fritsUserAgent", 0, user_agent_native),
     ("__fritsMedia", 0, media_native),
     ("__fritsMatchMedia", 1, match_media_native),
     ("__fritsViewport", 0, viewport_native),
     ("__fritsRect", 1, rect_native),
+    ("__fritsScrollIntoView", 4, scroll_into_view_native),
     ("__fritsImage", 1, image_native),
     ("__fritsIntersectionWatch", 1, intersection_watch_native),
     ("__fritsMutationTag", 1, mutation_tag_native),
@@ -252,6 +259,8 @@ fn new_realm(page: Arc<Page>) -> (Context, Rc<FritsModuleLoader>) {
         document_rows: None,
         node_rows: None,
         effects: Vec::new(),
+        geometry_dirty: false,
+        optimistic_scroll: None,
         made: MADE_NEXT,
     }));
     for &(name, length, body) in NATIVES {
@@ -764,8 +773,12 @@ fn host(context: &Context) -> Option<&State> {
 fn set_page(context: &Context, page: &Arc<Page>) {
     if let Some(host) = host(context) {
         let mut host = host.borrow_mut();
+        // A new request starts with the engine's authoritative viewport. Within the request,
+        // scroll_into_view_native can replace this with its optimistic offset.
+        host.optimistic_scroll = None;
         if !Arc::ptr_eq(&host.page, page) {
             host.page = Arc::clone(page);
+            host.geometry_dirty = false;
         }
     }
 }
@@ -863,6 +876,7 @@ fn invalidate_rows(context: &Context) {
         let mut host = host.borrow_mut();
         host.document_rows = None;
         host.node_rows = None;
+        host.geometry_dirty = true;
     }
 }
 
@@ -872,6 +886,7 @@ fn invalidate_rows(context: &Context) {
 fn invalidate_row(context: &Context, node: u32) {
     if let Some(host) = host(context) {
         let mut host = host.borrow_mut();
+        host.geometry_dirty = true;
         if let Some(cache) = host.document_rows.as_mut() {
             cache.dirty_nodes.insert(node);
         }
@@ -1194,6 +1209,60 @@ fn title_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result<J
     Ok(js_string!(page_of(context).title.clone()).into())
 }
 
+/// The rendering mode selected by the parser from the document's doctype.
+fn compat_mode_native(
+    _t: &JsValue,
+    _a: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let mode = match page_of(context).quirks {
+        Quirks::NoQuirks | Quirks::LimitedQuirks => "CSS1Compat",
+        Quirks::QuirksMode => "BackCompat",
+    };
+    Ok(js_string!(mode).into())
+}
+
+/// Resolve a property with the cascade. The final argument is a flat `[name, value, …]` array so
+/// the current DOM attributes cross the native boundary without another object conversion.
+fn computed_style_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let property = arg(args, 1, context).to_ascii_lowercase();
+    let parent = ordinal(args, 2);
+    let tag = arg(args, 3, context);
+    let mut attrs = Vec::new();
+    if let Some(value) = args
+        .get(4)
+        .filter(|value| !value.is_undefined() && !value.is_null())
+    {
+        let object = value.as_object().ok_or_else(|| {
+            JsError::from_opaque(js_string!("style attributes must be an array").into())
+        })?;
+        let array = JsArray::from_object(object.clone())?;
+        let length = array.length(context)?;
+        if length > 4096 || length % 2 != 0 {
+            return Err(JsError::from_opaque(
+                js_string!("style attributes must be name/value pairs").into(),
+            ));
+        }
+        for index in (0..length).step_by(2) {
+            let index = index as i64;
+            let name = array.at(index, context)?;
+            let value = array.at(index + 1, context)?;
+            attrs.push((
+                arg(std::slice::from_ref(&name), 0, context),
+                arg(std::slice::from_ref(&value), 0, context),
+            ));
+        }
+    }
+    let page = page_of(context);
+    let value = crate::computed::property(&page, node, parent, &tag, &property, &attrs);
+    Ok(js_string!(value).into())
+}
+
 /// `document.title = "…"` — the one thing outside the page a script may rewrite without asking for
 /// anything else.
 fn set_title_native(
@@ -1262,6 +1331,18 @@ fn match_media_native(
     Ok(frits_css::media_matches(&query, &media).into())
 }
 
+/// The viewport and current scroll offset, including an offset requested earlier in this script.
+fn current_viewport(context: &Context, page: &Page) -> [f64; 4] {
+    let mut viewport = page.viewport;
+    if let Some(host) = host(context) {
+        if let Some(scroll) = host.borrow().optimistic_scroll {
+            viewport[2] = scroll[0];
+            viewport[3] = scroll[1];
+        }
+    }
+    viewport
+}
+
 /// The viewport and current scroll offset, in CSS pixels.
 fn viewport_native(
     _t: &JsValue,
@@ -1269,12 +1350,118 @@ fn viewport_native(
     context: &mut Context,
 ) -> Result<JsValue, JsError> {
     let page = page_of(context);
-    let viewport = page.viewport;
+    let viewport = current_viewport(context, &page);
     let mut row = ObjectInitializer::new(context);
     row.property(js_string!("width"), viewport[0], Attribute::all())
         .property(js_string!("height"), viewport[1], Attribute::all())
         .property(js_string!("scrollX"), viewport[2], Attribute::all())
         .property(js_string!("scrollY"), viewport[3], Attribute::all());
+    Ok(row.build().into())
+}
+
+thread_local! {
+    /// Font measurement is expensive to initialize, but the realm thread is the right owner for a
+    /// private geometry pass. It is shared by documents on this thread, not by engine tabs.
+    static GEOMETRY_TEXT: RefCell<Option<frits_layout::TextMeasurer>> = const { RefCell::new(None) };
+}
+
+fn geometry_array(value: JsValue) -> Result<JsArray, JsError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| JsError::from_opaque(js_string!("geometry rows must be arrays").into()))?;
+    JsArray::from_object(object)
+}
+
+fn geometry_at(array: &JsArray, index: u64, context: &mut Context) -> Result<JsValue, JsError> {
+    array.at(index as i64, context)
+}
+
+fn geometry_number(array: &JsArray, index: u64, context: &mut Context) -> Result<f64, JsError> {
+    geometry_at(array, index, context)?
+        .as_number()
+        .ok_or_else(|| JsError::from_opaque(js_string!("geometry ids must be numbers").into()))
+}
+
+fn geometry_string(array: &JsArray, index: u64, context: &mut Context) -> Result<String, JsError> {
+    Ok(geometry_at(array, index, context)?
+        .to_string(context)?
+        .to_std_string_lossy())
+}
+
+/// Decode the flat arrays produced by the prelude's `geometry_rows`. Keeping this conversion at
+/// the native boundary means no JSON parser or Boa value crosses into the geometry module.
+fn geometry_rows_from_js(
+    value: &JsValue,
+    context: &mut Context,
+) -> Result<Vec<crate::geometry::Row>, JsError> {
+    let array = geometry_array(value.clone())?;
+    let length = array.length(context)?;
+    let mut rows = Vec::with_capacity(length as usize);
+    for index in 0..length {
+        let row = geometry_array(geometry_at(&array, index, context)?)?;
+        let node = geometry_number(&row, 0, context)? as u32;
+        let tag = geometry_string(&row, 1, context)?;
+        let kind = geometry_number(&row, 2, context)? as u8;
+        let parent = geometry_number(&row, 3, context)? as u32;
+        let child_array = geometry_array(geometry_at(&row, 4, context)?)?;
+        let child_count = child_array.length(context)?;
+        let mut children = Vec::with_capacity(child_count as usize);
+        for child in 0..child_count {
+            children.push(geometry_number(&child_array, child, context)? as u32);
+        }
+        let attr_array = geometry_array(geometry_at(&row, 5, context)?)?;
+        let attr_count = attr_array.length(context)?;
+        let mut attrs = Vec::with_capacity(attr_count as usize);
+        for attr in 0..attr_count {
+            let pair = geometry_array(geometry_at(&attr_array, attr, context)?)?;
+            attrs.push((
+                geometry_string(&pair, 0, context)?,
+                geometry_string(&pair, 1, context)?,
+            ));
+        }
+        let text = geometry_string(&row, 6, context)?;
+        rows.push(crate::geometry::Row {
+            node,
+            tag,
+            kind,
+            parent,
+            children,
+            attrs,
+            text,
+        });
+    }
+    Ok(rows)
+}
+
+fn measurement_row(
+    context: &mut Context,
+    measured: &crate::geometry::Measurement,
+) -> Result<JsValue, JsError> {
+    let rect = measured.rect;
+    let content = measured.content;
+    let mut content_row = ObjectInitializer::new(context);
+    content_row
+        .property(js_string!("x"), content[0], Attribute::all())
+        .property(js_string!("y"), content[1], Attribute::all())
+        .property(js_string!("width"), content[2], Attribute::all())
+        .property(js_string!("height"), content[3], Attribute::all());
+    let content_value = content_row.build();
+    let mut row = ObjectInitializer::new(context);
+    row.property(js_string!("x"), rect[0], Attribute::all())
+        .property(js_string!("y"), rect[1], Attribute::all())
+        .property(js_string!("width"), rect[2], Attribute::all())
+        .property(js_string!("height"), rect[3], Attribute::all())
+        .property(js_string!("content"), content_value, Attribute::all())
+        .property(
+            js_string!("scrollWidth"),
+            measured.scroll[0],
+            Attribute::all(),
+        )
+        .property(
+            js_string!("scrollHeight"),
+            measured.scroll[1],
+            Attribute::all(),
+        );
     Ok(row.build().into())
 }
 
@@ -1284,6 +1471,22 @@ fn viewport_native(
 fn rect_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
     let page = page_of(context);
     let node = ordinal(args, 0);
+    let geometry_dirty = host(context)
+        .map(|host| host.borrow().geometry_dirty)
+        .unwrap_or(false);
+    if geometry_dirty {
+        if let Some(value) = args.get(1) {
+            let rows = geometry_rows_from_js(value, context)?;
+            let measured = GEOMETRY_TEXT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let text = slot.get_or_insert_with(frits_layout::TextMeasurer::new);
+                crate::geometry::measure(&page, node, &rows, text)
+            });
+            if let Some(measured) = measured {
+                return measurement_row(context, &measured);
+            }
+        }
+    }
     let Some((_, rect)) = page.rects.iter().find(|(id, _)| *id == node) else {
         return Ok(JsValue::null());
     };
@@ -1323,6 +1526,97 @@ fn rect_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<
         .property(js_string!("scrollWidth"), scroll_width, Attribute::all())
         .property(js_string!("scrollHeight"), scroll_height, Attribute::all());
     Ok(row.build().into())
+}
+
+/// The root scroller's extent in an authoritative snapshot. Both html and body carry the same
+/// extent in the engine, but taking the larger value also covers hand-written snapshots.
+fn snapshot_document_scroll(page: &Page) -> Option<[f64; 2]> {
+    let mut extent = [0.0_f64, 0.0];
+    let mut found = false;
+    for element in page.elements.iter().chain(page.node_rows.iter()) {
+        if element.tag != "html" && element.tag != "body" {
+            continue;
+        }
+        if let Some((_, size)) = page.scroll_sizes.iter().find(|(id, _)| *id == element.node) {
+            extent[0] = extent[0].max(size[0]);
+            extent[1] = extent[1].max(size[1]);
+            found = true;
+        }
+    }
+    found.then_some(extent)
+}
+
+fn aligned_scroll(current: f64, start: f64, size: f64, viewport: f64, mode: &str) -> f64 {
+    match mode {
+        "start" => start,
+        "center" => start + size / 2.0 - viewport / 2.0,
+        "end" => start + size - viewport,
+        _ if start < current => start,
+        _ if start + size > current + viewport => start + size - viewport,
+        _ => current,
+    }
+}
+
+fn clamp_scroll_offset(value: f64, viewport: f64, extent: f64) -> f64 {
+    let value = if value.is_finite() { value } else { 0.0 };
+    value.clamp(0.0, (extent - viewport).max(0.0))
+}
+
+/// Ask the engine to align an element in its document scroller. The realm supplies normalized
+/// alignment keywords and the optimistic tree; the engine still owns the final layout and scroll
+/// event. The private offset makes reads later in the same script agree with the requested scroll.
+fn scroll_into_view_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let node = ordinal(args, 0);
+    let block = arg(args, 1, context);
+    let inline = arg(args, 2, context);
+    let page = page_of(context);
+    let viewport = current_viewport(context, &page);
+    let geometry_dirty = host(context)
+        .map(|host| host.borrow().geometry_dirty)
+        .unwrap_or(false);
+    let mut target = None;
+    if geometry_dirty {
+        // A detached or newly written node must not fall back to its old snapshot rectangle.
+        if let Some(value) = args.get(3) {
+            let rows = geometry_rows_from_js(value, context)?;
+            let measured = GEOMETRY_TEXT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let text = slot.get_or_insert_with(frits_layout::TextMeasurer::new);
+                crate::geometry::measure(&page, node, &rows, text)
+            });
+            if let Some(measured) = measured {
+                target = Some((measured.rect, measured.document_scroll));
+            }
+        }
+    } else if let Some((_, rect)) = page.rects.iter().find(|(id, _)| *id == node) {
+        if let Some(document) = snapshot_document_scroll(&page) {
+            target = Some((*rect, document));
+        }
+    }
+    if let Some(([x, y, width, height], [document_width, document_height])) = target {
+        let next_x = aligned_scroll(viewport[2], x, width, viewport[0], &inline);
+        let next_y = aligned_scroll(viewport[3], y, height, viewport[1], &block);
+        let next = [
+            clamp_scroll_offset(next_x, viewport[0], document_width),
+            clamp_scroll_offset(next_y, viewport[1], document_height),
+        ];
+        if let Some(host) = host(context) {
+            host.borrow_mut().optimistic_scroll = Some(next);
+        }
+    }
+    push(
+        context,
+        Effect::ScrollIntoView {
+            node,
+            block,
+            inline,
+        },
+    );
+    Ok(JsValue::undefined())
 }
 
 /// The decoded state of one image element. `null` means the realm has a temporary node that the
@@ -2129,6 +2423,7 @@ fn script_seen_native(
 /// This is the moment an element stops being a description and becomes a node — which is why an
 /// element made and never put anywhere never reaches the document at all, and costs it nothing.
 fn build_native(_t: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    invalidate_rows(context);
     let temp = ordinal(args, 0);
     let words = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
     let tag = arg(args, 2, context).trim().to_ascii_lowercase();

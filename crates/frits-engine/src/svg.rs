@@ -579,9 +579,8 @@ pub fn decode(bytes: &[u8], src: &str) -> Result<Arc<ImageBits>, String> {
     let style = inherited(doc, target, &PaintStyle::default());
     render_children(doc, target, &style, &mut canvas, transform, 0)
         .map_err(|e| format!("{src}: {e}"))?;
-    if !canvas.rgba.iter().any(|byte| *byte != 0) {
-        return Err(format!("{src}: SVG contains no renderable paths"));
-    }
+    // An empty SVG is still a valid transparent image. Its intrinsic dimensions are useful to
+    // layout and to `naturalWidth`/`naturalHeight` even when there is no ink to rasterise.
     Ok(Arc::new(ImageBits {
         width,
         height,
@@ -642,6 +641,17 @@ mod tests {
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(&image.rgba[..4], &[0, 255, 0, 255]);
         assert!(image.current_color.is_none());
+    }
+
+    #[test]
+    fn an_empty_svg_is_a_transparent_image_with_intrinsic_dimensions() {
+        let image = decode(
+            br#"<svg width="42" height="42" xmlns="http://www.w3.org/2000/svg"></svg>"#,
+            "empty.svg",
+        )
+        .expect("an empty SVG is a valid transparent picture");
+        assert_eq!((image.width, image.height), (42, 42));
+        assert!(image.rgba.iter().all(|byte| *byte == 0));
     }
 
     #[test]

@@ -8,6 +8,7 @@ license.workspace = true
 frits-core.workspace = true
 frits-css.workspace = true
 frits-html.workspace = true
+frits-layout.workspace = true
 boa_engine.workspace = true
 base64.workspace = true
 rustc-hash.workspace = true

@@ -118,12 +118,15 @@ sub { vertical-align: sub }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 mark { background-color: #ff0; color: #000 }
+rp { display: none }
 a:link { color: #00e; text-decoration: underline }
 a:visited { color: #551a8b }
 a:active { color: #e00 }
 center { text-align: center }
 input, textarea, select, button { display: inline-block }
+math, mspace { display: inline-block }
 input, textarea, select, button { border: 1px solid rgb(118, 118, 118); padding: 1px 2px; background: rgb(255, 255, 255) }
+input[type=image] { box-sizing: border-box; border: 0; padding: 0; background: none }
 input, textarea { overflow: hidden }
 button { padding: 1px 6px; background: rgb(239, 239, 239) }
 input:not([type=submit]):not([type=button]):not([type=reset]):not([type=checkbox]):not([type=radio]) { width: 18ch }
@@ -2359,6 +2362,19 @@ mod tests {
             Length::Ch(18.0),
             "a text field's `width` is not a hint, and outlives nothing"
         );
+    }
+
+    #[test]
+    fn mathml_space_attributes_are_dimensions() {
+        let doc = styled(
+            "<math><mspace id=space width=77 height='23px'></mspace></math>",
+            &[],
+        );
+        let space = style_of(&doc, by_id(&doc, "space"));
+        assert_eq!(space.display, Display::InlineBlock);
+        assert_eq!(space.width, Length::Px(77.0));
+        assert_eq!(space.height, Length::Px(23.0));
+        assert_eq!(of(&doc, "math").display, Display::InlineBlock);
     }
 
     /// `cellpadding` belongs to the table it is written on. A cell of a nested table pays that

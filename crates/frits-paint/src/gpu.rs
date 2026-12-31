@@ -935,8 +935,11 @@ impl CommandBuilder {
             outer.right() - w[1],
             outer.bottom() - w[2],
         );
-        if inner.w <= 0.0
-            || inner.h <= 0.0
+        // A zero-sized inner rectangle is valid: one edge can still paint a
+        // rule when the border consumes the whole box. Only a negative inner
+        // rectangle is degenerate and needs the CPU fallback.
+        if inner.w < 0.0
+            || inner.h < 0.0
             || inner.x < outer.x
             || inner.y < outer.y
             || inner.right() > outer.right()
@@ -2265,6 +2268,40 @@ mod tests {
             Ok(_) => panic!("opacity needs a group"),
         };
         assert!(matches!(error, GpuError::Unsupported(_)));
+    }
+
+    #[test]
+    fn gpu_matches_cpu_for_single_edge_border_with_empty_inner() {
+        let Ok(mut renderer) = GpuRenderer::new() else {
+            return;
+        };
+        for scale in [1.0, 2.0] {
+            let mut list = DisplayList::new();
+            list.backdrop = Color::WHITE;
+            list.items.push(PaintItem::Border {
+                rect: Rect::new(2.25, 2.25, 8.0, 1.0),
+                widths: [0.0, 0.0, 1.0, 0.0],
+                styles: [BorderStyle::Solid; 4],
+                colors: [Color::BLACK; 4],
+                radii: Corners::ZERO,
+            });
+            let expected = crate::raster::render_device(&list, Pt::ZERO, 12, 8, scale);
+            let actual = renderer
+                .render_device(&list, Pt::ZERO, 12, 8, scale)
+                .expect("a single visible edge must not force CPU fallback");
+            assert_eq!(
+                (actual.width, actual.height),
+                (expected.width, expected.height)
+            );
+            let difference = expected
+                .rgba
+                .iter()
+                .zip(actual.rgba.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(difference <= 3, "GPU and CPU differ by {difference}");
+        }
     }
 
     #[test]

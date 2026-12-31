@@ -58,9 +58,11 @@ const NAMED: &[(&str, &str)] = &[
     ("Iacute", "Í"),
     ("Icirc", "Î"),
     ("Igrave", "Ì"),
+    ("ImaginaryI", "\u{2148}"),
     ("Iota", "\u{399}"),
     ("Iuml", "Ï"),
     ("Kappa", "\u{39a}"),
+    ("Kopf", "\u{1d542}"),
     ("LT", "<"),
     ("Lambda", "\u{39b}"),
     ("Mu", "\u{39c}"),
@@ -199,6 +201,7 @@ const NAMED: &[(&str, &str)] = &[
     ("ni", "\u{220b}"),
     ("not", "\u{ac}"),
     ("notin", "\u{2209}"),
+    ("notinva", "\u{2209}"),
     ("nsub", "\u{2284}"),
     ("ntilde", "ñ"),
     ("nu", "\u{3bd}"),
@@ -588,6 +591,10 @@ mod tests {
         assert_eq!(dec("&nbsp;", Context::Text), "\u{a0}");
         assert_eq!(dec("&copy;2026", Context::Text), "\u{a9}2026");
         assert_eq!(dec("&Omega; &omega;", Context::Text), "\u{3a9} \u{3c9}");
+        assert_eq!(
+            dec("&ImaginaryI; &Kopf; &notinva;", Context::Text),
+            "\u{2148} \u{1d542} \u{2209}"
+        );
         assert_eq!(dec("&nope;", Context::Text), "&nope;");
         assert_eq!(dec("100% & more", Context::Text), "100% & more");
     }
