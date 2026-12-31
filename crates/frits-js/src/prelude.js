@@ -56,6 +56,119 @@
   var t0 = Date.now();
   globalThis.performance = { now: function () { return Date.now() - t0; }, timeOrigin: t0 };
 
+  var performance_entries = [];
+  var performance_observers = [];
+  var performance_schedule_observer = function (observer) {
+    observer.__scheduled = true;
+    queueMicrotask(function () {
+      observer.__scheduled = false;
+      if (!observer.__pending.length) return;
+      var records = observer.__pending.splice(0, observer.__pending.length);
+      records.getEntries = function () { return this.slice(); };
+      try { observer.__callback.call(observer, records, observer); }
+      catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+    });
+  };
+  var performance_notify = function (entry) {
+    performance_entries.push(entry);
+    for (var i = 0; i < performance_observers.length; i++) {
+      var observer = performance_observers[i];
+      if (observer.__types.indexOf(entry.entryType) < 0) continue;
+      observer.__pending.push(entry);
+      if (!observer.__scheduled) performance_schedule_observer(observer);
+    }
+  };
+  function PerformanceObserver(callback) {
+    if (typeof callback !== 'function') throw new TypeError('PerformanceObserver wants a callback');
+    this.__callback = callback;
+    this.__types = [];
+    this.__pending = [];
+    this.__scheduled = false;
+  }
+  PerformanceObserver.supportedEntryTypes = ['mark', 'measure'];
+  PerformanceObserver.prototype.observe = function (options) {
+    options = options || {};
+    var types = options.entryTypes || (options.type ? [options.type] : []);
+    for (var i = 0; i < types.length; i++) {
+      if (PerformanceObserver.supportedEntryTypes.indexOf(types[i]) < 0) {
+        throw new TypeError('Unsupported performance entry type: ' + types[i]);
+      }
+      if (this.__types.indexOf(types[i]) < 0) this.__types.push(types[i]);
+    }
+    if (performance_observers.indexOf(this) < 0) performance_observers.push(this);
+  };
+  PerformanceObserver.prototype.takeRecords = function () {
+    return this.__pending.splice(0, this.__pending.length);
+  };
+  PerformanceObserver.prototype.disconnect = function () {
+    var at = performance_observers.indexOf(this);
+    if (at >= 0) performance_observers.splice(at, 1);
+    this.__pending = [];
+  };
+  globalThis.PerformanceObserver = PerformanceObserver;
+  globalThis.performance.getEntries = function () { return performance_entries.slice(); };
+  globalThis.performance.getEntriesByType = function (type) {
+    return performance_entries.filter(function (entry) { return entry.entryType === type; });
+  };
+  globalThis.performance.getEntriesByName = function (name, type) {
+    return performance_entries.filter(function (entry) {
+      return entry.name === String(name) && (type === undefined || entry.entryType === type);
+    });
+  };
+  globalThis.performance.mark = function (name, options) {
+    var entry = { name: String(name), entryType: 'mark', startTime: globalThis.performance.now(),
+      duration: 0, detail: options && options.detail !== undefined ? options.detail : null,
+      toJSON: function () { return { name: this.name, entryType: this.entryType,
+        startTime: this.startTime, duration: this.duration }; } };
+    performance_notify(entry);
+    return entry;
+  };
+  globalThis.performance.measure = function (name, start, end) {
+    var start_time = 0, end_time = globalThis.performance.now();
+    if (typeof start === 'string') {
+      var marks = globalThis.performance.getEntriesByName(start, 'mark');
+      if (!marks.length) throw new DOMException('The start mark does not exist.', 'SyntaxError');
+      start_time = marks[marks.length - 1].startTime;
+    } else if (start && typeof start === 'object') {
+      start_time = start.start !== undefined ? Number(start.start) : 0;
+      end = start.end;
+    } else if (start !== undefined) start_time = Number(start);
+    if (end !== undefined) {
+      if (typeof end === 'string') {
+        var ends = globalThis.performance.getEntriesByName(end, 'mark');
+        if (!ends.length) throw new DOMException('The end mark does not exist.', 'SyntaxError');
+        end_time = ends[ends.length - 1].startTime;
+      } else end_time = Number(end);
+    }
+    var entry = { name: String(name), entryType: 'measure', startTime: start_time,
+      duration: Math.max(0, end_time - start_time), toJSON: function () {
+        return { name: this.name, entryType: this.entryType, startTime: this.startTime,
+          duration: this.duration };
+      } };
+    performance_notify(entry);
+    return entry;
+  };
+  globalThis.performance.clearMarks = function (name) {
+    performance_entries = performance_entries.filter(function (entry) {
+      return entry.entryType !== 'mark' || (name !== undefined && entry.name !== String(name));
+    });
+  };
+  globalThis.performance.clearMeasures = function (name) {
+    performance_entries = performance_entries.filter(function (entry) {
+      return entry.entryType !== 'measure' || (name !== undefined && entry.name !== String(name));
+    });
+  };
+  globalThis.requestIdleCallback = function (callback, options) {
+    if (typeof callback !== 'function') throw new TypeError('requestIdleCallback wants a function');
+    var started = Date.now(), timeout = options && Number(options.timeout);
+    var timed = isFinite(timeout) && timeout >= 0;
+    return schedule(function () {
+      callback({ didTimeout: timed && Date.now() - started >= timeout,
+        timeRemaining: function () { return Math.max(0, 50 - (Date.now() - started)); } });
+    }, timed ? timeout : 0, false);
+  };
+  globalThis.cancelIdleCallback = function (id) { dismiss(id); };
+
   // Boa's Date has the clock operations but not the locale options used by page bundles. Keep the
   // native answer for other zones and implement the unambiguous UTC/CET forms used by those bundles.
   var native_to_locale_time_string = Date.prototype.toLocaleTimeString;
@@ -311,6 +424,42 @@
   MessageEvent.prototype = Object.create(Event.prototype);
   MessageEvent.prototype.constructor = MessageEvent;
   globalThis.MessageEvent = MessageEvent;
+
+  function DataTransfer() {
+    this.__data = {};
+    this.types = [];
+    this.files = [];
+    this.items = [];
+  }
+  DataTransfer.prototype.setData = function (format, data) {
+    format = String(format).toLowerCase();
+    this.__data[format] = String(data);
+    if (this.types.indexOf(format) < 0) this.types.push(format);
+  };
+  DataTransfer.prototype.getData = function (format) {
+    format = String(format).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this.__data, format) ? this.__data[format] : '';
+  };
+  DataTransfer.prototype.clearData = function (format) {
+    if (format === undefined) {
+      this.__data = {};
+      this.types = [];
+      return;
+    }
+    format = String(format).toLowerCase();
+    delete this.__data[format];
+    var at = this.types.indexOf(format);
+    if (at >= 0) this.types.splice(at, 1);
+  };
+  function ClipboardEvent(type, init) {
+    if (!(this instanceof ClipboardEvent)) return new ClipboardEvent(type, init);
+    Event.call(this, type, init);
+    this.clipboardData = init && init.clipboardData !== undefined ? init.clipboardData : null;
+  }
+  ClipboardEvent.prototype = Object.create(Event.prototype);
+  ClipboardEvent.prototype.constructor = ClipboardEvent;
+  globalThis.DataTransfer = DataTransfer;
+  globalThis.ClipboardEvent = ClipboardEvent;
 
   // --- What the page hears when something happens ----------------------------------------------
   //
@@ -1939,8 +2088,9 @@
   }
 
   var attribute_of = function (element, name) {
-    var row = row_of(element.__node);
-    return row && holds(row.attrs, name) ? String(row.attrs[name]) : null;
+    var description = made && made.get(element.__node);
+    var attrs = description ? description.attrs : (row_of(element.__node) || {}).attrs;
+    return attrs && holds(attrs, name) ? String(attrs[name]) : null;
   };
   var reflect_string = function (prototype, property, attribute, fallback) {
     Object.defineProperty(prototype, property, {
@@ -1980,6 +2130,46 @@
       }
     });
   };
+
+  var document_design_mode = 'off';
+  var content_editable_value = function (element) {
+    var value = attribute_of(element, 'contenteditable');
+    return value === null ? 'inherit' : value.toLowerCase();
+  };
+  Object.defineProperties(HTMLElement.prototype, {
+    contentEditable: {
+      configurable: true,
+      get: function () { return content_editable_value(this); },
+      set: function (value) {
+        value = String(value).toLowerCase();
+        if (value !== 'true' && value !== 'false' && value !== 'plaintext-only') value = 'inherit';
+        write_attr(this.__node, 'contenteditable', value);
+      }
+    },
+    isContentEditable: {
+      configurable: true,
+      get: function () {
+        var element = this;
+        while (element && element.nodeType === 1) {
+          var value = content_editable_value(element);
+          if (value === 'true' || value === 'plaintext-only') return true;
+          if (value === 'false') return false;
+          element = element.parentNode;
+        }
+        return !!(globalThis.document && globalThis.document.designMode === 'on');
+      }
+    },
+    spellcheck: {
+      configurable: true,
+      get: function () { return attribute_of(this, 'spellcheck') !== 'false'; },
+      set: function (value) { write_attr(this.__node, 'spellcheck', value ? 'true' : 'false'); }
+    },
+    draggable: {
+      configurable: true,
+      get: function () { return attribute_of(this, 'draggable') === 'true'; },
+      set: function (value) { write_attr(this.__node, 'draggable', value ? 'true' : 'false'); }
+    }
+  });
 
   // Global HTMLElement reflections. These are attributes in the engine's document, so reading and
   // writing a property and calling getAttribute/setAttribute cannot drift apart.
@@ -3129,6 +3319,11 @@
   }
   Document.prototype = Object.create(Node.prototype);
   Document.prototype.constructor = Document;
+  Object.defineProperty(Document.prototype, 'designMode', {
+    configurable: true,
+    get: function () { return document_design_mode; },
+    set: function (value) { document_design_mode = String(value).toLowerCase() === 'on' ? 'on' : 'off'; }
+  });
   function Element(node) { Node.call(this, node); }
   Element.prototype = Object.create(Node.prototype);
   Element.prototype.constructor = Element;
@@ -3586,20 +3781,64 @@
   globalThis.HTMLImageElement = HTMLImageElement;
   globalThis.SVGElement = SVGElement;
 
+  // SVG interfaces are tag-specific even though they share SVGElement's behavior. Keep the mapping
+  // in one place so both parser wrappers and createElementNS return the same identity.
+  var svg_constructors = {};
+  var svg_interface_names = (
+    'svg:SVGSVGElement g:SVGGElement path:SVGPathElement circle:SVGCircleElement ' +
+    'ellipse:SVGEllipseElement rect:SVGRectElement line:SVGLineElement polyline:SVGPolylineElement ' +
+    'polygon:SVGPolygonElement text:SVGTextElement image:SVGImageElement filter:SVGFilterElement ' +
+    'foreignObject:SVGForeignObjectElement feColorMatrix:SVGFEColorMatrixElement ' +
+    'feGaussianBlur:SVGFEGaussianBlurElement feBlend:SVGFEBlendElement ' +
+    'feComposite:SVGFECompositeElement feOffset:SVGFEOffsetElement feMerge:SVGFEMergeElement'
+  ).split(' ');
+  for (var svg_i = 0; svg_i < svg_interface_names.length; svg_i++) {
+    var svg_pair = svg_interface_names[svg_i].split(':');
+    var svg_tag = svg_pair[0], svg_name = svg_pair[1];
+    var SVGInterface = function (node) { SVGElement.call(this, node); };
+    SVGInterface.prototype = Object.create(SVGElement.prototype);
+    SVGInterface.prototype.constructor = SVGInterface;
+    globalThis[svg_name] = SVGInterface;
+    svg_constructors[svg_tag.toLowerCase()] = SVGInterface;
+  }
+  var svg_constructor_for = function (tag) {
+    return svg_constructors[String(tag).toLowerCase()] || SVGElement;
+  };
+  var make_svg = function (node, tag) {
+    var Constructor = svg_constructor_for(tag);
+    return new Constructor(node);
+  };
+  globalThis.SVGFEColorMatrixElement.SVG_FECOLORMATRIX_TYPE_MATRIX = 1;
+  globalThis.SVGFEColorMatrixElement.SVG_FECOLORMATRIX_TYPE_SATURATE = 2;
+  globalThis.SVGFEColorMatrixElement.SVG_FECOLORMATRIX_TYPE_HUEROTATE = 3;
+  globalThis.SVGFEColorMatrixElement.SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA = 4;
+
   // Feature-detecting bundles often name these constructors even when they never instantiate
   // them. Keep Blob and File as real objects with the usual inheritance and properties rather
   // than leaving a ReferenceError at the first mention of either one.
-  var blob_part_size = function (part) {
-    if (typeof part === 'string') return new TextEncoder().encode(part).length;
-    if (part && typeof part.size === 'number') return part.size;
-    if (part && typeof part.byteLength === 'number') return part.byteLength;
-    return new TextEncoder().encode(String(part)).length;
+  var blob_part_bytes = function (part) {
+    var bytes;
+    if (part instanceof Blob) return new Uint8Array(part.__bytes);
+    if (typeof part === 'string') bytes = new TextEncoder().encode(part);
+    else if (part instanceof ArrayBuffer) bytes = new Uint8Array(part);
+    else if (part && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(part)) {
+      bytes = new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+    } else bytes = new TextEncoder().encode(String(part));
+    // Blob parts are snapshots: later writes to an ArrayBuffer or view must not change a Blob.
+    return new Uint8Array(bytes);
   };
   function Blob(parts, options) {
-    this.__parts = parts === undefined || parts === null ? [] : Array.from(parts);
+    var converted = parts === undefined || parts === null ? [] : Array.from(parts);
+    var bytes = converted.map(blob_part_bytes), size = 0;
+    for (var i = 0; i < bytes.length; i++) size += bytes[i].length;
+    this.__bytes = new Uint8Array(size);
+    var offset = 0;
+    for (var j = 0; j < bytes.length; j++) {
+      this.__bytes.set(bytes[j], offset);
+      offset += bytes[j].length;
+    }
     this.type = options && options.type !== undefined ? String(options.type).toLowerCase() : '';
-    this.size = 0;
-    for (var i = 0; i < this.__parts.length; i++) this.size += blob_part_size(this.__parts[i]);
+    this.size = size;
   }
   Blob.prototype.constructor = Blob;
   function File(parts, name, options) {
@@ -3612,6 +3851,17 @@
   File.prototype.constructor = File;
   globalThis.Blob = Blob;
   globalThis.File = File;
+
+  // Object URLs keep the Blob alive until revocation. Fetch resolves this registry directly rather
+  // than sending a blob: address to the network stack.
+  var object_urls = new Map();
+  var object_url_sequence = 0;
+  var next_object_url = function () {
+    object_url_sequence++;
+    var id = globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID() : String(Date.now()) + '-' + String(object_url_sequence);
+    return 'blob:' + location.origin + '/' + id;
+  };
 
   // There is no file picker in the engine yet. A file input therefore has a real, empty FileList
   // rather than an invented file or an undefined property; future picker support can fill it.
@@ -3731,7 +3981,7 @@
       (html_known[row.tag] || row.tag.indexOf('-') >= 0 ? HTMLElement : HTMLUnknownElement);
     var object = (row.kind || 1) === 11 ? new DocumentFragment(node)
       : (row.kind || 1) !== 1 ? new Element(node)
-      : svg_row(row) ? new SVGElement(node)
+      : svg_row(row) ? make_svg(node, row.tag)
       : new Constructor(node);
     given.set(node, object);
     return object;
@@ -5361,7 +5611,7 @@
       || ((html_known[tag] || tag.indexOf('-') !== -1) ? HTMLElement : HTMLUnknownElement);
     var object = kind === 11 ? new DocumentFragment(node)
       : kind !== 1 ? new Element(node)
-      : C ? construct_custom(C, node) : ns === 'http://www.w3.org/2000/svg' ? new SVGElement(node)
+      : C ? construct_custom(C, node) : ns === 'http://www.w3.org/2000/svg' ? make_svg(node, tag)
       : new Constructor(node);
     if (C) custom_upgraded.add(node);
     given.set(node, object);
@@ -6231,8 +6481,8 @@
       }
     }
   };
-  var xhr_emit = function (xhr, type) {
-    var event = new Event(type);
+  var xhr_emit = function (xhr, type, event) {
+    event = event || new Event(type);
     event.target = xhr;
     event.currentTarget = xhr;
     event.eventPhase = 2;
@@ -6352,6 +6602,1511 @@
     xhr_emit(xhr, 'loadend');
   };
 
+  // Blobs own their bytes, so reads and slices remain stable even when a caller later changes an
+  // ArrayBuffer that was used to construct one. These Promise methods use that same representation.
+  var blob_slice_bound = function (value, length, fallback) {
+    if (value === undefined) return fallback;
+    value = Number(value);
+    if (isNaN(value)) return 0;
+    if (!isFinite(value)) return value < 0 ? 0 : length;
+    value = value < 0 ? Math.ceil(value) : Math.floor(value);
+    return value < 0 ? Math.max(length + value, 0) : Math.min(value, length);
+  };
+  Blob.prototype.slice = function (start, end, contentType) {
+    start = blob_slice_bound(start, this.size, 0);
+    end = blob_slice_bound(end, this.size, this.size);
+    if (end < start) end = start;
+    var bytes = new Uint8Array(end - start);
+    bytes.set(this.__bytes.subarray(start, end));
+    return new Blob([bytes], { type: contentType === undefined ? '' : String(contentType) });
+  };
+  Blob.prototype.arrayBuffer = function () {
+    return Promise.resolve(new Uint8Array(this.__bytes).buffer);
+  };
+  Blob.prototype.text = function () {
+    return Promise.resolve(new TextDecoder().decode(this.__bytes));
+  };
+
+  var ProgressEvent = function (type, init) {
+    if (!(this instanceof ProgressEvent)) return new ProgressEvent(type, init);
+    init = init || {};
+    Event.call(this, type, init);
+    this.lengthComputable = !!init.lengthComputable;
+    this.loaded = init.loaded === undefined ? 0 : Number(init.loaded);
+    this.total = init.total === undefined ? 0 : Number(init.total);
+  };
+  ProgressEvent.prototype = Object.create(Event.prototype);
+  ProgressEvent.prototype.constructor = ProgressEvent;
+  globalThis.ProgressEvent = ProgressEvent;
+
+  function FileReader() {
+    if (!(this instanceof FileReader)) throw new TypeError('FileReader must be constructed with new');
+    this.readyState = 0;
+    this.result = null;
+    this.error = null;
+    this.onloadstart = null;
+    this.onprogress = null;
+    this.onload = null;
+    this.onabort = null;
+    this.onerror = null;
+    this.onloadend = null;
+    this.__listeners = {};
+    this.__operation = 0;
+    this.__timer = 0;
+    this.__blob = null;
+    this.__mode = '';
+    this.__encoding = 'utf-8';
+  }
+  FileReader.EMPTY = FileReader.prototype.EMPTY = 0;
+  FileReader.LOADING = FileReader.prototype.LOADING = 1;
+  FileReader.DONE = FileReader.prototype.DONE = 2;
+
+  var file_reader_emit = function (reader, type, loaded, total) {
+    xhr_emit(reader, type, new ProgressEvent(type, {
+      lengthComputable: true,
+      loaded: loaded,
+      total: total
+    }));
+  };
+
+  var file_reader_data_url = function (blob) {
+    var binary = '';
+    for (var i = 0; i < blob.__bytes.length; i++) {
+      binary += String.fromCharCode(blob.__bytes[i]);
+    }
+    return 'data:' + blob.type + ';base64,' + btoa(binary);
+  };
+  var file_reader_start = function (reader, blob, mode, encoding) {
+    if (reader.readyState === FileReader.LOADING) {
+      throw new DOMException('The FileReader is already reading a Blob.', 'InvalidStateError');
+    }
+    if (!(blob instanceof Blob)) throw new TypeError('FileReader wants a Blob');
+    var operation = ++reader.__operation;
+    reader.__blob = blob;
+    reader.__mode = mode;
+    reader.__encoding = encoding === undefined ? 'utf-8' : String(encoding);
+    reader.readyState = FileReader.LOADING;
+    reader.result = null;
+    reader.error = null;
+    file_reader_emit(reader, 'loadstart', 0, blob.size);
+    // A loadstart handler is allowed to abort the operation before its timer is armed.
+    if (reader.__operation !== operation || reader.readyState !== FileReader.LOADING) return;
+    reader.__timer = setTimeout(function () { file_reader_finish(reader, operation); }, 0);
+  };
+  var file_reader_finish = function (reader, operation) {
+    reader.__timer = 0;
+    if (reader.__operation !== operation || reader.readyState !== FileReader.LOADING) return;
+    var blob = reader.__blob, result = null, failure = null;
+    try {
+      if (reader.__mode === 'arraybuffer') {
+        result = new Uint8Array(blob.__bytes).buffer;
+      } else if (reader.__mode === 'dataurl') {
+        result = file_reader_data_url(blob);
+      } else if (reader.__mode === 'text') {
+        result = new TextDecoder(reader.__encoding).decode(blob.__bytes);
+      } else {
+        var binary = '';
+        for (var i = 0; i < blob.__bytes.length; i++) {
+          binary += String.fromCharCode(blob.__bytes[i]);
+        }
+        result = binary;
+      }
+    } catch (error) {
+      failure = error;
+    }
+    if (reader.__operation !== operation) return;
+    reader.readyState = FileReader.DONE;
+    if (failure) {
+      reader.result = null;
+      reader.error = failure instanceof DOMException ? failure : new DOMException(
+        String(failure), failure instanceof RangeError ? 'NotSupportedError' : 'NotReadableError'
+      );
+      file_reader_emit(reader, 'error', 0, blob.size);
+      if (reader.__operation === operation) file_reader_emit(reader, 'loadend', 0, blob.size);
+      return;
+    }
+    reader.result = result;
+    reader.error = null;
+    file_reader_emit(reader, 'progress', blob.size, blob.size);
+    if (reader.__operation !== operation) return;
+    file_reader_emit(reader, 'load', blob.size, blob.size);
+    if (reader.__operation === operation) file_reader_emit(reader, 'loadend', blob.size, blob.size);
+  };
+
+  FileReader.prototype.abort = function () {
+    if (this.readyState !== FileReader.LOADING) return;
+    var operation = ++this.__operation, blob = this.__blob;
+    if (this.__timer) {
+      clearTimeout(this.__timer);
+      this.__timer = 0;
+    }
+    this.readyState = FileReader.DONE;
+    this.result = null;
+    this.error = new DOMException('The Blob read was aborted.', 'AbortError');
+    file_reader_emit(this, 'abort', 0, blob.size);
+    if (this.__operation === operation) file_reader_emit(this, 'loadend', 0, blob.size);
+  };
+  FileReader.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  FileReader.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  FileReader.prototype.readAsArrayBuffer = function (blob) {
+    file_reader_start(this, blob, 'arraybuffer');
+  };
+  FileReader.prototype.readAsDataURL = function (blob) {
+    file_reader_start(this, blob, 'dataurl');
+  };
+  FileReader.prototype.readAsText = function (blob, encoding) {
+    file_reader_start(this, blob, 'text', encoding);
+  };
+  FileReader.prototype.readAsBinaryString = function (blob) {
+    file_reader_start(this, blob, 'binary');
+  };
+  globalThis.FileReader = FileReader;
+
+  // IndexedDB. Databases are origin-scoped by the existing Web Storage backend; tagged JSON keeps
+  // binary and structured values intact when a database crosses a realm boundary. Requests and
+  // transactions are asynchronous, and values are encoded on the way in and decoded on the way out
+  // so a caller can never mutate stored data without another transaction.
+  var idb_databases = {};
+  var idb_prefix = '__frits.indexedDB.';
+  var idb_error = function (message, name) { return new DOMException(message, name); };
+  var idb_key = function (key) {
+    var type = typeof key;
+    if (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'undefined') {
+      throw idb_error('Invalid IndexedDB key.', 'DataError');
+    }
+    if (type === 'number' && !isFinite(key)) throw idb_error('Invalid IndexedDB key.', 'DataError');
+    return type + ':' + String(key);
+  };
+  var idb_list = function (items) {
+    var list = items.slice();
+    list.contains = function (item) { return this.indexOf(item) !== -1; };
+    return list;
+  };
+  var idb_event = function (target, type) {
+    return { type: type, target: target, currentTarget: target, bubbles: false,
+      cancelable: false, defaultPrevented: false,
+      preventDefault: function () { this.defaultPrevented = true; },
+      stopPropagation: function () {} };
+  };
+  var idb_emit = function (target, type, event) {
+    event = event || idb_event(target, type);
+    var handlers = (target.__listeners[type] || []).slice();
+    for (var i = 0; i < handlers.length; i++) {
+      var held = handlers[i];
+      if (held.once) xhr_forget(target, type, held.fn, false);
+      try {
+        if (typeof held.fn === 'function') held.fn.call(target, event);
+        else held.fn.handleEvent(event);
+      } catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+    }
+    var handler = target['on' + type];
+    if (typeof handler === 'function') {
+      try { handler.call(target, event); }
+      catch (e) { __fritsConsole(2, 'Uncaught ' + text(e)); }
+    }
+    return event;
+  };
+
+  function IDBRequest() {
+    this.readyState = IDBRequest.PENDING;
+    this.result = undefined;
+    this.error = null;
+    this.source = null;
+    this.transaction = null;
+    this.__listeners = {};
+    this.onsuccess = null;
+    this.onerror = null;
+  }
+  IDBRequest.PENDING = 0;
+  IDBRequest.DONE = 2;
+  IDBRequest.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  IDBRequest.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  IDBRequest.prototype.__succeed = function (result) {
+    this.readyState = IDBRequest.DONE;
+    this.result = result;
+    this.error = null;
+    idb_emit(this, 'success');
+  };
+  IDBRequest.prototype.__fail = function (error) {
+    this.readyState = IDBRequest.DONE;
+    this.error = error;
+    idb_emit(this, 'error');
+  };
+
+  // Every value has an explicit tag, including strings that look like tag objects. The encoder is
+  // also the structured-clone boundary: stored values are decoded afresh for every read.
+  var idb_encode = function (value, seen) {
+    if (value === null) return ['null'];
+    var type = typeof value;
+    if (type === 'undefined') return ['undefined'];
+    if (type === 'string' || type === 'boolean') return [type, value];
+    if (type === 'number') {
+      if (isNaN(value)) return ['number', 'NaN'];
+      if (value === Infinity) return ['number', 'Infinity'];
+      if (value === -Infinity) return ['number', '-Infinity'];
+      if (value === 0 && 1 / value < 0) return ['number', '-0'];
+      return ['number', value];
+    }
+    if (type === 'bigint') return ['bigint', String(value)];
+    if (type === 'function' || type === 'symbol') {
+      throw idb_error('This value could not be cloned.', 'DataCloneError');
+    }
+    seen = seen || [];
+    for (var s = 0; s < seen.length; s++) {
+      if (seen[s] === value) throw idb_error('Cyclic values are not supported.', 'DataCloneError');
+    }
+    seen.push(value);
+    var encoded;
+    if (value instanceof Blob) {
+      var blobBytes = [];
+      for (var b = 0; b < value.__bytes.length; b++) blobBytes.push(value.__bytes[b]);
+      encoded = ['blob', blobBytes, value.type];
+    } else if (value instanceof ArrayBuffer) {
+      var bufferBytes = [];
+      var buffer = new Uint8Array(value);
+      for (var v = 0; v < buffer.length; v++) bufferBytes.push(buffer[v]);
+      encoded = ['arraybuffer', bufferBytes];
+    } else if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+      var viewBytes = [];
+      var view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      for (var w = 0; w < view.length; w++) viewBytes.push(view[w]);
+      encoded = ['view', value.constructor.name, viewBytes];
+    } else if (value instanceof Date) {
+      encoded = ['date', value.getTime()];
+    } else if (Array.isArray(value)) {
+      var array = [];
+      for (var a = 0; a < value.length; a++) {
+        array.push(value[a] === undefined && !(a in value) ? ['hole'] : idb_encode(value[a], seen));
+      }
+      encoded = ['array', array];
+    } else {
+      var properties = [];
+      for (var key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) {
+          properties.push([key, idb_encode(value[key], seen)]);
+        }
+      }
+      encoded = ['object', properties];
+    }
+    seen.pop();
+    return encoded;
+  };
+  var idb_decode = function (encoded, copies) {
+    if (!encoded || !encoded.length) return undefined;
+    copies = copies || [];
+    var tag = encoded[0];
+    var value;
+    if (tag === 'null') value = null;
+    else if (tag === 'undefined' || tag === 'hole') value = undefined;
+    else if (tag === 'string' || tag === 'boolean') value = encoded[1];
+    else if (tag === 'number') {
+      value = encoded[1] === 'NaN' ? NaN : encoded[1] === 'Infinity' ? Infinity :
+        encoded[1] === '-Infinity' ? -Infinity : encoded[1] === '-0' ? -0 : encoded[1];
+    } else if (tag === 'bigint') value = BigInt(encoded[1]);
+    else if (tag === 'blob') value = new Blob([new Uint8Array(encoded[1])], { type: encoded[2] });
+    else if (tag === 'arraybuffer') value = new Uint8Array(encoded[1]).buffer;
+    else if (tag === 'view') {
+      var bytes = new Uint8Array(encoded[2]).buffer;
+      var constructor = globalThis[encoded[1]];
+      value = constructor === 'DataView' ? new DataView(bytes) : new constructor(bytes);
+    } else if (tag === 'date') value = new Date(encoded[1]);
+    else if (tag === 'array') {
+      value = [];
+      copies.push(value);
+      for (var a = 0; a < encoded[1].length; a++) value[a] = idb_decode(encoded[1][a], copies);
+      return value;
+    } else if (tag === 'object') {
+      value = {};
+      copies.push(value);
+      for (var p = 0; p < encoded[1].length; p++) {
+        value[encoded[1][p][0]] = idb_decode(encoded[1][p][1], copies);
+      }
+      return value;
+    } else throw idb_error('Invalid stored IndexedDB value.', 'DataError');
+    copies.push(value);
+    return value;
+  };
+
+  var idb_entry = function (name, create) {
+    if (idb_databases[name]) return idb_databases[name];
+    var state = null;
+    var raw = localStorage.getItem(idb_prefix + name);
+    if (raw !== null) {
+      try {
+        state = JSON.parse(raw);
+        if (!state || typeof state.version !== 'number' || !state.stores) throw new Error('bad database');
+      } catch (e) {
+        throw idb_error('The stored IndexedDB database is corrupt.', 'DataError');
+      }
+    } else if (!create) return null;
+    var entry = { name: name, state: state, connections: [], deleting: [] };
+    idb_databases[name] = entry;
+    return entry;
+  };
+  var idb_save = function (entry) {
+    localStorage.setItem(idb_prefix + entry.name, JSON.stringify({
+      version: entry.state.version, stores: entry.state.stores
+    }));
+  };
+  var idb_delete_perform = function (request) {
+    var entry = idb_databases[request.__name];
+    if (entry) {
+      delete idb_databases[request.__name];
+      localStorage.removeItem(idb_prefix + request.__name);
+    }
+    request.__succeed(undefined);
+  };
+  var idb_maybe_delete = function (entry) {
+    for (var i = 0; i < entry.deleting.length; i++) {
+      var request = entry.deleting[i];
+      var busy = false;
+      for (var c = 0; c < entry.connections.length; c++) {
+        var connection = entry.connections[c];
+        if (!connection.__closed || connection.__transactions) busy = true;
+      }
+      if (!busy) {
+        entry.deleting.splice(i, 1);
+        i--;
+        idb_delete_perform(request);
+      }
+    }
+  };
+
+  function IDBDatabase(entry) {
+    this.name = entry.name;
+    this.version = entry.state.version;
+    this.__entry = entry;
+    this.__closed = false;
+    this.__upgrade = false;
+    this.__transactions = 0;
+    this.onversionchange = null;
+    this.__listeners = {};
+  }
+  Object.defineProperty(IDBDatabase.prototype, 'objectStoreNames', {
+    get: function () {
+      var names = [];
+      for (var name in this.__entry.state.stores) names.push(name);
+      return idb_list(names.sort());
+    }
+  });
+  IDBDatabase.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  IDBDatabase.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  IDBDatabase.prototype.createObjectStore = function (name, options) {
+    if (this.__closed || !this.__upgrade) {
+      throw idb_error('Object stores can only be created during a version upgrade.', 'InvalidStateError');
+    }
+    name = text(name);
+    if (this.__entry.state.stores[name]) {
+      throw idb_error('An object store with that name already exists.', 'ConstraintError');
+    }
+    options = options || {};
+    this.__entry.state.stores[name] = {
+      keyPath: options.keyPath === undefined ? null : text(options.keyPath),
+      autoIncrement: !!options.autoIncrement,
+      nextKey: 1,
+      records: {}
+    };
+    idb_save(this.__entry);
+    return new IDBObjectStore(this, null, name);
+  };
+  IDBDatabase.prototype.deleteObjectStore = function (name) {
+    if (this.__closed || !this.__upgrade) {
+      throw idb_error('Object stores can only be deleted during a version upgrade.', 'InvalidStateError');
+    }
+    name = text(name);
+    if (!this.__entry.state.stores[name]) {
+      throw idb_error('The object store does not exist.', 'NotFoundError');
+    }
+    delete this.__entry.state.stores[name];
+    idb_save(this.__entry);
+  };
+  IDBDatabase.prototype.transaction = function (names, mode) {
+    if (this.__closed) throw idb_error('The database connection is closed.', 'InvalidStateError');
+    if (typeof names === 'string') names = [names];
+    names = names || [];
+    var stores = [];
+    for (var i = 0; i < names.length; i++) {
+      var name = text(names[i]);
+      if (!this.__entry.state.stores[name]) {
+        throw idb_error('The object store does not exist.', 'NotFoundError');
+      }
+      stores.push(name);
+    }
+    return new IDBTransaction(this, stores, mode === undefined ? 'readonly' : text(mode));
+  };
+  IDBDatabase.prototype.close = function () {
+    if (this.__closed) return;
+    this.__closed = true;
+    idb_maybe_delete(this.__entry);
+  };
+
+  var idb_open = function (name, version) {
+    name = text(name);
+    var requested = version === undefined ? 0 : Number(version);
+    if (requested && (requested < 1 || requested > 9007199254740991 || Math.floor(requested) !== requested)) {
+      throw new TypeError('IndexedDB version must be a positive integer.');
+    }
+    var request = new IDBRequest();
+    request.onupgradeneeded = null;
+    request.onblocked = null;
+    setTimeout(function () {
+      try {
+        var entry = idb_entry(name, true);
+        var oldVersion = entry.state ? entry.state.version : 0;
+        if (requested && requested < oldVersion) {
+          throw idb_error('The requested version is older than the existing database.', 'VersionError');
+        }
+        var newVersion = requested || oldVersion || 1;
+        if (!entry.state) entry.state = { version: newVersion, stores: {} };
+        entry.state.version = newVersion;
+        var connection = new IDBDatabase(entry);
+        entry.connections.push(connection);
+        request.result = connection;
+        if (newVersion > oldVersion) {
+          connection.__upgrade = true;
+          var event = idb_event(request, 'upgradeneeded');
+          event.oldVersion = oldVersion;
+          event.newVersion = newVersion;
+          idb_emit(request, 'upgradeneeded', event);
+          connection.__upgrade = false;
+          idb_save(entry);
+        }
+        connection.version = newVersion;
+        request.__succeed(connection);
+      } catch (e) {
+        request.__fail(e instanceof DOMException ? e : idb_error(String(e), 'UnknownError'));
+      }
+    }, 0);
+    return request;
+  };
+  var idb_delete = function (name) {
+    name = text(name);
+    var request = new IDBRequest();
+    request.__name = name;
+    request.onblocked = null;
+    var entry = idb_entry(name, true);
+    entry.deleting.push(request);
+    var blocked = false;
+    for (var i = 0; i < entry.connections.length; i++) {
+      if (!entry.connections[i].__closed) blocked = true;
+    }
+    if (blocked) idb_emit(request, 'blocked');
+    setTimeout(function () { idb_maybe_delete(entry); }, 0);
+    return request;
+  };
+  globalThis.IDBRequest = IDBRequest;
+  globalThis.IDBDatabase = IDBDatabase;
+  globalThis.indexedDB = { open: idb_open, deleteDatabase: idb_delete };
+
+  function IDBTransaction(database, names, mode) {
+    mode = text(mode);
+    if (mode !== 'readonly' && mode !== 'readwrite' && mode !== 'versionchange') {
+      throw new TypeError('Invalid IndexedDB transaction mode.');
+    }
+    this.db = database;
+    this.mode = mode;
+    this.objectStoreNames = idb_list(names.slice());
+    this.error = null;
+    this.__listeners = {};
+    this.__queue = [];
+    this.__scheduled = false;
+    this.__done = false;
+    this.__aborted = false;
+    this.oncomplete = null;
+    this.onerror = null;
+    this.onabort = null;
+    this.__snapshot = {};
+    for (var i = 0; i < names.length; i++) {
+      this.__snapshot[names[i]] = JSON.stringify(database.__entry.state.stores[names[i]]);
+    }
+    database.__transactions++;
+  }
+  IDBTransaction.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  IDBTransaction.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  IDBTransaction.prototype.objectStore = function (name) {
+    name = text(name);
+    if (this.__done) throw idb_error('The transaction is no longer active.', 'InvalidStateError');
+    if (this.objectStoreNames.indexOf(name) === -1) {
+      throw idb_error('The object store is not in this transaction.', 'NotFoundError');
+    }
+    return new IDBObjectStore(this.db, this, name);
+  };
+  IDBTransaction.prototype._enqueue = function (store, operation, value, key, write) {
+    if (this.__done || this.__aborted) throw idb_error('The transaction is no longer active.', 'InvalidStateError');
+    if (write && this.mode === 'readonly') {
+      throw idb_error('The transaction is readonly.', 'ReadOnlyError');
+    }
+    var request = new IDBRequest();
+    request.source = store;
+    request.transaction = this;
+    this.__queue.push({ store: store, operation: operation, value: value,
+      key: key, write: write, request: request });
+    if (!this.__scheduled) {
+      this.__scheduled = true;
+      var transaction = this;
+      setTimeout(function () { transaction._drain(); }, 0);
+    }
+    return request;
+  };
+  IDBTransaction.prototype._drain = function () {
+    this.__scheduled = false;
+    if (this.__done || this.__aborted) return;
+    var operation = this.__queue.shift();
+    if (!operation) {
+      this.__finish();
+      return;
+    }
+    try {
+      var result = operation.store.__perform(operation);
+      if (operation.write) idb_save(this.db.__entry);
+      operation.request.__succeed(result);
+    } catch (e) {
+      var error = e instanceof DOMException ? e : idb_error(String(e), 'UnknownError');
+      operation.request.__fail(error);
+      this.error = error;
+      idb_emit(this, 'error');
+      this.abort();
+      return;
+    }
+    if (this.__queue.length) {
+      this.__scheduled = true;
+      var transaction = this;
+      setTimeout(function () { transaction._drain(); }, 0);
+    } else this.__finish();
+  };
+  IDBTransaction.prototype.__finish = function () {
+    if (this.__done) return;
+    this.__done = true;
+    this.db.__transactions--;
+    idb_emit(this, 'complete');
+    idb_maybe_delete(this.db.__entry);
+  };
+  IDBTransaction.prototype.abort = function () {
+    if (this.__done) return;
+    this.__aborted = true;
+    this.__queue = [];
+    for (var name in this.__snapshot) {
+      this.db.__entry.state.stores[name] = JSON.parse(this.__snapshot[name]);
+    }
+    this.__done = true;
+    this.db.__transactions--;
+    idb_emit(this, 'abort');
+    idb_maybe_delete(this.db.__entry);
+  };
+
+  function IDBObjectStore(database, transaction, name) {
+    this.__db = database;
+    this.transaction = transaction;
+    this.name = name;
+    var state = database.__entry.state.stores[name];
+    this.keyPath = state ? state.keyPath : null;
+    this.autoIncrement = state ? state.autoIncrement : false;
+  }
+  IDBObjectStore.prototype.__state = function () {
+    if (!this.transaction) throw idb_error('No active transaction.', 'InvalidStateError');
+    var state = this.__db.__entry.state.stores[this.name];
+    if (!state) throw idb_error('The object store does not exist.', 'NotFoundError');
+    return state;
+  };
+  IDBObjectStore.prototype.__key = function (value, key, state) {
+    if (key === undefined && state.keyPath) key = value == null ? undefined : value[state.keyPath];
+    if (key === undefined && state.autoIncrement) {
+      key = state.nextKey++;
+      if (state.keyPath && value && typeof value === 'object') value[state.keyPath] = key;
+    }
+    idb_key(key);
+    return key;
+  };
+  IDBObjectStore.prototype.__perform = function (operation) {
+    var state = this.__state();
+    var records = state.records;
+    var key = operation.key;
+    var encodedKey = idb_key(key);
+    if (operation.operation === 'put' || operation.operation === 'add') {
+      if (operation.operation === 'add' && records[encodedKey]) {
+        throw idb_error('A record with that key already exists.', 'ConstraintError');
+      }
+      if (typeof key === 'number' && key >= state.nextKey) state.nextKey = key + 1;
+      records[encodedKey] = operation.value;
+      return key;
+    }
+    if (operation.operation === 'get') return records[encodedKey] ? idb_decode(records[encodedKey]) : undefined;
+    if (operation.operation === 'delete') {
+      delete records[encodedKey];
+      return undefined;
+    }
+    if (operation.operation === 'clear') {
+      state.records = {};
+      return undefined;
+    }
+    if (operation.operation === 'count') return Object.keys(records).length;
+    if (operation.operation === 'getAll' || operation.operation === 'getAllKeys') {
+      var keys = Object.keys(records);
+      var values = [];
+      for (var i = 0; i < keys.length; i++) {
+        values.push(operation.operation === 'getAll' ? idb_decode(records[keys[i]]) : keys[i].slice(keys[i].indexOf(':') + 1));
+      }
+      return values;
+    }
+    throw idb_error('Unknown IndexedDB operation.', 'InvalidStateError');
+  };
+  IDBObjectStore.prototype.put = function (value, key) {
+    var state = this.__state();
+    var encoded = idb_encode(value);
+    key = this.__key(value, key, state);
+    return this.transaction._enqueue(this, 'put', encoded, key, true);
+  };
+  IDBObjectStore.prototype.add = function (value, key) {
+    var state = this.__state();
+    var encoded = idb_encode(value);
+    key = this.__key(value, key, state);
+    return this.transaction._enqueue(this, 'add', encoded, key, true);
+  };
+  IDBObjectStore.prototype.get = function (key) {
+    idb_key(key);
+    return this.transaction._enqueue(this, 'get', null, key, false);
+  };
+  IDBObjectStore.prototype.delete = function (key) {
+    idb_key(key);
+    return this.transaction._enqueue(this, 'delete', null, key, true);
+  };
+  IDBObjectStore.prototype.clear = function () {
+    return this.transaction._enqueue(this, 'clear', null, 'string:', true);
+  };
+  IDBObjectStore.prototype.count = function () {
+    return this.transaction._enqueue(this, 'count', null, 'string:', false);
+  };
+  IDBObjectStore.prototype.getAll = function () {
+    return this.transaction._enqueue(this, 'getAll', null, 'string:', false);
+  };
+  IDBObjectStore.prototype.getAllKeys = function () {
+    return this.transaction._enqueue(this, 'getAllKeys', null, 'string:', false);
+  };
+  globalThis.IDBTransaction = IDBTransaction;
+  globalThis.IDBObjectStore = IDBObjectStore;
+
+  // Readable and writable streams. Chunks stay in the realm; promises provide the asynchronous
+  // boundary just as they do for fetch and IndexedDB. A reader owns a stream lock, and writes are
+  // serialized through the sink instead of being fired concurrently.
+  function ReadableStreamDefaultController(stream) { this.__stream = stream; }
+  ReadableStreamDefaultController.prototype.enqueue = function (chunk) {
+    var stream = this.__stream;
+    if (stream.__state !== 'readable') throw new TypeError('The stream is not readable.');
+    if (stream.__reads.length) stream.__reads.shift().resolve({ value: chunk, done: false });
+    else stream.__queue.push(chunk);
+  };
+  ReadableStreamDefaultController.prototype.close = function () {
+    var stream = this.__stream;
+    if (stream.__state !== 'readable') throw new TypeError('The stream is not readable.');
+    stream.__state = 'closed';
+    while (stream.__reads.length) stream.__reads.shift().resolve({ value: undefined, done: true });
+  };
+  ReadableStreamDefaultController.prototype.error = function (error) {
+    var stream = this.__stream;
+    if (stream.__state === 'errored') return;
+    stream.__state = 'errored';
+    stream.__error = error;
+    while (stream.__reads.length) stream.__reads.shift().reject(error);
+  };
+  Object.defineProperty(ReadableStreamDefaultController.prototype, 'desiredSize', {
+    get: function () {
+      var stream = this.__stream;
+      if (stream.__state !== 'readable') return null;
+      var high = stream.__source.highWaterMark === undefined ? 1 : Number(stream.__source.highWaterMark);
+      return Math.max(0, high - stream.__queue.length);
+    }
+  });
+
+  function ReadableStream(source) {
+    this.__source = source || {};
+    this.__state = 'readable';
+    this.__error = null;
+    this.__queue = [];
+    this.__reads = [];
+    this.__reader = null;
+    this.__started = false;
+    this.__pullScheduled = false;
+    this.__controller = new ReadableStreamDefaultController(this);
+    var stream = this, started;
+    try { started = this.__source.start ? this.__source.start(this.__controller) : undefined; }
+    catch (e) { this.__controller.error(e); started = undefined; }
+    Promise.resolve(started).then(function () {
+      stream.__started = true;
+      stream.__pull();
+    }, function (error) { stream.__controller.error(error); });
+  }
+  ReadableStream.prototype.__pull = function () {
+    if (!this.__started || this.__state !== 'readable' || this.__pullScheduled ||
+        !this.__source.pull || this.__controller.desiredSize <= 0) return;
+    this.__pullScheduled = true;
+    var stream = this;
+    Promise.resolve().then(function () { return stream.__source.pull(stream.__controller); }).then(
+      function () { stream.__pullScheduled = false; },
+      function (error) { stream.__pullScheduled = false; stream.__controller.error(error); }
+    );
+  };
+  ReadableStream.prototype.__read = function () {
+    if (this.__queue.length) return Promise.resolve({ value: this.__queue.shift(), done: false });
+    if (this.__state === 'closed') return Promise.resolve({ value: undefined, done: true });
+    if (this.__state === 'errored') return Promise.reject(this.__error);
+    var stream = this;
+    return new Promise(function (resolve, reject) {
+      stream.__reads.push({ resolve: resolve, reject: reject });
+      stream.__pull();
+    });
+  };
+  ReadableStream.prototype.__cancel = function (reason) {
+    if (this.__state === 'closed') return Promise.resolve();
+    this.__state = 'closed';
+    this.__queue = [];
+    while (this.__reads.length) this.__reads.shift().resolve({ value: undefined, done: true });
+    try { return Promise.resolve(this.__source.cancel ? this.__source.cancel(reason) : undefined); }
+    catch (e) { return Promise.reject(e); }
+  };
+  ReadableStream.prototype.getReader = function () {
+    if (this.__reader) throw new TypeError('The stream is already locked.');
+    this.__reader = new ReadableStreamDefaultReader(this);
+    return this.__reader;
+  };
+  ReadableStream.prototype.cancel = function (reason) { return this.__cancel(reason); };
+  ReadableStream.prototype.pipeTo = function (destination) {
+    var reader = this.getReader(), writer = destination.getWriter();
+    var pump = function () {
+      return reader.read().then(function (result) {
+        if (result.done) return writer.close();
+        return writer.write(result.value).then(pump);
+      });
+    };
+    return pump();
+  };
+  function ReadableStreamDefaultReader(stream) { this.__stream = stream; }
+  ReadableStreamDefaultReader.prototype.read = function () { return this.__stream.__read(); };
+  ReadableStreamDefaultReader.prototype.cancel = function (reason) {
+    return this.__stream.__cancel(reason);
+  };
+  ReadableStreamDefaultReader.prototype.releaseLock = function () { this.__stream.__reader = null; };
+  Object.defineProperty(ReadableStreamDefaultReader.prototype, 'closed', {
+    get: function () { return Promise.resolve(); }
+  });
+  globalThis.ReadableStream = ReadableStream;
+  globalThis.ReadableStreamDefaultController = ReadableStreamDefaultController;
+  globalThis.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
+
+  function WritableStream(sink) {
+    this.__sink = sink || {};
+    this.__queue = [];
+    this.__writing = false;
+    this.__started = false;
+    this.__closeRequested = false;
+    this.__closed = false;
+    this.__error = null;
+    this.__writer = null;
+    this.__closePromise = null;
+    this.__closeResolve = null;
+    this.__closeReject = null;
+    var stream = this, started;
+    try { started = this.__sink.start ? this.__sink.start() : undefined; }
+    catch (e) { this.__error = e; started = undefined; }
+    Promise.resolve(started).then(function () {
+      stream.__started = true;
+      stream.__drain();
+    }, function (error) { stream.__error = error; stream.__rejectQueued(error); });
+  }
+  WritableStream.prototype.__rejectQueued = function (error) {
+    while (this.__queue.length) this.__queue.shift().reject(error);
+    if (this.__closeReject) this.__closeReject(error);
+  };
+  WritableStream.prototype.__drain = function () {
+    if (this.__writing || !this.__started || this.__error) return;
+    if (!this.__queue.length) {
+      if (this.__closeRequested && !this.__closed) this.__finishClose();
+      return;
+    }
+    var stream = this, item = this.__queue.shift();
+    this.__writing = true;
+    Promise.resolve().then(function () {
+      return stream.__sink.write ? stream.__sink.write(item.chunk) : undefined;
+    }).then(function () {
+      stream.__writing = false;
+      item.resolve();
+      stream.__drain();
+    }, function (error) {
+      stream.__writing = false;
+      stream.__error = error;
+      item.reject(error);
+      stream.__rejectQueued(error);
+      if (stream.__sink.abort) {
+        try { stream.__sink.abort(error); } catch (ignored) {}
+      }
+    });
+  };
+  WritableStream.prototype.__finishClose = function () {
+    if (this.__closed || this.__writing || this.__queue.length) return;
+    this.__closed = true;
+    var stream = this;
+    Promise.resolve().then(function () {
+      return stream.__sink.close ? stream.__sink.close() : undefined;
+    }).then(function () { if (stream.__closeResolve) stream.__closeResolve(); },
+      function (error) { stream.__error = error; if (stream.__closeReject) stream.__closeReject(error); });
+  };
+  WritableStream.prototype.__write = function (chunk) {
+    if (this.__error) return Promise.reject(this.__error);
+    if (this.__closeRequested || this.__closed) {
+      return Promise.reject(new TypeError('The writable stream is closing.'));
+    }
+    var stream = this;
+    return new Promise(function (resolve, reject) {
+      stream.__queue.push({ chunk: chunk, resolve: resolve, reject: reject });
+      stream.__drain();
+    });
+  };
+  WritableStream.prototype.__close = function () {
+    if (this.__closePromise) return this.__closePromise;
+    if (this.__error) return Promise.reject(this.__error);
+    this.__closeRequested = true;
+    var stream = this;
+    this.__closePromise = new Promise(function (resolve, reject) {
+      stream.__closeResolve = resolve;
+      stream.__closeReject = reject;
+    });
+    this.__drain();
+    return this.__closePromise;
+  };
+  WritableStream.prototype.__abort = function (reason) {
+    this.__error = reason || new DOMException('The stream was aborted.', 'AbortError');
+    this.__rejectQueued(this.__error);
+    try { return Promise.resolve(this.__sink.abort ? this.__sink.abort(reason) : undefined); }
+    catch (e) { return Promise.reject(e); }
+  };
+  WritableStream.prototype.getWriter = function () {
+    if (this.__writer) throw new TypeError('The stream is already locked.');
+    this.__writer = new WritableStreamDefaultWriter(this);
+    return this.__writer;
+  };
+  function WritableStreamDefaultWriter(stream) { this.__stream = stream; }
+  WritableStreamDefaultWriter.prototype.write = function (chunk) { return this.__stream.__write(chunk); };
+  WritableStreamDefaultWriter.prototype.close = function () { return this.__stream.__close(); };
+  WritableStreamDefaultWriter.prototype.abort = function (reason) { return this.__stream.__abort(reason); };
+  WritableStreamDefaultWriter.prototype.releaseLock = function () { this.__stream.__writer = null; };
+  Object.defineProperty(WritableStreamDefaultWriter.prototype, 'ready', {
+    get: function () { return this.__stream.__error ? Promise.reject(this.__stream.__error) : Promise.resolve(); }
+  });
+  Object.defineProperty(WritableStreamDefaultWriter.prototype, 'closed', {
+    get: function () {
+      return this.__stream.__closePromise ||
+        (this.__stream.__error ? Promise.reject(this.__stream.__error) : Promise.resolve());
+    }
+  });
+  globalThis.WritableStream = WritableStream;
+  globalThis.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
+
+  function TransformStream(transform) {
+    transform = transform || {};
+    var controller;
+    var readable = new ReadableStream({
+      start: function (current) { controller = current; }
+    });
+    var writable = new WritableStream({
+      write: function (chunk) {
+        if (!transform.transform) { controller.enqueue(chunk); return; }
+        return Promise.resolve(transform.transform(chunk, controller)).catch(function (error) {
+          controller.error(error);
+          throw error;
+        });
+      },
+      close: function () { controller.close(); },
+      abort: function (reason) { controller.error(reason); }
+    });
+    this.readable = readable;
+    this.writable = writable;
+  }
+  globalThis.TransformStream = TransformStream;
+
+  // Canvas 2D is a small software rasterizer. The canvas owns RGBA pixels; contexts never invent
+  // a successful drawing operation without changing those pixels. WebGL is deliberately not
+  // included: a context constructor is not a graphics driver.
+  var canvas_clamped = globalThis.Uint8ClampedArray || Uint8Array;
+  var canvas_colors = {
+    transparent: [0, 0, 0, 0], black: [0, 0, 0, 255], white: [255, 255, 255, 255],
+    red: [255, 0, 0, 255], green: [0, 128, 0, 255], blue: [0, 0, 255, 255],
+    yellow: [255, 255, 0, 255], gray: [128, 128, 128, 255], grey: [128, 128, 128, 255]
+  };
+  var canvas_color = function (value) {
+    if (value && value.__canvasColor) return value.__canvasColor.slice();
+    value = String(value === undefined ? '#000' : value).toLowerCase().replace(/\s+/g, '');
+    if (canvas_colors[value]) return canvas_colors[value].slice();
+    var match = /^#([0-9a-f]{3,8})$/.exec(value), hex;
+    if (match) {
+      hex = match[1];
+      if (hex.length === 3 || hex.length === 4) {
+        hex = hex.charAt(0) + hex.charAt(0) + hex.charAt(1) + hex.charAt(1) +
+          hex.charAt(2) + hex.charAt(2) + (hex.length === 4 ? hex.charAt(3) + hex.charAt(3) : 'ff');
+      } else if (hex.length === 6) hex += 'ff';
+      if (hex.length === 8) return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16), parseInt(hex.slice(6, 8), 16)];
+    }
+    match = /^rgba?\(([^)]+)\)$/.exec(value);
+    if (match) {
+      var parts = match[1].split(',');
+      if (parts.length >= 3) return [Math.max(0, Math.min(255, Number(parts[0]) || 0)),
+        Math.max(0, Math.min(255, Number(parts[1]) || 0)),
+        Math.max(0, Math.min(255, Number(parts[2]) || 0)),
+        parts.length > 3 ? Math.max(0, Math.min(1, Number(parts[3]))) * 255 : 255];
+    }
+    return [0, 0, 0, 255];
+  };
+  var canvas_reset = function (state) {
+    state.pixels = new Uint8Array(state.width * state.height * 4);
+    state.context2d = null;
+    state.bitmapContext = null;
+  };
+  var canvas_state = function (element) {
+    var state = element.__canvasState;
+    if (!state) {
+      state = element.__canvasState = { width: 300, height: 150, pixels: null,
+        context2d: null, bitmapContext: null };
+    }
+    var width = element.getAttribute('width'), height = element.getAttribute('height');
+    var next_width = width === null ? state.width : Math.max(0, Math.floor(Number(width) || 0));
+    var next_height = height === null ? state.height : Math.max(0, Math.floor(Number(height) || 0));
+    if (next_width !== state.width || next_height !== state.height || !state.pixels) {
+      state.width = next_width; state.height = next_height; canvas_reset(state);
+    }
+    return state;
+  };
+  function ImageData(data, width, height) {
+    if (typeof data === 'number') {
+      height = width; width = data; data = new canvas_clamped(width * height * 4);
+    }
+    this.data = data instanceof canvas_clamped ? data : new canvas_clamped(data || []);
+    this.width = Number(width) || 0;
+    this.height = Number(height) || 0;
+  }
+  globalThis.ImageData = ImageData;
+
+  function HTMLCanvasElement(node) {
+    HTMLElement.call(this, node);
+    this.__canvasState = { width: 300, height: 150, pixels: null, context2d: null, bitmapContext: null };
+    canvas_reset(this.__canvasState);
+  }
+  HTMLCanvasElement.prototype = Object.create(HTMLElement.prototype);
+  HTMLCanvasElement.prototype.constructor = HTMLCanvasElement;
+  Object.defineProperties(HTMLCanvasElement.prototype, {
+    width: { configurable: true, get: function () { return canvas_state(this).width; },
+      set: function (value) { var n = Math.max(0, Math.floor(Number(value) || 0));
+        write_attr(this.__node, 'width', String(n)); canvas_state(this).width = n; canvas_reset(canvas_state(this)); } },
+    height: { configurable: true, get: function () { return canvas_state(this).height; },
+      set: function (value) { var n = Math.max(0, Math.floor(Number(value) || 0));
+        write_attr(this.__node, 'height', String(n)); canvas_state(this).height = n; canvas_reset(canvas_state(this)); } }
+  });
+  HTMLCanvasElement.prototype.getContext = function (type) {
+    return canvas_context(this, canvas_state(this), type);
+  };
+  HTMLCanvasElement.prototype.toDataURL = function (type) {
+    return canvas_data_url(canvas_state(this), type);
+  };
+  HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+    var state = canvas_state(this), bytes = canvas_png_bytes(state);
+    setTimeout(function () { callback(new Blob([bytes], { type: type === 'image/jpeg' ? 'image/jpeg' : 'image/png' })); }, 0);
+  };
+  globalThis.HTMLCanvasElement = HTMLCanvasElement;
+  html_constructors.canvas = HTMLCanvasElement;
+
+  function OffscreenCanvas(width, height) {
+    this.__canvasState = { width: Math.max(0, Math.floor(Number(width) || 0)),
+      height: Math.max(0, Math.floor(Number(height) || 0)), pixels: null,
+      context2d: null, bitmapContext: null };
+    canvas_reset(this.__canvasState);
+  }
+  Object.defineProperties(OffscreenCanvas.prototype, {
+    width: { get: function () { return this.__canvasState.width; },
+      set: function (value) { this.__canvasState.width = Math.max(0, Math.floor(Number(value) || 0)); canvas_reset(this.__canvasState); } },
+    height: { get: function () { return this.__canvasState.height; },
+      set: function (value) { this.__canvasState.height = Math.max(0, Math.floor(Number(value) || 0)); canvas_reset(this.__canvasState); } }
+  });
+  OffscreenCanvas.prototype.getContext = function (type) {
+    return canvas_context(this, this.__canvasState, type);
+  };
+  OffscreenCanvas.prototype.transferToImageBitmap = function () {
+    return new ImageBitmap(this);
+  };
+  globalThis.OffscreenCanvas = OffscreenCanvas;
+
+  function ImageBitmap(source, width, height) {
+    if (typeof source === 'number') {
+      this.width = Math.max(0, source | 0); this.height = Math.max(0, (width || 0) | 0);
+      this.__pixels = new Uint8Array(this.width * this.height * 4);
+      return;
+    }
+    var state = source && source.__canvasState;
+    if (!state && source && source.__pixels) {
+      this.width = source.width; this.height = source.height; this.__pixels = new Uint8Array(source.__pixels);
+      return;
+    }
+    if (!state) throw new TypeError('ImageBitmap wants a canvas or image bitmap');
+    this.width = state.width; this.height = state.height; this.__pixels = new Uint8Array(state.pixels);
+  }
+  ImageBitmap.prototype.close = function () { this.__pixels = new Uint8Array(0); this.width = 0; this.height = 0; };
+  globalThis.ImageBitmap = ImageBitmap;
+  globalThis.createImageBitmap = function (source) {
+    try { return Promise.resolve(new ImageBitmap(source)); }
+    catch (e) { return Promise.reject(e); }
+  };
+
+  function CanvasRenderingContext2D(state, canvas) {
+    this.__state = state;
+    this.canvas = canvas;
+    this.fillStyle = '#000'; this.strokeStyle = '#000'; this.lineWidth = 1;
+    this.globalAlpha = 1; this.globalCompositeOperation = 'source-over';
+    this.font = '10px sans-serif'; this.textAlign = 'start'; this.textBaseline = 'alphabetic';
+    this.lineCap = 'butt'; this.lineJoin = 'miter'; this.__dash = [];
+    this.__path = new Path2D(); this.__hitRegions = [];
+  }
+  function ImageBitmapRenderingContext(state, canvas) {
+    this.__state = state; this.canvas = canvas;
+  }
+  ImageBitmapRenderingContext.prototype.transferFromImageBitmap = function (bitmap) {
+    if (!bitmap || !bitmap.__pixels) throw new TypeError('An ImageBitmap is required');
+    var count = Math.min(this.__state.pixels.length, bitmap.__pixels.length);
+    this.__state.pixels.set(bitmap.__pixels.subarray(0, count));
+  };
+  ImageBitmapRenderingContext.prototype.transferToImageBitmap = function () {
+    var bitmap = new ImageBitmap(this.canvas); this.__state.pixels = new Uint8Array(this.__state.width * this.__state.height * 4);
+    return bitmap;
+  };
+  var canvas_context = function (canvas, state, type) {
+    type = String(type).toLowerCase();
+    if (type === '2d') {
+      if (!state.context2d) state.context2d = new CanvasRenderingContext2D(state, canvas);
+      return state.context2d;
+    }
+    if (type === 'bitmaprenderer') {
+      if (!state.bitmapContext) state.bitmapContext = new ImageBitmapRenderingContext(state, canvas);
+      return state.bitmapContext;
+    }
+    return null;
+  };
+  globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  globalThis.ImageBitmapRenderingContext = ImageBitmapRenderingContext;
+
+  function Path2D(path) {
+    this.__commands = [];
+    if (path instanceof Path2D) this.__commands = path.__commands.slice();
+    else if (typeof path === 'string') this.__commands = path__parse(path);
+  }
+  Path2D.prototype.moveTo = function (x, y) {
+    this.__x = Number(x); this.__y = Number(y); this.__commands.push(['M', this.__x, this.__y]);
+  };
+  Path2D.prototype.lineTo = function (x, y) {
+    this.__x = Number(x); this.__y = Number(y); this.__commands.push(['L', this.__x, this.__y]);
+  };
+  Path2D.prototype.closePath = function () { this.__commands.push(['Z']); };
+  Path2D.prototype.rect = function (x, y, width, height) {
+    this.moveTo(x, y); this.lineTo(Number(x) + Number(width), y);
+    this.lineTo(Number(x) + Number(width), Number(y) + Number(height));
+    this.lineTo(x, Number(y) + Number(height)); this.closePath();
+  };
+  Path2D.prototype.ellipse = function (x, y, radiusX, radiusY, rotation, start, end, counterclockwise) {
+    canvas_ellipse_commands(this, x, y, radiusX, radiusY, rotation, start, end, counterclockwise);
+  };
+  Path2D.prototype.arc = function (x, y, radius, start, end, counterclockwise) {
+    this.ellipse(x, y, radius, radius, 0, start, end, counterclockwise);
+  };
+  Path2D.prototype.addPath = function (path) {
+    if (!(path instanceof Path2D)) throw new TypeError('Path2D.addPath wants a Path2D');
+    this.__commands = this.__commands.concat(path.__commands);
+  };
+  globalThis.Path2D = Path2D;
+
+  var canvas_blend = function (context, x, y, color) {
+    var state = context.__state;
+    x = Math.floor(x); y = Math.floor(y);
+    if (x < 0 || y < 0 || x >= state.width || y >= state.height) return;
+    var alpha = color[3] / 255 * context.globalAlpha;
+    if (alpha <= 0) return;
+    var at = (y * state.width + x) * 4, pixels = state.pixels;
+    var da = pixels[at + 3] / 255, operation = context.globalCompositeOperation;
+    if (operation === 'copy') {
+      pixels[at] = color[0]; pixels[at + 1] = color[1]; pixels[at + 2] = color[2];
+      pixels[at + 3] = Math.round(alpha * 255); return;
+    }
+    var out_alpha = alpha + da * (1 - alpha);
+    if (out_alpha <= 0) return;
+    for (var channel = 0; channel < 3; channel++) {
+      var source = color[channel], destination = pixels[at + channel], blended = source;
+      if (operation === 'screen') blended = 255 - (255 - source) * (255 - destination) / 255;
+      else if (operation === 'multiply') blended = source * destination / 255;
+      else if (operation === 'darken') blended = Math.min(source, destination);
+      else if (operation === 'lighten') blended = Math.max(source, destination);
+      pixels[at + channel] = Math.round((blended * alpha + destination * da * (1 - alpha)) / out_alpha);
+    }
+    pixels[at + 3] = Math.round(out_alpha * 255);
+  };
+  CanvasRenderingContext2D.prototype.fillRect = function (x, y, width, height) {
+    x = Number(x); y = Number(y); width = Number(width); height = Number(height);
+    if (width < 0) { x += width; width = -width; }
+    if (height < 0) { y += height; height = -height; }
+    var color = canvas_color(this.fillStyle);
+    for (var row = Math.floor(y); row < Math.ceil(y + height); row++) {
+      for (var column = Math.floor(x); column < Math.ceil(x + width); column++) {
+        canvas_blend(this, column, row, color);
+      }
+    }
+  };
+  CanvasRenderingContext2D.prototype.clearRect = function (x, y, width, height) {
+    var state = this.__state;
+    for (var row = Math.max(0, Math.floor(y)); row < Math.min(state.height, Math.ceil(y + height)); row++) {
+      for (var column = Math.max(0, Math.floor(x)); column < Math.min(state.width, Math.ceil(x + width)); column++) {
+        var at = (row * state.width + column) * 4;
+        state.pixels[at] = state.pixels[at + 1] = state.pixels[at + 2] = state.pixels[at + 3] = 0;
+      }
+    }
+  };
+  CanvasRenderingContext2D.prototype.getImageData = function (x, y, width, height) {
+    width = Math.max(0, Math.floor(Number(width) || 0)); height = Math.max(0, Math.floor(Number(height) || 0));
+    var result = new ImageData(new canvas_clamped(width * height * 4), width, height), state = this.__state;
+    for (var row = 0; row < height; row++) for (var column = 0; column < width; column++) {
+      var source_x = Math.floor(x) + column, source_y = Math.floor(y) + row;
+      if (source_x < 0 || source_y < 0 || source_x >= state.width || source_y >= state.height) continue;
+      var from = (source_y * state.width + source_x) * 4, to = (row * width + column) * 4;
+      for (var c = 0; c < 4; c++) result.data[to + c] = state.pixels[from + c];
+    }
+    return result;
+  };
+  CanvasRenderingContext2D.prototype.putImageData = function (image, x, y) {
+    var state = this.__state;
+    for (var row = 0; row < image.height; row++) for (var column = 0; column < image.width; column++) {
+      var target_x = Math.floor(x) + column, target_y = Math.floor(y) + row;
+      if (target_x < 0 || target_y < 0 || target_x >= state.width || target_y >= state.height) continue;
+      var from = (row * image.width + column) * 4, to = (target_y * state.width + target_x) * 4;
+      for (var c = 0; c < 4; c++) state.pixels[to + c] = image.data[from + c];
+    }
+  };
+  CanvasRenderingContext2D.prototype.createImageData = function (width, height) {
+    if (width && typeof width === 'object') return new ImageData(width.width, width.height);
+    return new ImageData(Number(width) || 0, Number(height) || 0);
+  };
+
+  CanvasRenderingContext2D.prototype.beginPath = function () { this.__path = new Path2D(); };
+  CanvasRenderingContext2D.prototype.moveTo = function (x, y) { this.__path.moveTo(x, y); };
+  CanvasRenderingContext2D.prototype.lineTo = function (x, y) { this.__path.lineTo(x, y); };
+  CanvasRenderingContext2D.prototype.closePath = function () { this.__path.closePath(); };
+  CanvasRenderingContext2D.prototype.rect = function (x, y, width, height) { this.__path.rect(x, y, width, height); };
+  CanvasRenderingContext2D.prototype.ellipse = function () { this.__path.ellipse.apply(this.__path, arguments); };
+  CanvasRenderingContext2D.prototype.arc = function () { this.__path.arc.apply(this.__path, arguments); };
+  CanvasRenderingContext2D.prototype.bezierCurveTo = function () { this.__path.bezierCurveTo.apply(this.__path, arguments); };
+  CanvasRenderingContext2D.prototype.quadraticCurveTo = function () { this.__path.quadraticCurveTo.apply(this.__path, arguments); };
+  CanvasRenderingContext2D.prototype.fill = function (path) { canvas_fill_path(this, path || this.__path); };
+  CanvasRenderingContext2D.prototype.stroke = function (path) { canvas_stroke_path(this, path || this.__path); };
+  CanvasRenderingContext2D.prototype.strokeRect = function (x, y, width, height) {
+    var path = new Path2D(); path.rect(x, y, width, height); canvas_stroke_path(this, path);
+  };
+  CanvasRenderingContext2D.prototype.setLineDash = function (segments) {
+    this.__dash = Array.prototype.map.call(segments || [], function (value) { return Math.max(0, Number(value) || 0); });
+  };
+  CanvasRenderingContext2D.prototype.getLineDash = function () { return this.__dash.slice(); };
+  CanvasRenderingContext2D.prototype.addHitRegion = function (region) {
+    if (!region || (!region.path && !region.rect)) throw new TypeError('A hit region needs a path or rectangle');
+    this.__hitRegions.push(region);
+  };
+  CanvasRenderingContext2D.prototype.removeHitRegion = function (region) {
+    var at = this.__hitRegions.indexOf(region); if (at >= 0) this.__hitRegions.splice(at, 1);
+  };
+  CanvasRenderingContext2D.prototype.hitTest = function (x, y) {
+    for (var i = this.__hitRegions.length - 1; i >= 0; i--) {
+      var region = this.__hitRegions[i], rect = region.rect;
+      if (rect && x >= rect.x && y >= rect.y && x <= rect.x + rect.width && y <= rect.y + rect.height) return region;
+    }
+    return null;
+  };
+  CanvasRenderingContext2D.prototype.drawFocusIfNeeded = function (element) {
+    if (element !== this.canvas) return;
+    var old = this.strokeStyle, dash = this.__dash;
+    this.strokeStyle = '#000'; this.setLineDash([4, 4]);
+    this.strokeRect(0.5, 0.5, this.__state.width - 1, this.__state.height - 1);
+    this.strokeStyle = old; this.__dash = dash;
+  };
+  var canvas_ellipse_commands = function (path, x, y, radiusX, radiusY, rotation, start, end, counterclockwise) {
+    radiusX = Math.abs(Number(radiusX)); radiusY = Math.abs(Number(radiusY));
+    rotation = Number(rotation) || 0; start = start === undefined ? 0 : Number(start);
+    end = end === undefined ? Math.PI * 2 : Number(end);
+    if (counterclockwise && end - start >= Math.PI * 2) end = start - Math.PI * 2;
+    else if (!counterclockwise && end - start <= -Math.PI * 2) end = start + Math.PI * 2;
+    var steps = Math.max(4, Math.ceil(Math.abs(end - start) / (Math.PI / 16))), cosine = Math.cos(rotation), sine = Math.sin(rotation);
+    for (var i = 0; i <= steps; i++) {
+      var angle = start + (end - start) * i / steps;
+      var px = Math.cos(angle) * radiusX, py = Math.sin(angle) * radiusY;
+      var point_x = Number(x) + px * cosine - py * sine, point_y = Number(y) + px * sine + py * cosine;
+      if (i === 0) path.moveTo(point_x, point_y); else path.lineTo(point_x, point_y);
+    }
+  };
+
+  var path__parse = function (data) {
+    var result = new Path2D(), tokens = String(data).match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/gi) || [];
+    var i = 0, command = '', x = 0, y = 0, start_x = 0, start_y = 0;
+    var number = function () { return Number(tokens[i++]); };
+    while (i < tokens.length) {
+      if (/^[a-zA-Z]$/.test(tokens[i])) command = tokens[i++];
+      if (!command) break;
+      var relative = command === command.toLowerCase(), operation = command.toUpperCase();
+      if (operation === 'Z') { result.closePath(); x = start_x; y = start_y; command = ''; continue; }
+      if (i >= tokens.length) break;
+      if (operation === 'M' || operation === 'L') {
+        var next_x = number(), next_y = number();
+        if (relative) { next_x += x; next_y += y; }
+        if (operation === 'M') { result.moveTo(next_x, next_y); start_x = next_x; start_y = next_y; }
+        else result.lineTo(next_x, next_y);
+        x = next_x; y = next_y;
+        if (operation === 'M') command = relative ? 'l' : 'L';
+      } else if (operation === 'H' || operation === 'V') {
+        var value = number();
+        if (operation === 'H') x = relative ? x + value : value; else y = relative ? y + value : value;
+        result.lineTo(x, y);
+      } else if (operation === 'C' || operation === 'S' || operation === 'Q' || operation === 'T') {
+        var count = operation === 'C' ? 6 : (operation === 'S' || operation === 'Q' ? 4 : 2), values = [];
+        for (var n = 0; n < count && i < tokens.length; n++) values.push(number());
+        if (values.length < count) break;
+        var end_x = values[count - 2], end_y = values[count - 1];
+        if (relative) { end_x += x; end_y += y; }
+        result.lineTo(end_x, end_y); x = end_x; y = end_y;
+      } else if (operation === 'A') {
+        var arc_values = [];
+        for (var a = 0; a < 7 && i < tokens.length; a++) arc_values.push(number());
+        if (arc_values.length < 7) break;
+        var arc_x = arc_values[5], arc_y = arc_values[6];
+        if (relative) { arc_x += x; arc_y += y; }
+        result.lineTo(arc_x, arc_y); x = arc_x; y = arc_y;
+      } else { command = ''; }
+    }
+    return result.__commands;
+  };
+  Path2D.prototype.bezierCurveTo = function (c1x, c1y, c2x, c2y, x, y) {
+    var from_x = this.__x || 0, from_y = this.__y || 0;
+    for (var i = 1; i <= 16; i++) {
+      var t = i / 16, u = 1 - t;
+      this.lineTo(u * u * u * from_x + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * x,
+        u * u * u * from_y + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * y);
+    }
+  };
+  Path2D.prototype.quadraticCurveTo = function (cx, cy, x, y) {
+    var from_x = this.__x || 0, from_y = this.__y || 0;
+    for (var i = 1; i <= 16; i++) {
+      var t = i / 16, u = 1 - t;
+      this.lineTo(u * u * from_x + 2 * u * t * cx + t * t * x, u * u * from_y + 2 * u * t * cy + t * t * y);
+    }
+  };
+
+  var canvas_path_polygons = function (path) {
+    var polygons = [], current = [], x = 0, y = 0, start_x = 0, start_y = 0;
+    var finish = function () { if (current.length > 1) polygons.push(current); current = []; };
+    for (var i = 0; i < path.__commands.length; i++) {
+      var command = path.__commands[i], operation = command[0];
+      if (operation === 'M') {
+        finish(); x = command[1]; y = command[2]; start_x = x; start_y = y;
+        current = [[x, y]];
+      } else if (operation === 'L') {
+        x = command[1]; y = command[2]; if (current.length) current.push([x, y]);
+      } else if (operation === 'Z') {
+        if (current.length) current.push([start_x, start_y]);
+        x = start_x; y = start_y; finish();
+      }
+    }
+    finish(); return polygons;
+  };
+  var canvas_point_in_polygon = function (points, x, y) {
+    var inside = false;
+    for (var i = 0, j = points.length - 1; i < points.length; j = i++) {
+      var xi = points[i][0], yi = points[i][1], xj = points[j][0], yj = points[j][1];
+      if (((yi > y) !== (yj > y)) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  };
+  var canvas_fill_path = function (context, path) {
+    var polygons = canvas_path_polygons(path), color = canvas_color(context.fillStyle);
+    for (var p = 0; p < polygons.length; p++) {
+      var points = polygons[p], min_x = Infinity, min_y = Infinity, max_x = -Infinity, max_y = -Infinity;
+      for (var i = 0; i < points.length; i++) {
+        min_x = Math.min(min_x, points[i][0]); max_x = Math.max(max_x, points[i][0]);
+        min_y = Math.min(min_y, points[i][1]); max_y = Math.max(max_y, points[i][1]);
+      }
+      for (var y = Math.floor(min_y); y <= Math.ceil(max_y); y++) {
+        for (var x = Math.floor(min_x); x <= Math.ceil(max_x); x++) {
+          if (canvas_point_in_polygon(points, x + 0.5, y + 0.5)) canvas_blend(context, x, y, color);
+        }
+      }
+    }
+  };
+
+  var canvas_path_segments = function (path) {
+    var segments = [], x = 0, y = 0, start_x = 0, start_y = 0, active = false;
+    for (var i = 0; i < path.__commands.length; i++) {
+      var command = path.__commands[i], operation = command[0];
+      if (operation === 'M') {
+        x = command[1]; y = command[2]; start_x = x; start_y = y; active = true;
+      } else if (operation === 'L' && active) {
+        var next_x = command[1], next_y = command[2];
+        segments.push([x, y, next_x, next_y]); x = next_x; y = next_y;
+      } else if (operation === 'Z' && active) {
+        segments.push([x, y, start_x, start_y]); x = start_x; y = start_y;
+      }
+    }
+    return segments;
+  };
+  var canvas_dash_on = function (context, distance) {
+    var dash = context.__dash;
+    if (!dash.length) return true;
+    var period = 0;
+    for (var i = 0; i < dash.length; i++) period += dash[i];
+    if (period <= 0) return true;
+    var at = distance % period, on = true;
+    for (var j = 0; j < dash.length; j++) {
+      if (at < dash[j]) return on;
+      at -= dash[j]; on = !on;
+    }
+    return true;
+  };
+  var canvas_draw_line = function (context, x1, y1, x2, y2, color) {
+    var dx = x2 - x1, dy = y2 - y1, length = Math.sqrt(dx * dx + dy * dy);
+    var steps = Math.max(1, Math.ceil(length * 2)), radius = Math.max(0.25, Number(context.lineWidth) / 2 || 0.5);
+    for (var i = 0; i <= steps; i++) {
+      var distance = length * i / steps;
+      if (!canvas_dash_on(context, distance)) continue;
+      var x = x1 + dx * i / steps, y = y1 + dy * i / steps;
+      for (var py = Math.floor(y - radius); py <= Math.ceil(y + radius); py++) {
+        for (var px = Math.floor(x - radius); px <= Math.ceil(x + radius); px++) {
+          if (Math.abs(px + 0.5 - x) <= radius && Math.abs(py + 0.5 - y) <= radius) canvas_blend(context, px, py, color);
+        }
+      }
+    }
+  };
+  var canvas_stroke_path = function (context, path) {
+    var segments = canvas_path_segments(path), color = canvas_color(context.strokeStyle);
+    for (var i = 0; i < segments.length; i++) {
+      canvas_draw_line(context, segments[i][0], segments[i][1], segments[i][2], segments[i][3], color);
+    }
+  };
+
+  var canvas_font = {
+    A: '01110/10001/10001/11111/10001/10001/10001', B: '11110/10001/10001/11110/10001/10001/11110',
+    C: '01111/10000/10000/10000/10000/10000/01111', D: '11110/10001/10001/10001/10001/10001/11110',
+    E: '11111/10000/10000/11110/10000/10000/11111', F: '11111/10000/10000/11110/10000/10000/10000',
+    G: '01111/10000/10000/10111/10001/10001/01111', H: '10001/10001/10001/11111/10001/10001/10001',
+    I: '11111/00100/00100/00100/00100/00100/11111', J: '00111/00010/00010/00010/10010/10010/01100',
+    K: '10001/10010/10100/11000/10100/10010/10001', L: '10000/10000/10000/10000/10000/10000/11111',
+    M: '10001/11011/10101/10101/10001/10001/10001', N: '10001/11001/10101/10011/10001/10001/10001',
+    O: '01110/10001/10001/10001/10001/10001/01110', P: '11110/10001/10001/11110/10000/10000/10000',
+    Q: '01110/10001/10001/10001/10101/10010/01101', R: '11110/10001/10001/11110/10100/10010/10001',
+    S: '01111/10000/10000/01110/00001/00001/11110', T: '11111/00100/00100/00100/00100/00100/00100',
+    U: '10001/10001/10001/10001/10001/10001/01110', V: '10001/10001/10001/10001/10001/01010/00100',
+    W: '10001/10001/10001/10101/10101/10101/01010', X: '10001/10001/01010/00100/01010/10001/10001',
+    Y: '10001/10001/01010/00100/00100/00100/00100', Z: '11111/00001/00010/00100/01000/10000/11111',
+    '0': '01110/10001/10011/10101/11001/10001/01110', '1': '00100/01100/00100/00100/00100/00100/01110',
+    '2': '01110/10001/00001/00010/00100/01000/11111', '3': '11110/00001/00001/01110/00001/00001/11110',
+    '4': '00010/00110/01010/10010/11111/00010/00010', '5': '11111/10000/10000/11110/00001/00001/11110',
+    '6': '01110/10000/10000/11110/10001/10001/01110', '7': '11111/00001/00010/00100/01000/01000/01000',
+    '8': '01110/10001/10001/01110/10001/10001/01110', '9': '01110/10001/10001/01111/00001/00001/01110',
+    ' ': '00000/00000/00000/00000/00000/00000/00000', '.': '00000/00000/00000/00000/00000/00110/00110',
+    ':': '00000/00110/00110/00000/00110/00110/00000', '-': '00000/00000/00000/11111/00000/00000/00000',
+    '/': '00001/00010/00010/00100/01000/01000/10000', '?': '01110/10001/00001/00010/00100/00000/00100'
+  };
+  var canvas_font_size = function (context) {
+    var match = /([0-9]+(?:\.[0-9]+)?)px/.exec(context.font);
+    return match ? Math.max(1, Number(match[1])) : 10;
+  };
+  var canvas_text_width = function (context, value) {
+    var scale = Math.max(1, Math.round(canvas_font_size(context) / 7));
+    return Math.max(0, String(value).length * 6 * scale - scale);
+  };
+  CanvasRenderingContext2D.prototype.measureText = function (value) {
+    var width = canvas_text_width(this, value);
+    return { width: width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width,
+      actualBoundingBoxAscent: 7 * Math.max(1, Math.round(canvas_font_size(this) / 7)),
+      actualBoundingBoxDescent: 0 };
+  };
+  CanvasRenderingContext2D.prototype.fillText = function (value, x, y, maxWidth) {
+    value = String(value); var scale = Math.max(1, Math.round(canvas_font_size(this) / 7));
+    var width = canvas_text_width(this, value), cursor = Number(x) || 0, top = Number(y) || 0;
+    if (this.textAlign === 'center') cursor -= width / 2;
+    else if (this.textAlign === 'right' || this.textAlign === 'end') cursor -= width;
+    if (this.textBaseline === 'top' || this.textBaseline === 'hanging') top = top;
+    else if (this.textBaseline === 'middle') top -= 3.5 * scale;
+    else top -= 7 * scale;
+    if (maxWidth !== undefined && width > Number(maxWidth) && width > 0) scale = Math.max(1, Math.floor(scale * Number(maxWidth) / width));
+    for (var i = 0; i < value.length; i++) {
+      var glyph = (canvas_font[value.charAt(i)] || canvas_font[value.charAt(i).toUpperCase()] || canvas_font['?']).split('/');
+      for (var row = 0; row < 7; row++) for (var column = 0; column < 5; column++) {
+        if (glyph[row].charAt(column) === '1') this.fillRect(cursor + (i * 6 + column) * scale, top + row * scale, scale, scale);
+      }
+    }
+  };
+
+  var canvas_u32 = function (value) {
+    return [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255];
+  };
+  var canvas_crc32 = function (bytes) {
+    var crc = 0xffffffff;
+    for (var i = 0; i < bytes.length; i++) {
+      crc ^= bytes[i];
+      for (var bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  var canvas_chunk = function (type, data) {
+    var type_bytes = [], output = canvas_u32(data.length);
+    for (var i = 0; i < type.length; i++) type_bytes.push(type.charCodeAt(i));
+    output = output.concat(type_bytes, data);
+    return output.concat(canvas_u32(canvas_crc32(type_bytes.concat(data))));
+  };
+  var canvas_zlib = function (data) {
+    var output = [0x78, 0x01], offset = 0;
+    do {
+      var length = Math.min(65535, data.length - offset), final = offset + length >= data.length;
+      output.push(final ? 1 : 0, length & 255, (length >>> 8) & 255,
+        (~length) & 255, ((~length) >>> 8) & 255);
+      for (var i = 0; i < length; i++) output.push(data[offset + i]);
+      offset += length;
+    } while (offset < data.length);
+    var a = 1, b = 0;
+    for (var j = 0; j < data.length; j++) { a = (a + data[j]) % 65521; b = (b + a) % 65521; }
+    return output.concat(canvas_u32(((b << 16) | a) >>> 0));
+  };
+  var canvas_png_bytes = function (state) {
+    var raw = [];
+    for (var y = 0; y < state.height; y++) {
+      raw.push(0);
+      for (var x = 0; x < state.width * 4; x++) raw.push(state.pixels[y * state.width * 4 + x]);
+    }
+    var ihdr = canvas_u32(state.width).concat(canvas_u32(state.height), [8, 6, 0, 0, 0]);
+    var png = [137, 80, 78, 71, 13, 10, 26, 10];
+    png = png.concat(canvas_chunk('IHDR', ihdr), canvas_chunk('IDAT', canvas_zlib(raw)), canvas_chunk('IEND', []));
+    return new Uint8Array(png);
+  };
+  var canvas_data_url = function (state) {
+    if (!state.width || !state.height) return 'data:,';
+    var bytes = canvas_png_bytes(state), binary = '';
+    for (var i = 0; i < bytes.length; i += 8192) {
+      var chunk = Array.prototype.slice.call(bytes.subarray(i, Math.min(i + 8192, bytes.length)));
+      binary += String.fromCharCode.apply(null, chunk);
+    }
+    return 'data:image/png;base64,' + btoa(binary);
+  };
+
   // Fetch is a JavaScript façade over the same asynchronous transport as XHR. Keep the web API
   // objects here, rather than adding another engine effect: the realm still owns promises and
   // response callbacks, while the engine still owns the actual exchange. This is the text/JSON
@@ -6423,7 +8178,9 @@
   function Response(body, init) {
     if (!(this instanceof Response)) return new Response(body, init);
     init = init || {};
-    this.__body = body === undefined || body === null ? '' : String(body);
+    this.__body = body === undefined || body === null ? '' :
+      body instanceof Blob || body instanceof ArrayBuffer ||
+      (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(body)) ? body : String(body);
     this.__used = false;
     this.status = init.status === undefined ? 200 : Number(init.status);
     this.statusText = init.statusText === undefined ? '' : String(init.statusText);
@@ -6436,10 +8193,35 @@
   Response.prototype.text = function () {
     if (this.__used) return Promise.reject(new TypeError('Response body has already been used'));
     this.__used = true;
+    if (this.__body instanceof Blob) return this.__body.text();
+    if (this.__body instanceof ArrayBuffer ||
+        (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(this.__body))) {
+      var bytes = this.__body instanceof ArrayBuffer ? new Uint8Array(this.__body) :
+        new Uint8Array(this.__body.buffer, this.__body.byteOffset, this.__body.byteLength);
+      return Promise.resolve(new TextDecoder().decode(bytes));
+    }
     return Promise.resolve(this.__body);
   };
   Response.prototype.json = function () {
     return this.text().then(function (body) { return JSON.parse(body); });
+  };
+  Response.prototype.arrayBuffer = function () {
+    if (this.__used) return Promise.reject(new TypeError('Response body has already been used'));
+    this.__used = true;
+    if (this.__body instanceof Blob) return this.__body.arrayBuffer();
+    if (this.__body instanceof ArrayBuffer) return Promise.resolve(this.__body.slice(0));
+    if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(this.__body)) {
+      return Promise.resolve(this.__body.buffer.slice(this.__body.byteOffset,
+        this.__body.byteOffset + this.__body.byteLength));
+    }
+    return Promise.resolve(new TextEncoder().encode(this.__body).buffer);
+  };
+  Response.prototype.blob = function () {
+    if (this.__used) return Promise.reject(new TypeError('Response body has already been used'));
+    this.__used = true;
+    if (this.__body instanceof Blob) return Promise.resolve(this.__body);
+    var type = this.headers.get('content-type') || '';
+    return Promise.resolve(new Blob([this.__body], { type: type }));
   };
   Response.prototype.clone = function () {
     if (this.__used) throw new TypeError('Response body has already been used');
@@ -6515,7 +8297,18 @@
         reject(error);
       };
       if (signal && signal.aborted) { fail(signal.reason || abort_error()); return; }
-      xhr.open(String(method).toUpperCase(), new URL(String(url), current_url()).href, true);
+      var raw_url = String(url);
+      if (object_urls.has(raw_url)) {
+        settled = true;
+        var response_headers = new Headers();
+        response_headers.set('content-type', object_urls.get(raw_url).type || 'application/octet-stream');
+        resolve(new Response(object_urls.get(raw_url), {
+          status: 200, url: raw_url, type: 'basic', headers: response_headers
+        }));
+        return;
+      }
+      if (/^blob:/i.test(raw_url)) { fail(new TypeError('Failed to fetch')); return; }
+      xhr.open(String(method).toUpperCase(), new URL(raw_url, current_url()).href, true);
       xhr.__credentials = credentials;
       xhr.withCredentials = credentials === 'include';
       headers.forEach(function (value, name) { xhr.setRequestHeader(name, value); });
@@ -6607,6 +8400,13 @@
   globalThis.length = 0;
   // Two kinds of address are worth telling apart at the window: `location`, which is the one this
   // document was reached by and can be left, and `URL`, which is an address a page is only holding.
+  URL.createObjectURL = function (blob) {
+    if (!(blob instanceof Blob)) throw new TypeError('createObjectURL wants a Blob');
+    var url = next_object_url();
+    object_urls.set(url, blob);
+    return url;
+  };
+  URL.revokeObjectURL = function (url) { object_urls.delete(String(url)); };
   globalThis.URL = URL;
   globalThis.URLSearchParams = URLSearchParams;
 })();

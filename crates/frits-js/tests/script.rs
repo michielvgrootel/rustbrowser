@@ -4751,6 +4751,144 @@ fn document_and_file_constructors_are_available_to_feature_detecting_scripts() {
 }
 
 #[test]
+fn file_readers_complete_asynchronous_text_binary_and_data_url_reads() {
+    let mut runtime = opened();
+    let started = runtime.run(
+        r#"var readEvents = [];
+           var textReader = new FileReader(), bufferReader = new FileReader();
+           var dataReader = new FileReader();
+           textReader.onloadstart = function (event) {
+             readEvents.push('start:' + textReader.readyState + ':' + event.loaded + '/' +
+               event.total + ':' + event.lengthComputable + ':' +
+               (event instanceof ProgressEvent));
+           };
+           textReader.addEventListener('progress', function (event) {
+             readEvents.push('progress:' + textReader.readyState + ':' + event.loaded + '/' +
+               event.total + ':' + event.lengthComputable);
+           });
+           textReader.onload = function (event) {
+             readEvents.push('load:' + (this === textReader) + ':' +
+               (event.target === textReader) + ':' + textReader.result);
+           };
+           textReader.onloadend = function (event) {
+             readEvents.push('end:' + textReader.readyState + ':' + event.loaded + '/' +
+               event.total + ':' + event.lengthComputable);
+           };
+           textReader.readAsText(new Blob(['Aé😀'], { type: 'text/plain' }));
+           bufferReader.readAsArrayBuffer(new Blob([new Uint8Array([0, 1, 255])]));
+           dataReader.readAsDataURL(new Blob(['hello'], { type: 'TEXT/PLAIN' }));
+           var immediate = [textReader.readyState, bufferReader.readyState,
+                            dataReader.readyState, readEvents.length].join('|');"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let ids: Vec<u32> = started
+        .effects
+        .iter()
+        .map(|effect| match effect {
+            Effect::Arm { id, .. } => *id,
+            other => panic!("expected a FileReader timer, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids.len(), 3, "each read must be asynchronous: {started:?}");
+    for id in ids {
+        let completed = fire(&mut runtime, id);
+        assert_eq!(completed.error, None, "{completed:?}");
+    }
+    let out = runtime.evaluate(
+        r#"[immediate, readEvents.join('|'), textReader.result,
+            Array.from(new Uint8Array(bufferReader.result)).join(','), dataReader.result,
+            [textReader.readyState, bufferReader.readyState, dataReader.readyState].join(','),
+            textReader.error === null && bufferReader.error === null && dataReader.error === null,
+            [FileReader.EMPTY, FileReader.LOADING, FileReader.DONE,
+             FileReader.prototype.EMPTY, FileReader.prototype.LOADING,
+             FileReader.prototype.DONE].join('|')].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "1|1|1|1|start:1:0/7:true:true|progress:2:7/7:true|load:true:true:Aé😀|end:2:7/7:true|Aé😀|0,1,255|data:text/plain;base64,aGVsbG8=|2,2,2|true|0|1|2|0|1|2"
+    );
+}
+
+#[test]
+fn file_reader_abort_cancels_the_timer_and_allows_a_fresh_read() {
+    let mut runtime = opened();
+    let started = runtime.run(
+        r#"var abortEvents = [], reader = new FileReader(), busyError = '';
+           reader.onloadstart = function () { abortEvents.push('start:' + reader.readyState); };
+           reader.onabort = function () { abortEvents.push('abort:' + reader.readyState); };
+           reader.onloadend = function () { abortEvents.push('end:' + reader.readyState); };
+           reader.readAsText(new Blob(['abc']));"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let id = match one(&started) {
+        Effect::Arm { id, .. } => *id,
+        other => panic!("expected a FileReader timer, got {other:?}"),
+    };
+    let aborted = runtime.run(
+        r#"try { reader.readAsText(new Blob(['x'])); }
+           catch (error) { busyError = error.name; }
+           reader.abort();"#,
+        &page(),
+    );
+    assert_eq!(aborted.error, None, "{aborted:?}");
+    assert_eq!(one(&aborted), &Effect::Cancel(id));
+    let stale = fire(&mut runtime, id);
+    assert_eq!(stale.error, None, "{stale:?}");
+    assert!(stale.effects.is_empty(), "a cancelled read fired again");
+    let out = runtime.evaluate(
+        r#"[busyError, abortEvents.join('|'), reader.readyState, reader.result === null,
+            reader.error.name, reader.error instanceof DOMException].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "InvalidStateError|start:1|abort:2|end:2|2|true|AbortError|true"
+    );
+
+    let restarted = runtime.run("reader.readAsText(new Blob(['ok']));", &page());
+    assert_eq!(restarted.error, None, "{restarted:?}");
+    let id = match one(&restarted) {
+        Effect::Arm { id, .. } => *id,
+        other => panic!("expected a fresh FileReader timer, got {other:?}"),
+    };
+    assert_eq!(fire(&mut runtime, id).error, None);
+    let reused = runtime.evaluate(
+        "[reader.result, reader.error === null, abortEvents.join('|')].join('|')",
+        &page(),
+    );
+    assert_eq!(reused.error, None, "{reused:?}");
+    assert_eq!(reused.value, "ok|true|start:1|abort:2|end:2|start:1|end:2");
+}
+
+#[test]
+fn blobs_snapshot_parts_and_expose_stable_slices_and_promises() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var source = new Uint8Array([65, 66, 67]);
+           var blob = new Blob([source], { type: 'TEXT/PLAIN' });
+           source[0] = 90;
+           var sliced = blob.slice(1, 3, 'APPLICATION/OCTET-STREAM');
+           var textResult = '', bufferResult = '';
+           blob.text().then(function (text) { textResult = text; });
+           sliced.arrayBuffer().then(function (buffer) {
+             bufferResult = Array.from(new Uint8Array(buffer)).join(',');
+           });
+           [blob.size, blob.type, sliced.size, sliced.type].join('|')"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    assert_eq!(started.value, "3|text/plain|2|application/octet-stream");
+    let out = runtime.evaluate("[textResult, bufferResult].join('|')", &page());
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "ABC|66,67");
+}
+
+#[test]
 fn selector_negation_composes_with_scope_and_nested_not() {
     let mut runtime = opened();
     assert_eq!(
@@ -4789,6 +4927,7 @@ fn base64_functions_reject_invalid_input_with_dom_exceptions() {
            ['\u0100', '😀'].forEach(function (value) {
              try { btoa(value); errors.push('allowed'); }
              catch (e) { errors.push(e.name + ':' + (e instanceof DOMException)); }
+
            });
            errors.join('|')"#,
         &page(),
@@ -5602,4 +5741,319 @@ fn input_value_sanitization_validity_and_temporal_apis_work_together() {
         ),
         "|true|7|5|2024-02-29|0|0||12:34:56|00:00|false|true|false|true|false|true|true|none"
     );
+}
+
+#[test]
+fn indexeddb_upgrades_transacts_and_clones_binary_values() {
+    fn apply_storage(page: &mut Page, outcome: &Outcome) {
+        for effect in &outcome.effects {
+            match effect {
+                Effect::StorageSet { area, key, value } => match area {
+                    StorageArea::Local => {
+                        page.local_storage.insert(key.clone(), value.clone());
+                    }
+                    StorageArea::Session => {
+                        page.session_storage.insert(key.clone(), value.clone());
+                    }
+                },
+                Effect::StorageRemove { area, key } => match area {
+                    StorageArea::Local => {
+                        page.local_storage.remove(key);
+                    }
+                    StorageArea::Session => {
+                        page.session_storage.remove(key);
+                    }
+                },
+                Effect::StorageClear { area } => match area {
+                    StorageArea::Local => page.local_storage.clear(),
+                    StorageArea::Session => page.session_storage.clear(),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn drain(runtime: &mut Runtime, page: &mut Page, mut outcome: Outcome) -> Outcome {
+        use std::collections::VecDeque;
+        apply_storage(page, &outcome);
+        let mut pending = VecDeque::new();
+        for effect in &outcome.effects {
+            if let Effect::Arm { source, .. } = effect {
+                pending.push_back(source.clone());
+            }
+        }
+        for _ in 0..100 {
+            let Some(source) = pending.pop_front() else {
+                return outcome;
+            };
+            outcome = runtime.run(&source, page);
+            assert_eq!(outcome.error, None, "IndexedDB timer failed: {outcome:?}");
+            apply_storage(page, &outcome);
+            for effect in &outcome.effects {
+                if let Effect::Arm { source, .. } = effect {
+                    pending.push_back(source.clone());
+                }
+            }
+        }
+        panic!("IndexedDB did not settle: {outcome:?}");
+    }
+
+    let mut runtime = Runtime::new();
+    let mut current = page();
+    current.storage_available = true;
+    let out = runtime.open(&current);
+    assert_eq!(out.error, None);
+    let out = runtime.run(
+        r#"
+        globalThis.idbLog = [];
+        var deleted = indexedDB.deleteDatabase('regression');
+        deleted.onerror = function () { idbLog.push('delete-error:' + deleted.error.name); };
+        deleted.onsuccess = function () {
+          var opening = indexedDB.open('regression', 1);
+          opening.onerror = function () { idbLog.push('open-error:' + opening.error.name); };
+          opening.onupgradeneeded = function (event) {
+            idbLog.push('upgrade:' + event.oldVersion + ':' + event.newVersion);
+            opening.result.createObjectStore('store', { keyPath: 'id' });
+          };
+          opening.onsuccess = function () {
+            var db = opening.result;
+            var transaction = db.transaction('store', 'readwrite');
+            var store = transaction.objectStore('store');
+            store.put({ id: 'blob', value: new Blob(['Aé😀'], { type: 'text/plain' }) });
+            store.put({ id: 'buffer', value: new Uint8Array([1, 2, 255]).buffer });
+            var blobRead = store.get('blob');
+            var bufferRead = store.get('buffer');
+            blobRead.onsuccess = function () {
+              var value = blobRead.result.value;
+              idbLog.push('blob:' + (value instanceof Blob) + ':' + value.type + ':' + value.size);
+              value.text().then(function (value) { idbLog.push('text:' + value); });
+            };
+            bufferRead.onsuccess = function () {
+              var value = bufferRead.result.value;
+              idbLog.push('buffer:' + (value instanceof ArrayBuffer));
+              idbLog.push('bytes:' + Array.prototype.join.call(new Uint8Array(value), ','));
+            };
+            transaction.oncomplete = function () {
+              idbLog.push('complete');
+              db.close();
+              var removal = indexedDB.deleteDatabase('regression');
+              removal.onsuccess = function () { idbLog.push('deleted'); };
+              removal.onerror = function () { idbLog.push('remove-error:' + removal.error.name); };
+            };
+          };
+        };
+        "#,
+        &current,
+    );
+    assert_eq!(out.error, None, "IndexedDB setup failed: {out:?}");
+    drain(&mut runtime, &mut current, out);
+    let out = runtime.evaluate("idbLog.sort().join('|')", &current);
+    assert_eq!(out.error, None, "IndexedDB result failed: {out:?}");
+    assert_eq!(
+        out.value,
+        "blob:true:text/plain:7|buffer:true|bytes:1,2,255|complete|deleted|text:Aé😀|upgrade:0:1"
+    );
+}
+
+#[test]
+fn svg_editing_clipboard_and_performance_apis_have_behavior() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"
+        var foreign = document.createElementNS('http://www.w3.org/2000/svg', 'foreignObject');
+        var matrix = document.createElementNS('http://www.w3.org/2000/svg', 'feColorMatrix');
+        var parent = document.createElement('div'), child = document.createElement('div');
+        parent.contentEditable = true; parent.appendChild(child);
+        var inherited = child.isContentEditable;
+        child.contentEditable = 'false'; var disabled = child.isContentEditable;
+        child.contentEditable = 'inherit';
+        var spellDefault = child.spellcheck; child.spellcheck = false;
+        var spellOff = child.spellcheck; child.draggable = true;
+        document.designMode = 'on'; var design = document.createElement('div');
+        var designOn = design.isContentEditable; document.designMode = 'off';
+        var designOff = design.isContentEditable;
+        var transfer = new DataTransfer(); transfer.setData('text/plain', 'hello');
+        var clipboard = new ClipboardEvent('paste', { clipboardData: transfer });
+        var observed = []; globalThis.observed = observed;
+        var observer = new PerformanceObserver(function (records) {
+          for (var i = 0; i < records.length; i++) observed.push(records[i].name);
+        });
+        observer.observe({ entryTypes: ['mark', 'measure'] });
+        performance.mark('start'); performance.measure('work', 0, 10); performance.mark('observed');
+        [foreign instanceof SVGForeignObjectElement,
+         matrix instanceof SVGFEColorMatrixElement,
+         SVGFEColorMatrixElement.SVG_FECOLORMATRIX_TYPE_SATURATE,
+         parent.contentEditable, inherited, disabled, child.isContentEditable,
+         spellDefault, spellOff, child.draggable, designOn, designOff,
+         clipboard instanceof ClipboardEvent, transfer.getData('text/plain'), transfer.types[0],
+         performance.getEntriesByName('work', 'measure')[0].duration,
+         performance.getEntriesByType('mark').length].join('|');
+        "#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "DOM/performance script failed: {out:?}");
+    assert_eq!(
+        out.value,
+        "true|true|2|true|true|false|true|true|false|true|true|false|true|hello|text/plain|10|2"
+    );
+    assert_eq!(
+        runtime.evaluate("observed.join(',')", &page()).value,
+        "start,work,observed"
+    );
+
+    let out = runtime.run(
+        "globalThis.idleResult = ''; requestIdleCallback(function (deadline) {\n\
+           idleResult = [typeof deadline.timeRemaining, deadline.timeRemaining() >= 0,\n\
+             typeof deadline.didTimeout].join('|');\n\
+         });",
+        &page(),
+    );
+    assert_eq!(out.error, None, "idle callback setup failed: {out:?}");
+    let id = out
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Arm { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("idle callback should arm a timer");
+    let fired = fire(&mut runtime, id);
+    assert_eq!(fired.error, None, "idle callback failed: {fired:?}");
+    assert_eq!(
+        runtime.evaluate("idleResult", &page()).value,
+        "function|true|boolean"
+    );
+}
+
+#[test]
+fn object_urls_fetch_blob_bytes_and_stop_after_revocation() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"
+        globalThis.objectResult = 'pending';
+        var objectBlob = new Blob(['object-url'], { type: 'text/plain' });
+        var objectURL = URL.createObjectURL(objectBlob);
+        fetch(objectURL).then(function (response) {
+          return response.text().then(function (value) {
+            objectResult = [objectURL.indexOf('blob:') === 0, response.status,
+              response.headers.get('content-type'), value].join('|');
+            URL.revokeObjectURL(objectURL);
+            return fetch(objectURL).then(function () {
+              objectResult += '|revoked:true';
+            }, function () {
+              objectResult += '|revoked:false';
+            });
+          });
+        }).catch(function (error) { objectResult = 'error:' + error; });
+        "#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "object URL setup failed: {out:?}");
+    assert_eq!(
+        runtime.evaluate("objectResult", &page()).value,
+        "true|200|text/plain|object-url|revoked:false"
+    );
+}
+
+#[test]
+fn readable_and_writable_streams_queue_reads_and_serialize_writes() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"
+        globalThis.streamResult = 'pending';
+        var readable = new ReadableStream({
+          start: function (controller) {
+            controller.enqueue('a'); controller.enqueue('b'); controller.close();
+          }
+        });
+        var reader = readable.getReader(), locked = false;
+        try { readable.getReader(); } catch (e) { locked = e instanceof TypeError; }
+        var chunks = [];
+        reader.read().then(function (first) {
+          return reader.read().then(function (second) {
+            return reader.read().then(function (third) {
+              var writable = new WritableStream({
+                write: function (chunk) { chunks.push(chunk); },
+                close: function () { chunks.push('closed'); }
+              });
+              var writer = writable.getWriter();
+              return writer.write('x').then(function () {
+                return writer.write('y');
+              }).then(function () {
+                return writer.close();
+              }).then(function () {
+                streamResult = [first.value, first.done, second.value, second.done,
+                  third.done, locked, chunks.join(',')].join('|');
+              });
+            });
+          });
+        }).catch(function (error) { streamResult = 'error:' + error; });
+        "#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "stream setup failed: {out:?}");
+    assert_eq!(
+        runtime.evaluate("streamResult", &page()).value,
+        "a|false|b|false|true|true|x,y,closed"
+    );
+}
+
+#[test]
+fn canvas_2d_rasterizes_pixels_paths_text_and_offscreen_bitmaps() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var canvas = document.createElement('canvas');
+           canvas.width = 12; canvas.height = 12;
+           var context = canvas.getContext('2d');
+           var sameContext = context === canvas.getContext('2d');
+           context.fillStyle = '#fff'; context.fillRect(0, 0, 12, 12);
+           context.globalCompositeOperation = 'screen'; context.fillStyle = '#000';
+           context.fillRect(0, 0, 12, 12);
+           var screened = Array.from(context.getImageData(0, 0, 1, 1).data).join(',');
+           context.globalCompositeOperation = 'source-over'; context.fillStyle = '#f00';
+           context.fillRect(1, 1, 2, 2);
+           var red = Array.from(context.getImageData(1, 1, 1, 1).data).join(',');
+           context.beginPath(); context.rect(4, 4, 2, 2); context.fillStyle = '#00f'; context.fill();
+           var blue = Array.from(context.getImageData(4, 4, 1, 1).data).join(',');
+           context.fillStyle = '#000'; context.font = '7px sans-serif'; context.textBaseline = 'top';
+           context.fillText('A', 7, 0);
+           var textPixel = context.getImageData(7, 0, 1, 1).data[3] > 0;
+           var path = new Path2D('M0 0 L2 0 L2 2 Z');
+           var pathCanvas = document.createElement('canvas'); pathCanvas.width = 3; pathCanvas.height = 3;
+           var pathContext = pathCanvas.getContext('2d'); pathContext.fillStyle = '#0f0'; pathContext.fill(path);
+           var pathPixel = Array.from(pathContext.getImageData(1, 1, 1, 1).data).join(',');
+           var offscreen = new OffscreenCanvas(2, 2), offscreenContext = offscreen.getContext('2d');
+           offscreenContext.fillStyle = '#fff'; offscreenContext.fillRect(0, 0, 2, 2);
+           var bitmap = offscreen.transferToImageBitmap();
+           var renderer = offscreen.getContext('bitmaprenderer'); renderer.transferFromImageBitmap(bitmap);
+           var bitmapPixel = Array.from(offscreenContext.getImageData(0, 0, 1, 1).data).join(',');
+           var url = canvas.toDataURL(), binary = atob(url.split(',')[1]);
+           [sameContext, screened, red, blue, textPixel, pathPixel, bitmapPixel,
+            url.indexOf('data:image/png;base64,') === 0, binary.charCodeAt(0), binary.charCodeAt(1),
+            binary.charCodeAt(2), binary.charCodeAt(3)].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|255,255,255,255|255,0,0,255|0,0,255,255|true|0,255,0,255|255,255,255,255|true|137|80|78|71"
+    );
+}
+
+#[test]
+fn canvas_dimensions_reset_pixels_and_hit_regions_keep_their_rectangles() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var canvas = document.createElement('canvas'); canvas.width = 4; canvas.height = 4;
+           var context = canvas.getContext('2d'); context.fillStyle = 'red'; context.fillRect(0, 0, 4, 4);
+           var region = { rect: { x: 1, y: 1, width: 2, height: 2 }, id: 'region' };
+           context.addHitRegion(region);
+           var hit = context.hitTest(2, 2) === region, missed = context.hitTest(0, 0) === null;
+           canvas.width = 5;
+           var reset = Array.from(context.getImageData(0, 0, 1, 1).data).join(',');
+           [canvas.width, canvas.height, hit, missed, reset, context.getLineDash().length].join('|')"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "5|4|true|true|0,0,0,0|0");
 }

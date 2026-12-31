@@ -222,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "instrumented-error",
-            "String(globalThis.probeError) + ' at test ' + globalThis.probeCurrent",
+            "globalThis.probeError === null ? 'none' :\n                String(globalThis.probeError) + ' at test ' + globalThis.probeCurrent",
         ),
         (
             "instrumented-test-errors",
