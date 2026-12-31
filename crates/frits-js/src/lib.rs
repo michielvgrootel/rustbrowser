@@ -205,6 +205,12 @@ pub enum Effect {
         headers: Vec<(String, String)>,
         credentials: HttpCredentials,
     },
+    /// Start a classic dedicated Worker. The engine fetches `url` before starting its realm.
+    WorkerStart { id: u32, url: String },
+    /// Send an already encoded structured-clone message to a Worker or from one to its creator.
+    WorkerPost { id: u32, data: String },
+    /// Stop a dedicated Worker and discard any work still queued for it.
+    WorkerTerminate(u32),
     /// `document.cookie = "…"`, the string as the page wrote it. The jar decides what it means.
     Cookie(String),
     /// `Storage.setItem`: store a string under a key in one Web Storage area.
@@ -782,6 +788,17 @@ pub enum Request {
         response: XhrResponse,
         page: Arc<Page>,
     },
+    /// Evaluate a classic Worker source in a fresh dedicated-worker global scope.
+    WorkerOpen { source: String, page: Arc<Page> },
+    /// Deliver one encoded message to a dedicated worker's `message` listeners.
+    WorkerReceive { data: String, page: Arc<Page> },
+    /// Deliver a Worker result or failure to the creator's `Worker` object.
+    WorkerEvent {
+        id: u32,
+        data: Option<String>,
+        error: Option<String>,
+        page: Arc<Page>,
+    },
     /// Close the thread.
     Quit,
 }
@@ -949,6 +966,52 @@ impl Runtime {
         self.ask(Request::XhrComplete {
             id,
             response,
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Evaluate classic Worker source in a fresh dedicated-worker realm.
+    pub fn open_worker(&mut self, source: &str, page: &Page) -> Outcome {
+        self.open_worker_shared(source, &Arc::new(page.clone()))
+    }
+
+    /// Worker startup with an already shared snapshot.
+    pub fn open_worker_shared(&mut self, source: &str, page: &Arc<Page>) -> Outcome {
+        self.ask(Request::WorkerOpen {
+            source: source.to_string(),
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Deliver an encoded message to a dedicated worker.
+    pub fn receive_worker_message(&mut self, data: &str, page: &Page) -> Outcome {
+        self.receive_worker_message_shared(data, &Arc::new(page.clone()))
+    }
+
+    /// Worker message delivery with an already shared snapshot.
+    pub fn receive_worker_message_shared(&mut self, data: &str, page: &Arc<Page>) -> Outcome {
+        self.ask(Request::WorkerReceive {
+            data: data.to_string(),
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Deliver a worker's encoded reply to its creator.
+    pub fn worker_message_shared(&mut self, id: u32, data: &str, page: &Arc<Page>) -> Outcome {
+        self.ask(Request::WorkerEvent {
+            id,
+            data: Some(data.to_string()),
+            error: None,
+            page: Arc::clone(page),
+        })
+    }
+
+    /// Deliver a worker loading or execution failure to its creator.
+    pub fn worker_error_shared(&mut self, id: u32, error: &str, page: &Arc<Page>) -> Outcome {
+        self.ask(Request::WorkerEvent {
+            id,
+            data: None,
+            error: Some(error.to_string()),
             page: Arc::clone(page),
         })
     }

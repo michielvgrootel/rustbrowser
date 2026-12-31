@@ -6408,3 +6408,98 @@ fn unavailable_notifications_and_fullscreen_fail_without_fake_output() {
         "denied|NotSupportedError|TypeError|false|true"
     );
 }
+
+#[test]
+fn dedicated_worker_realms_do_not_inherit_window_apis() {
+    let mut worker = Runtime::new();
+    let started = worker.open_worker(
+        concat!(
+            "postMessage([typeof document, typeof window, typeof fetch, typeof setTimeout, ",
+            "typeof importScripts, typeof Worker, typeof self, location.href].join('|'));"
+        ),
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let raw = started
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::WorkerPost { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the worker should report its actual global scope");
+    let decoded = opened().evaluate(&format!("__fritsMessageDecode({raw:?})"), &page());
+    assert_eq!(decoded.error, None, "{decoded:?}");
+    assert_eq!(
+        decoded.value,
+        "undefined|undefined|undefined|undefined|undefined|undefined|object|https://example.test:8443/a/b?q=1#frag"
+    );
+}
+
+#[test]
+fn worker_messages_preserve_cycles_aliases_special_numbers_and_typed_arrays() {
+    let mut creator = opened();
+    let started = creator.evaluate(
+        r#"var worker = new Worker('worker.js'), received = 'none', cloneError = '';
+           worker.onmessage = function (event) { received = event.data; };
+           var message = { text: 'hello', list: [1, 2], special: [NaN, Infinity, -0],
+             bytes: new Uint16Array([4, 5, 6]) };
+           message.self = message;
+           message.again = message.list;
+           worker.postMessage(message);
+           try { worker.postMessage({ fn: function () {} }); }
+           catch (error) { cloneError = error.name; }"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let id = started
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::WorkerStart { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("the creator should start one worker");
+    let raw = started
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::WorkerPost { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the valid message should be posted");
+
+    let mut worker = Runtime::new();
+    let opened_worker = worker.open_worker(
+        "onmessage = function (event) { postMessage(event.data); };",
+        &page(),
+    );
+    assert_eq!(opened_worker.error, None, "{opened_worker:?}");
+    let replied = worker.receive_worker_message(&raw, &page());
+    assert_eq!(replied.error, None, "{replied:?}");
+    let response = replied
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::WorkerPost { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the worker should echo the cloned message");
+    let delivered = creator.worker_message_shared(id, &response, &std::sync::Arc::new(page()));
+    assert_eq!(delivered.error, None, "{delivered:?}");
+
+    let result = creator.evaluate(
+        concat!(
+            "[received.text, received.list[1], received.again === received.list, ",
+            "received.self === received, isNaN(received.special[0]), ",
+            "received.special[1] === Infinity, 1 / received.special[2], ",
+            "received.bytes instanceof Uint16Array, received.bytes[2], cloneError].join('|')"
+        ),
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.value,
+        "hello|2|true|true|true|true|-Infinity|true|6|DataCloneError"
+    );
+}

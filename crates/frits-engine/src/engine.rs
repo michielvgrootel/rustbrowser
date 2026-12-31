@@ -245,6 +245,8 @@ enum What {
     Image,
     /// An asynchronous `XMLHttpRequest` or `fetch`, identified by the realm's request id.
     Xhr(u32),
+    /// A classic dedicated Worker script, identified by the creator realm's Worker id.
+    Worker(u32),
 }
 
 /// One request plus everything a worker thread needs to run it alone.
@@ -361,6 +363,111 @@ impl Fetcher {
     }
 }
 
+/// One command sent to a dedicated worker's coordinator thread. Messages wait in this channel while
+/// the worker's own script is running; the realm thread itself never has to be interrupted.
+enum WorkerCommand {
+    Message(String),
+    Terminate,
+}
+
+/// The engine's non-blocking end of one worker coordinator.
+struct WorkerThread {
+    to: Sender<WorkerCommand>,
+    from: Receiver<JsOutcome>,
+}
+
+impl WorkerThread {
+    fn start(source: String, page: Arc<JsPage>) -> WorkerThread {
+        let (to_tx, to_rx) = channel();
+        let (from_tx, from_rx) = channel();
+        let _worker = std::thread::Builder::new()
+            .name("frits-worker".to_string())
+            .spawn(move || {
+                let mut runtime = JsRuntime::new();
+                let outcome = runtime.open_worker_shared(&source, &page);
+                if from_tx.send(outcome).is_err() {
+                    return;
+                }
+                while let Ok(command) = to_rx.recv() {
+                    let outcome = match command {
+                        WorkerCommand::Message(data) => {
+                            runtime.receive_worker_message_shared(&data, &page)
+                        }
+                        WorkerCommand::Terminate => break,
+                    };
+                    if from_tx.send(outcome).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("a thread to run a dedicated worker");
+        WorkerThread {
+            to: to_tx,
+            from: from_rx,
+        }
+    }
+
+    fn post(&self, data: String) -> bool {
+        self.to.send(WorkerCommand::Message(data)).is_ok()
+    }
+}
+
+impl Drop for WorkerThread {
+    fn drop(&mut self) {
+        // Do not join: a worker stuck in page code must not hold up tab or engine destruction.
+        let _ = self.to.send(WorkerCommand::Terminate);
+    }
+}
+
+/// A Worker id can be loading its script or running commands. `busy` counts real outstanding work:
+/// one script load or startup, plus one for each queued or running message.
+struct WorkerSlot {
+    thread: Option<WorkerThread>,
+    pending: VecDeque<String>,
+    busy: usize,
+}
+
+#[derive(Default)]
+struct Workers {
+    slots: FxHashMap<u32, WorkerSlot>,
+}
+
+impl Workers {
+    fn busy(&self) -> bool {
+        self.slots.values().any(|slot| slot.busy > 0)
+    }
+
+    /// Take every reply already available without waiting for a worker's page code.
+    fn drain(&mut self) -> Vec<(u32, Result<JsOutcome, String>)> {
+        let mut out = Vec::new();
+        for (id, slot) in &mut self.slots {
+            let WorkerSlot { thread, busy, .. } = slot;
+            let Some(thread) = thread.as_ref() else {
+                continue;
+            };
+            loop {
+                match thread.from.try_recv() {
+                    Ok(outcome) => {
+                        *busy = busy.saturating_sub(1);
+                        out.push((*id, Ok(outcome)));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        *busy = 0;
+                        out.push((*id, Err("the dedicated worker thread stopped".to_string())));
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn terminate(&mut self, id: u32) -> bool {
+        self.slots.remove(&id).is_some()
+    }
+}
+
 /// Whether DNS has been deliberately sinkholed to an unspecified address. This is different
 /// from an ordinary connection failure: there is no usable origin to fetch, and a script error
 /// event is more useful than repeating the same console error on every load.
@@ -411,7 +518,9 @@ fn run_job(job: Job) -> Done {
         blocked: false,
         outcome: Err(String::new()),
     };
-    if matches!(what, What::Script | What::Module(_)) && sinkholed_script(&request.url) {
+    if matches!(what, What::Script | What::Module(_) | What::Worker(_))
+        && sinkholed_script(&request.url)
+    {
         done.blocked = true;
         done.outcome = Err("blocked by network policy: sinkholed DNS".into());
     } else {
@@ -431,7 +540,7 @@ fn run_job(job: Job) -> Done {
                     // Decoded here rather than in the pump: a megabyte of PNG is neither
                     // parsed nor measured on the thread that answers the window server.
                     decode_image(&f.body, &done.url).map(Payload::Image)
-                } else if matches!(what, What::Script | What::Module(_)) {
+                } else if matches!(what, What::Script | What::Module(_) | What::Worker(_)) {
                     // Not the document's sniffer: a script's bytes are UTF-8 by the rules, and
                     // guessing a Windows-1252 window for one only turns a single stray byte into a
                     // syntax error the page never had. The body is not parsed here for the same
@@ -515,6 +624,8 @@ pub struct Engine {
     /// client's `localStorage`, this is deliberately not shared with another tab.
     session_storage: WebStorage,
     fetch: Fetcher,
+    /// Classic dedicated Workers belonging to this document and its script realm.
+    workers: Workers,
     /// Jobs that could not start because [`CONCURRENCY`] were already out. They live
     /// here rather than in the fetcher so a new navigation can drop them outright, the
     /// running threads being nobody's to cancel.
@@ -674,6 +785,7 @@ impl Engine {
     pub fn has_pending_work_until(&self, deadline: Instant) -> bool {
         let now = Instant::now();
         self.has_pending_load()
+            || self.workers.busy()
             || self.timers.has_interval()
             || self
                 .timers
@@ -727,6 +839,7 @@ impl Engine {
             client,
             session_storage: WebStorage::default(),
             fetch: Fetcher::new(),
+            workers: Workers::default(),
             queued: VecDeque::new(),
             page: Page::blank(),
             pending: None,
@@ -967,6 +1080,9 @@ impl Engine {
     /// recognised as stale on arrival.
     fn navigate(&mut self, url: Url, reason: LoadReason, restore: Option<f32>) {
         self.gen += 1;
+        // Workers belong to the document being left. Dropping their slots queues termination
+        // without joining a realm that may be stuck in page code.
+        self.workers.slots.clear();
         let gen = self.gen;
         self.pending = Some(Pending {
             reason,
@@ -1096,7 +1212,7 @@ impl Engine {
         let dest = match what {
             What::Document => Destination::Document,
             What::Sheet => Destination::Stylesheet,
-            What::Script | What::Module(_) => Destination::Script,
+            What::Script | What::Module(_) | What::Worker(_) => Destination::Script,
             What::Image => Destination::Image,
             What::Xhr(_) => Destination::Xhr,
         };
@@ -1118,6 +1234,81 @@ impl Engine {
             request.headers.insert("cache-control", "no-cache");
         }
         self.start_request(request, what, gen, node, key, url);
+    }
+
+    /// Start a classic dedicated Worker. The slot exists before the fetch so an immediate post or
+    /// terminate from the creating script is queued or cancelled in the right order.
+    fn start_worker(&mut self, id: u32, raw_url: &str) {
+        self.workers.slots.insert(
+            id,
+            WorkerSlot {
+                thread: None,
+                pending: VecDeque::new(),
+                busy: 1,
+            },
+        );
+        let Some(url) = self.resolve(raw_url) else {
+            self.deliver_worker_error(id, raw_url, format!("unusable address: {raw_url}"));
+            return;
+        };
+        if !matches!(url.scheme.as_str(), "http" | "https" | "file") {
+            self.deliver_worker_error(
+                id,
+                raw_url,
+                format!("Worker scheme is not supported: {}", url.scheme),
+            );
+            return;
+        }
+        let same_file = url.scheme == "file" && self.page.url.scheme == "file";
+        if !same_file && url.origin() != self.page.url.origin() {
+            self.deliver_worker_error(
+                id,
+                raw_url,
+                "Worker scripts must have the same origin".to_string(),
+            );
+            return;
+        }
+        self.request_node(url, What::Worker(id), self.page.generation, None);
+    }
+
+    fn deliver_worker_error(&mut self, id: u32, raw_url: &str, error: String) {
+        self.fetch.deliver(Done {
+            gen: self.page.generation,
+            what: What::Worker(id),
+            node: None,
+            url: raw_url.to_string(),
+            fetched: self.page.url.clone(),
+            ms: 0.0,
+            bytes: 0,
+            status: 0,
+            headers: String::new(),
+            blocked: false,
+            outcome: Err(error),
+        });
+    }
+
+    fn post_worker(&mut self, id: u32, data: &str) {
+        let Some(slot) = self.workers.slots.get_mut(&id) else {
+            return;
+        };
+        slot.busy += 1;
+        // The effect list is borrowed, while a channel message needs exclusive ownership.
+        let data = data.to_string();
+        if let Some(thread) = slot.thread.as_ref() {
+            if !thread.post(data) {
+                self.workers.terminate(id);
+                self.console(
+                    ConsoleLevel::Error,
+                    "could not deliver a message to the stopped worker".to_string(),
+                );
+            }
+        } else {
+            slot.pending.push_back(data);
+        }
+    }
+
+    fn terminate_worker(&mut self, id: u32) {
+        self.workers.terminate(id);
     }
 
     /// Submit an asynchronous XHR or Fetch through the same bounded queue as other subresources.
@@ -1969,6 +2160,13 @@ impl Engine {
                 What::Module(_) => self.apply_module(done),
                 What::Image => self.apply_image(done),
                 What::Xhr(_) => self.apply_xhr(done),
+                What::Worker(_) => self.apply_worker(done),
+            }
+        }
+        for (id, reply) in self.workers.drain() {
+            match reply {
+                Ok(outcome) => self.apply_worker_outcome(id, outcome),
+                Err(error) => self.fail_worker(id, error),
             }
         }
         // Timers fire on the shell's clock, so an interval's deadlines stay honest and a
@@ -2822,6 +3020,92 @@ impl Engine {
         }
     }
 
+    /// A classic Worker source answer starts its own realm. Messages posted while the script was
+    /// loading stay queued until that initial evaluation has returned.
+    fn apply_worker(&mut self, done: Done) {
+        let What::Worker(id) = done.what else {
+            return;
+        };
+        self.page.requests += 1;
+        let source = match done.outcome {
+            Ok(Payload::Text(text)) => {
+                self.page.bytes += done.bytes;
+                Ok(text)
+            }
+            Ok(Payload::Image(_)) => Err("a Worker script returned an image payload".to_string()),
+            Err(error) => Err(format!("could not load worker {}: {error}", done.url)),
+        };
+        if !self.workers.slots.contains_key(&id) {
+            self.finish_if_done();
+            return;
+        }
+        match source {
+            Ok(source) => {
+                let pending = self
+                    .workers
+                    .slots
+                    .get_mut(&id)
+                    .map(|slot| std::mem::take(&mut slot.pending))
+                    .unwrap_or_default();
+                let mut page = self.js_page();
+                page.url = done.fetched.serialize();
+                let thread = WorkerThread::start(source, Arc::new(page));
+                let Some(slot) = self.workers.slots.get_mut(&id) else {
+                    return;
+                };
+                slot.thread = Some(thread);
+                for data in pending {
+                    if let Some(thread) = slot.thread.as_ref() {
+                        let _ = thread.post(data);
+                    }
+                }
+                self.finish_if_done();
+            }
+            Err(error) => {
+                self.fail_worker(id, error);
+                self.finish_if_done();
+            }
+        }
+    }
+
+    /// Route one completed worker evaluation or message back to the creator. Only console and
+    /// messaging effects are valid here; a window-only effect is an engine bug, not a capability to
+    /// silently perform on the creator's behalf.
+    fn apply_worker_outcome(&mut self, id: u32, outcome: JsOutcome) {
+        if !self.workers.slots.contains_key(&id) {
+            return;
+        }
+        let JsOutcome { effects, error, .. } = outcome;
+        if let Some(error) = error {
+            self.fail_worker(id, error);
+            return;
+        }
+        for effect in effects {
+            if !self.workers.slots.contains_key(&id) {
+                break;
+            }
+            match effect {
+                Effect::Console { level, text } => self.console(level, text),
+                Effect::WorkerPost { data, .. } => {
+                    let _ = self.with_realm(|js, page| js.worker_message_shared(id, &data, page));
+                }
+                _ => self.console(
+                    ConsoleLevel::Error,
+                    "a dedicated worker requested an unsupported window effect".to_string(),
+                ),
+            }
+        }
+    }
+
+    fn fail_worker(&mut self, id: u32, error: String) {
+        self.workers.terminate(id);
+        if self.js_open {
+            let _ = self.with_realm(|js, page| js.worker_error_shared(id, &error, page));
+        } else {
+            self.console(ConsoleLevel::Error, error);
+        }
+    }
+
     /// Deliver an XHR reply to the realm that asked for it. HTTP statuses, including 404 and 500,
     /// arrive as responses; only a transport/URL failure populates `error`.
     fn apply_xhr(&mut self, done: Done) {
@@ -3530,6 +3814,9 @@ impl Engine {
                     headers,
                     credentials,
                 } => self.request_xhr(*id, method, url, body, headers, *credentials),
+                Effect::WorkerStart { id, url } => self.start_worker(*id, url),
+                Effect::WorkerPost { id, data } => self.post_worker(*id, data),
+                Effect::WorkerTerminate(id) => self.terminate_worker(*id),
                 Effect::Cookie(raw) => {
                     // The `false` is the difference between this and a `Set-Cookie` header: the jar
                     // will not let a script overwrite or read back an `HttpOnly` cookie, and
@@ -5411,7 +5698,7 @@ impl EngineBackend for Engine {
     /// than running it, and the events the passes produce belong to `pump` — so a shell that
     /// painted here would show a frame and lose the title change that produced it.
     fn has_pending_work(&self) -> bool {
-        self.has_pending_load() || !self.timers.is_empty()
+        self.has_pending_load() || self.workers.busy() || !self.timers.is_empty()
     }
 
     /// A frame, painted now.
@@ -12610,6 +12897,73 @@ mod tests {
         assert!(!sinkholed_script(
             &Url::parse("http://127.0.0.1/").expect("URL")
         ));
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+    #[test]
+    fn dedicated_workers_exchange_messages_through_the_real_engine() {
+        let page = r#"<!doctype html><script>
+            var result = 'pending', worker = new Worker('worker.js');
+            worker.onmessage = function (event) { result = event.data; };
+            worker.postMessage({ value: 21 });
+            </script>"#;
+        let worker = "onmessage = function (event) { postMessage(event.data.value * 2); };";
+        let dir = workspace(&[("page.html", page), ("worker.js", worker)]);
+        let (mut engine, _events) = open(&address(&dir, "page.html"));
+        assert!(
+            !engine.has_pending_work(),
+            "the reply should have been pumped"
+        );
+        assert_eq!(engine.evaluate("result").expect("worker result"), "42");
+        assert!(
+            engine.page.requests >= 2,
+            "document and worker were both fetched"
+        );
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn worker_loading_and_execution_failures_reach_the_creator() {
+        let page = r#"<!doctype html><script>
+            var loadError = '', runError = '';
+            var missing = new Worker('missing.js');
+            missing.onerror = function (event) { loadError = event.message; };
+            var broken = new Worker('broken.js');
+            broken.onerror = function (event) { runError = event.message; };
+            </script>"#;
+        let dir = workspace(&[
+            ("page.html", page),
+            ("broken.js", "throw new Error('worker boom');"),
+        ]);
+        let (mut engine, _events) = open(&address(&dir, "page.html"));
+        let load = engine.evaluate("loadError").expect("load error event");
+        let run = engine.evaluate("runError").expect("execution error event");
+        assert!(load.contains("could not load worker"), "{load}");
+        assert!(run.contains("worker boom"), "{run}");
+        std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn terminating_a_worker_discards_its_queued_messages() {
+        let page = r#"<!doctype html><script>
+            var result = 'pending', worker = new Worker('worker.js');
+            worker.onmessage = function (event) { result = event.data; };
+            worker.postMessage('late');
+            worker.terminate();
+            </script>"#;
+        let dir = workspace(&[
+            ("page.html", page),
+            (
+                "worker.js",
+                "onmessage = function (event) { postMessage(event.data); };",
+            ),
+        ]);
+        let (mut engine, _events) = open(&address(&dir, "page.html"));
+        assert_eq!(
+            engine.evaluate("result").expect("terminated result"),
+            "pending"
+        );
+        assert!(!engine.workers.busy());
+        assert!(engine.workers.slots.is_empty());
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
     }
 }

@@ -182,6 +182,39 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
                     ..Default::default()
                 },
             },
+            Request::WorkerOpen { source, page } => {
+                realm = Some(new_worker_realm(Arc::clone(&page)));
+                modules = None;
+                match &mut realm {
+                    Some(context) => attempt_worker(context, &page, |context| {
+                        run(context, &source)?;
+                        Ok(Outcome::default())
+                    }),
+                    None => Outcome {
+                        error: Some(NO_PAGE.to_string()),
+                        ..Default::default()
+                    },
+                }
+            }
+            Request::WorkerReceive { data, page } => match &mut realm {
+                Some(context) => worker_receive(context, &data, &page),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
+            Request::WorkerEvent {
+                id,
+                data,
+                error,
+                page,
+            } => match &mut realm {
+                Some(context) => worker_event(context, id, data, error, &page),
+                None => Outcome {
+                    error: Some(NO_PAGE.to_string()),
+                    ..Default::default()
+                },
+            },
         };
         if replies.send(reply).is_err() {
             break;
@@ -194,6 +227,9 @@ pub(super) fn serve(requests: Receiver<Request>, replies: Sender<Outcome>) {
 const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsConsole", 2, console_native),
     ("__fritsXhrSend", 5, xhr_send_native),
+    ("__fritsWorkerStart", 2, worker_start_native),
+    ("__fritsWorkerPost", 2, worker_post_native),
+    ("__fritsWorkerTerminate", 1, worker_terminate_native),
     ("__fritsSetCookie", 1, set_cookie_native),
     ("__fritsCookie", 0, cookie_native),
     ("__fritsStorageAvailable", 0, storage_available_native),
@@ -243,17 +279,29 @@ const NATIVES: &[(&str, usize, Native)] = &[
     ("__fritsAdopted", 0, adopted_native),
 ];
 
+/// A worker receives only its own global scope and messaging host functions. It does not inherit
+/// the window's DOM, storage, navigation, timer or network natives.
+const WORKER_NATIVES: &[(&str, usize, Native)] = &[
+    ("__fritsConsole", 2, console_native),
+    ("__fritsUrl", 0, url_native),
+    ("__fritsWorkerPost", 2, worker_post_native),
+];
+
 /// What one of those looks like, before it is wrapped in a `NativeFunction`.
 type Native = fn(&JsValue, &[JsValue], &mut Context) -> Result<JsValue, JsError>;
 
-/// A realm for one document: the natives, then the objects built out of them.
-fn new_realm(page: Arc<Page>) -> (Context, Rc<FritsModuleLoader>) {
-    let loader = Rc::new(FritsModuleLoader::new());
-    loader.set_document_url(page.url.clone());
-    let mut context = Context::builder()
-        .module_loader(loader.clone())
-        .build()
-        .expect("a fresh realm and module loader can be built");
+/// Build an isolated realm and install only the host functions its global scope is allowed to use.
+fn build_context(
+    page: Arc<Page>,
+    loader: Option<Rc<FritsModuleLoader>>,
+    prelude: &str,
+    natives: &[(&str, usize, Native)],
+) -> Context {
+    let mut builder = Context::builder();
+    if let Some(loader) = loader {
+        builder = builder.module_loader(loader);
+    }
+    let mut context = builder.build().expect("a fresh script realm can be built");
     context.insert_data(RefCell::new(Host {
         page,
         document_rows: None,
@@ -263,22 +311,36 @@ fn new_realm(page: Arc<Page>) -> (Context, Rc<FritsModuleLoader>) {
         optimistic_scroll: None,
         made: MADE_NEXT,
     }));
-    for &(name, length, body) in NATIVES {
+    for &(name, length, body) in natives {
         if context
             .register_global_callable(js_string!(name), length, NativeFunction::from_fn_ptr(body))
             .is_err()
         {
-            // The global object of a fresh realm does not refuse properties, so a name that will
-            // not install is a bug in this file rather than anything a page did.
             unreachable!("the global of a new realm refused `{name}`");
         }
     }
-    // The prelude is this crate's own code, so a failure here is a bug worth pointing at.
-    if let Err(err) = run(&mut context, PRELUDE) {
-        unreachable!("the prelude does not parse: {err}");
+    // These are this crate's own JavaScript files, so a failure here is a bug rather than a page
+    // error. The codec is shared by window Workers and dedicated worker realms.
+    for source in [MESSAGE_CODEC, prelude] {
+        if let Err(err) = run(&mut context, source) {
+            unreachable!("the JavaScript prelude does not parse: {err}");
+        }
     }
     let _ = context.run_jobs();
+    context
+}
+
+/// A realm for one document: the natives, then the objects built out of them.
+fn new_realm(page: Arc<Page>) -> (Context, Rc<FritsModuleLoader>) {
+    let loader = Rc::new(FritsModuleLoader::new());
+    loader.set_document_url(page.url.clone());
+    let context = build_context(page, Some(loader.clone()), PRELUDE, NATIVES);
     (context, loader)
+}
+
+/// A dedicated worker gets a fresh global scope and no window or document prelude.
+fn new_worker_realm(page: Arc<Page>) -> Context {
+    build_context(page, None, WORKER_PRELUDE, WORKER_NATIVES)
 }
 
 /// What the realm says when its own thread is what went wrong.
@@ -300,10 +362,28 @@ fn attempt(
     page: &Arc<Page>,
     work: impl FnOnce(&mut Context) -> Result<Outcome, JsError>,
 ) -> Outcome {
+    attempt_inner(context, page, true, work)
+}
+
+/// Worker globals have no document snapshot to forget between messages.
+fn attempt_worker(
+    context: &mut Context,
+    page: &Arc<Page>,
+    work: impl FnOnce(&mut Context) -> Result<Outcome, JsError>,
+) -> Outcome {
+    attempt_inner(context, page, false, work)
+}
+
+fn attempt_inner(
+    context: &mut Context,
+    page: &Arc<Page>,
+    reset_page: bool,
+    work: impl FnOnce(&mut Context) -> Result<Outcome, JsError>,
+) -> Outcome {
     set_page(context, page);
     take_effects(context);
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        match forget(context).and_then(|()| work(context)) {
+        match (if reset_page { forget(context) } else { Ok(()) }).and_then(|()| work(context)) {
             Ok(outcome) => {
                 // A promise's `.then` body is where a lot of pages do their work, and it only runs
                 // when the microtask queue is drained. What it throws comes back as an effect.
@@ -368,6 +448,53 @@ fn xhr_complete(
             js_string!(response.headers).into(),
             error,
         ];
+        function.call(&JsValue::undefined(), &args, context)?;
+        Ok(Outcome::default())
+    })
+}
+
+/// Deliver one encoded message to a dedicated worker's global `message` event.
+fn worker_receive(context: &mut Context, data: &str, page: &Arc<Page>) -> Outcome {
+    attempt_worker(context, page, |context| {
+        let function = context
+            .global_object()
+            .get(js_string!("__fritsWorkerReceive"), context)?;
+        let function = function.as_object().ok_or_else(|| {
+            JsError::from_opaque(js_string!("the worker message receiver is not callable").into())
+        })?;
+        function.call(&JsValue::undefined(), &[js_string!(data).into()], context)?;
+        Ok(Outcome::default())
+    })
+}
+
+/// Deliver a worker reply or failure to the creator's `Worker` object.
+fn worker_event(
+    context: &mut Context,
+    id: u32,
+    data: Option<String>,
+    error: Option<String>,
+    page: &Arc<Page>,
+) -> Outcome {
+    attempt(context, page, |context| {
+        let (name, args) = match (data, error) {
+            (Some(data), _) => (
+                "__fritsWorkerMessage",
+                vec![JsValue::from(id), js_string!(data).into()],
+            ),
+            (None, Some(error)) => (
+                "__fritsWorkerError",
+                vec![JsValue::from(id), js_string!(error).into()],
+            ),
+            (None, None) => {
+                return Err(JsError::from_opaque(
+                    js_string!("a worker event needs a message or an error").into(),
+                ));
+            }
+        };
+        let function = context.global_object().get(js_string!(name), context)?;
+        let function = function.as_object().ok_or_else(|| {
+            JsError::from_opaque(js_string!("the worker event receiver is not callable").into())
+        })?;
         function.call(&JsValue::undefined(), &args, context)?;
         Ok(Outcome::default())
     })
@@ -1006,6 +1133,40 @@ fn xhr_send_native(
             credentials,
         },
     );
+    Ok(JsValue::undefined())
+}
+
+/// Construct a dedicated Worker. The engine resolves and fetches the script before opening its realm.
+fn worker_start_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    let url = arg(args, 1, context);
+    push(context, Effect::WorkerStart { id, url });
+    Ok(JsValue::undefined())
+}
+
+/// Queue an encoded message in either direction of a dedicated Worker connection. Worker-to-creator
+/// messages use id zero; the engine routes those to the creator rather than to a window Worker id.
+fn worker_post_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    let id = ordinal(args, 0);
+    let data = arg(args, 1, context);
+    push(context, Effect::WorkerPost { id, data });
+    Ok(JsValue::undefined())
+}
+
+fn worker_terminate_native(
+    _t: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> Result<JsValue, JsError> {
+    push(context, Effect::WorkerTerminate(ordinal(args, 0)));
     Ok(JsValue::undefined())
 }
 
@@ -2554,3 +2715,5 @@ fn adopted_native(_t: &JsValue, _a: &[JsValue], context: &mut Context) -> Result
 /// page can hear is still limited by what the engine can say happened — a click and a key press — and
 /// not by anything the prelude declined to write.
 const PRELUDE: &str = include_str!("prelude.js");
+const MESSAGE_CODEC: &str = include_str!("message_codec.js");
+const WORKER_PRELUDE: &str = include_str!("worker_prelude.js");

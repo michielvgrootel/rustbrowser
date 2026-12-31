@@ -6756,6 +6756,74 @@
   };
   globalThis.EventSource = EventSource;
 
+  // Dedicated Workers are classic scripts on their own realm thread. Messages cross as encoded
+  // structured-clone data; the engine owns the script fetch and the worker's lifetime.
+  var worker_next_id = 1;
+  function Worker(url, options) {
+    if (!(this instanceof Worker)) throw new TypeError('Worker must be constructed with new');
+    options = options || {};
+    if (options.type !== undefined && options.type !== 'classic') {
+      throw new DOMException('Only classic Workers are supported by this engine.', 'NotSupportedError');
+    }
+    if (options.name !== undefined || options.credentials !== undefined) {
+      throw new DOMException('This Worker option is not supported by this engine.', 'NotSupportedError');
+    }
+    var worker_url = new URL(url, current_url());
+    this.url = worker_url.href;
+    var same_origin = worker_url.origin === location.origin ||
+      (worker_url.protocol === 'file:' && location.protocol === 'file:');
+    if (!same_origin && location.origin !== 'null') {
+      throw new DOMException('Worker scripts must have the same origin.', 'SecurityError');
+    }
+    this.onmessage = null; this.onerror = null; this.onmessageerror = null;
+    this.__listeners = {}; this.__id = worker_next_id++; this.__terminated = false;
+    worker_registry[this.__id] = this;
+    __fritsWorkerStart(this.__id, this.url);
+  }
+  Worker.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  Worker.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  Worker.prototype.postMessage = function (data, transfer) {
+    if (this.__terminated) return;
+    if (transfer && transfer.length) {
+      throw new DOMException('Transfer lists are not supported by this engine.', 'NotSupportedError');
+    }
+    __fritsWorkerPost(this.__id, __fritsMessageEncode(data));
+  };
+  Worker.prototype.terminate = function () {
+    if (this.__terminated) return;
+    this.__terminated = true;
+    __fritsWorkerTerminate(this.__id);
+  };
+  globalThis.__fritsWorkerMessage = function (id, raw) {
+    var worker = worker_by_id(id);
+    if (!worker || worker.__terminated) return;
+    var data = __fritsMessageDecode(raw);
+    var event = new MessageEvent('message', {
+      origin: new URL(worker.url).origin, source: worker
+    });
+    event.data = data;
+    xhr_emit(worker, 'message', event);
+  };
+  globalThis.__fritsWorkerError = function (id, message) {
+    var worker = worker_by_id(id);
+    if (!worker || worker.__terminated) return;
+    worker.__terminated = true;
+    var event = new Event('error');
+    event.message = String(message); event.filename = worker.url; event.lineno = 0;
+    xhr_emit(worker, 'error', event);
+  };
+  var worker_by_id = function (id) {
+    // The engine keeps the authoritative lifetime. This small registry only finds the creator's
+    // object when a reply arrives; ids are never reused during the realm's lifetime.
+    return worker_registry[id] || null;
+  };
+  var worker_registry = {};
+  globalThis.Worker = Worker;
+
   // Blobs own their bytes, so reads and slices remain stable even when a caller later changes an
   // ArrayBuffer that was used to construct one. These Promise methods use that same representation.
   var blob_slice_bound = function (value, length, fallback) {
