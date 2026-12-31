@@ -8641,6 +8641,23 @@
     pixelDepth: 24
   };
 
+  function MediaDevices() {
+    this.__listeners = {}; this.ondevicechange = null;
+  }
+  MediaDevices.prototype.addEventListener = function (type, fn, options) {
+    xhr_listen(this, type, fn, options);
+  };
+  MediaDevices.prototype.removeEventListener = function (type, fn, options) {
+    xhr_forget(this, type, fn, xhr_capture(options));
+  };
+  MediaDevices.prototype.enumerateDevices = function () { return Promise.resolve([]); };
+  MediaDevices.prototype.getUserMedia = function () {
+    return Promise.reject(new DOMException('No capture devices are available', 'NotFoundError'));
+  };
+  MediaDevices.prototype.getDisplayMedia = function () {
+    return Promise.reject(new DOMException('No display capture sources are available', 'NotFoundError'));
+  };
+  globalThis.MediaDevices = MediaDevices;
   globalThis.navigator = {
     get userAgent() { return __fritsUserAgent(); },
     appCodeName: 'Mozilla', appName: 'Netscape', appVersion: '', platform: 'MacIntel',
@@ -8649,6 +8666,8 @@
     sendBeacon: function () { return false; },
     javaEnabled: function () { return false; }
   };
+  globalThis.navigator.mediaDevices = new MediaDevices();
+  globalThis.navigator.getGamepads = function () { return [null, null, null, null]; };
 
   globalThis.addEventListener = window_on;
   globalThis.removeEventListener = window_off;

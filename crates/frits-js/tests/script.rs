@@ -6258,3 +6258,30 @@ fn xhr_document_responses_are_parsed_into_a_detached_document() {
     assert_eq!(result.error, None, "{result:?}");
     assert_eq!(result.value, "true|true|Response|Hello|message");
 }
+
+#[test]
+fn media_devices_and_gamepads_report_the_absence_of_hardware_honestly() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var deviceCount = 'pending', cameraError = '', displayError = '';
+           navigator.mediaDevices.enumerateDevices().then(function (devices) {
+             deviceCount = devices.length;
+           });
+           navigator.mediaDevices.getUserMedia({ audio: true }).catch(function (error) {
+             cameraError = error.name;
+           });
+           navigator.mediaDevices.getDisplayMedia({ video: true }).catch(function (error) {
+             displayError = error.name;
+           });
+           var gamepads = navigator.getGamepads();"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let result = runtime.evaluate(
+        r#"[deviceCount, cameraError, displayError, gamepads.length,
+            gamepads.every(function (gamepad) { return gamepad === null; })].join('|')"#,
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "0|NotFoundError|NotFoundError|4|true");
+}
