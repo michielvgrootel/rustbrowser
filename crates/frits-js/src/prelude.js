@@ -7692,6 +7692,180 @@
   }
   globalThis.TransformStream = TransformStream;
 
+  function Notification(title, options) {
+    throw new TypeError('Notifications are not available in this engine');
+  }
+  Notification.permission = 'denied';
+  Notification.requestPermission = function (callback) {
+    var result = Promise.resolve('denied');
+    if (typeof callback === 'function') result.then(callback);
+    return result;
+  };
+  globalThis.Notification = Notification;
+  Element.prototype.requestFullscreen = function () {
+    return Promise.reject(new DOMException('No fullscreen backend is available', 'NotSupportedError'));
+  };
+  Document.prototype.exitFullscreen = function () {
+    return Promise.reject(new DOMException('No fullscreen backend is available', 'NotSupportedError'));
+  };
+  Object.defineProperties(Document.prototype, {
+    fullscreenElement: { configurable: true, get: function () { return null; } },
+    fullscreenEnabled: { configurable: true, get: function () { return false; } }
+  });
+
+  // A finite Web Animations implementation. Keyframes interpolate ordinary CSS values and the
+  // engine's timer supplies the animation clock; no visual success is reported without that clock.
+  var animation_list = [];
+  var animation_frames = function (keyframes) {
+    if (!Array.isArray(keyframes)) {
+      var object = keyframes || {}, indexed = [];
+      for (var key in object) {
+        if (!/^\d+(?:\.\d+)?$/.test(key) || !object[key] || typeof object[key] !== 'object') continue;
+        var indexed_frame = {}, frame_key;
+        for (frame_key in object[key]) indexed_frame[frame_key] = object[key][frame_key];
+        indexed_frame.offset = Number(key); indexed.push(indexed_frame);
+      }
+      keyframes = indexed;
+    }
+    var frames = [], source = keyframes.slice();
+    for (var i = 0; i < source.length; i++) {
+      var frame = {}, name;
+      for (name in (source[i] || {})) frame[name] = source[i][name];
+      frame.offset = frame.offset === undefined ? i / Math.max(1, source.length - 1) : Number(frame.offset);
+      frames.push(frame);
+    }
+    if (!frames.length) frames = [{ offset: 0 }, { offset: 1 }];
+    return frames;
+  };
+  function KeyframeEffect(target, keyframes, options) {
+    if (typeof options === 'number') options = { duration: options };
+    options = options || {};
+    this.target = target; this.__frames = animation_frames(keyframes);
+    this.__duration = Math.max(0, Number(options.duration) || 0);
+    this.__iterations = Math.max(0, Number(options.iterations) || 1);
+    this.__fill = options.fill || 'none'; this.__easing = options.easing || 'linear';
+    this.__original = {}; this.__properties = [];
+    var properties = {};
+    for (var i = 0; i < this.__frames.length; i++) {
+      for (var name in this.__frames[i]) {
+        if (name !== 'offset' && name !== 'easing' && name !== 'composite') properties[name] = true;
+      }
+    }
+    for (var property in properties) {
+      this.__properties.push(property); this.__original[property] = target.style.getPropertyValue(property);
+    }
+  }
+  KeyframeEffect.prototype.getKeyframes = function () {
+    return this.__frames.map(function (frame) {
+      var copy = {}; for (var name in frame) copy[name] = frame[name]; return copy;
+    });
+  };
+  KeyframeEffect.prototype.getTiming = function () {
+    return { duration: this.__duration, iterations: this.__iterations,
+      fill: this.__fill, easing: this.__easing };
+  };
+  KeyframeEffect.prototype.updateTiming = function (options) {
+    options = options || {};
+    if (options.duration !== undefined) this.__duration = Math.max(0, Number(options.duration) || 0);
+    if (options.iterations !== undefined) this.__iterations = Math.max(0, Number(options.iterations) || 1);
+    if (options.fill !== undefined) this.__fill = String(options.fill);
+    if (options.easing !== undefined) this.__easing = String(options.easing);
+  };
+
+  var animation_number = function (value) {
+    var match = /^(-?(?:\d+\.?\d*|\.\d+))([a-z%]*)$/i.exec(String(value).trim());
+    return match ? { number: Number(match[1]), unit: match[2] } : null;
+  };
+  var animation_apply = function (animation, progress) {
+    var effect = animation.effect, frames = effect.__frames, left = frames[0], right = frames[frames.length - 1];
+    for (var i = 0; i < frames.length - 1; i++) {
+      if (progress >= frames[i].offset && progress <= frames[i + 1].offset) {
+        left = frames[i]; right = frames[i + 1]; break;
+      }
+    }
+    var span = right.offset - left.offset || 1, local = Math.max(0, Math.min(1, (progress - left.offset) / span));
+    for (var p = 0; p < effect.__properties.length; p++) {
+      var property = effect.__properties[p], from = left[property], to = right[property];
+      if (from === undefined) from = to; if (to === undefined) to = from;
+      if (from === undefined) continue;
+      var a = animation_number(from), b = animation_number(to), value;
+      if (a && b && a.unit === b.unit) value = String(a.number + (b.number - a.number) * local) + a.unit;
+      else value = local < 1 ? from : to;
+      effect.target.style.setProperty(property, String(value));
+    }
+  };
+  var animation_restore = function (animation) {
+    var effect = animation.effect;
+    for (var i = 0; i < effect.__properties.length; i++) {
+      var property = effect.__properties[i]; effect.target.style.setProperty(property, effect.__original[property] || '');
+    }
+  };
+  var animation_emit = function (animation, type) { xhr_emit(animation, type, new Event(type)); };
+  function Animation(effect) {
+    this.effect = effect; this.playState = 'idle'; this.currentTime = 0; this.pending = false;
+    this.__timer = 0; this.__listeners = {}; this.onfinish = null; this.oncancel = null;
+    var animation = this;
+    this.finished = new Promise(function (resolve, reject) {
+      animation.__resolveFinished = resolve; animation.__rejectFinished = reject;
+    });
+    this.finished.catch(function () {});
+  }
+  Animation.prototype.addEventListener = function (type, fn, options) { xhr_listen(this, type, fn, options); };
+  Animation.prototype.removeEventListener = function (type, fn, options) { xhr_forget(this, type, fn, xhr_capture(options)); };
+  Animation.prototype.__clear = function () {
+    if (this.__timer) { clearTimeout(this.__timer); this.__timer = 0; }
+  };
+  Animation.prototype.__total = function () { return this.effect.__duration * this.effect.__iterations; };
+  Animation.prototype.__schedule = function () {
+    if (this.playState !== 'running') return;
+    var total = this.__total(), animation = this;
+    if (!isFinite(total) || total <= this.currentTime) { this.finish(); return; }
+    var delay = Math.min(16, total - this.currentTime);
+    this.__timer = setTimeout(function () {
+      animation.__timer = 0;
+      if (animation.playState !== 'running') return;
+      animation.currentTime = Math.min(total, animation.currentTime + delay);
+      animation_apply(animation, total ? animation.currentTime / total : 1);
+      if (animation.currentTime >= total) animation.finish(); else animation.__schedule();
+    }, delay);
+  };
+  Animation.prototype.play = function () {
+    this.__clear(); if (this.playState === 'finished' || this.playState === 'idle') this.currentTime = 0;
+    this.playState = 'running'; animation_apply(this, this.__total() ? this.currentTime / this.__total() : 0);
+    this.__schedule();
+  };
+  Animation.prototype.pause = function () { this.__clear(); this.playState = 'paused'; };
+  Animation.prototype.finish = function () {
+    this.__clear(); this.currentTime = this.__total(); animation_apply(this, 1);
+    this.playState = 'finished';
+    if (this.__resolveFinished) { this.__resolveFinished(this); this.__resolveFinished = null; }
+    animation_emit(this, 'finish');
+  };
+  Animation.prototype.cancel = function () {
+    this.__clear(); animation_restore(this); this.playState = 'idle'; this.currentTime = 0;
+    if (this.__rejectFinished) {
+      this.__rejectFinished(new DOMException('The animation was cancelled.', 'AbortError'));
+      this.__rejectFinished = null;
+    }
+    animation_emit(this, 'cancel');
+  };
+  Element.prototype.animate = function (keyframes, options) {
+    var animation = new Animation(new KeyframeEffect(this, keyframes, options));
+    animation_list.push(animation); animation.play(); return animation;
+  };
+  Element.prototype.getAnimations = function () {
+    return animation_list.filter(function (animation) {
+      return animation.effect.target === this && (animation.playState === 'running' || animation.playState === 'paused');
+    }, this);
+  };
+  Document.prototype.getAnimations = function () {
+    return animation_list.filter(function (animation) {
+      return animation.playState === 'running' || animation.playState === 'paused';
+    });
+  };
+  globalThis.Animation = Animation;
+  globalThis.KeyframeEffect = KeyframeEffect;
+
   // Media elements describe DOM state even when this engine has no media decoder. In particular,
   // canPlayType never turns an unsupported format into a successful playback claim.
   function MediaTimeRanges() { this.__ranges = []; }
@@ -8641,6 +8815,95 @@
     pixelDepth: 24
   };
 
+  function GeolocationPositionError(code, message) {
+    this.code = Number(code) || 2; this.message = message || 'The position is unavailable';
+  }
+  GeolocationPositionError.PERMISSION_DENIED = GeolocationPositionError.prototype.PERMISSION_DENIED = 1;
+  GeolocationPositionError.POSITION_UNAVAILABLE = GeolocationPositionError.prototype.POSITION_UNAVAILABLE = 2;
+  GeolocationPositionError.TIMEOUT = GeolocationPositionError.prototype.TIMEOUT = 3;
+  function Geolocation() { this.__watches = {}; this.__nextWatch = 1; }
+  Geolocation.prototype.getCurrentPosition = function (success, error) {
+    if (typeof error === 'function') {
+      setTimeout(function () { error(new GeolocationPositionError(2, 'No location provider is available')); }, 0);
+    }
+  };
+  Geolocation.prototype.watchPosition = function (success, error) {
+    var id = this.__nextWatch++;
+    if (typeof error === 'function') {
+      var timer = setTimeout(function () {
+        delete this.__watches[id]; error(new GeolocationPositionError(2, 'No location provider is available'));
+      }.bind(this), 0);
+      this.__watches[id] = timer;
+    } else this.__watches[id] = 0;
+    return id;
+  };
+  Geolocation.prototype.clearWatch = function (id) {
+    var timer = this.__watches[id];
+    if (timer) clearTimeout(timer); delete this.__watches[id];
+  };
+  var DeviceOrientationEvent = function (type, init) {
+    if (!(this instanceof DeviceOrientationEvent)) return new DeviceOrientationEvent(type, init);
+    init = init || {}; Event.call(this, type, init);
+    this.alpha = init.alpha === undefined ? null : Number(init.alpha);
+    this.beta = init.beta === undefined ? null : Number(init.beta);
+    this.gamma = init.gamma === undefined ? null : Number(init.gamma);
+    this.absolute = !!init.absolute;
+  };
+  DeviceOrientationEvent.prototype = Object.create(Event.prototype);
+  DeviceOrientationEvent.prototype.constructor = DeviceOrientationEvent;
+  var DeviceMotionEvent = function (type, init) {
+    if (!(this instanceof DeviceMotionEvent)) return new DeviceMotionEvent(type, init);
+    init = init || {}; Event.call(this, type, init);
+    this.acceleration = init.acceleration || null; this.accelerationIncludingGravity = init.accelerationIncludingGravity || null;
+    this.rotationRate = init.rotationRate || null; this.interval = init.interval === undefined ? 0 : Number(init.interval);
+  };
+  DeviceMotionEvent.prototype = Object.create(Event.prototype);
+  DeviceMotionEvent.prototype.constructor = DeviceMotionEvent;
+  globalThis.GeolocationPositionError = GeolocationPositionError;
+  globalThis.Geolocation = Geolocation;
+  globalThis.DeviceOrientationEvent = DeviceOrientationEvent;
+  globalThis.DeviceMotionEvent = DeviceMotionEvent;
+
+  function PasswordCredential(init) {
+    init = init || {}; this.id = String(init.id || ''); this.password = String(init.password || '');
+    this.name = init.name === undefined ? '' : String(init.name); this.iconURL = init.iconURL || '';
+    this.type = 'password';
+  }
+  function FederatedCredential(init) {
+    init = init || {}; this.id = String(init.id || ''); this.provider = String(init.provider || '');
+    this.name = init.name === undefined ? '' : String(init.name); this.iconURL = init.iconURL || '';
+    this.type = 'federated';
+  }
+  function CredentialsContainer() { this.__credentials = []; }
+  CredentialsContainer.prototype.get = function (options) {
+    options = options || {}; var wanted = options.password ? 'password' : options.federation ? 'federated' : null;
+    for (var i = 0; i < this.__credentials.length; i++) {
+      if (!wanted || this.__credentials[i].type === wanted) return Promise.resolve(this.__credentials[i]);
+    }
+    return Promise.resolve(null);
+  };
+  CredentialsContainer.prototype.store = function (credential) {
+    if (!(credential instanceof PasswordCredential) && !(credential instanceof FederatedCredential)) {
+      return Promise.reject(new TypeError('A password or federated credential is required'));
+    }
+    for (var i = 0; i < this.__credentials.length; i++) {
+      if (this.__credentials[i].type === credential.type && this.__credentials[i].id === credential.id) {
+        this.__credentials[i] = credential; return Promise.resolve();
+      }
+    }
+    this.__credentials.push(credential); return Promise.resolve();
+  };
+  CredentialsContainer.prototype.create = function (options) {
+    options = options || {};
+    if (options.password) return Promise.resolve(new PasswordCredential(options.password));
+    if (options.federation) return Promise.resolve(new FederatedCredential(options.federation));
+    return Promise.reject(new DOMException('No authenticator is available', 'NotAllowedError'));
+  };
+  CredentialsContainer.prototype.preventSilentAccess = function () { return Promise.resolve(); };
+  globalThis.PasswordCredential = PasswordCredential;
+  globalThis.FederatedCredential = FederatedCredential;
+  globalThis.CredentialsContainer = CredentialsContainer;
+
   function MediaDevices() {
     this.__listeners = {}; this.ondevicechange = null;
   }
@@ -8667,6 +8930,8 @@
     javaEnabled: function () { return false; }
   };
   globalThis.navigator.mediaDevices = new MediaDevices();
+  globalThis.navigator.credentials = new CredentialsContainer();
+  globalThis.navigator.geolocation = new Geolocation();
   globalThis.navigator.getGamepads = function () { return [null, null, null, null]; };
 
   globalThis.addEventListener = window_on;

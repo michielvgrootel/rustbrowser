@@ -6285,3 +6285,126 @@ fn media_devices_and_gamepads_report_the_absence_of_hardware_honestly() {
     assert_eq!(result.error, None, "{result:?}");
     assert_eq!(result.value, "0|NotFoundError|NotFoundError|4|true");
 }
+
+#[test]
+fn web_animations_interpolate_styles_on_the_engine_clock() {
+    let mut runtime = opened();
+    let started = runtime.run(
+        r#"var animated = document.createElement('div');
+           animated.style.setProperty('left', '0px');
+           var animation = animated.animate([
+             { left: '0px', opacity: 0 }, { left: '100px', opacity: 1 }
+           ], { duration: 32 });
+           var finished = false;
+           animation.finished.then(function () { finished = true; });"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let first = match one(&started) {
+        Effect::Arm { id, .. } => *id,
+        other => panic!("expected an animation timer, got {other:?}"),
+    };
+    let halfway = fire(&mut runtime, first);
+    assert_eq!(halfway.error, None, "{halfway:?}");
+    let middle = runtime.evaluate(
+        "[animated.style.getPropertyValue('left'), animated.style.getPropertyValue('opacity'), animation.currentTime, animated.getAnimations().length].join('|')",
+        &page(),
+    );
+    assert_eq!(middle.error, None, "{middle:?}");
+    assert_eq!(middle.value, "50px|0.5|16|1");
+    let second = halfway
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Arm { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("the next animation frame should be armed");
+    let finished = fire(&mut runtime, second);
+    assert_eq!(finished.error, None, "{finished:?}");
+    let result = runtime.evaluate(
+        "[animated.style.getPropertyValue('left'), animated.style.getPropertyValue('opacity'), animation.playState, finished, animated.getAnimations().length].join('|')",
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "100px|1|finished|true|0");
+}
+
+#[test]
+fn credentials_are_stored_and_retrieved_as_real_objects() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var stored = false, fetched = 'pending', empty = 'pending';
+           var credential = new PasswordCredential({ id: 'user', password: 'secret', name: 'User' });
+           navigator.credentials.get({ password: true }).then(function (value) { empty = value === null; });
+           navigator.credentials.store(credential).then(function () {
+             stored = true; return navigator.credentials.get({ password: true });
+           }).then(function (value) { fetched = value && value.id; });"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let result = runtime.evaluate(
+        "[stored, empty, fetched, credential.type, credential.name, navigator.credentials instanceof CredentialsContainer].join('|')",
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "true|true|user|password|User|true");
+}
+
+#[test]
+fn unavailable_location_provider_and_motion_events_do_not_invent_readings() {
+    let mut runtime = opened();
+    let started = runtime.run(
+        r#"var locationError = 'pending', watchError = 'pending';
+           navigator.geolocation.getCurrentPosition(null, function (error) { locationError = error.code; });
+           var watch = navigator.geolocation.watchPosition(null, function (error) { watchError = error.code; });
+           var orientation = new DeviceOrientationEvent('deviceorientation');
+           var motion = new DeviceMotionEvent('devicemotion', { interval: 16 });"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let ids: Vec<u32> = started
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Arm { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "both location requests should be asynchronous: {started:?}"
+    );
+    for id in ids {
+        assert_eq!(fire(&mut runtime, id).error, None);
+    }
+    let result = runtime.evaluate(
+        "[locationError, watchError, orientation.alpha === null, orientation.beta === null, orientation.gamma === null, motion.interval, motion.acceleration === null].join('|')",
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "2|2|true|true|true|16|true");
+}
+
+#[test]
+fn unavailable_notifications_and_fullscreen_fail_without_fake_output() {
+    let mut runtime = opened();
+    let started = runtime.evaluate(
+        r#"var permission = 'pending', fullscreenError = '', constructorError = '';
+           Notification.requestPermission().then(function (value) { permission = value; });
+           document.documentElement.requestFullscreen().catch(function (error) { fullscreenError = error.name; });
+           try { new Notification('not shown'); } catch (error) { constructorError = error.name; }"#,
+        &page(),
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let result = runtime.evaluate(
+        "[permission, fullscreenError, constructorError, document.fullscreenEnabled, document.fullscreenElement === null].join('|')",
+        &page(),
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(
+        result.value,
+        "denied|NotSupportedError|TypeError|false|true"
+    );
+}
