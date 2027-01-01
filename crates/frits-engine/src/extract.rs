@@ -111,6 +111,24 @@ pub(crate) struct LocatedScript {
     pub script: Script,
 }
 
+/// A resource hint written on a `<link>`. Keep this separate from [`Extracted`]: hints are
+/// engine work, not part of the document's public extraction shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HintKind {
+    DnsPrefetch,
+    Prefetch,
+    Preload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocatedHint {
+    pub node: NodeId,
+    pub kind: HintKind,
+    pub href: String,
+    /// The `as` destination of a preload. Empty means the link is malformed and is not fetched.
+    pub as_: String,
+}
+
 impl Script {
     /// When this script is the engine's to run.
     pub fn loading(&self) -> Loading {
@@ -219,6 +237,7 @@ struct Names {
     src: Option<frits_core::Atom>,
     media: Option<frits_core::Atom>,
     typ: Option<frits_core::Atom>,
+    as_: Option<frits_core::Atom>,
     disabled: Option<frits_core::Atom>,
     tabindex: Option<frits_core::Atom>,
     async_: Option<frits_core::Atom>,
@@ -245,6 +264,7 @@ impl Names {
             src: doc.lookup("src"),
             media: doc.lookup("media"),
             typ: doc.lookup("type"),
+            as_: doc.lookup("as"),
             disabled: doc.lookup("disabled"),
             tabindex: doc.lookup("tabindex"),
             async_: doc.lookup("async"),
@@ -255,17 +275,20 @@ impl Names {
 
 /// Walk the document. Cheap enough to run on every parse, and run nowhere else.
 pub fn extract(doc: &Document) -> Extracted {
-    let (mut out, scripts) = extract_with_scripts(doc);
+    let (mut out, scripts, _) = extract_with_scripts(doc);
     out.scripts = scripts.into_iter().map(|located| located.script).collect();
     out
 }
 
-/// The same walk, with script element identities kept separately for the engine. The public
-/// [`Extracted::scripts`] view is filled by [`extract`]; the engine uses this view to avoid
-/// mistaking a parser script for a newly inserted one on a later DOM walk.
-pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScript>) {
+/// The same walk, with script and resource-hint element identities kept separately for the engine.
+/// The public [`Extracted::scripts`] view is filled by [`extract`]; the engine uses these views to
+/// avoid mistaking parser elements for newly inserted ones on a later DOM walk.
+pub(crate) fn extract_with_scripts(
+    doc: &Document,
+) -> (Extracted, Vec<LocatedScript>, Vec<LocatedHint>) {
     let mut out = Extracted::default();
     let mut scripts = Vec::new();
+    let mut hints = Vec::new();
     let n = Names::new(doc);
 
     for id in doc.descendants(NodeId::ROOT) {
@@ -333,10 +356,10 @@ pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScr
             }
         } else if is(n.link) {
             if let Some(h) = attr(doc, id, n.href) {
-                let is_css = attr(doc, id, n.rel).is_some_and(|r| {
-                    r.split_ascii_whitespace()
-                        .any(|w| w.eq_ignore_ascii_case("stylesheet"))
-                });
+                let rel = attr(doc, id, n.rel).unwrap_or("");
+                let is_css = rel
+                    .split_ascii_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("stylesheet"));
                 let type_ok =
                     attr(doc, id, n.typ).is_none_or(|ty| ty.eq_ignore_ascii_case("text/css"));
                 if is_css && type_ok {
@@ -345,6 +368,30 @@ pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScr
                         media: attr(doc, id, n.media).unwrap_or("").to_string(),
                         disabled: n.disabled.is_some_and(|d| doc.has_attr(id, d)),
                     }));
+                }
+                for word in rel.split_ascii_whitespace() {
+                    let kind = if word.eq_ignore_ascii_case("dns-prefetch") {
+                        Some(HintKind::DnsPrefetch)
+                    } else if word.eq_ignore_ascii_case("prefetch") {
+                        Some(HintKind::Prefetch)
+                    } else if word.eq_ignore_ascii_case("preload") {
+                        Some(HintKind::Preload)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        if !hints
+                            .iter()
+                            .any(|hint: &LocatedHint| hint.node == id && hint.kind == kind)
+                        {
+                            hints.push(LocatedHint {
+                                node: id,
+                                kind,
+                                href: h.to_string(),
+                                as_: attr(doc, id, n.as_).unwrap_or("").to_string(),
+                            });
+                        }
+                    }
                 }
             }
         } else if is(n.img) || is(n.svg) {
@@ -380,7 +427,7 @@ pub(crate) fn extract_with_scripts(doc: &Document) -> (Extracted, Vec<LocatedScr
             out.settles.push(id);
         }
     }
-    (out, scripts)
+    (out, scripts, hints)
 }
 
 /// A document with the parts a walk looks for, and the noise it must ignore.
@@ -624,6 +671,30 @@ mod tests {
             bare.focusable.len(),
             1,
             "a form control with no form around it"
+        );
+    }
+
+    #[test]
+    fn resource_hints_keep_their_kind_and_preload_destination() {
+        let doc = frits_html::parse(
+            "<link rel='dns-prefetch' href='//cdn.example.test/a'>\
+             <link rel='prefetch' href='/next.html'>\
+             <link rel='preload' href='/app.js' as='script'>\
+             <link rel='preconnect' href='https://ignored.example.test'>",
+        )
+        .doc;
+        let (_, _, hints) = extract_with_scripts(&doc);
+        let values: Vec<(HintKind, &str, &str)> = hints
+            .iter()
+            .map(|hint| (hint.kind, hint.href.as_str(), hint.as_.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                (HintKind::DnsPrefetch, "//cdn.example.test/a", ""),
+                (HintKind::Prefetch, "/next.html", ""),
+                (HintKind::Preload, "/app.js", "script"),
+            ]
         );
     }
 }

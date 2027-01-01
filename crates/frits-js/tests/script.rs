@@ -6573,3 +6573,18 @@ fn web_socket_events_update_state_and_deliver_blob_binary_data() {
     assert_eq!(result.error, None, "{result:?}");
     assert_eq!(result.value, "3|2|true|open:1:chat|blob:3|close:1000:done");
 }
+
+#[test]
+fn link_rel_list_reports_only_implemented_resource_hints() {
+    let mut runtime = opened();
+    assert_eq!(
+        read(
+            &mut runtime,
+            "var link = document.createElement('link'); \
+             [link.relList.supports('dns-prefetch'), link.relList.supports('PREFETCH'), \
+              link.relList.supports('preconnect'), link.relList.supports('preload'), \
+              link.relList.supports('stylesheet')].join('|')"
+        ),
+        "true|true|false|true|false"
+    );
+}

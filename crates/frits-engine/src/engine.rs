@@ -89,7 +89,9 @@ use frits_layout::{layout_flow_with_images, Images, TextMeasurer};
 use frits_net::{decode_body, Client, Credentials, Destination, Method, Request, Url, WebStorage};
 use frits_paint::{display_list_with_glyphs, gpu::GpuError, render_device, render_scaled};
 
-use crate::extract::{extract_with_scripts, Css, Extracted, Loading, LocatedScript, Script};
+use crate::extract::{
+    extract_with_scripts, Css, Extracted, HintKind, Loading, LocatedHint, LocatedScript, Script,
+};
 use crate::form;
 use crate::gpu_worker::GpuRendererWorker;
 use crate::history::{Entry, History};
@@ -249,6 +251,10 @@ enum What {
     Xhr(u32),
     /// A classic dedicated Worker script, identified by the creator realm's Worker id.
     Worker(u32),
+    /// A DNS-only resource hint. No HTTP exchange is made for this variant.
+    DnsPrefetch,
+    /// A prefetch or preload. The destination is retained for its fetch metadata.
+    ResourceHint(HintKind, Destination),
 }
 
 /// One request plus everything a worker thread needs to run it alone.
@@ -493,6 +499,63 @@ fn sinkholed_script(url: &Url) -> bool {
     any
 }
 
+/// Resolve a resource hint's host without sending an HTTP request. The operating system resolver
+/// is the same one a subsequent connection would use, and its result is allowed to benefit from
+/// the resolver's own cache.
+fn dns_prefetch(url: &Url) -> Result<Payload, String> {
+    use std::net::ToSocketAddrs;
+
+    if !matches!(url.scheme.as_str(), "http" | "https") || url.host_str().is_empty() {
+        return Err("DNS prefetch needs an HTTP(S) host".into());
+    }
+    let host = url.host_str();
+    let addresses = (host, url.effective_port())
+        .to_socket_addrs()
+        .map_err(|error| format!("could not resolve {host}: {error}"))?;
+    if addresses.into_iter().next().is_none() {
+        return Err(format!("could not resolve {host}: no addresses"));
+    }
+    Ok(Payload::Text(String::new()))
+}
+
+fn hint_key(what: What, url: &str) -> String {
+    match what {
+        What::DnsPrefetch => format!("dns-prefetch:{url}"),
+        What::ResourceHint(kind, destination) => {
+            format!("{kind:?}/{destination:?}:{url}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn hint_signature(hint: &LocatedHint) -> (HintKind, String, String) {
+    (hint.kind, hint.href.clone(), hint.as_.clone())
+}
+
+fn hint_signatures(hints: &[LocatedHint]) -> FxHashMap<NodeId, Vec<(HintKind, String, String)>> {
+    let mut out = FxHashMap::default();
+    for hint in hints {
+        out.entry(hint.node)
+            .or_insert_with(Vec::new)
+            .push(hint_signature(hint));
+    }
+    out
+}
+
+fn preload_destination(as_: &str) -> Option<Destination> {
+    match as_.trim().to_ascii_lowercase().as_str() {
+        "script" => Some(Destination::Script),
+        "style" => Some(Destination::Stylesheet),
+        "image" => Some(Destination::Image),
+        "font" => Some(Destination::Font),
+        "audio" | "video" | "track" => Some(Destination::Media),
+        "document" | "iframe" | "frame" => Some(Destination::Document),
+        "worker" | "serviceworker" | "sharedworker" => Some(Destination::Script),
+        "fetch" | "empty" => Some(Destination::Other),
+        _ => None,
+    }
+}
+
 /// Do the exchange and put the body in the shape its consumer wants. This is the worker
 /// thread, so everything in here is allowed to block.
 fn run_job(job: Job) -> Done {
@@ -520,7 +583,9 @@ fn run_job(job: Job) -> Done {
         blocked: false,
         outcome: Err(String::new()),
     };
-    if matches!(what, What::Script | What::Module(_) | What::Worker(_))
+    if what == What::DnsPrefetch {
+        done.outcome = dns_prefetch(&request.url);
+    } else if matches!(what, What::Script | What::Module(_) | What::Worker(_))
         && sinkholed_script(&request.url)
     {
         done.blocked = true;
@@ -542,6 +607,10 @@ fn run_job(job: Job) -> Done {
                     // Decoded here rather than in the pump: a megabyte of PNG is neither
                     // parsed nor measured on the thread that answers the window server.
                     decode_image(&f.body, &done.url).map(Payload::Image)
+                } else if matches!(what, What::ResourceHint(..)) {
+                    // The HTTP cache owns the response bytes. A hint does not need to decode them
+                    // into a document or an image merely to warm that cache.
+                    Ok(Payload::Text(String::new()))
                 } else if matches!(what, What::Script | What::Module(_) | What::Worker(_)) {
                     // Not the document's sniffer: a script's bytes are UTF-8 by the rules, and
                     // guessing a Windows-1252 window for one only turns a single stray byte into a
@@ -667,6 +736,9 @@ pub struct Engine {
     /// Script elements already handed to the queue. A later DOM walk sees the parser's scripts
     /// again; node identity, rather than URL or text, is what keeps those from running twice.
     js_seen_scripts: FxHashSet<NodeId>,
+    /// The hint signatures currently present on link elements. A later DOM walk can therefore
+    /// distinguish new or changed hints from the ones already handed to the fetcher.
+    js_hint_signatures: FxHashMap<NodeId, Vec<(HintKind, String, String)>>,
     /// Whether the script queues are already being pumped. DOM writes from a script queue more
     /// work for the outer pump instead of recursively running it in the middle of its effects.
     js_pumping: bool,
@@ -859,6 +931,7 @@ impl Engine {
             js_defer: VecDeque::new(),
             modules: ModuleState::default(),
             js_seen_scripts: FxHashSet::default(),
+            js_hint_signatures: FxHashMap::default(),
             js_pumping: false,
             js_flushing: false,
             js_mutation_tag: None,
@@ -1124,6 +1197,7 @@ impl Engine {
         self.js_defer.clear();
         self.modules = ModuleState::default();
         self.js_seen_scripts.clear();
+        self.js_hint_signatures.clear();
         self.js_pumping = false;
         self.js_flushing = false;
         self.js_mutation_tag = None;
@@ -1222,6 +1296,8 @@ impl Engine {
             What::Script | What::Module(_) | What::Worker(_) => Destination::Script,
             What::Image => Destination::Image,
             What::Xhr(_) => Destination::Xhr,
+            What::DnsPrefetch => Destination::Other,
+            What::ResourceHint(_, destination) => destination,
         };
         // The key is what the page wrote, not what a redirect ended on: a stylesheet's
         // relative `url()`s and the restyle plan both speak the original address.
@@ -1241,6 +1317,77 @@ impl Engine {
             request.headers.insert("cache-control", "no-cache");
         }
         self.start_request(request, what, gen, node, key, url);
+    }
+
+    /// Queue one resource hint. A preload without a usable `as` destination is ignored, just as
+    /// a browser ignores the malformed link rather than guessing what to fetch.
+    fn queue_hint(&mut self, hint: &LocatedHint) -> bool {
+        let node = hint.node;
+        let kind = hint.kind;
+        let destination = match kind {
+            HintKind::DnsPrefetch => Destination::Other,
+            HintKind::Prefetch => Destination::Other,
+            HintKind::Preload => {
+                let Some(destination) = preload_destination(&hint.as_) else {
+                    return false;
+                };
+                destination
+            }
+        };
+        let Some(url) = self.resolve(&hint.href) else {
+            return false;
+        };
+        if kind == HintKind::DnsPrefetch
+            && (!matches!(url.scheme.as_str(), "http" | "https") || url.host_str().is_empty())
+        {
+            return false;
+        }
+        let what = match kind {
+            HintKind::DnsPrefetch => What::DnsPrefetch,
+            _ => What::ResourceHint(kind, destination),
+        };
+        let key = hint_key(what, &url.serialize());
+        if !self.resources.want_hint(&key) {
+            return false;
+        }
+        self.resources.mark_hint_pending(&key);
+        self.request_node(url, what, self.page.generation, Some(node));
+        if kind == HintKind::Preload {
+            self.page.sub_expected += 1;
+            if self.page.state == LoadState::Complete {
+                self.page.state = LoadState::Loading;
+            }
+            self.emit(NavEvent::Progress(self.progress()));
+        }
+        true
+    }
+
+    fn queue_initial_hints(&mut self, hints: &[LocatedHint]) {
+        self.js_hint_signatures = hint_signatures(hints);
+        for hint in hints {
+            self.queue_hint(hint);
+        }
+    }
+
+    /// A DOM walk sees old links again. Only a newly inserted or changed signature is queued;
+    /// removing a link also removes its signature, so reinserting it is new work again.
+    fn queue_changed_hints(&mut self, hints: &[LocatedHint]) {
+        let previous = std::mem::take(&mut self.js_hint_signatures);
+        let current = hint_signatures(hints);
+        let fresh: Vec<LocatedHint> = hints
+            .iter()
+            .filter(|hint| {
+                let signature = hint_signature(hint);
+                previous
+                    .get(&hint.node)
+                    .is_none_or(|old| !old.contains(&signature))
+            })
+            .cloned()
+            .collect();
+        self.js_hint_signatures = current;
+        for hint in &fresh {
+            self.queue_hint(hint);
+        }
     }
 
     /// Start a classic dedicated Worker. The slot exists before the fetch so an immediate post or
@@ -2198,6 +2345,7 @@ impl Engine {
                 What::Image => self.apply_image(done),
                 What::Xhr(_) => self.apply_xhr(done),
                 What::Worker(_) => self.apply_worker(done),
+                What::DnsPrefetch | What::ResourceHint(..) => self.apply_hint(done),
             }
         }
         for (id, reply) in self.workers.drain() {
@@ -2288,7 +2436,7 @@ impl Engine {
         // is said once, here, before anything reads the document, rather than three ways over by the
         // painter, the form and a page that asks. See [`form::mark_default_options`].
         form::mark_default_options(&mut doc);
-        let (extracted, scripts) = extract_with_scripts(&doc);
+        let (extracted, scripts, hints) = extract_with_scripts(&doc);
         let parse_ms = elapsed_ms(parsed);
 
         // Everything the old page was goes here, in four assignments — and with the document go
@@ -2351,6 +2499,7 @@ impl Engine {
         }
 
         self.plan_and_queue();
+        self.queue_initial_hints(&hints);
         // Those headers were for this fetch. The next page gets its cache back.
         self.no_cache = false;
         self.need_style = true;
@@ -3164,6 +3313,31 @@ impl Engine {
             error,
         };
         let _ = self.with_realm(move |js, page| js.xhr_complete(id, response, page));
+        self.finish_if_done();
+    }
+
+    /// A resource hint is settled without turning a prefetch or DNS lookup into a load-blocking
+    /// subresource. Preloads do count, because the page explicitly asked for their bytes before
+    /// the document's load event.
+    fn apply_hint(&mut self, done: Done) {
+        let kind = match done.what {
+            What::DnsPrefetch => HintKind::DnsPrefetch,
+            What::ResourceHint(kind, _) => kind,
+            _ => return,
+        };
+        let key = hint_key(done.what, &done.url);
+        if done.outcome.is_ok() {
+            self.resources.finish_hint(&key);
+        } else {
+            self.resources.fail_hint(&key);
+        }
+        if kind != HintKind::DnsPrefetch {
+            self.page.requests += 1;
+            self.page.bytes += done.bytes;
+        }
+        if kind == HintKind::Preload {
+            self.page.sub_done += 1;
+        }
         self.finish_if_done();
     }
 
@@ -4279,7 +4453,7 @@ impl Engine {
     /// queued when the document arrived, and running them again would be a page doing its own
     /// initialisation twice, which no page means by changing a paragraph.
     fn js_reextract(&mut self) {
-        let (extracted, scripts) = extract_with_scripts(&self.page.doc);
+        let (extracted, scripts, hints) = extract_with_scripts(&self.page.doc);
         // Remember the last walk before replacing its extraction. Only a newly inserted image or
         // an image whose source changed is new work. An unchanged image may have been evicted from
         // the decoded-pixel budget; an unrelated DOM write must not turn that cache miss into a
@@ -4292,6 +4466,7 @@ impl Engine {
             .map(|(node, src)| (*node, src.clone()))
             .collect();
         self.page.extracted = extracted;
+        self.queue_changed_hints(&hints);
         let fresh: Vec<NodeId> = self
             .page
             .extracted
@@ -13147,5 +13322,107 @@ mod tests {
         );
         assert!(!engine.sockets.busy());
         std::fs::remove_dir_all(&dir).expect("the fixtures go away");
+    }
+
+    #[test]
+    fn resource_hints_resolve_dns_and_warm_the_http_cache() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback hints");
+        let port = listener.local_addr().expect("loopback address").port();
+        let page = format!(
+            r#"<!doctype html><title>Hints</title>
+               <link rel='dns-prefetch' href='http://127.0.0.1:{port}/dns'>
+               <link rel='prefetch' href='/prefetch.txt'>
+               <link rel='preload' href='/preload.js' as='script'>
+               <script>
+                 var link = document.createElement('link');
+                 link.rel = 'prefetch'; link.href = '/dynamic.txt';
+                 document.body.appendChild(link);
+               </script>"#
+        );
+        let server_page = page.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = seen.clone();
+        let server = std::thread::spawn(move || {
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server_seen.lock().expect("request capture").len() < 4 {
+                assert!(Instant::now() < deadline, "hint requests did not arrive");
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .expect("blocking client stream");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("read timeout");
+                        let mut request = [0; 8192];
+                        let count = stream.read(&mut request).expect("read request");
+                        let request = String::from_utf8_lossy(&request[..count]);
+                        let path = request
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        assert_ne!(path, "/dns", "DNS prefetch must not send HTTP");
+                        let (body, content_type) = match path {
+                            "/" => (server_page.as_str(), "text/html; charset=utf-8"),
+                            "/prefetch.txt" => ("later", "text/plain; charset=utf-8"),
+                            "/dynamic.txt" => ("dynamic", "text/plain; charset=utf-8"),
+                            "/preload.js" => (
+                                "var preloaded = true;",
+                                "application/javascript; charset=utf-8",
+                            ),
+                            _ => ("", "text/plain; charset=utf-8"),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream
+                            .write_all(response.as_bytes())
+                            .expect("response head");
+                        stream.write_all(body.as_bytes()).expect("response body");
+                        server_seen
+                            .lock()
+                            .expect("request capture")
+                            .push(path.to_string());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("loopback hint server: {error}"),
+                }
+            }
+        });
+
+        let (mut engine, mut events) = open(&format!("http://127.0.0.1:{port}/"));
+        server.join().expect("loopback hint server");
+        let mut paths = seen.lock().expect("request capture").clone();
+        paths.sort();
+        assert_eq!(paths, ["/", "/dynamic.txt", "/prefetch.txt", "/preload.js"]);
+        assert_eq!(engine.page.requests, 4, "document plus three HTTP hints");
+        assert_eq!(engine.page.sub_expected, 1, "only the preload blocks load");
+        assert_eq!(engine.page.sub_done, 1);
+
+        // A real script using the preloaded URL must be answered by the HTTP cache, not another
+        // connection to the now-closed test server.
+        engine.run_script(
+            "var script = document.createElement('script'); \
+             script.src = '/preload.js'; document.body.appendChild(script);",
+        );
+        settle(&mut engine, &mut events);
+        assert_eq!(
+            engine.evaluate("preloaded").expect("preloaded script"),
+            "true"
+        );
+        assert_eq!(seen.lock().expect("request capture").len(), 4);
     }
 }

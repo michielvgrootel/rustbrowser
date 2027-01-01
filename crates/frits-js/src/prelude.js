@@ -2219,7 +2219,7 @@
     var value = attribute_of(element, attribute);
     return value === null ? [] : value.split(/\s+/).filter(function (word) { return word !== ''; });
   };
-  var token_list_of = function (element, attribute) {
+  var token_list_of = function (element, attribute, supported) {
     var words = function () { return token_words(element, attribute); };
     var keep = function (list) { write_attr(element.__node, attribute, list.join(' ')); };
     return {
@@ -2253,7 +2253,10 @@
         keep(list);
         return enabled;
       },
-      supports: function () { return false; },
+      supports: function (word) {
+        word = String(word).toLowerCase();
+        return !!(supported && supported.indexOf(word) >= 0);
+      },
       toString: function () { return words().join(' '); }
     };
   };
@@ -2261,7 +2264,11 @@
     configurable: true, get: function () { return token_list_of(this, 'rel'); }
   });
   Object.defineProperty(globalThis.HTMLLinkElement.prototype, 'relList', {
-    configurable: true, get: function () { return token_list_of(this, 'rel'); }
+    configurable: true, get: function () {
+      // Only advertise hint types the engine actually performs. In particular, preconnect is
+      // not reported merely because the attribute exists: TLS connection setup is not implemented.
+      return token_list_of(this, 'rel', ['dns-prefetch', 'prefetch', 'preload']);
+    }
   });
   reflect_string(globalThis.HTMLAnchorElement.prototype, 'download', 'download', '');
   reflect_string(globalThis.HTMLAnchorElement.prototype, 'ping', 'ping', '');

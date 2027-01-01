@@ -1,10 +1,11 @@
-//! What the page has fetched: stylesheets and decoded images.
+//! What the page has fetched: stylesheets, decoded images, and resource hints.
 //!
-//! Both arrive asynchronously, so the store is also the bookkeeping that stops
+//! These arrive asynchronously, so the store is also the bookkeeping that stops
 //! the engine asking twice: every URL is in exactly one of four states —
 //! **held**, **pending**, **failed**, or **none of the above** — and only the
 //! last one is worth a request. That set difference is what
-//! [`Resources::want_sheet`] and [`Resources::want_image`] answer, and it is why
+//! [`Resources::want_sheet`], [`Resources::want_image`], and the crate-private hint queries answer,
+//! and it is why
 //! a page whose stylesheet 404s stays quiet instead of refetching it on every
 //! pump.
 //!
@@ -63,6 +64,9 @@ pub struct Resources {
     order: Vec<String>,
     pending_sheets: FxHashSet<String>,
     pending_images: FxHashSet<String>,
+    pending_hints: FxHashSet<String>,
+    done_hints: FxHashSet<String>,
+    failed_hints: FxHashSet<String>,
     failed_sheets: FxHashSet<String>,
     failed_images: FxHashSet<String>,
     image_bytes: usize,
@@ -89,6 +93,9 @@ impl Resources {
             order: Vec::new(),
             pending_sheets: FxHashSet::default(),
             pending_images: FxHashSet::default(),
+            pending_hints: FxHashSet::default(),
+            done_hints: FxHashSet::default(),
+            failed_hints: FxHashSet::default(),
             failed_sheets: FxHashSet::default(),
             failed_images: FxHashSet::default(),
             image_bytes: 0,
@@ -143,6 +150,32 @@ impl Resources {
     pub fn fail_sheet(&mut self, url: &str) {
         self.pending_sheets.remove(url);
         self.failed_sheets.insert(url.to_string());
+    }
+
+    // ---- resource hints ----
+
+    /// Resource hints have their own identity because a DNS lookup and an HTTP fetch for the
+    /// same address are different operations. The key includes the hint kind at the engine boundary.
+    pub(crate) fn want_hint(&self, key: &str) -> bool {
+        !self.pending_hints.contains(key)
+            && !self.done_hints.contains(key)
+            && !self.failed_hints.contains(key)
+    }
+
+    pub(crate) fn mark_hint_pending(&mut self, key: &str) {
+        self.pending_hints.insert(key.to_string());
+    }
+
+    pub(crate) fn finish_hint(&mut self, key: &str) {
+        self.pending_hints.remove(key);
+        self.failed_hints.remove(key);
+        self.done_hints.insert(key.to_string());
+    }
+
+    pub(crate) fn fail_hint(&mut self, key: &str) {
+        self.pending_hints.remove(key);
+        self.done_hints.remove(key);
+        self.failed_hints.insert(key.to_string());
     }
 }
 
@@ -232,6 +265,9 @@ impl Resources {
     pub fn forget_pending(&mut self) {
         self.pending_sheets.clear();
         self.pending_images.clear();
+        self.pending_hints.clear();
+        self.done_hints.clear();
+        self.failed_hints.clear();
         // Priority belongs to the document that requested it; a cached image
         // from the old document must not remain privileged forever.
         self.protected_images.clear();
@@ -245,6 +281,9 @@ impl Resources {
         self.protected_images.clear();
         self.pending_sheets.clear();
         self.pending_images.clear();
+        self.pending_hints.clear();
+        self.done_hints.clear();
+        self.failed_hints.clear();
         self.failed_sheets.clear();
         self.failed_images.clear();
         self.image_bytes = 0;
