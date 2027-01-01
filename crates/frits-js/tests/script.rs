@@ -6150,6 +6150,33 @@ fn canvas_2d_rasterizes_pixels_paths_text_and_offscreen_bitmaps() {
 }
 
 #[test]
+fn canvas_blob_export_uses_the_png_fallback_instead_of_mislabelling_bytes() {
+    let mut runtime = opened();
+    let out = runtime.run(
+        r#"var canvas = document.createElement('canvas');
+           canvas.width = 1; canvas.height = 1;
+           var exported = '';
+           canvas.toBlob(function (blob) {
+             blob.arrayBuffer().then(function (buffer) {
+               var bytes = new Uint8Array(buffer);
+               exported = [blob.type, blob.size > 0, bytes[0], bytes[1], bytes[2], bytes[3]].join('|');
+             });
+           }, 'image/jpeg');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    let id = match one(&out) {
+        Effect::Arm { id, .. } => *id,
+        other => panic!("expected the canvas export timer, got {other:?}"),
+    };
+    let fired = fire(&mut runtime, id);
+    assert_eq!(fired.error, None, "{fired:?}");
+    let result = runtime.evaluate("exported", &page());
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "image/png|true|137|80|78|71");
+}
+
+#[test]
 fn canvas_dimensions_reset_pixels_and_hit_regions_keep_their_rectangles() {
     let mut runtime = opened();
     let out = runtime.evaluate(

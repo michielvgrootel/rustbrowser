@@ -8523,7 +8523,9 @@
   };
   HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
     var state = canvas_state(this), bytes = canvas_png_bytes(state);
-    setTimeout(function () { callback(new Blob([bytes], { type: type === 'image/jpeg' ? 'image/jpeg' : 'image/png' })); }, 0);
+    // This encoder emits PNG only. An unsupported requested type uses the specified PNG fallback;
+    // never label those bytes with a format they do not have.
+    setTimeout(function () { callback(new Blob([bytes], { type: 'image/png' })); }, 0);
   };
   globalThis.HTMLCanvasElement = HTMLCanvasElement;
   html_constructors.canvas = HTMLCanvasElement;
