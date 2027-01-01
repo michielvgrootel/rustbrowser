@@ -2170,7 +2170,7 @@
         var element = this;
         while (element && element.nodeType === 1) {
           var value = content_editable_value(element);
-          if (value === 'true' || value === 'plaintext-only') return true;
+          if (value === '' || value === 'true' || value === 'plaintext-only') return true;
           if (value === 'false') return false;
           element = element.parentNode;
         }
@@ -4260,8 +4260,15 @@
         (holds(row.attrs || {}, 'min') || holds(row.attrs || {}, 'max'));
     }
     if (name === 'read-only' || name === 'read-write') {
-      if (row.tag !== 'input' && row.tag !== 'textarea') return false;
-      var editable = !element.readOnly && !element.disabled && element.type !== 'hidden';
+      var editable;
+      if (row.tag === 'input' || row.tag === 'textarea') {
+        editable = !element.readOnly && !element.disabled && element.type !== 'hidden';
+      } else {
+        // Unlike form controls, other HTML elements become editable through contenteditable.
+        // The getter also handles inheritance and document.designMode, so the selector and the
+        // DOM property cannot disagree about whether this element accepts text.
+        editable = !!element.isContentEditable;
+      }
       return name === 'read-write' ? editable : !editable;
     }
     return false;

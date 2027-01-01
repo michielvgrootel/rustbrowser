@@ -1846,6 +1846,43 @@ fn form_state_selectors_use_live_constraint_state() {
 }
 
 #[test]
+fn read_state_selectors_include_contenteditable_and_inheritance() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var parent = document.createElement('div');
+           parent.id = 'editable-parent'; parent.contentEditable = true;
+           document.body.appendChild(parent);
+           var nested = document.createElement('div');
+           nested.id = 'editable-nested'; nested.contentEditable = false;
+           parent.appendChild(nested);
+           var inherited = document.createElement('div');
+           inherited.id = 'editable-inherited'; parent.appendChild(inherited);
+           var ordinary = document.createElement('div');
+           ordinary.id = 'editable-ordinary'; document.body.appendChild(ordinary);
+           document.designMode = 'on';
+           var designed = document.createElement('div');
+           designed.id = 'editable-designed'; document.body.appendChild(designed);
+           var result = [
+             document.querySelector('#editable-parent:read-write') === parent,
+             document.querySelector('#editable-parent:read-only') === null,
+             document.querySelector('#editable-nested:read-only') === nested,
+             document.querySelector('#editable-nested:read-write') === null,
+             document.querySelector('#editable-inherited:read-write') === inherited
+           ];
+           document.designMode = 'off';
+           result.push(document.querySelector('#editable-ordinary:read-only') === ordinary);
+           document.designMode = 'on';
+           result.push(document.querySelector('#editable-designed:read-write') === designed);
+           document.designMode = 'off';
+           result.push(document.querySelector('#editable-designed:read-only') === designed);
+           result.join('|');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.value, "true|true|true|true|true|true|true|true");
+}
+
+#[test]
 fn parent_element_stops_at_the_document_instead_of_returning_it() {
     let mut page = page();
     page.elements[0].parent = 0;

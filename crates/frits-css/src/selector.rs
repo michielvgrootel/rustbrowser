@@ -970,6 +970,39 @@ fn is_checked(doc: &Document, node: NodeId) -> bool {
     }
 }
 
+fn is_content_editable(doc: &Document, node: NodeId) -> bool {
+    for current in std::iter::once(node).chain(doc.ancestors(node)) {
+        if !doc
+            .node(current)
+            .is_some_and(|n| n.kind == NodeKind::Element)
+        {
+            break;
+        }
+        if let Some(value) = attr(doc, current, "contenteditable") {
+            if value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+            {
+                return true;
+            }
+            if value.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn is_read_write(doc: &Document, node: NodeId) -> bool {
+    let tag = tag(doc, node);
+    if matches!(tag, "input" | "textarea") {
+        return !has(doc, node, "readonly")
+            && !is_disabled(doc, node)
+            && !attr(doc, node, "type").is_some_and(|value| value.eq_ignore_ascii_case("hidden"));
+    }
+    is_content_editable(doc, node)
+}
+
 fn pseudo_matches(doc: &Document, p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> bool {
     let n = match doc.node(node) {
         Some(n) => n,
@@ -1027,15 +1060,8 @@ fn pseudo_matches(doc: &Document, p: &Pseudo, node: NodeId, ctx: &MatchCtx) -> b
         Pseudo::Enabled => is_form_element(tag(doc, node)) && !is_disabled(doc, node),
         Pseudo::Required => is_form_field(tag(doc, node)) && has(doc, node, "required"),
         Pseudo::Optional => is_form_field(tag(doc, node)) && !has(doc, node, "required"),
-        Pseudo::ReadOnly => {
-            matches!(tag(doc, node), "input" | "textarea")
-                && (has(doc, node, "readonly") || is_disabled(doc, node))
-        }
-        Pseudo::ReadWrite => {
-            matches!(tag(doc, node), "input" | "textarea")
-                && !has(doc, node, "readonly")
-                && !is_disabled(doc, node)
-        }
+        Pseudo::ReadOnly => !is_read_write(doc, node),
+        Pseudo::ReadWrite => is_read_write(doc, node),
         Pseudo::Unsupported(_) => false,
     }
 }
@@ -1358,6 +1384,34 @@ mod tests {
             "a disabled fieldset disables its inputs"
         );
         assert!(m("#inside:target", inside));
+    }
+
+    #[test]
+    fn content_editable_state_pseudo_classes() {
+        let d = doc(
+            "<div id=parent contenteditable=true><div id=inherited></div>\
+             <div id=off contenteditable=false></div></div>\
+             <input id=hidden type=hidden><p id=plain>plain</p>",
+        );
+        let by_id = |id: &str| {
+            d.descendants(NodeId::ROOT)
+                .into_iter()
+                .find(|node| attr(&d, *node, "id") == Some(id))
+                .unwrap_or_else(|| panic!("missing #{id}"))
+        };
+        let parent = by_id("parent");
+        let inherited = by_id("inherited");
+        let off = by_id("off");
+        let hidden = by_id("hidden");
+        let plain = by_id("plain");
+
+        assert!(hit(&d, "#parent:read-write", parent));
+        assert!(!hit(&d, "#parent:read-only", parent));
+        assert!(hit(&d, "#inherited:read-write", inherited));
+        assert!(hit(&d, "#off:read-only", off));
+        assert!(!hit(&d, "#off:read-write", off));
+        assert!(hit(&d, "#hidden:read-only", hidden));
+        assert!(hit(&d, "#plain:read-only", plain));
     }
 
     #[test]
