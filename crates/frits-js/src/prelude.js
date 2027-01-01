@@ -9111,7 +9111,35 @@
     appCodeName: 'Mozilla', appName: 'Netscape', appVersion: '', platform: 'MacIntel',
     vendor: '', product: 'Gecko', cookieEnabled: true, onLine: true, doNotTrack: null,
     hardwareConcurrency: 4, maxTouchPoints: 0, language: 'en-US', languages: ['en-US'],
-    sendBeacon: function () { return false; },
+    sendBeacon: function (url, data) {
+      var body = '', content_type = '';
+      if (data === undefined || data === null) {
+        // An omitted body is an empty POST.
+      } else if (typeof data === 'string') {
+        body = data;
+        content_type = 'text/plain;charset=UTF-8';
+      } else if (data instanceof URLSearchParams) {
+        body = data.toString();
+        content_type = 'application/x-www-form-urlencoded;charset=UTF-8';
+      } else {
+        // The HTTP effect currently carries a UTF-8 text body. Refuse binary and multipart
+        // payloads rather than corrupting their bytes or claiming that they were queued.
+        return false;
+      }
+      try {
+        var address = new URL(String(url), current_url());
+        if (address.protocol !== 'http:' && address.protocol !== 'https:') return false;
+        var request = new XMLHttpRequest();
+        request.open('POST', address.href, true);
+        request.__credentials = 'include';
+        request.withCredentials = true;
+        if (content_type) request.setRequestHeader('Content-Type', content_type);
+        request.send(body);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    },
     javaEnabled: function () { return false; }
   };
   globalThis.navigator.mediaDevices = new MediaDevices();

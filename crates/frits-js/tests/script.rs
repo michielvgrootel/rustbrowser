@@ -6575,6 +6575,70 @@ fn web_socket_events_update_state_and_deliver_blob_binary_data() {
 }
 
 #[test]
+fn send_beacon_queues_text_posts_and_rejects_unrepresentable_payloads() {
+    use frits_js::{HttpCredentials, XhrResponse};
+    use std::sync::Arc;
+
+    let page = Arc::new(page());
+    let mut runtime = Runtime::new();
+    assert_eq!(runtime.open_shared(&page).error, None);
+    let started = runtime.run_shared(
+        r#"var textResult = navigator.sendBeacon('/beacon', 'hello');
+           var paramsResult = navigator.sendBeacon('/params', new URLSearchParams('a=hello+world'));
+           var blobResult = navigator.sendBeacon('/blob', new Blob(['not text']));
+           var invalidResult = navigator.sendBeacon('data:text/plain,invalid', 'invalid');"#,
+        &page,
+    );
+    assert_eq!(started.error, None, "{started:?}");
+    let requests: Vec<_> = started
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::HttpRequest {
+                id,
+                method,
+                url,
+                body,
+                headers,
+                credentials,
+            } => Some((id, method, url, body, headers, credentials)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests.len(), 2, "only the two text requests are queued");
+    for request in &requests {
+        assert_eq!(request.1.as_str(), "POST");
+        assert_eq!(request.5, &HttpCredentials::Include);
+        assert!(request.4.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && (value == "text/plain;charset=UTF-8"
+                    || value == "application/x-www-form-urlencoded;charset=UTF-8")
+        }));
+        let completed = runtime.xhr_complete(
+            *request.0,
+            XhrResponse {
+                status: 200,
+                body: String::new(),
+                headers: String::new(),
+                error: None,
+            },
+            &page,
+        );
+        assert_eq!(completed.error, None, "{completed:?}");
+    }
+    assert_eq!(requests[0].2.as_str(), "https://example.test:8443/beacon");
+    assert_eq!(requests[0].3.as_str(), "hello");
+    assert_eq!(requests[1].2.as_str(), "https://example.test:8443/params");
+    assert_eq!(requests[1].3.as_str(), "a=hello+world");
+    let result = runtime.evaluate_shared(
+        "[textResult, paramsResult, blobResult, invalidResult].join('|')",
+        &page,
+    );
+    assert_eq!(result.error, None, "{result:?}");
+    assert_eq!(result.value, "true|true|false|false");
+}
+
+#[test]
 fn link_rel_list_reports_only_implemented_resource_hints() {
     let mut runtime = opened();
     assert_eq!(
