@@ -300,3 +300,92 @@ fn fragment_scripts_are_inert_but_dynamic_scripts_run() {
     );
     std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
 }
+
+#[test]
+fn engine_editing_commands_use_live_dom_and_design_mode() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("frits-editing-{unique}"));
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
+    let page = dir.join("page.html");
+    std::fs::write(
+        &page,
+        r#"<!doctype html><html><body>
+             <div id="host" contenteditable="true">abcd</div>
+             <div id="plain">plain</div>
+           </body></html>"#,
+    )
+    .expect("write the fixture");
+    let url = format!("file://{}", page.display());
+    let mut engine = Engine::new();
+    engine
+        .load(&LoadRequest::new(&url, 800.0, 600.0))
+        .expect("load the fixture");
+    settle(&mut engine);
+
+    let formatted = engine
+        .evaluate(
+            r#"var host = document.getElementById('host'), text = host.firstChild;
+               var selection = window.getSelection(); selection.collapse(text, 1);
+               var inserted = document.execCommand('insertText', false, 'X');
+               var range = document.createRange();
+               range.setStart(host.firstChild, 0); range.setEnd(host.firstChild, 2);
+               selection.removeAllRanges(); selection.addRange(range);
+               var bold = document.execCommand('bold');
+               [inserted, bold].join('|');"#,
+        )
+        .expect("format adopted DOM nodes");
+    assert_eq!(formatted, "true|true");
+    let adopted = engine
+        .evaluate(
+            "[document.getElementById('host').textContent, document.getElementById('host').querySelector('b').textContent].join('|')",
+        )
+        .expect("read the applied formatting effects");
+    assert_eq!(adopted, "aXbcd|aX");
+
+    let live = engine
+        .evaluate(
+            r#"var host = document.getElementById('host'), bold = host.querySelector('b');
+               var text = bold.firstChild, selection = window.getSelection();
+               selection.collapse(text, 1);
+               var inserted = document.execCommand('insertText', false, '!');
+               var range = document.createRange();
+               range.setStart(text, 0); range.setEnd(text, text.data.length);
+               selection.removeAllRanges(); selection.addRange(range);
+               var unbold = document.execCommand('bold');
+               [inserted, unbold].join('|');"#,
+        )
+        .expect("edit adopted formatting nodes");
+    assert_eq!(live, "true|true");
+    let unformatted = engine
+        .evaluate(
+            "[document.getElementById('host').textContent, document.getElementById('host').querySelector('b') === null].join('|')",
+        )
+        .expect("read the applied unformatting effects");
+    assert_eq!(unformatted, "a!Xbcd|true");
+
+    let designed = engine
+        .evaluate(
+            r#"document.designMode = 'on';
+               var plain = document.getElementById('plain'), selection = window.getSelection();
+               selection.collapse(plain.firstChild, 1);
+               var inserted = document.execCommand('insertText', false, '!');
+               var off = document.createElement('div'); off.contentEditable = 'false';
+               off.innerHTML = 'no'; document.body.appendChild(off);
+               selection.collapse(off.firstChild, 1);
+               var refused = document.execCommand('insertText', false, 'X');
+               document.designMode = 'off';
+               [inserted, refused].join('|');"#,
+        )
+        .expect("honor designMode and contenteditable false");
+    assert_eq!(designed, "true|false");
+    let design_state = engine
+        .evaluate(
+            "[plain.textContent, off.textContent, document.queryCommandEnabled('insertText')].join('|')",
+        )
+        .expect("read the applied designMode edits");
+    assert_eq!(design_state, "p!lain|no|false");
+    std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
+}

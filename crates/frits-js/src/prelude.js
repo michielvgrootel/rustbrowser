@@ -2052,6 +2052,17 @@
     __fritsUnmark(node, name);
   };
 
+  var attribute_of = function (element, name) {
+    var description = made && made.get(element.__node);
+    var attrs = description ? description.attrs : (row_of(element.__node) || {}).attrs;
+    return attrs && holds(attrs, name) ? String(attrs[name]) : null;
+  };
+  var document_design_mode = 'off';
+  var content_editable_value = function (element) {
+    var value = attribute_of(element, 'contenteditable');
+    return value === null ? 'inherit' : value.toLowerCase();
+  };
+
   var initialize_html_interfaces = function () {
   // Standard HTML interfaces are part of the element's identity, not merely its tag name. Keep the
   // mapping here, alongside the wrappers that use it, so parsed and script-created elements agree.
@@ -2105,11 +2116,6 @@
     globalThis.HTMLUnknownElement = UnknownElement;
   }
 
-  var attribute_of = function (element, name) {
-    var description = made && made.get(element.__node);
-    var attrs = description ? description.attrs : (row_of(element.__node) || {}).attrs;
-    return attrs && holds(attrs, name) ? String(attrs[name]) : null;
-  };
   var reflect_string = function (prototype, property, attribute, fallback) {
     Object.defineProperty(prototype, property, {
       configurable: true,
@@ -2149,19 +2155,24 @@
     });
   };
 
-  var document_design_mode = 'off';
-  var content_editable_value = function (element) {
-    var value = attribute_of(element, 'contenteditable');
-    return value === null ? 'inherit' : value.toLowerCase();
-  };
   Object.defineProperties(HTMLElement.prototype, {
     contentEditable: {
       configurable: true,
-      get: function () { return content_editable_value(this); },
+      get: function () {
+        var value = content_editable_value(this);
+        if (value === '' || value === 'true') return 'true';
+        if (value === 'false' || value === 'plaintext-only') return value;
+        return 'inherit';
+      },
       set: function (value) {
         value = String(value).toLowerCase();
-        if (value !== 'true' && value !== 'false' && value !== 'plaintext-only') value = 'inherit';
-        write_attr(this.__node, 'contenteditable', value);
+        if (value === 'true' || value === 'false' || value === 'plaintext-only') {
+          write_attr(this.__node, 'contenteditable', value);
+        } else {
+          // Empty and unrecognized values remove the attribute, which restores inheritance. An
+          // explicitly present empty attribute still means editable when set through setAttribute.
+          write_unattr(this.__node, 'contenteditable');
+        }
       }
     },
     isContentEditable: {
@@ -3682,6 +3693,181 @@
   globalThis.getSelection = function () {
     if (!document_selection) document_selection = new Selection();
     return document_selection;
+  };
+
+  // Editing commands use the same optimistic node descriptions as Range and Selection. This is a
+  // deliberately small, real subset: text can be inserted and a single text run can be formatted or
+  // linked. Cross-node operations return false rather than pretending that a partial edit happened.
+  var editing_command_info = function (command) {
+    command = text(command).toLowerCase();
+    if (command === 'inserttext') return { name: command };
+    if (command === 'bold') return { name: command, tag: 'b', tags: ['b', 'strong'] };
+    if (command === 'italic') return { name: command, tag: 'i', tags: ['i', 'em'] };
+    if (command === 'underline') return { name: command, tag: 'u', tags: ['u'] };
+    if (command === 'createlink') return { name: command, tag: 'a', tags: ['a'] };
+    if (command === 'unlink') return { name: command, tag: 'a', tags: ['a'] };
+    return null;
+  };
+  var editing_range = function () {
+    var selection = globalThis.getSelection();
+    return selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+  };
+  var editing_editable = function (node) {
+    if (node === 0) return globalThis.document.designMode === 'on';
+    var object = wrap(node);
+    if (!object) return false;
+    var element = object.nodeType === 1 ? object : object.parentElement;
+    while (element && element.nodeType === 1) {
+      var value = element.contentEditable || 'inherit';
+      if (value === 'true' || value === 'plaintext-only') return true;
+      if (value === 'false') return false;
+      element = element.parentElement;
+    }
+    return globalThis.document.designMode === 'on';
+  };
+  // Normalize the common case in which a Range selects exactly one text node, including the
+  // element-boundary form produced by selectNode/selectNodeContents. Other ranges need a real
+  // cross-node editing algorithm and are refused below.
+  var editing_text_boundary = function (range) {
+    if (!range || range.__start !== range.__end) return null;
+    var object = wrap(range.__start);
+    if (!object) return null;
+    if (object.nodeType === 3) {
+      return { node: range.__start, start: range.__startOffset, end: range.__endOffset };
+    }
+    if (object.nodeType !== 1 && object.nodeType !== 9 && object.nodeType !== 11) return null;
+    if (range.__endOffset !== range.__startOffset + 1) return null;
+    var child = range_children(range.__start)[range.__startOffset];
+    var text_node = child === undefined ? null : wrap(child);
+    if (!text_node || text_node.nodeType !== 3) return null;
+    return { node: child, start: 0, end: String(text_node.data || '').length };
+  };
+  var editing_select_text = function (node, start, end) {
+    var selection = globalThis.getSelection(), range = globalThis.document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+  var editing_ancestor = function (node, tags) {
+    var object = wrap(node);
+    if (!object) return null;
+    var element = object.nodeType === 1 ? object : object.parentElement;
+    while (element && element.nodeType === 1) {
+      if (tags.indexOf(String(element.localName).toLowerCase()) >= 0) return element;
+      element = element.parentElement;
+    }
+    return null;
+  };
+
+  var editing_replace_text = function (range, value) {
+    var boundary = editing_text_boundary(range);
+    if (boundary) {
+      var object = wrap(boundary.node), original = String(object.data || '');
+      if (boundary.end > original.length) return false;
+      object.data = original.slice(0, boundary.start) + value + original.slice(boundary.end);
+      globalThis.getSelection().collapse(object, boundary.start + value.length);
+      return true;
+    }
+    if (!range.collapsed) return false;
+    var container = wrap(range.__start);
+    if (!container || (container.nodeType !== 1 && container.nodeType !== 11)) return false;
+    var children = range_children(range.__start);
+    if (range.__startOffset > children.length) return false;
+    if (value === '') return true;
+    var node = globalThis.document.createTextNode(value);
+    var before = range.__startOffset < children.length
+      ? wrap(children[range.__startOffset]) : undefined;
+    container.insertBefore(node, before);
+    globalThis.getSelection().collapse(node, value.length);
+    return true;
+  };
+  var editing_format = function (range, command, value) {
+    var info = editing_command_info(command), boundary = editing_text_boundary(range);
+    if (!info || !info.tag || !boundary || boundary.start === boundary.end) return false;
+    var object = wrap(boundary.node), original = String(object.data || '');
+    if (boundary.end > original.length) return false;
+    var selected = original.slice(boundary.start, boundary.end);
+    var existing = editing_ancestor(boundary.node, info.tags);
+
+    // Toggling and unlinking are safe here only when the selected run is the formatting
+    // element's sole child. Splitting an existing format around a partial selection would need a
+    // cross-node algorithm, so leave it untouched and report failure.
+    if (command === 'unlink' || (existing && command !== 'createlink')) {
+      if (!existing || existing !== object.parentElement || existing.childNodes.length !== 1 ||
+          existing.firstChild !== object) return false;
+      var old_parent = existing.parentNode;
+      if (!old_parent) return false;
+      old_parent.insertBefore(object, existing);
+      existing.remove();
+      editing_select_text(object, boundary.start, boundary.end);
+      return true;
+    }
+    if (command === 'createlink' && existing) {
+      if (existing !== object.parentElement || existing.childNodes.length !== 1 ||
+          existing.firstChild !== object) return false;
+      existing.setAttribute('href', value);
+      editing_select_text(object, boundary.start, boundary.end);
+      return true;
+    }
+    if (existing) return false;
+
+    var wrapper = globalThis.document.createElement(info.tag);
+    if (command === 'createlink') wrapper.setAttribute('href', value);
+    var parent = object.parentNode;
+    if (!parent) return false;
+    // Keep the selected run in the original text node. The before/after runs are new siblings,
+    // which lets the same node remain the selection anchor after the formatting element is added.
+    if (boundary.start > 0) {
+      parent.insertBefore(globalThis.document.createTextNode(original.slice(0, boundary.start)), object);
+    }
+    if (boundary.end < original.length) {
+      parent.insertBefore(
+        globalThis.document.createTextNode(original.slice(boundary.end)), object.nextSibling);
+    }
+    object.data = selected;
+    parent.insertBefore(wrapper, object);
+    wrapper.appendChild(object);
+    editing_select_text(object, 0, selected.length);
+    return true;
+  };
+
+  var editing_enabled = function (command) {
+    var info = editing_command_info(command);
+    if (!info) return false;
+    var range = editing_range();
+    if (!range) return globalThis.document.designMode === 'on';
+    return editing_editable(range.__start) && editing_editable(range.__end);
+  };
+  Document.prototype.execCommand = function (command, _show_ui, value) {
+    var info = editing_command_info(command);
+    if (!info || !editing_enabled(info.name)) return false;
+    var range = editing_range();
+    if (!range) return false;
+    if (info.name === 'inserttext') return editing_replace_text(range, text(value));
+    return editing_format(range, info.name, text(value));
+  };
+  Document.prototype.queryCommandEnabled = function (command) {
+    return editing_enabled(command);
+  };
+  Document.prototype.queryCommandIndeterm = function () { return false; };
+  Document.prototype.queryCommandState = function (command) {
+    var info = editing_command_info(command);
+    if (!info || !info.tags) return false;
+    var range = editing_range();
+    if (!range || !editing_editable(range.__start) || !editing_editable(range.__end)) return false;
+    return !!editing_ancestor(range.__start, info.tags);
+  };
+  Document.prototype.queryCommandSupported = function (command) {
+    return !!editing_command_info(command);
+  };
+  Document.prototype.queryCommandValue = function (command) {
+    var info = editing_command_info(command);
+    if (!info || (info.name !== 'createlink' && info.name !== 'unlink')) return '';
+    var range = editing_range();
+    if (!range) return '';
+    var anchor = editing_ancestor(range.__start, ['a']);
+    return anchor ? anchor.href || '' : '';
   };
 
   // A shadow root is a real detached tree with a host, not a marker on the element. The root and

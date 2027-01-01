@@ -5552,6 +5552,77 @@ fn selection_ranges_follow_dom_boundaries_and_text() {
 }
 
 #[test]
+fn editing_commands_mutate_text_and_report_command_state() {
+    let mut runtime = opened();
+    let out = runtime.evaluate(
+        r#"var results = [];
+           var host = document.createElement('div');
+           host.contentEditable = 'true'; host.innerHTML = 'abcd';
+           document.body.appendChild(host);
+           var text = host.firstChild, selection = window.getSelection();
+           selection.collapse(text, 1);
+           results.push([document.execCommand('insertText', false, 'X'),
+             host.textContent, selection.anchorOffset, selection.isCollapsed].join('|'));
+
+           var formatted = document.createElement('div');
+           formatted.contentEditable = 'true'; formatted.innerHTML = 'hello world';
+           document.body.appendChild(formatted);
+           var formattedText = formatted.firstChild, range = document.createRange();
+           range.setStart(formattedText, 0); range.setEnd(formattedText, 5);
+           selection.removeAllRanges(); selection.addRange(range);
+           var bold = document.execCommand('bold'), boldElement = formatted.querySelector('b');
+           results.push([bold, !!boldElement, boldElement && boldElement.textContent,
+             selection.toString(), document.queryCommandState('bold')].join('|'));
+           var unbold = document.execCommand('bold');
+           results.push([unbold, formatted.querySelector('b') === null,
+             formatted.textContent, selection.toString()].join('|'));
+
+           var linkHost = document.createElement('div');
+           linkHost.contentEditable = 'true'; linkHost.innerHTML = 'click here';
+           document.body.appendChild(linkHost);
+           var linkText = linkHost.firstChild;
+           range = document.createRange(); range.setStart(linkText, 0); range.setEnd(linkText, 5);
+           selection.removeAllRanges(); selection.addRange(range);
+           var linked = document.execCommand('createLink', false, '/target');
+           var anchor = linkHost.querySelector('a');
+           results.push([linked, !!anchor, anchor && anchor.textContent,
+             document.queryCommandState('createLink'), document.queryCommandValue('createLink')].join('|'));
+           var unlinked = document.execCommand('unlink');
+           results.push([unlinked, linkHost.querySelector('a') === null, linkHost.textContent].join('|'));
+
+           var plain = document.createElement('div'); plain.innerHTML = 'plain';
+           document.body.appendChild(plain); selection.collapse(plain.firstChild, 1);
+           var refused = document.execCommand('insertText', false, 'no');
+           results.push([refused, plain.textContent, document.queryCommandEnabled('insertText')].join('|'));
+
+           var cross = document.createElement('div');
+           cross.contentEditable = 'true'; cross.innerHTML = 'a<b>b</b>c';
+           document.body.appendChild(cross);
+           range = document.createRange();
+           range.setStart(cross.firstChild, 0); range.setEnd(cross.lastChild, 1);
+           selection.removeAllRanges(); selection.addRange(range);
+           results.push([document.execCommand('insertText', false, 'no'), cross.textContent].join('|'));
+
+           var reflected = document.createElement('div');
+           reflected.setAttribute('contenteditable', '');
+           var empty = reflected.contentEditable;
+           reflected.contentEditable = 'invalid';
+           var invalid = reflected.contentEditable + ':' + reflected.hasAttribute('contenteditable');
+           reflected.contentEditable = '';
+           results.push([empty, invalid, !reflected.hasAttribute('contenteditable')].join('|'));
+           results.push([document.queryCommandSupported('bold'),
+             document.queryCommandSupported('delete'), document.queryCommandIndeterm('bold')].join('|'));
+           results.join(';');"#,
+        &page(),
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(
+        out.value,
+        "true|aXbcd|2|true;true|true|hello|hello|true;true|true|hello world|hello;true|true|click|true|https://example.test:8443/target;true|true|click here;false|plain|false;false|abc;true|inherit:false|true;true|false|false"
+    );
+}
+
+#[test]
 fn nested_slots_flatten_in_tree_order_and_closed_roots_stay_reachable() {
     let mut runtime = opened();
     let out = runtime.run(
