@@ -302,6 +302,85 @@ fn fragment_scripts_are_inert_but_dynamic_scripts_run() {
 }
 
 #[test]
+fn engine_reads_optimistic_nodes_before_and_after_adoption() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("frits-adoption-{unique}"));
+    std::fs::create_dir_all(&dir).expect("create the fixture directory");
+    let page = dir.join("page.html");
+    std::fs::write(
+        &page,
+        r#"<!doctype html><html><body><div id="root"></div><script>
+             var root = document.getElementById('root');
+             var child = document.createElement('span');
+             child.id = 'child';
+             child.textContent = 'words';
+             root.appendChild(child);
+             window.immediate = [
+               document.getElementById('child') === child,
+               root.querySelector('#child') === child,
+               root.textContent,
+               child.parentNode === root
+             ].join('|');
+           </script></body></html>"#,
+    )
+    .expect("write the fixture");
+    let url = format!("file://{}", page.display());
+    let mut engine = Engine::new();
+    engine
+        .load(&LoadRequest::new(&url, 800.0, 600.0))
+        .expect("load the fixture");
+    settle(&mut engine);
+
+    assert_eq!(
+        engine
+            .evaluate("window.immediate")
+            .expect("read same-script DOM"),
+        "true|true|words|true"
+    );
+    assert_eq!(
+        engine
+            .evaluate(
+                r#"[document.getElementById('child') === child, child.textContent,
+                    child.parentNode === document.getElementById('root')].join('|')"#,
+            )
+            .expect("read adopted DOM"),
+        "true|words|true"
+    );
+
+    let replaced = engine
+        .evaluate(
+            r#"root.textContent = 'replacement';
+               var extra = document.createElement('span');
+               extra.id = 'extra'; extra.textContent = '!';
+               root.appendChild(extra);
+               [root.textContent, document.getElementById('extra') === extra].join('|');"#,
+        )
+        .expect("replace text and append before adoption");
+    assert_eq!(replaced, "replacement!|true");
+    settle(&mut engine);
+    assert_eq!(
+        engine
+            .evaluate("root.textContent")
+            .expect("read replaced text"),
+        "replacement!"
+    );
+
+    let removed = engine
+        .evaluate("root.removeChild(extra); root.textContent")
+        .expect("remove the appended node");
+    assert_eq!(removed, "replacement");
+    settle(&mut engine);
+    assert_eq!(
+        engine.evaluate("root.textContent").expect("read removal"),
+        "replacement"
+    );
+    std::fs::remove_dir_all(&dir).expect("remove the fixture directory");
+}
+
+#[test]
 fn engine_editing_commands_use_live_dom_and_design_mode() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)

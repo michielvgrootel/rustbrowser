@@ -1518,7 +1518,7 @@
   var html_known = {};        // standard tags whose interface is exactly HTMLElement
   var known = null;  // lazily fetched all-node rows, including text and detached nodes
   var row_list = null; // the native element array behind rows
-  var refresh = false, adopted_rows = false;
+  var refresh = false, adopted_rows = false, optimistic_text_dirty = false;
   var html_writes = new Map(); // the last fragment written through innerHTML
 
   // Move every realm-side association when the engine assigns a real node id to a made element.
@@ -1630,6 +1630,7 @@
   // the rows are read again at the first element asked for, out of the same page either way.
   globalThis.__fritsForget = function () {
     stale();
+    optimistic_text_dirty = false;
     adopt();
     history_url_override = null;
     history_state_override = null;
@@ -1688,6 +1689,39 @@
   var direct_nodes = function (row) {
     if (row.__canonical_child_nodes && row.childNodes) return row.childNodes;
     return row.childNodes && row.childNodes.length ? row.childNodes : row.children;
+  };
+  // The engine caches subtree text in each row, but a same-script append, removal, or text write
+  // changes the optimistic child links before that cache can be rebuilt. Walk those links only
+  // after such a write. Made elements keep their own text separately from their element kids;
+  // comments contribute to a comment node's own textContent, but not to an ancestor's text.
+  var optimistic_text = function (root) {
+    var output = '', stack = [{ node: root, nested: false }], seen = new Set();
+    while (stack.length) {
+      var frame = stack.pop(), node = frame.node;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      var description = made.get(node), row = row_of(node);
+      var kind = row ? (row.kind || 1) : 1;
+      if (kind === 3) {
+        if (row) output += String(row.text || '');
+        continue;
+      }
+      if (kind === 8 || kind === 10) {
+        if (!frame.nested && row) output += String(row.text || '');
+        continue;
+      }
+      var prefix = row ? row.__optimistic_text_prefix : undefined;
+      if (prefix !== undefined) output += String(prefix);
+      else if (description && kind === 1) output += String(description.text || '');
+      var children = row ? direct_nodes(row) : [];
+      if (!children.length && !description && row && prefix === undefined) {
+        output += String(row.text || '');
+      }
+      for (var i = children.length - 1; i >= 0; i--) {
+        stack.push({ node: children[i], nested: true });
+      }
+    }
+    return output;
   };
   var viewport_of = function () { return __fritsViewport(); };
   var rect_object = function (x, y, width, height) {
@@ -1885,6 +1919,7 @@
     if (name === 'id') r.id = '';
   };
   var note_text = function (node, text) {
+    optimistic_text_dirty = true;
     var m = made.get(node);
     if (m) {
       m.text = text;
@@ -1912,6 +1947,7 @@
     var r = row_of(node);
     m = made.get(node);
     var kind = r ? (r.kind || 1) : 1;
+    if (!m && r && kind === 1) delete r.__optimistic_text_prefix;
     // A built made element still falls through to `Text`: its initial text run was created by the
     // engine without a realm id. Live elements and attached character-data nodes journal above;
     // that detached-description case keeps post-effect delivery rather than inventing an identity.
@@ -1958,6 +1994,14 @@
           return;
         }
       }
+    }
+    if (!m && r && kind === 1) {
+      // `Text` replaces the engine's children later. Reflect that replacement in the optimistic
+      // view now, retaining the new words as a prefix for any nodes appended before adoption.
+      r.childNodes = [];
+      r.children = [];
+      delete r.__canonical_child_nodes;
+      r.__optimistic_text_prefix = text;
     }
     note_text(node, text);
     __fritsWords(node, text);
@@ -3239,6 +3283,7 @@
     if (at >= 0) old_kids.splice(at, 1);
   };
   var put = function (parent, child, before) {
+    optimistic_text_dirty = true;
     var parent_made = made.get(parent), child_made = made.get(child);
     // A fragment is a container, not a node the engine can link. Inserting one moves its children
     // into the destination in order and leaves the fragment empty. Doing this before building the
@@ -3300,6 +3345,7 @@
   // Take a node out. A node the engine was never told of has nothing to take, and saying so is the
   // whole of it — there is no effect to carry and no child to splice out of a description.
   var take = function (parent, child) {
+    optimistic_text_dirty = true;
     var parent_made = made.get(parent);
     if (parent_made && parent_made.kind === 11) {
       var fragment_kids = kids_of(parent) || [], fragment_at = fragment_kids.indexOf(child);
@@ -5221,7 +5267,11 @@
       set: function (v) { handler_set(this.__node, 'error', v); }
     },
     textContent: {
-      get: function () { var r = row_of(this.__node); return r ? r.text : ''; },
+      get: function () {
+        var r = row_of(this.__node);
+        if (!r) return '';
+        return optimistic_text_dirty ? optimistic_text(this.__node) : r.text;
+      },
       set: function (v) { write_text(this.__node, text(v)); }
     },
     innerHTML: {
